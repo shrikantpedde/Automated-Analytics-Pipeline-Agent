@@ -1,0 +1,71 @@
+# DataPilot AI Pipeline Configuration
+# Generated for production-grade data engineering pipeline
+
+pipeline:
+  name: "datapipeline"
+  version: "1.0.0"
+
+  # Ingestion settings
+  ingestion:
+    large_file_threshold_mb: 64
+    max_file_size_mb: 1024
+    supported_formats:
+      - csv
+      - tsv
+      - xlsx
+      - xls
+      - json
+      - parquet
+
+  # Transformation settings
+  transformation:
+    null_tokens:
+      - ""
+      - "null"
+      - "NULL"
+      - "N/A"
+      - "n/a"
+      - "na"
+      - "-"
+      - "—"
+      - "–"
+      - "--"
+      - "none"
+      - "None"
+      - "NAN"
+
+  # Quality gate settings
+  quality:
+    null_rate_threshold: 0.5
+    retention_threshold: 0.8
+    primary_keys: {}
+    foreign_keys: {}
+
+  # Storage settings
+  storage:
+    parquet_compression: snappy
+    partition_by: []
+
+  # Output settings
+  output:
+    directory: "outputs"
+    format: parquet
+
+# Environment-specific overrides
+environments:
+  development:
+    quality:
+      null_rate_threshold: 0.8
+      retention_threshold: 0.5
+    storage:
+      parquet_compression: snappy
+
+  staging:
+    quality:
+      null_rate_threshold: 0.5
+      retention_threshold: 0.8
+
+  production:
+    quality:
+      null_rate_threshold: 0.3
+      retention_threshold: 0.9

@@ -1,0 +1,51 @@
+version: '3.8'
+
+services:
+  pipeline:
+    build: .
+    container_name: datapilot-pipeline
+    volumes:
+      - ./data:/app/data:ro
+      - ./output:/app/output
+      - ./config:/app/config:ro
+    environment:
+      - PIPELINE_ENV=production
+      - LLM_PROVIDER=disabled
+    command: >
+      run
+      --input-dir /app/data
+      --output-dir /app/output
+      --config /app/config/pipeline.yaml
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  pipeline-dev:
+    build: .
+    container_name: datapilot-pipeline-dev
+    volumes:
+      - .:/app
+      - /app/output
+    environment:
+      - PIPELINE_ENV=development
+      - LLM_PROVIDER=disabled
+    command: sleep infinity
+    profiles:
+      - dev
+
+  pipeline-interactive:
+    build: .
+    container_name: datapilot-pipeline-interactive
+    volumes:
+      - ./data:/app/data:ro
+      - ./output:/app/output
+      - ./config:/app/config:ro
+    environment:
+      - PIPELINE_ENV=development
+      - LLM_PROVIDER=disabled
+    entrypoint: ["/bin/bash"]
+    profiles:
+      - interactive
