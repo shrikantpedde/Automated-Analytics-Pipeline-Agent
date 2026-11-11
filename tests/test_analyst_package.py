@@ -1,0 +1,261 @@
+"""Tests for the senior-analyst deliverables package.
+
+These tests do not need DuckDB: they emulate the files and structures the pipeline writes
+(cleaned analysis CSV, `quality`, `profiles`) from a deliberately dirty synthetic upload, run
+`build_analyst_package`, and check that every deliverable exists, opens, and reconciles to an
+independently computed ground truth.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from agent.analyst_package import build_analyst_package, impact_effort_lines
+from agent.analyst_package.engine import analyze, detect_fields
+
+
+# ----------------------------------------------------------------------------------------------
+# Synthetic dirty retail upload with known, planted patterns
+# ----------------------------------------------------------------------------------------------
+def make_clean(n: int = 12000, seed: int = 11) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    start, end = pd.Timestamp("2023-01-01"), pd.Timestamp("2025-10-20")      # last month deliberately partial
+    dates = pd.date_range(start, end)
+    month = dates.month.values
+    w = np.where(month >= 11, 1.8, np.where(month <= 2, 0.8, 1.0)) * (1 + np.arange(len(dates)) / len(dates) * 0.8)
+    od = rng.choice(dates, size=n, p=w / w.sum())
+    cat = rng.choice(["Electronics", "Home", "Fashion", "Toys", "Books", "Sports"], size=n, p=[.30, .25, .20, .10, .08, .07])
+    base = pd.Series(cat).map({"Electronics": 220, "Home": 90, "Fashion": 70, "Toys": 40, "Books": 25, "Sports": 60}).to_numpy()
+    qty = rng.integers(1, 5, size=n)
+    rev = qty * base * rng.lognormal(0, 0.35, size=n)
+    rev[rng.choice(n, size=int(n * 0.004), replace=False)] *= 15
+    cust = rng.integers(1, 2501, size=n)
+    return pd.DataFrame({
+        "order_id": [f"ORD{i:06d}" for i in range(n)], "order_date": pd.to_datetime(od).strftime("%Y-%m-%d %H:%M:%S"),
+        "customer_id": [f"C{c:05d}" for c in cust], "region": rng.choice(["North", "South", "East", "West", "Central"], size=n, p=[.35, .25, .2, .12, .08]),
+        "category": cat, "channel": rng.choice(["Web", "Store", "App"], size=n, p=[.5, .3, .2]), "quantity": qty,
+        "revenue": rev.round(2), "cost": (rev * rng.uniform(0.55, 0.8, size=n)).round(2), "rating": rng.integers(1, 6, size=n),
+        "customer_email": [f"u{c}@example.com" for c in cust],
+    })
+
+
+def emulate_run(run_dir: Path) -> dict:
+    """Write master_analytics.csv and build quality/profiles shaped exactly like the pipeline's."""
+    clean = make_clean()
+    raw_rows = len(clean) + 240                      # pretend 240 junk rows were removed
+    quality_nulls = {c: 0 for c in clean.columns}
+    clean.loc[clean.sample(frac=0.03, random_state=1).index, "region"] = None
+    clean.to_csv(run_dir / "master_analytics.csv", index=False)
+    cols = []
+    for c in clean.columns:
+        s = clean[c]
+        num = pd.api.types.is_numeric_dtype(s)
+        cols.append({"name": c, "type": "DOUBLE" if num and s.dtype.kind == "f" else "BIGINT" if num else "VARCHAR", "rows": len(clean),
+                     "null_count": int(s.isna().sum()), "null_percent": float(round(s.isna().mean() * 100, 2)), "distinct_count": int(s.nunique()),
+                     "min": s.min() if num else None, "max": s.max() if num else None, "mean": float(s.mean()) if num else None, "median": float(s.median()) if num else None})
+    quality = {"orders": {
+        "raw_rows": raw_rows, "cleaned_rows": len(clean), "empty_rows_removed": 40, "sparse_rows_removed": 20, "duplicate_rows_removed": 180,
+        "retention": len(clean) / raw_rows, "data_columns": list(clean.columns),
+        "before_null_counts": {c: int(clean[c].isna().sum()) + 5 for c in clean.columns}, "after_null_counts": {c: int(clean[c].isna().sum()) for c in clean.columns},
+        "value_standardizations": [{"column": "category", "from": "electronics ", "to": "Electronics", "rows": 120, "rule": "case, spacing or stray symbol"},
+                                   {"column": "quantity", "from": "negative values", "to": "absolute value", "rows": 9, "rule": "sign error: this quantity cannot be negative"}],
+        "timestamp_checks": [{"column": "order_date", "attempted": True, "converted": True, "nonempty_values": raw_rows, "parsed_values": raw_rows - 60, "invalid_values": 60,
+                              "parse_ratio": 0.99, "action": "parsed to TIMESTAMP using %Y-%m-%d; unparseable values become NULL", "formats": ["%Y-%m-%d"], "parse_sql": "x"}],
+        "numeric_cast_checks": [{"column": "revenue", "attempted": True, "converted": True, "nonempty_values": raw_rows, "parsed_values": raw_rows - 15, "invalid_values": 15,
+                                 "parse_ratio": 0.999, "action": "currency/numeric text converted to DOUBLE"}],
+        "nonfinite_numeric_checks": [], "imputation_checks": [{"column": "cost", "type": "DOUBLE", "strategy": "median", "value": 120.5, "missing_filled": 30, "skewness": 3.1}],
+    }}
+    profiles = {"orders": {"rows": len(clean), "columns": cols}}
+    return {"quality": quality, "profiles": profiles, "clean": clean}
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    run_dir = tmp_path_factory.mktemp("run")
+    emu = emulate_run(run_dir)
+    status = build_analyst_package(
+        run_dir, run_id="test-run", input_files=["orders.csv"], quality=emu["quality"], profiles=emu["profiles"], fact_table="orders",
+        outlier_summary={"columns": [{"table": "orders", "column": "revenue", "flagged_rows": 250, "non_null_values": 12000, "flagged_percent": 2.08}]},
+        date_validation={"future_date_values": 0, "future_date_by_column": {}}, schema_validation={"valid": True, "errors": []})
+    return run_dir, status, emu
+
+
+EXPECTED = ["analysis_workbook.xlsx", "excel_interactive_dashboard.xlsx", "executive_insight_report.md", "executive_insight_report.pdf", "analysis_notebook.ipynb", "interactive_dashboard.html", "recommendations.csv", "insights.csv", "kpi_definitions.csv", "data_quality_scorecard.csv",
+            "column_quality.csv", "cleaning_log.csv", "data_issues_register.csv", "data_dictionary.csv", "reconciliation_report.csv", "analysis_queries.sql",
+            "assumptions_and_limitations.md", "analysis_summary.json", "data_lineage.md", "00_README_deliverables_index.md", "chart_trend.png"]
+
+
+def test_all_deliverables_written(built):
+    run_dir, status, _ = built
+    assert status["status"] == "ok", status
+    for name in EXPECTED:
+        assert (run_dir / name).exists() and (run_dir / name).stat().st_size > 0, name
+    assert not status["failed"]
+
+
+def test_engine_recovers_planted_patterns(built):
+    _, _, emu = built
+    a = analyze(emu["clean"])
+    f = a.fields
+    assert (f.metric, f.metric_agg, f.date, f.order, f.entity) == ("revenue", "sum", "order_date", "order_id", "customer_id")
+    assert "customer_email" not in f.dims and "order_id" not in f.dims
+    ts = a.timeseries
+    assert ts["series"]["partial"].iloc[-1], "Oct-2025 ends on the 20th so it must be flagged partial"
+    assert ts["seasonality"]["peak_month"] in (11, 12)
+    assert a.segments[0]["table"].iloc[0]["value"] > 0
+    cat = next(s for s in a.segments if s["dim"] == "category")
+    assert str(cat["table"].index[0]) == "Electronics"
+    assert cat["test"]["p_value"] < 0.001 and cat["test"]["effect"] in ("moderate", "large")
+    assert a.timeseries["anomalies"] == [], "a normal Q4 peak must not be reported as an anomaly"
+
+
+def test_totals_reconcile_with_ground_truth(built):
+    run_dir, _, emu = built
+    truth = float(emu["clean"]["revenue"].sum())
+    summary = json.loads((run_dir / "analysis_summary.json").read_text())
+    kpi = next(k for k in summary["kpis"] if k["key"] == "metric_total")
+    assert kpi["value"] == pytest.approx(truth, rel=1e-9)
+    rec = pd.read_csv(run_dir / "reconciliation_report.csv")
+    assert not (rec["status"] == "FAIL").any(), rec
+    assert (rec["status"] == "PASS").sum() >= 4
+
+
+def test_excel_workbook_opens_and_has_core_tabs(built):
+    from openpyxl import load_workbook
+    run_dir, _, emu = built
+    wb = load_workbook(run_dir / "analysis_workbook.xlsx")
+    for tab in ["Cover", "Executive_Summary", "KPI_Summary", "Trend", "Insights", "Recommendations", "DQ_Scorecard", "Cleaning_Log", "Issues_Register",
+                "Data_Dictionary", "Reconciliation", "Assumptions", "Clean_Data_Sample"]:
+        assert tab in wb.sheetnames, tab
+    assert wb.sheetnames[0] == "Cover"
+    assert any(n.startswith("Seg_") for n in wb.sheetnames)
+    assert len(wb["Trend"]._charts) >= 1
+    header = [c.value for c in next(wb["Clean_Data_Sample"].iter_rows(min_row=4, max_row=4))]
+    assert "customer_email" not in header, "PII must not appear in the workbook sample"
+    # no cell may be an executable formula
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for c in row:
+                assert c.data_type != "f", (ws.title, c.coordinate)
+
+
+def test_dashboard_is_self_contained_and_safe(built):
+    run_dir, _, _ = built
+    html = (run_dir / "interactive_dashboard.html").read_text(encoding="utf-8")
+    assert not re.search(r"(src|href)=['\"]https?://", html), "dashboard must not load external resources"
+    assert "innerHTML" not in html
+    payload = re.search(r"<script type='application/json' id='dp-data'>(.*?)</script>", html, re.S).group(1)
+    data = json.loads(payload)
+    assert data["cube"]["rows"] and data["meta"]["metric"] == "Revenue"
+    assert sum(r[len(data["cube"]["dims"]) + 1] for r in data["cube"]["rows"]) == pytest.approx(
+        pd.read_csv(run_dir / "master_analytics.csv")["revenue"].sum(), rel=1e-6), "cube must hold the full total"
+
+
+def test_dashboard_escapes_hostile_values(tmp_path):
+    emu = emulate_run(tmp_path)
+    df = emu["clean"]
+    df.loc[df.index[:200], "region"] = "</script><img src=x onerror=alert(1)>"
+    df.loc[df.index[200:400], "category"] = "=HYPERLINK(\"http://evil\",\"x\")"
+    df.to_csv(tmp_path / "master_analytics.csv", index=False)
+    st = build_analyst_package(tmp_path, run_id="evil", quality=emu["quality"], profiles=emu["profiles"], fact_table="orders")
+    assert st["status"] in ("ok", "partial")
+    html = (tmp_path / "interactive_dashboard.html").read_text(encoding="utf-8")
+    assert "</script><img" not in html and "<img src=x" not in html
+    from openpyxl import load_workbook
+    wb = load_workbook(tmp_path / "analysis_workbook.xlsx")
+    assert all(c.data_type != "f" for ws in wb.worksheets for row in ws.iter_rows() for c in row)
+
+
+def test_quality_scorecard_improves_and_is_bounded(built):
+    run_dir, _, _ = built
+    sc = pd.read_csv(run_dir / "data_quality_scorecard.csv")
+    assert len(sc) == 1
+    r = sc.iloc[0]
+    assert 0 <= r.dq_score_before <= 100 and 0 <= r.dq_score_after <= 100
+    assert r.dq_score_after > r.dq_score_before
+    assert r.completeness_after_native <= r.completeness_after + 1e-9, "imputed cells must not count as native data"
+
+
+def test_cleaning_log_and_issues_register_cover_every_step(built):
+    run_dir, _, _ = built
+    log = pd.read_csv(run_dir / "cleaning_log.csv")
+    rules = " | ".join(log["rule"].astype(str))
+    for needle in ("duplicate", "near-empty", "blank", "Parse text to TIMESTAMP", "Fill NULL with median", "sign error", "Retention"):
+        assert needle.lower() in rules.lower(), needle
+    iss = pd.read_csv(run_dir / "data_issues_register.csv")
+    assert {"issue_id", "severity", "owner", "recommended_follow_up", "status"} <= set(iss.columns)
+    assert iss["issue_id"].is_unique
+    assert iss["severity"].isin(["High", "Medium", "Low"]).all()
+
+
+def test_recommendations_are_data_driven_not_boilerplate(built):
+    run_dir, status, _ = built
+    recs = pd.read_csv(run_dir / "recommendations.csv")
+    assert recs["priority"].tolist() == list(range(1, len(recs) + 1))
+    assert recs["impact"].isin(["High", "Medium", "Low"]).all() and recs["effort"].isin(["High", "Medium", "Low"]).all()
+    text = " ".join(recs["title"] + recs["action"] + recs["rationale"]).lower()
+    assert "sao paulo" not in text and "são paulo" not in text and "olist" not in text
+    lines = impact_effort_lines(status["recommendations"])
+    assert any(l.startswith("### ") for l in lines) and any(l.startswith("- ") for l in lines)
+
+
+def test_pii_columns_never_reach_shareable_outputs(built):
+    run_dir, _, _ = built
+    html = (run_dir / "interactive_dashboard.html").read_text(encoding="utf-8")
+    assert "@example.com" not in html
+    sql = (run_dir / "analysis_queries.sql").read_text()
+    assert "customer_email" not in sql
+
+
+def test_missing_input_is_reported_not_raised(tmp_path):
+    st = build_analyst_package(tmp_path, run_id="x")
+    assert st["status"] == "skipped"
+
+
+def test_no_date_no_metric_dataset_still_builds(tmp_path):
+    df = pd.DataFrame({"city": np.random.default_rng(1).choice(["A", "B", "C"], 500), "flag": np.random.default_rng(2).choice(["y", "n"], 500)})
+    df.to_csv(tmp_path / "master_analytics.csv", index=False)
+    st = build_analyst_package(tmp_path, run_id="bare")
+    assert st["status"] in ("ok", "partial") and (tmp_path / "analysis_workbook.xlsx").exists(), st
+    assert (tmp_path / "interactive_dashboard.html").exists()
+
+
+def test_olist_style_text_not_hardcoded():
+    import agent.analyst_package.engine as eng
+    import inspect
+    assert "paulo" not in inspect.getsource(eng).lower()
+
+
+def test_excel_interactive_dashboard_is_dropdown_driven_and_ties_out(built):
+    import openpyxl
+    run_dir, _, emu = built
+    truth = float(emu["clean"]["revenue"].sum())
+    wb = openpyxl.load_workbook(run_dir / "excel_interactive_dashboard.xlsx")          # formulas
+    assert wb.sheetnames[0] == "Dashboard" and {"Data", "Lists"} <= set(wb.sheetnames)
+    ws = wb["Dashboard"]
+    assert ws.data_validations.dataValidation, "period/segment drop-downs are missing"
+    assert str(ws["B10"].value).startswith("=SUMIFS"), "headline KPI must be a live formula"
+    assert {"startNo", "endNo", "crit1", "d_val"} <= set(wb.defined_names)
+    cached = openpyxl.load_workbook(run_dir / "excel_interactive_dashboard.xlsx", data_only=True)["Dashboard"]
+    assert cached["B10"].value == pytest.approx(truth, rel=1e-9), "cached default view must equal the dataset total"
+    data = pd.DataFrame(list(wb["Data"].values)[1:], columns=[c.value for c in wb["Data"][1]])
+    assert data.iloc[:, 4].sum() == pytest.approx(truth, rel=1e-9)
+
+
+def test_executive_report_and_notebook(built):
+    run_dir, _, _ = built
+    md = (run_dir / "executive_insight_report.md").read_text(encoding="utf-8")
+    for h in ("## 2. The answer in brief", "## 4. What we found", "## 6. Recommendations", "## 7. How much to trust these numbers"):
+        assert h in md
+    assert "Olist" not in md and "nan" not in md.lower().split()
+    assert (run_dir / "executive_insight_report.pdf").read_bytes()[:5] == b"%PDF-"
+    nb = json.loads((run_dir / "analysis_notebook.ipynb").read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4 and any(c["cell_type"] == "code" for c in nb["cells"])
+    for c in nb["cells"]:
+        if c["cell_type"] == "code":
+            compile("".join(c["source"]).replace("display(", "print("), "cell", "exec")

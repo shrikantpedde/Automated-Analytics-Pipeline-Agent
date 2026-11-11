@@ -1,0 +1,27 @@
+# Secrets - NEVER commit these
+.env
+credentials.json
+token.json
+
+# Python
+.venv*/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Outputs & temp
+outputs/
+work/
+*.log
+*.tmp
+pip-unpack-*/
+pip-metadata-*/
+
+# IDE
+.claude/
+.vscode/
+
+# Frontend
+frontend/node_modules/
+frontend/.pnpm-store/

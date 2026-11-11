@@ -1,0 +1,567 @@
+{
+  "by_state": [
+    {
+      "customer_state": "SP",
+      "total_orders": 40501,
+      "total_revenue": 5770266.19,
+      "unique_customers": 39156,
+      "avg_order_value": 142.47570839506173,
+      "avg_review_score": 4.246550625315555,
+      "delay_rate": 0.058936816374904326,
+      "avg_freight_ratio": 0.25144350796448933,
+      "revenue_per_customer": 147.3660790172643,
+      "seller_state": "SP",
+      "seller_count": 1849
+    },
+    {
+      "customer_state": "RJ",
+      "total_orders": 12350,
+      "total_revenue": 2055690.45,
+      "unique_customers": 11917,
+      "avg_order_value": 166.45266801619434,
+      "avg_review_score": 3.965140720115743,
+      "delay_rate": 0.13473684210526315,
+      "avg_freight_ratio": 0.31563404081301255,
+      "revenue_per_customer": 172.50066711420658,
+      "seller_state": "RJ",
+      "seller_count": 171
+    },
+    {
+      "customer_state": "MG",
+      "total_orders": 11354,
+      "total_revenue": 1819277.61,
+      "unique_customers": 11001,
+      "avg_order_value": 160.2323066760613,
+      "avg_review_score": 4.19246787771378,
+      "delay_rate": 0.056103575832305796,
+      "avg_freight_ratio": 0.3158284674159461,
+      "revenue_per_customer": 165.37383965094082,
+      "seller_state": "MG",
+      "seller_count": 244
+    },
+    {
+      "customer_state": "RS",
+      "total_orders": 5345,
+      "total_revenue": 861802.4,
+      "unique_customers": 5168,
+      "avg_order_value": 161.23524789522918,
+      "avg_review_score": 4.1857518302984795,
+      "delay_rate": 0.0714686623012161,
+      "avg_freight_ratio": 0.3390133690669359,
+      "revenue_per_customer": 166.75743034055728,
+      "seller_state": "RS",
+      "seller_count": 129
+    },
+    {
+      "customer_state": "PR",
+      "total_orders": 4923,
+      "total_revenue": 781919.55,
+      "unique_customers": 4769,
+      "avg_order_value": 158.8298903107861,
+      "avg_review_score": 4.239591836734694,
+      "delay_rate": 0.049969530773918344,
+      "avg_freight_ratio": 0.3346828943361443,
+      "revenue_per_customer": 163.95880687775215,
+      "seller_state": "PR",
+      "seller_count": 349
+    },
+    {
+      "customer_state": "SC",
+      "total_orders": 3546,
+      "total_revenue": 595208.4,
+      "unique_customers": 3449,
+      "avg_order_value": 167.85346869712353,
+      "avg_review_score": 4.133276499005399,
+      "delay_rate": 0.09757473209249859,
+      "avg_freight_ratio": 0.3301584372343471,
+      "revenue_per_customer": 172.57419541896203,
+      "seller_state": "SC",
+      "seller_count": 190
+    },
+    {
+      "customer_state": "BA",
+      "total_orders": 3256,
+      "total_revenue": 591270.6,
+      "unique_customers": 3158,
+      "avg_order_value": 181.59416461916462,
+      "avg_review_score": 3.930009290802106,
+      "delay_rate": 0.14035626535626536,
+      "avg_freight_ratio": 0.3854765171493152,
+      "revenue_per_customer": 187.22944901836604,
+      "seller_state": "BA",
+      "seller_count": 19
+    },
+    {
+      "customer_state": "DF",
+      "total_orders": 2080,
+      "total_revenue": 346146.17,
+      "unique_customers": 2019,
+      "avg_order_value": 166.4164278846154,
+      "avg_review_score": 4.133816425120773,
+      "delay_rate": 0.07067307692307692,
+      "avg_freight_ratio": 0.3342970368156774,
+      "revenue_per_customer": 171.44436354631006,
+      "seller_state": "DF",
+      "seller_count": 30
+    },
+    {
+      "customer_state": "GO",
+      "total_orders": 1957,
+      "total_revenue": 334294.22,
+      "unique_customers": 1895,
+      "avg_order_value": 170.81973428717424,
+      "avg_review_score": 4.10431654676259,
+      "delay_rate": 0.08175779253960143,
+      "avg_freight_ratio": 0.3423304190607034,
+      "revenue_per_customer": 176.40855936675462,
+      "seller_state": "GO",
+      "seller_count": 40
+    },
+    {
+      "customer_state": "ES",
+      "total_orders": 1995,
+      "total_revenue": 317682.65,
+      "unique_customers": 1928,
+      "avg_order_value": 159.23942355889724,
+      "avg_review_score": 4.079735906551549,
+      "delay_rate": 0.12230576441102757,
+      "avg_freight_ratio": 0.34623282116265053,
+      "revenue_per_customer": 164.77315871369296,
+      "seller_state": "ES",
+      "seller_count": 23
+    },
+    {
+      "customer_state": "PE",
+      "total_orders": 1593,
+      "total_revenue": 309074.59,
+      "unique_customers": 1551,
+      "avg_order_value": 194.02045825486505,
+      "avg_review_score": 4.082963901203294,
+      "delay_rate": 0.10797237915881984,
+      "avg_freight_ratio": 0.4336648184992488,
+      "revenue_per_customer": 199.2743971631206,
+      "seller_state": "PE",
+      "seller_count": 9
+    },
+    {
+      "customer_state": "CE",
+      "total_orders": 1279,
+      "total_revenue": 266463.97,
+      "unique_customers": 1258,
+      "avg_order_value": 208.33774042220483,
+      "avg_review_score": 3.941869599371563,
+      "delay_rate": 0.1532447224394058,
+      "avg_freight_ratio": 0.42672491121683165,
+      "revenue_per_customer": 211.8155564387917,
+      "seller_state": "CE",
+      "seller_count": 13
+    },
+    {
+      "customer_state": "PA",
+      "total_orders": 946,
+      "total_revenue": 212027.55,
+      "unique_customers": 922,
+      "avg_order_value": 224.13060253699788,
+      "avg_review_score": 3.909967845659164,
+      "delay_rate": 0.12367864693446089,
+      "avg_freight_ratio": 0.4627609541716791,
+      "revenue_per_customer": 229.96480477223426,
+      "seller_state": "PA",
+      "seller_count": 1
+    },
+    {
+      "customer_state": "MT",
+      "total_orders": 886,
+      "total_revenue": 181441.72,
+      "unique_customers": 856,
+      "avg_order_value": 204.78749435665915,
+      "avg_review_score": 4.146188850967008,
+      "delay_rate": 0.06772009029345373,
+      "avg_freight_ratio": 0.3764707297130377,
+      "revenue_per_customer": 211.9646261682243,
+      "seller_state": "MT",
+      "seller_count": 4
+    },
+    {
+      "customer_state": "MA",
+      "total_orders": 717,
+      "total_revenue": 147807.29,
+      "unique_customers": 700,
+      "avg_order_value": 206.1468479776848,
+      "avg_review_score": 3.833567415730337,
+      "delay_rate": 0.19665271966527198,
+      "avg_freight_ratio": 0.537249533865028,
+      "revenue_per_customer": 211.15327142857143,
+      "seller_state": "MA",
+      "seller_count": 1
+    },
+    {
+      "customer_state": "PB",
+      "total_orders": 517,
+      "total_revenue": 137834.65,
+      "unique_customers": 504,
+      "avg_order_value": 266.6047388781431,
+      "avg_review_score": 4.076171875,
+      "delay_rate": 0.1102514506769826,
+      "avg_freight_ratio": 0.4984192244632078,
+      "revenue_per_customer": 273.4814484126984,
+      "seller_state": "PB",
+      "seller_count": 6
+    },
+    {
+      "customer_state": "MS",
+      "total_orders": 701,
+      "total_revenue": 134421.54,
+      "unique_customers": 681,
+      "avg_order_value": 191.75683309557775,
+      "avg_review_score": 4.160228898426324,
+      "delay_rate": 0.11554921540656206,
+      "avg_freight_ratio": 0.3369044897075634,
+      "revenue_per_customer": 197.38845814977975,
+      "seller_state": "MS",
+      "seller_count": 5
+    },
+    {
+      "customer_state": "PI",
+      "total_orders": 476,
+      "total_revenue": 105272.17,
+      "unique_customers": 464,
+      "avg_order_value": 221.16002100840336,
+      "avg_review_score": 3.9936305732484074,
+      "delay_rate": 0.15966386554621848,
+      "avg_freight_ratio": 0.5029223210824478,
+      "revenue_per_customer": 226.87967672413794,
+      "seller_state": "PI",
+      "seller_count": 1
+    },
+    {
+      "customer_state": "RN",
+      "total_orders": 474,
+      "total_revenue": 100728.3,
+      "unique_customers": 464,
+      "avg_order_value": 212.50696202531645,
+      "avg_review_score": 4.149681528662421,
+      "delay_rate": 0.10759493670886076,
+      "avg_freight_ratio": 0.4939943982816593,
+      "revenue_per_customer": 217.08685344827586,
+      "seller_state": "RN",
+      "seller_count": 5
+    },
+    {
+      "customer_state": "AL",
+      "total_orders": 397,
+      "total_revenue": 94195.79,
+      "unique_customers": 387,
+      "avg_order_value": 237.26899244332492,
+      "avg_review_score": 3.8527918781725887,
+      "delay_rate": 0.23929471032745592,
+      "avg_freight_ratio": 0.46827085516418754,
+      "revenue_per_customer": 243.3999741602067,
+      "seller_state": NaN,
+      "seller_count": 0
+    },
+    {
+      "customer_state": "SE",
+      "total_orders": 335,
+      "total_revenue": 70289.13,
+      "unique_customers": 329,
+      "avg_order_value": 209.8182985074627,
+      "avg_review_score": 3.907185628742515,
+      "delay_rate": 0.15223880597014924,
+      "avg_freight_ratio": 0.46201776173486553,
+      "revenue_per_customer": 213.64477203647417,
+      "seller_state": "SE",
+      "seller_count": 2
+    },
+    {
+      "customer_state": "TO",
+      "total_orders": 274,
+      "total_revenue": 60007.37,
+      "unique_customers": 267,
+      "avg_order_value": 219.005,
+      "avg_review_score": 4.153846153846154,
+      "delay_rate": 0.12773722627737227,
+      "avg_freight_ratio": 0.4939971489357216,
+      "revenue_per_customer": 224.7467041198502,
+      "seller_state": NaN,
+      "seller_count": 0
+    },
+    {
+      "customer_state": "RO",
+      "total_orders": 243,
+      "total_revenue": 56975.7,
+      "unique_customers": 231,
+      "avg_order_value": 234.46790123456788,
+      "avg_review_score": 4.1652892561983474,
+      "delay_rate": 0.02880658436213992,
+      "avg_freight_ratio": 0.5789991841302325,
+      "revenue_per_customer": 246.64805194805194,
+      "seller_state": "RO",
+      "seller_count": 2
+    },
+    {
+      "customer_state": "AM",
+      "total_orders": 145,
+      "total_revenue": 27596.18,
+      "unique_customers": 140,
+      "avg_order_value": 190.3184827586207,
+      "avg_review_score": 4.243055555555555,
+      "delay_rate": 0.041379310344827586,
+      "avg_freight_ratio": 0.5041240200627414,
+      "revenue_per_customer": 197.11557142857143,
+      "seller_state": "AM",
+      "seller_count": 1
+    },
+    {
+      "customer_state": "AC",
+      "total_orders": 80,
+      "total_revenue": 19586.25,
+      "unique_customers": 76,
+      "avg_order_value": 244.828125,
+      "avg_review_score": 4.0875,
+      "delay_rate": 0.0375,
+      "avg_freight_ratio": 0.5102566472390571,
+      "revenue_per_customer": 257.7138157894737,
+      "seller_state": "AC",
+      "seller_count": 1
+    },
+    {
+      "customer_state": "AP",
+      "total_orders": 67,
+      "total_revenue": 16141.81,
+      "unique_customers": 66,
+      "avg_order_value": 240.92253731343283,
+      "avg_review_score": 4.242424242424242,
+      "delay_rate": 0.04477611940298507,
+      "avg_freight_ratio": 0.38595967452275437,
+      "revenue_per_customer": 244.57287878787878,
+      "seller_state": NaN,
+      "seller_count": 0
+    },
+    {
+      "customer_state": "RR",
+      "total_orders": 41,
+      "total_revenue": 9039.52,
+      "unique_customers": 40,
+      "avg_order_value": 220.47609756097563,
+      "avg_review_score": 3.902439024390244,
+      "delay_rate": 0.12195121951219512,
+      "avg_freight_ratio": 0.6007263642995553,
+      "revenue_per_customer": 225.988,
+      "seller_state": NaN,
+      "seller_count": 0
+    }
+  ],
+  "top_cities": [
+    {
+      "customer_state": "SP",
+      "customer_city": "sao paulo",
+      "total_orders": 15045,
+      "total_revenue": 2108162.22,
+      "unique_customers": 14528
+    },
+    {
+      "customer_state": "RJ",
+      "customer_city": "rio de janeiro",
+      "total_orders": 6601,
+      "total_revenue": 1111872.32,
+      "unique_customers": 6361
+    },
+    {
+      "customer_state": "MG",
+      "customer_city": "belo horizonte",
+      "total_orders": 2697,
+      "total_revenue": 406050.87,
+      "unique_customers": 2606
+    },
+    {
+      "customer_state": "DF",
+      "customer_city": "brasilia",
+      "total_orders": 2071,
+      "total_revenue": 345221.87,
+      "unique_customers": 2013
+    },
+    {
+      "customer_state": "PR",
+      "customer_city": "curitiba",
+      "total_orders": 1489,
+      "total_revenue": 238582.26,
+      "unique_customers": 1434
+    },
+    {
+      "customer_state": "RS",
+      "customer_city": "porto alegre",
+      "total_orders": 1342,
+      "total_revenue": 214861.83,
+      "unique_customers": 1292
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "campinas",
+      "total_orders": 1406,
+      "total_revenue": 209028.97,
+      "unique_customers": 1363
+    },
+    {
+      "customer_state": "BA",
+      "customer_city": "salvador",
+      "total_orders": 1188,
+      "total_revenue": 207790.88999999998,
+      "unique_customers": 1154
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "guarulhos",
+      "total_orders": 1144,
+      "total_revenue": 157750.04,
+      "unique_customers": 1111
+    },
+    {
+      "customer_state": "RJ",
+      "customer_city": "niteroi",
+      "total_orders": 825,
+      "total_revenue": 135458.19,
+      "unique_customers": 788
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "sao bernardo do campo",
+      "total_orders": 911,
+      "total_revenue": 116785.21,
+      "unique_customers": 881
+    },
+    {
+      "customer_state": "GO",
+      "customer_city": "goiania",
+      "total_orders": 660,
+      "total_revenue": 113351.2,
+      "unique_customers": 641
+    },
+    {
+      "customer_state": "CE",
+      "customer_city": "fortaleza",
+      "total_orders": 618,
+      "total_revenue": 112951.56,
+      "unique_customers": 609
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "santos",
+      "total_orders": 700,
+      "total_revenue": 111170.11,
+      "unique_customers": 680
+    },
+    {
+      "customer_state": "PE",
+      "customer_city": "recife",
+      "total_orders": 593,
+      "total_revenue": 104795.5,
+      "unique_customers": 571
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "santo andre",
+      "total_orders": 777,
+      "total_revenue": 101772.62,
+      "unique_customers": 750
+    },
+    {
+      "customer_state": "SC",
+      "customer_city": "florianopolis",
+      "total_orders": 556,
+      "total_revenue": 97865.39,
+      "unique_customers": 535
+    },
+    {
+      "customer_state": "PA",
+      "customer_city": "belem",
+      "total_orders": 428,
+      "total_revenue": 92919.26,
+      "unique_customers": 418
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "osasco",
+      "total_orders": 724,
+      "total_revenue": 92461.02,
+      "unique_customers": 697
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "jundiai",
+      "total_orders": 549,
+      "total_revenue": 90314.82,
+      "unique_customers": 532
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "sao jose dos campos",
+      "total_orders": 667,
+      "total_revenue": 86492.5,
+      "unique_customers": 644
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "sorocaba",
+      "total_orders": 609,
+      "total_revenue": 85053.31,
+      "unique_customers": 588
+    },
+    {
+      "customer_state": "MG",
+      "customer_city": "juiz de fora",
+      "total_orders": 423,
+      "total_revenue": 74856.62,
+      "unique_customers": 412
+    },
+    {
+      "customer_state": "SP",
+      "customer_city": "ribeirao preto",
+      "total_orders": 499,
+      "total_revenue": 74211.13,
+      "unique_customers": 479
+    },
+    {
+      "customer_state": "RJ",
+      "customer_city": "nova iguacu",
+      "total_orders": 423,
+      "total_revenue": 68470.07,
+      "unique_customers": 415
+    },
+    {
+      "customer_state": "MS",
+      "customer_city": "campo grande",
+      "total_orders": 312,
+      "total_revenue": 64793.66,
+      "unique_customers": 308
+    },
+    {
+      "customer_state": "MA",
+      "customer_city": "sao luis",
+      "total_orders": 335,
+      "total_revenue": 62155.04,
+      "unique_customers": 326
+    },
+    {
+      "customer_state": "ES",
+      "customer_city": "vitoria",
+      "total_orders": 373,
+      "total_revenue": 61443.55,
+      "unique_customers": 360
+    },
+    {
+      "customer_state": "PB",
+      "customer_city": "joao pessoa",
+      "total_orders": 245,
+      "total_revenue": 61117.81,
+      "unique_customers": 234
+    },
+    {
+      "customer_state": "RJ",
+      "customer_city": "sao goncalo",
+      "total_orders": 385,
+      "total_revenue": 59387.42,
+      "unique_customers": 377
+    }
+  ]
+}

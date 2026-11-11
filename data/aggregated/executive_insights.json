@@ -1,0 +1,19 @@
+{
+  "key_findings": [
+    "Total revenue: $15,422,461.77 across 96,478 orders",
+    "Average order value: $159.86",
+    "Customer repeat rate: 3.0%",
+    "Average review score: 4.16/5.0",
+    "Delivery delay rate: 8.1% (avg 9.6 days late)",
+    "Freight-to-product ratio: 30.8%",
+    "Top category: bed_bath_table",
+    "Top state: SP"
+  ],
+  "recommendations": [
+    "Focus on reducing delivery delays - they strongly correlate with lower review scores",
+    "Credit card installments drive higher AOV - promote installment options",
+    "SP state dominates revenue - consider targeted marketing in other high-potential states",
+    "Categories with high freight ratios need logistics optimization",
+    "RFM 'At Risk' and 'Lost' segments need win-back campaigns"
+  ]
+}

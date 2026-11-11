@@ -1,0 +1,2195 @@
+{
+  "category_summary": [
+    {
+      "primary_category": "health_beauty",
+      "total_orders": 8613,
+      "total_revenue": 1412848.67,
+      "total_freight": 179086.65,
+      "unique_customers": 8464,
+      "avg_order_value": 164.05581398049233,
+      "avg_review_score": 4.23285086183417,
+      "avg_freight_ratio": 0.27875023292497486,
+      "delay_rate": 0.08986415882967608,
+      "revenue_share_pct": 9.279804478102422,
+      "cum_revenue_share": 9.279804478102422
+    },
+    {
+      "primary_category": "watches_gifts",
+      "total_orders": 5478,
+      "total_revenue": 1265742.25,
+      "total_freight": 98494.46,
+      "unique_customers": 5404,
+      "avg_order_value": 231.05919131069734,
+      "avg_review_score": 4.123023170283193,
+      "avg_freight_ratio": 0.16526216084813494,
+      "delay_rate": 0.08543263964950712,
+      "revenue_share_pct": 8.313587186710828,
+      "cum_revenue_share": 17.59339166481325
+    },
+    {
+      "primary_category": "bed_bath_table",
+      "total_orders": 9184,
+      "total_revenue": 1226985.02,
+      "total_freight": 202187.73,
+      "unique_customers": 8927,
+      "avg_order_value": 133.60028527874564,
+      "avg_review_score": 4.008636813730884,
+      "avg_freight_ratio": 0.27218765098590475,
+      "delay_rate": 0.08797909407665505,
+      "revenue_share_pct": 8.059023818283801,
+      "cum_revenue_share": 25.65241548309705
+    },
+    {
+      "primary_category": "sports_leisure",
+      "total_orders": 7496,
+      "total_revenue": 1118608.94,
+      "total_freight": 163279.35,
+      "unique_customers": 7309,
+      "avg_order_value": 149.22744663820703,
+      "avg_review_score": 4.234970477724101,
+      "avg_freight_ratio": 0.28192416068059023,
+      "delay_rate": 0.07777481323372465,
+      "revenue_share_pct": 7.347193277718415,
+      "cum_revenue_share": 32.99960876081547
+    },
+    {
+      "primary_category": "computers_accessories",
+      "total_orders": 6513,
+      "total_revenue": 1034717.05,
+      "total_freight": 144486.9,
+      "unique_customers": 6388,
+      "avg_order_value": 158.86949946261325,
+      "avg_review_score": 4.082227707497686,
+      "avg_freight_ratio": 0.2980089561428329,
+      "delay_rate": 0.07723015507446646,
+      "revenue_share_pct": 6.796178612787262,
+      "cum_revenue_share": 39.795787373602735
+    },
+    {
+      "primary_category": "furniture_decor",
+      "total_orders": 6189,
+      "total_revenue": 877237.83,
+      "total_freight": 167311.39,
+      "unique_customers": 6064,
+      "avg_order_value": 141.74144934561318,
+      "avg_review_score": 4.07887025883119,
+      "avg_freight_ratio": 0.32452850023759655,
+      "delay_rate": 0.08595895944417514,
+      "revenue_share_pct": 5.7618311968222695,
+      "cum_revenue_share": 45.55761857042501
+    },
+    {
+      "primary_category": "housewares",
+      "total_orders": 5687,
+      "total_revenue": 759313.3,
+      "total_freight": 142876.01,
+      "unique_customers": 5629,
+      "avg_order_value": 133.51737295586426,
+      "avg_review_score": 4.20520077834778,
+      "avg_freight_ratio": 0.3742647408088651,
+      "delay_rate": 0.07016001406717073,
+      "revenue_share_pct": 4.987284987586625,
+      "cum_revenue_share": 50.54490355801163
+    },
+    {
+      "primary_category": "cool_stuff",
+      "total_orders": 3531,
+      "total_revenue": 692412.8,
+      "total_freight": 81709.98,
+      "unique_customers": 3516,
+      "avg_order_value": 196.0953837439819,
+      "avg_review_score": 4.228375677990294,
+      "avg_freight_ratio": 0.20739552093375604,
+      "delay_rate": 0.06853582554517133,
+      "revenue_share_pct": 4.547872350784346,
+      "cum_revenue_share": 55.09277590879598
+    },
+    {
+      "primary_category": "auto",
+      "total_orders": 3795,
+      "total_revenue": 670130.98,
+      "total_freight": 90508.12,
+      "unique_customers": 3754,
+      "avg_order_value": 176.58260342555994,
+      "avg_review_score": 4.153296266878475,
+      "avg_freight_ratio": 0.3215550567880951,
+      "delay_rate": 0.08642951251646903,
+      "revenue_share_pct": 4.401521975541205,
+      "cum_revenue_share": 59.494297884337186
+    },
+    {
+      "primary_category": "garden_tools",
+      "total_orders": 3400,
+      "total_revenue": 563391.69,
+      "total_freight": 95593.72,
+      "unique_customers": 3372,
+      "avg_order_value": 165.7034382352941,
+      "avg_review_score": 4.20053238686779,
+      "avg_freight_ratio": 0.3251508515991459,
+      "delay_rate": 0.08058823529411764,
+      "revenue_share_pct": 3.7004421200946394,
+      "cum_revenue_share": 63.19474000443183
+    },
+    {
+      "primary_category": "toys",
+      "total_orders": 3789,
+      "total_revenue": 548572.81,
+      "total_freight": 76207.83,
+      "unique_customers": 3751,
+      "avg_order_value": 144.780366851412,
+      "avg_review_score": 4.2398244213886676,
+      "avg_freight_ratio": 0.26052324210461936,
+      "delay_rate": 0.0754816574294009,
+      "revenue_share_pct": 3.6031094673453103,
+      "cum_revenue_share": 66.79784947177714
+    },
+    {
+      "primary_category": "baby",
+      "total_orders": 2760,
+      "total_revenue": 467736.02,
+      "total_freight": 66643.5,
+      "unique_customers": 2735,
+      "avg_order_value": 169.46957246376812,
+      "avg_review_score": 4.121804236669101,
+      "avg_freight_ratio": 0.2857539387263891,
+      "delay_rate": 0.0927536231884058,
+      "revenue_share_pct": 3.0721611628553287,
+      "cum_revenue_share": 69.87001063463246
+    },
+    {
+      "primary_category": "perfumery",
+      "total_orders": 3070,
+      "total_revenue": 442345.1,
+      "total_freight": 52827.66,
+      "unique_customers": 3036,
+      "avg_order_value": 144.08635179153094,
+      "avg_review_score": 4.268137254901961,
+      "avg_freight_ratio": 0.2572727374276333,
+      "delay_rate": 0.0742671009771987,
+      "revenue_share_pct": 2.90538974697599,
+      "cum_revenue_share": 72.77540038160845
+    },
+    {
+      "primary_category": "telephony",
+      "total_orders": 4073,
+      "total_revenue": 378695.26,
+      "total_freight": 69145.17,
+      "unique_customers": 4027,
+      "avg_order_value": 92.97698502332433,
+      "avg_review_score": 4.059273894788837,
+      "avg_freight_ratio": 0.5081322637044778,
+      "delay_rate": 0.085440707095507,
+      "revenue_share_pct": 2.4873279383730185,
+      "cum_revenue_share": 75.26272831998146
+    },
+    {
+      "primary_category": "office_furniture",
+      "total_orders": 1251,
+      "total_revenue": 336288.04,
+      "total_freight": 67136.63,
+      "unique_customers": 1242,
+      "avg_order_value": 268.815379696243,
+      "avg_review_score": 3.645044319097502,
+      "avg_freight_ratio": 0.26411170216273816,
+      "delay_rate": 0.09192645883293366,
+      "revenue_share_pct": 2.208790881704469,
+      "cum_revenue_share": 77.47151920168594
+    },
+    {
+      "primary_category": "stationery",
+      "total_orders": 2245,
+      "total_revenue": 269931.74,
+      "total_freight": 45794.92,
+      "unique_customers": 2231,
+      "avg_order_value": 120.236855233853,
+      "avg_review_score": 4.304435483870968,
+      "avg_freight_ratio": 0.3081391786409001,
+      "delay_rate": 0.07839643652561247,
+      "revenue_share_pct": 1.7729526330898402,
+      "cum_revenue_share": 79.24447183477578
+    },
+    {
+      "primary_category": "pet_shop",
+      "total_orders": 1684,
+      "total_revenue": 251509.29,
+      "total_freight": 39136.49,
+      "unique_customers": 1663,
+      "avg_order_value": 149.35230997624703,
+      "avg_review_score": 4.273866348448688,
+      "avg_freight_ratio": 0.2874190471966385,
+      "delay_rate": 0.06294536817102138,
+      "revenue_share_pct": 1.6519511857036755,
+      "cum_revenue_share": 80.89642302047946
+    },
+    {
+      "primary_category": "computers",
+      "total_orders": 177,
+      "total_revenue": 228487.9,
+      "total_freight": 9725.98,
+      "unique_customers": 176,
+      "avg_order_value": 1290.8920903954802,
+      "avg_review_score": 4.224137931034483,
+      "avg_freight_ratio": 0.056344628226655556,
+      "delay_rate": 0.07344632768361582,
+      "revenue_share_pct": 1.5007432024635863,
+      "cum_revenue_share": 82.39716622294304
+    },
+    {
+      "primary_category": "musical_instruments",
+      "total_orders": 608,
+      "total_revenue": 202388.55,
+      "total_freight": 17927.04,
+      "unique_customers": 604,
+      "avg_order_value": 332.87590460526314,
+      "avg_review_score": 4.235880398671096,
+      "avg_freight_ratio": 0.24950037611892187,
+      "delay_rate": 0.08881578947368421,
+      "revenue_share_pct": 1.3293187108330973,
+      "cum_revenue_share": 83.72648493377613
+    },
+    {
+      "primary_category": "electronics",
+      "total_orders": 2503,
+      "total_revenue": 201237.73,
+      "total_freight": 45780.78,
+      "unique_customers": 2493,
+      "avg_order_value": 80.39861366360368,
+      "avg_review_score": 4.12962962962963,
+      "avg_freight_ratio": 0.6873970265520707,
+      "delay_rate": 0.09868158210147823,
+      "revenue_share_pct": 1.3217599504249569,
+      "cum_revenue_share": 85.0482448842011
+    },
+    {
+      "primary_category": "small_appliances",
+      "total_orders": 606,
+      "total_revenue": 197820.44,
+      "total_freight": 15443.73,
+      "unique_customers": 603,
+      "avg_order_value": 326.4363696369637,
+      "avg_review_score": 4.267886855241264,
+      "avg_freight_ratio": 0.2542097358494545,
+      "delay_rate": 0.0627062706270627,
+      "revenue_share_pct": 1.2993146710979255,
+      "cum_revenue_share": 86.34755955529903
+    },
+    {
+      "primary_category": "fashion_bags_accessories",
+      "total_orders": 1814,
+      "total_revenue": 180161.57,
+      "total_freight": 30677.989999999998,
+      "unique_customers": 1754,
+      "avg_order_value": 99.31729327453142,
+      "avg_review_score": 4.240033222591362,
+      "avg_freight_ratio": 0.33008589097988267,
+      "delay_rate": 0.06670341786108049,
+      "revenue_share_pct": 1.1833285330324608,
+      "cum_revenue_share": 87.5308880883315
+    },
+    {
+      "primary_category": "luggage_accessories",
+      "total_orders": 1013,
+      "total_revenue": 168896.53,
+      "total_freight": 30091.99,
+      "unique_customers": 1007,
+      "avg_order_value": 166.72905231984205,
+      "avg_review_score": 4.3716551040634295,
+      "avg_freight_ratio": 0.2584501959338018,
+      "delay_rate": 0.054294175715695954,
+      "revenue_share_pct": 1.109338040732954,
+      "cum_revenue_share": 88.64022612906444
+    },
+    {
+      "primary_category": "consoles_games",
+      "total_orders": 1013,
+      "total_revenue": 167200.81,
+      "total_freight": 19044.72,
+      "unique_customers": 1009,
+      "avg_order_value": 165.05509378084895,
+      "avg_review_score": 4.181772908366534,
+      "avg_freight_ratio": 0.3752991253159947,
+      "delay_rate": 0.08193484698914116,
+      "revenue_share_pct": 1.0982002944309333,
+      "cum_revenue_share": 89.73842642349538
+    },
+    {
+      "primary_category": "construction_tools_construction",
+      "total_orders": 724,
+      "total_revenue": 162381.42,
+      "total_freight": 20222.86,
+      "unique_customers": 720,
+      "avg_order_value": 224.28372928176796,
+      "avg_review_score": 4.150904033379694,
+      "avg_freight_ratio": 0.33793439431973576,
+      "delay_rate": 0.0925414364640884,
+      "revenue_share_pct": 1.066545809521575,
+      "cum_revenue_share": 90.80497223301695
+    },
+    {
+      "primary_category": "home_appliances_2",
+      "total_orders": 227,
+      "total_revenue": 118251.52,
+      "total_freight": 10255.67,
+      "unique_customers": 222,
+      "avg_order_value": 520.9318061674009,
+      "avg_review_score": 4.150442477876106,
+      "avg_freight_ratio": 0.19470671237702333,
+      "delay_rate": 0.07048458149779736,
+      "revenue_share_pct": 0.7766939291795619,
+      "cum_revenue_share": 91.58166616219651
+    },
+    {
+      "primary_category": "home_construction",
+      "total_orders": 473,
+      "total_revenue": 96214.81,
+      "total_freight": 13861.82,
+      "unique_customers": 473,
+      "avg_order_value": 203.41397463002113,
+      "avg_review_score": 4.021231422505308,
+      "avg_freight_ratio": 0.24764802983365553,
+      "delay_rate": 0.0824524312896406,
+      "revenue_share_pct": 0.6319534736142504,
+      "cum_revenue_share": 92.21361963581076
+    },
+    {
+      "primary_category": "home_appliances",
+      "total_orders": 747,
+      "total_revenue": 93313.46,
+      "total_freight": 14469.3,
+      "unique_customers": 688,
+      "avg_order_value": 124.91761713520751,
+      "avg_review_score": 4.216173835125448,
+      "avg_freight_ratio": 0.3918369364759216,
+      "delay_rate": 0.06693440428380187,
+      "revenue_share_pct": 0.6128969665061378,
+      "cum_revenue_share": 92.8265166023169
+    },
+    {
+      "primary_category": "furniture_living_room",
+      "total_orders": 409,
+      "total_revenue": 86166.15,
+      "total_freight": 18032.05,
+      "unique_customers": 402,
+      "avg_order_value": 210.6751833740831,
+      "avg_review_score": 4.074257425742574,
+      "avg_freight_ratio": 0.3185155230042806,
+      "delay_rate": 0.08557457212713937,
+      "revenue_share_pct": 0.5659523497522526,
+      "cum_revenue_share": 93.39246895206915
+    },
+    {
+      "primary_category": "agro_industry_and_commerce",
+      "total_orders": 177,
+      "total_revenue": 76208.42,
+      "total_freight": 5637.2,
+      "unique_customers": 176,
+      "avg_order_value": 430.5560451977401,
+      "avg_review_score": 4.107344632768362,
+      "avg_freight_ratio": 0.23822587721940314,
+      "delay_rate": 0.05084745762711865,
+      "revenue_share_pct": 0.5005484679297679,
+      "cum_revenue_share": 93.89301741999891
+    },
+    {
+      "primary_category": "home_confort",
+      "total_orders": 371,
+      "total_revenue": 67553.94,
+      "total_freight": 8778.81,
+      "unique_customers": 370,
+      "avg_order_value": 182.08609164420486,
+      "avg_review_score": 3.907859078590786,
+      "avg_freight_ratio": 0.2100417100268689,
+      "delay_rate": 0.10512129380053908,
+      "revenue_share_pct": 0.4437045298881602,
+      "cum_revenue_share": 94.33672194988708
+    },
+    {
+      "primary_category": "fixed_telephony",
+      "total_orders": 212,
+      "total_revenue": 59924.99,
+      "total_freight": 4523.25,
+      "unique_customers": 212,
+      "avg_order_value": 282.6650471698113,
+      "avg_review_score": 3.9665071770334928,
+      "avg_freight_ratio": 0.42036824650007987,
+      "delay_rate": 0.05188679245283019,
+      "revenue_share_pct": 0.3935964285207154,
+      "cum_revenue_share": 94.73031837840779
+    },
+    {
+      "primary_category": "air_conditioning",
+      "total_orders": 245,
+      "total_revenue": 59894.35,
+      "total_freight": 6550.71,
+      "unique_customers": 243,
+      "avg_order_value": 244.46673469387756,
+      "avg_review_score": 4.1203319502074685,
+      "avg_freight_ratio": 0.21952496977836367,
+      "delay_rate": 0.04081632653061224,
+      "revenue_share_pct": 0.39339518035079707,
+      "cum_revenue_share": 95.12371355875858
+    },
+    {
+      "primary_category": "kitchen_dining_laundry_garden_furniture",
+      "total_orders": 237,
+      "total_revenue": 56960.66,
+      "total_freight": 11520.32,
+      "unique_customers": 237,
+      "avg_order_value": 240.34033755274262,
+      "avg_review_score": 4.148936170212766,
+      "avg_freight_ratio": 0.3491112311968053,
+      "delay_rate": 0.046413502109704644,
+      "revenue_share_pct": 0.3741262592147746,
+      "cum_revenue_share": 95.49783981797336
+    },
+    {
+      "primary_category": "audio",
+      "total_orders": 344,
+      "total_revenue": 55628.41,
+      "total_freight": 5646.8,
+      "unique_customers": 343,
+      "avg_order_value": 161.71049418604653,
+      "avg_review_score": 3.846041055718475,
+      "avg_freight_ratio": 0.325489443657515,
+      "delay_rate": 0.1308139534883721,
+      "revenue_share_pct": 0.36537583903286514,
+      "cum_revenue_share": 95.86321565700622
+    },
+    {
+      "primary_category": "books_general_interest",
+      "total_orders": 493,
+      "total_revenue": 54256.55,
+      "total_freight": 8891.19,
+      "unique_customers": 487,
+      "avg_order_value": 110.05385395537526,
+      "avg_review_score": 4.541922290388548,
+      "avg_freight_ratio": 0.3511217970532044,
+      "delay_rate": 0.06896551724137931,
+      "revenue_share_pct": 0.3563652543597525,
+      "cum_revenue_share": 96.21958091136598
+    },
+    {
+      "primary_category": "small_appliances_home_oven_and_coffee",
+      "total_orders": 72,
+      "total_revenue": 49268.75,
+      "total_freight": 2656.34,
+      "unique_customers": 72,
+      "avg_order_value": 684.2881944444445,
+      "avg_review_score": 4.430555555555555,
+      "avg_freight_ratio": 0.16791295270028106,
+      "delay_rate": 0.06944444444444445,
+      "revenue_share_pct": 0.32360462701253684,
+      "cum_revenue_share": 96.54318553837852
+    },
+    {
+      "primary_category": "construction_tools_lights",
+      "total_orders": 230,
+      "total_revenue": 46293.58,
+      "total_freight": 7153.76,
+      "unique_customers": 230,
+      "avg_order_value": 201.2764347826087,
+      "avg_review_score": 4.220264317180617,
+      "avg_freight_ratio": 0.23370812589331263,
+      "delay_rate": 0.09130434782608696,
+      "revenue_share_pct": 0.3040632589415204,
+      "cum_revenue_share": 96.84724879732005
+    },
+    {
+      "primary_category": "industry_commerce_and_business",
+      "total_orders": 230,
+      "total_revenue": 46034.85,
+      "total_freight": 7648.33,
+      "unique_customers": 228,
+      "avg_order_value": 200.15152173913043,
+      "avg_review_score": 4.25,
+      "avg_freight_ratio": 0.2729224059060987,
+      "delay_rate": 0.08260869565217391,
+      "revenue_share_pct": 0.3023638810367237,
+      "cum_revenue_share": 97.14961267835677
+    },
+    {
+      "primary_category": "construction_tools_safety",
+      "total_orders": 154,
+      "total_revenue": 42150.86,
+      "total_freight": 3671.25,
+      "unique_customers": 153,
+      "avg_order_value": 273.70688311688315,
+      "avg_review_score": 4.019607843137255,
+      "avg_freight_ratio": 0.2356584846856267,
+      "delay_rate": 0.045454545454545456,
+      "revenue_share_pct": 0.2768532452834232,
+      "cum_revenue_share": 97.4264659236402
+    },
+    {
+      "primary_category": "food",
+      "total_orders": 436,
+      "total_revenue": 35465.23,
+      "total_freight": 7026.06,
+      "unique_customers": 431,
+      "avg_order_value": 81.34227064220184,
+      "avg_review_score": 4.335648148148148,
+      "avg_freight_ratio": 0.34268392926468816,
+      "delay_rate": 0.10091743119266056,
+      "revenue_share_pct": 0.2329410128339735,
+      "cum_revenue_share": 97.65940693647417
+    },
+    {
+      "primary_category": "market_place",
+      "total_orders": 268,
+      "total_revenue": 32695.28,
+      "total_freight": 5273.35,
+      "unique_customers": 267,
+      "avg_order_value": 121.99731343283581,
+      "avg_review_score": 4.12781954887218,
+      "avg_freight_ratio": 0.3192581782121165,
+      "delay_rate": 0.048507462686567165,
+      "revenue_share_pct": 0.2147475608670903,
+      "cum_revenue_share": 97.87415449734127
+    },
+    {
+      "primary_category": "costruction_tools_garden",
+      "total_orders": 187,
+      "total_revenue": 31049.16,
+      "total_freight": 5393.93,
+      "unique_customers": 184,
+      "avg_order_value": 166.03828877005347,
+      "avg_review_score": 4.283422459893048,
+      "avg_freight_ratio": 0.4176839236904581,
+      "delay_rate": 0.06951871657754011,
+      "revenue_share_pct": 0.20393559489235222,
+      "cum_revenue_share": 98.07809009223362
+    },
+    {
+      "primary_category": "art",
+      "total_orders": 193,
+      "total_revenue": 27829.87,
+      "total_freight": 3929.73,
+      "unique_customers": 193,
+      "avg_order_value": 144.1962176165803,
+      "avg_review_score": 4.0942408376963355,
+      "avg_freight_ratio": 0.2712058058026975,
+      "delay_rate": 0.07772020725388601,
+      "revenue_share_pct": 0.18279080961374886,
+      "cum_revenue_share": 98.26088090184737
+    },
+    {
+      "primary_category": "fashion_shoes",
+      "total_orders": 234,
+      "total_revenue": 27813.78,
+      "total_freight": 4815.32,
+      "unique_customers": 233,
+      "avg_order_value": 118.86230769230768,
+      "avg_review_score": 4.284782608695652,
+      "avg_freight_ratio": 0.2838775296253719,
+      "delay_rate": 0.0641025641025641,
+      "revenue_share_pct": 0.18268512805193468,
+      "cum_revenue_share": 98.4435660298993
+    },
+    {
+      "primary_category": "signaling_and_security",
+      "total_orders": 137,
+      "total_revenue": 27695.36,
+      "total_freight": 6456.22,
+      "unique_customers": 136,
+      "avg_order_value": 202.15591240875912,
+      "avg_review_score": 4.139705882352941,
+      "avg_freight_ratio": 0.4420261509817916,
+      "delay_rate": 0.058394160583941604,
+      "revenue_share_pct": 0.18190732752054664,
+      "cum_revenue_share": 98.62547335741985
+    },
+    {
+      "primary_category": "drinks",
+      "total_orders": 282,
+      "total_revenue": 26992.26,
+      "total_freight": 5379.69,
+      "unique_customers": 277,
+      "avg_order_value": 95.71723404255319,
+      "avg_review_score": 4.23758865248227,
+      "avg_freight_ratio": 0.3910779651035587,
+      "delay_rate": 0.0673758865248227,
+      "revenue_share_pct": 0.17728926001827564,
+      "cum_revenue_share": 98.80276261743812
+    },
+    {
+      "primary_category": "furniture_bedroom",
+      "total_orders": 90,
+      "total_revenue": 23564.49,
+      "total_freight": 4381.55,
+      "unique_customers": 86,
+      "avg_order_value": 261.8276666666667,
+      "avg_review_score": 4.2555555555555555,
+      "avg_freight_ratio": 0.33661967009143823,
+      "delay_rate": 0.07777777777777778,
+      "revenue_share_pct": 0.15477514646080232,
+      "cum_revenue_share": 98.95753776389893
+    },
+    {
+      "primary_category": "books_technical",
+      "total_orders": 253,
+      "total_revenue": 22821.1,
+      "total_freight": 4158.59,
+      "unique_customers": 252,
+      "avg_order_value": 90.20197628458497,
+      "avg_review_score": 4.436507936507937,
+      "avg_freight_ratio": 0.34642920139862493,
+      "delay_rate": 0.11067193675889328,
+      "revenue_share_pct": 0.1498924481241315,
+      "cum_revenue_share": 99.10743021202306
+    },
+    {
+      "primary_category": "food_drink",
+      "total_orders": 219,
+      "total_revenue": 19419.58,
+      "total_freight": 4423.0199999999995,
+      "unique_customers": 217,
+      "avg_order_value": 88.67388127853881,
+      "avg_review_score": 4.449771689497717,
+      "avg_freight_ratio": 0.4641388659325376,
+      "delay_rate": 0.0639269406392694,
+      "revenue_share_pct": 0.1275507485503513,
+      "cum_revenue_share": 99.23498096057341
+    },
+    {
+      "primary_category": "costruction_tools_tools",
+      "total_orders": 97,
+      "total_revenue": 17934.170000000002,
+      "total_freight": 2030.22,
+      "unique_customers": 97,
+      "avg_order_value": 184.88835051546394,
+      "avg_review_score": 4.425531914893617,
+      "avg_freight_ratio": 0.3777881735733009,
+      "delay_rate": 0.061855670103092786,
+      "revenue_share_pct": 0.11779435024492053,
+      "cum_revenue_share": 99.35277531081833
+    },
+    {
+      "primary_category": "fashion_male_clothing",
+      "total_orders": 106,
+      "total_revenue": 12514.94,
+      "total_freight": 2062.62,
+      "unique_customers": 104,
+      "avg_order_value": 118.06547169811321,
+      "avg_review_score": 3.8190476190476192,
+      "avg_freight_ratio": 0.27192675179983455,
+      "delay_rate": 0.04716981132075472,
+      "revenue_share_pct": 0.08220002518400157,
+      "cum_revenue_share": 99.43497533600234
+    },
+    {
+      "primary_category": "christmas_supplies",
+      "total_orders": 124,
+      "total_revenue": 11882.16,
+      "total_freight": 3169.75,
+      "unique_customers": 124,
+      "avg_order_value": 95.82387096774194,
+      "avg_review_score": 4.10655737704918,
+      "avg_freight_ratio": 0.6513396906304216,
+      "delay_rate": 0.0967741935483871,
+      "revenue_share_pct": 0.07804383011347527,
+      "cum_revenue_share": 99.51301916611581
+    },
+    {
+      "primary_category": "fashion_underwear_beach",
+      "total_orders": 117,
+      "total_revenue": 11160.02,
+      "total_freight": 1854.07,
+      "unique_customers": 117,
+      "avg_order_value": 95.38478632478633,
+      "avg_review_score": 4.008620689655173,
+      "avg_freight_ratio": 0.4039347598779216,
+      "delay_rate": 0.1282051282051282,
+      "revenue_share_pct": 0.07330070500169887,
+      "cum_revenue_share": 99.58631987111751
+    },
+    {
+      "primary_category": "tablets_printing_image",
+      "total_orders": 78,
+      "total_revenue": 8809.35,
+      "total_freight": 1258.73,
+      "unique_customers": 78,
+      "avg_order_value": 112.94038461538462,
+      "avg_review_score": 4.144736842105263,
+      "avg_freight_ratio": 0.22959488418809854,
+      "delay_rate": 0.0641025641025641,
+      "revenue_share_pct": 0.05786114770463816,
+      "cum_revenue_share": 99.64418101882215
+    },
+    {
+      "primary_category": "cine_photo",
+      "total_orders": 62,
+      "total_revenue": 7970.59,
+      "total_freight": 1232.03,
+      "unique_customers": 62,
+      "avg_order_value": 128.55790322580646,
+      "avg_review_score": 4.387096774193548,
+      "avg_freight_ratio": 0.3437441463291465,
+      "delay_rate": 0.08064516129032258,
+      "revenue_share_pct": 0.05235204473464125,
+      "cum_revenue_share": 99.6965330635568
+    },
+    {
+      "primary_category": "music",
+      "total_orders": 37,
+      "total_revenue": 6695.53,
+      "total_freight": 689.11,
+      "unique_customers": 37,
+      "avg_order_value": 180.96027027027026,
+      "avg_review_score": 4.297297297297297,
+      "avg_freight_ratio": 0.42735247653900943,
+      "delay_rate": 0.08108108108108109,
+      "revenue_share_pct": 0.043977257151871126,
+      "cum_revenue_share": 99.74051032070867
+    },
+    {
+      "primary_category": "furniture_mattress_and_upholstery",
+      "total_orders": 37,
+      "total_revenue": 5904.75,
+      "total_freight": 1581.37,
+      "unique_customers": 37,
+      "avg_order_value": 159.58783783783784,
+      "avg_review_score": 3.891891891891892,
+      "avg_freight_ratio": 0.47232771917342237,
+      "delay_rate": 0.13513513513513514,
+      "revenue_share_pct": 0.038783294103306394,
+      "cum_revenue_share": 99.77929361481198
+    },
+    {
+      "primary_category": "dvds_blu_ray",
+      "total_orders": 55,
+      "total_revenue": 5777.96,
+      "total_freight": 1219.14,
+      "unique_customers": 54,
+      "avg_order_value": 105.05381818181819,
+      "avg_review_score": 4.181818181818182,
+      "avg_freight_ratio": 0.8229743792757143,
+      "delay_rate": 0.07272727272727272,
+      "revenue_share_pct": 0.03795051814168935,
+      "cum_revenue_share": 99.81724413295366
+    },
+    {
+      "primary_category": "party_supplies",
+      "total_orders": 37,
+      "total_revenue": 5192.19,
+      "total_freight": 806.9,
+      "unique_customers": 37,
+      "avg_order_value": 140.32945945945946,
+      "avg_review_score": 4.081081081081081,
+      "avg_freight_ratio": 0.3449643385254318,
+      "delay_rate": 0.02702702702702703,
+      "revenue_share_pct": 0.03410309188538827,
+      "cum_revenue_share": 99.85134722483905
+    },
+    {
+      "primary_category": "books_imported",
+      "total_orders": 50,
+      "total_revenue": 5182.65,
+      "total_freight": 751.29,
+      "unique_customers": 49,
+      "avg_order_value": 103.65299999999999,
+      "avg_review_score": 4.44,
+      "avg_freight_ratio": 0.26000121544706956,
+      "delay_rate": 0.04,
+      "revenue_share_pct": 0.034040431717600385,
+      "cum_revenue_share": 99.88538765655665
+    },
+    {
+      "primary_category": "fashio_female_clothing",
+      "total_orders": 35,
+      "total_revenue": 3130.7,
+      "total_freight": 560.66,
+      "unique_customers": 35,
+      "avg_order_value": 89.44857142857143,
+      "avg_review_score": 3.9714285714285715,
+      "avg_freight_ratio": 0.2843147123347967,
+      "delay_rate": 0.05714285714285714,
+      "revenue_share_pct": 0.020562912714208275,
+      "cum_revenue_share": 99.90595056927086
+    },
+    {
+      "primary_category": "fashion_sport",
+      "total_orders": 25,
+      "total_revenue": 2675.02,
+      "total_freight": 575.5,
+      "unique_customers": 25,
+      "avg_order_value": 107.0008,
+      "avg_review_score": 4.44,
+      "avg_freight_ratio": 0.2793935609231748,
+      "delay_rate": 0.08,
+      "revenue_share_pct": 0.01756993732033137,
+      "cum_revenue_share": 99.92352050659119
+    },
+    {
+      "primary_category": "la_cuisine",
+      "total_orders": 13,
+      "total_revenue": 2579.41,
+      "total_freight": 412.43,
+      "unique_customers": 13,
+      "avg_order_value": 198.41615384615383,
+      "avg_review_score": 4.25,
+      "avg_freight_ratio": 0.2260136924959032,
+      "delay_rate": 0.0,
+      "revenue_share_pct": 0.016941956330582927,
+      "cum_revenue_share": 99.94046246292177
+    },
+    {
+      "primary_category": "arts_and_craftmanship",
+      "total_orders": 22,
+      "total_revenue": 2204.07,
+      "total_freight": 379.99,
+      "unique_customers": 20,
+      "avg_order_value": 100.185,
+      "avg_review_score": 4.318181818181818,
+      "avg_freight_ratio": 0.34479946778551707,
+      "delay_rate": 0.09090909090909091,
+      "revenue_share_pct": 0.014476666249083284,
+      "cum_revenue_share": 99.95493912917085
+    },
+    {
+      "primary_category": "diapers_and_hygiene",
+      "total_orders": 25,
+      "total_revenue": 2046.19,
+      "total_freight": 545.4,
+      "unique_customers": 24,
+      "avg_order_value": 81.8476,
+      "avg_review_score": 3.96,
+      "avg_freight_ratio": 0.37109839015389995,
+      "delay_rate": 0.04,
+      "revenue_share_pct": 0.013439686449256026,
+      "cum_revenue_share": 99.96837881562011
+    },
+    {
+      "primary_category": "flowers",
+      "total_orders": 29,
+      "total_revenue": 1794.87,
+      "total_freight": 556.22,
+      "unique_customers": 29,
+      "avg_order_value": 61.89206896551724,
+      "avg_review_score": 4.392857142857143,
+      "avg_freight_ratio": 0.5791579122773435,
+      "delay_rate": 0.034482758620689655,
+      "revenue_share_pct": 0.011788978548998947,
+      "cum_revenue_share": 99.9801677941691
+    },
+    {
+      "primary_category": "home_comfort_2",
+      "total_orders": 22,
+      "total_revenue": 1131.4099999999999,
+      "total_freight": 396.94,
+      "unique_customers": 21,
+      "avg_order_value": 51.42772727272727,
+      "avg_review_score": 3.9047619047619047,
+      "avg_freight_ratio": 0.9315883044657395,
+      "delay_rate": 0.18181818181818182,
+      "revenue_share_pct": 0.007431272582483912,
+      "cum_revenue_share": 99.98759906675159
+    },
+    {
+      "primary_category": "cds_dvds_musicals",
+      "total_orders": 12,
+      "total_revenue": 954.99,
+      "total_freight": 224.99,
+      "unique_customers": 12,
+      "avg_order_value": 79.5825,
+      "avg_review_score": 4.666666666666667,
+      "avg_freight_ratio": 0.30436609686609684,
+      "delay_rate": 0.0,
+      "revenue_share_pct": 0.006272519249031131,
+      "cum_revenue_share": 99.99387158600062
+    },
+    {
+      "primary_category": "fashion_childrens_clothes",
+      "total_orders": 6,
+      "total_revenue": 608.54,
+      "total_freight": 98.59,
+      "unique_customers": 6,
+      "avg_order_value": 101.42333333333333,
+      "avg_review_score": 5.0,
+      "avg_freight_ratio": 0.22663750158019128,
+      "delay_rate": 0.0,
+      "revenue_share_pct": 0.003996983071870287,
+      "cum_revenue_share": 99.9978685690725
+    },
+    {
+      "primary_category": "security_and_services",
+      "total_orders": 2,
+      "total_revenue": 324.51,
+      "total_freight": 41.22,
+      "unique_customers": 2,
+      "avg_order_value": 162.255,
+      "avg_review_score": 2.5,
+      "avg_freight_ratio": 0.14754843417535052,
+      "delay_rate": 0.0,
+      "revenue_share_pct": 0.002131430927552218,
+      "cum_revenue_share": 100.00000000000004
+    }
+  ],
+  "monthly_by_category": [
+    {
+      "purchase_year_month": "2016-09",
+      "primary_category": "health_beauty",
+      "revenue": 0.0,
+      "orders": 1
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "auto",
+      "revenue": 1351.27,
+      "orders": 8
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "bed_bath_table",
+      "revenue": 304.47,
+      "orders": 3
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "computers_accessories",
+      "revenue": 861.8399999999999,
+      "orders": 12
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "cool_stuff",
+      "revenue": 1245.18,
+      "orders": 7
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "furniture_decor",
+      "revenue": 7320.47,
+      "orders": 49
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "garden_tools",
+      "revenue": 1465.19,
+      "orders": 5
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "health_beauty",
+      "revenue": 4134.67,
+      "orders": 36
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "housewares",
+      "revenue": 1542.54,
+      "orders": 9
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "sports_leisure",
+      "revenue": 2490.76,
+      "orders": 17
+    },
+    {
+      "purchase_year_month": "2016-10",
+      "primary_category": "watches_gifts",
+      "revenue": 2793.71,
+      "orders": 4
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "auto",
+      "revenue": 5386.38,
+      "orders": 27
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "bed_bath_table",
+      "revenue": 4238.09,
+      "orders": 40
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "computers_accessories",
+      "revenue": 4377.6,
+      "orders": 24
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "cool_stuff",
+      "revenue": 7603.02,
+      "orders": 30
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "furniture_decor",
+      "revenue": 16271.22,
+      "orders": 132
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "garden_tools",
+      "revenue": 8448.34,
+      "orders": 36
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "health_beauty",
+      "revenue": 13802.8,
+      "orders": 79
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "housewares",
+      "revenue": 3269.76,
+      "orders": 21
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "sports_leisure",
+      "revenue": 10754.92,
+      "orders": 57
+    },
+    {
+      "purchase_year_month": "2017-01",
+      "primary_category": "watches_gifts",
+      "revenue": 8310.83,
+      "orders": 11
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "auto",
+      "revenue": 14391.68,
+      "orders": 75
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "bed_bath_table",
+      "revenue": 18263.15,
+      "orders": 138
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "computers_accessories",
+      "revenue": 13014.71,
+      "orders": 92
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "cool_stuff",
+      "revenue": 13946.98,
+      "orders": 68
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "furniture_decor",
+      "revenue": 25253.61,
+      "orders": 212
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "garden_tools",
+      "revenue": 13127.35,
+      "orders": 59
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "health_beauty",
+      "revenue": 25133.55,
+      "orders": 142
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "housewares",
+      "revenue": 12510.250000000002,
+      "orders": 59
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "sports_leisure",
+      "revenue": 18533.57,
+      "orders": 134
+    },
+    {
+      "purchase_year_month": "2017-02",
+      "primary_category": "watches_gifts",
+      "revenue": 11524.2,
+      "orders": 32
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "auto",
+      "revenue": 15304.25,
+      "orders": 67
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "bed_bath_table",
+      "revenue": 30274.489999999998,
+      "orders": 237
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "computers_accessories",
+      "revenue": 31286.73,
+      "orders": 147
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "cool_stuff",
+      "revenue": 22953.2,
+      "orders": 116
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "furniture_decor",
+      "revenue": 28082.35,
+      "orders": 253
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "garden_tools",
+      "revenue": 26706.98,
+      "orders": 117
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "health_beauty",
+      "revenue": 29463.99,
+      "orders": 190
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "housewares",
+      "revenue": 16428.53,
+      "orders": 169
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "sports_leisure",
+      "revenue": 29284.0,
+      "orders": 163
+    },
+    {
+      "purchase_year_month": "2017-03",
+      "primary_category": "watches_gifts",
+      "revenue": 26092.77,
+      "orders": 73
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "auto",
+      "revenue": 17411.66,
+      "orders": 77
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "bed_bath_table",
+      "revenue": 28791.670000000002,
+      "orders": 230
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "computers_accessories",
+      "revenue": 20819.11,
+      "orders": 116
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "cool_stuff",
+      "revenue": 23411.38,
+      "orders": 111
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "furniture_decor",
+      "revenue": 22963.74,
+      "orders": 158
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "garden_tools",
+      "revenue": 20114.37,
+      "orders": 93
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "health_beauty",
+      "revenue": 25433.53,
+      "orders": 167
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "housewares",
+      "revenue": 15463.76,
+      "orders": 133
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "sports_leisure",
+      "revenue": 26977.7,
+      "orders": 184
+    },
+    {
+      "purchase_year_month": "2017-04",
+      "primary_category": "watches_gifts",
+      "revenue": 24958.48,
+      "orders": 88
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "auto",
+      "revenue": 20227.3,
+      "orders": 99
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "bed_bath_table",
+      "revenue": 38691.24,
+      "orders": 318
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "computers_accessories",
+      "revenue": 50459.96,
+      "orders": 253
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "cool_stuff",
+      "revenue": 37513.12,
+      "orders": 230
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "furniture_decor",
+      "revenue": 28271.489999999998,
+      "orders": 224
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "garden_tools",
+      "revenue": 23665.71,
+      "orders": 120
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "health_beauty",
+      "revenue": 52254.72,
+      "orders": 261
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "housewares",
+      "revenue": 26797.01,
+      "orders": 259
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "sports_leisure",
+      "revenue": 39724.31,
+      "orders": 253
+    },
+    {
+      "purchase_year_month": "2017-05",
+      "primary_category": "watches_gifts",
+      "revenue": 38960.51,
+      "orders": 119
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "auto",
+      "revenue": 31621.25,
+      "orders": 101
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "bed_bath_table",
+      "revenue": 40211.95,
+      "orders": 323
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "computers_accessories",
+      "revenue": 40691.12,
+      "orders": 212
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "cool_stuff",
+      "revenue": 42539.56,
+      "orders": 195
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "furniture_decor",
+      "revenue": 21512.54,
+      "orders": 176
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "garden_tools",
+      "revenue": 18163.41,
+      "orders": 98
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "health_beauty",
+      "revenue": 36826.73,
+      "orders": 231
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "housewares",
+      "revenue": 29079.45,
+      "orders": 279
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "sports_leisure",
+      "revenue": 38038.22,
+      "orders": 245
+    },
+    {
+      "purchase_year_month": "2017-06",
+      "primary_category": "watches_gifts",
+      "revenue": 29099.67,
+      "orders": 111
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "auto",
+      "revenue": 16412.42,
+      "orders": 102
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "bed_bath_table",
+      "revenue": 73670.46,
+      "orders": 496
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "computers_accessories",
+      "revenue": 44059.87,
+      "orders": 266
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "cool_stuff",
+      "revenue": 41497.95,
+      "orders": 218
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "furniture_decor",
+      "revenue": 29765.82,
+      "orders": 241
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "garden_tools",
+      "revenue": 22882.59,
+      "orders": 152
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "health_beauty",
+      "revenue": 39787.25,
+      "orders": 269
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "housewares",
+      "revenue": 25132.31,
+      "orders": 220
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "sports_leisure",
+      "revenue": 43787.76,
+      "orders": 325
+    },
+    {
+      "purchase_year_month": "2017-07",
+      "primary_category": "watches_gifts",
+      "revenue": 35984.340000000004,
+      "orders": 149
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "auto",
+      "revenue": 22381.94,
+      "orders": 128
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "bed_bath_table",
+      "revenue": 65674.61,
+      "orders": 436
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "computers_accessories",
+      "revenue": 39770.03,
+      "orders": 290
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "cool_stuff",
+      "revenue": 43306.5,
+      "orders": 230
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "furniture_decor",
+      "revenue": 41527.66,
+      "orders": 315
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "garden_tools",
+      "revenue": 27272.36,
+      "orders": 191
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "health_beauty",
+      "revenue": 55385.659999999996,
+      "orders": 337
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "housewares",
+      "revenue": 28549.32,
+      "orders": 241
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "sports_leisure",
+      "revenue": 48116.14,
+      "orders": 371
+    },
+    {
+      "purchase_year_month": "2017-08",
+      "primary_category": "watches_gifts",
+      "revenue": 39526.36,
+      "orders": 193
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "auto",
+      "revenue": 16412.01,
+      "orders": 95
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "bed_bath_table",
+      "revenue": 61708.87,
+      "orders": 450
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "computers_accessories",
+      "revenue": 33240.99,
+      "orders": 211
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "cool_stuff",
+      "revenue": 42388.14,
+      "orders": 194
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "furniture_decor",
+      "revenue": 37623.38,
+      "orders": 264
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "garden_tools",
+      "revenue": 26543.38,
+      "orders": 174
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "health_beauty",
+      "revenue": 58039.91,
+      "orders": 355
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "housewares",
+      "revenue": 24867.04,
+      "orders": 216
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "sports_leisure",
+      "revenue": 57657.34,
+      "orders": 408
+    },
+    {
+      "purchase_year_month": "2017-09",
+      "primary_category": "watches_gifts",
+      "revenue": 48898.54,
+      "orders": 248
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "auto",
+      "revenue": 24822.670000000002,
+      "orders": 130
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "bed_bath_table",
+      "revenue": 55500.14,
+      "orders": 437
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "computers_accessories",
+      "revenue": 48997.45,
+      "orders": 252
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "cool_stuff",
+      "revenue": 50936.24,
+      "orders": 240
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "furniture_decor",
+      "revenue": 37438.26,
+      "orders": 263
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "garden_tools",
+      "revenue": 31963.4,
+      "orders": 211
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "health_beauty",
+      "revenue": 47204.37,
+      "orders": 321
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "housewares",
+      "revenue": 19999.66,
+      "orders": 186
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "sports_leisure",
+      "revenue": 56899.41,
+      "orders": 417
+    },
+    {
+      "purchase_year_month": "2017-10",
+      "primary_category": "watches_gifts",
+      "revenue": 69814.37,
+      "orders": 282
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "auto",
+      "revenue": 40587.01,
+      "orders": 242
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "bed_bath_table",
+      "revenue": 104988.06,
+      "orders": 796
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "computers_accessories",
+      "revenue": 80454.51,
+      "orders": 431
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "cool_stuff",
+      "revenue": 62632.25,
+      "orders": 285
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "furniture_decor",
+      "revenue": 76483.0,
+      "orders": 529
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "garden_tools",
+      "revenue": 55334.27,
+      "orders": 422
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "health_beauty",
+      "revenue": 88704.6,
+      "orders": 519
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "housewares",
+      "revenue": 42644.06,
+      "orders": 341
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "sports_leisure",
+      "revenue": 72842.6,
+      "orders": 540
+    },
+    {
+      "purchase_year_month": "2017-11",
+      "primary_category": "watches_gifts",
+      "revenue": 103692.89,
+      "orders": 424
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "auto",
+      "revenue": 44677.88,
+      "orders": 236
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "bed_bath_table",
+      "revenue": 58884.07,
+      "orders": 467
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "computers_accessories",
+      "revenue": 42845.47,
+      "orders": 247
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "cool_stuff",
+      "revenue": 42678.76,
+      "orders": 229
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "furniture_decor",
+      "revenue": 38270.32,
+      "orders": 300
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "garden_tools",
+      "revenue": 34251.63,
+      "orders": 242
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "health_beauty",
+      "revenue": 68864.17,
+      "orders": 424
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "housewares",
+      "revenue": 31368.48,
+      "orders": 241
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "sports_leisure",
+      "revenue": 68410.89,
+      "orders": 430
+    },
+    {
+      "purchase_year_month": "2017-12",
+      "primary_category": "watches_gifts",
+      "revenue": 74942.59,
+      "orders": 333
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "auto",
+      "revenue": 41132.68,
+      "orders": 243
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "bed_bath_table",
+      "revenue": 90547.88,
+      "orders": 685
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "computers_accessories",
+      "revenue": 92967.19,
+      "orders": 571
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "cool_stuff",
+      "revenue": 45071.95,
+      "orders": 282
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "furniture_decor",
+      "revenue": 65314.82,
+      "orders": 462
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "garden_tools",
+      "revenue": 32537.37,
+      "orders": 201
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "health_beauty",
+      "revenue": 82069.85,
+      "orders": 562
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "housewares",
+      "revenue": 45246.29,
+      "orders": 315
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "sports_leisure",
+      "revenue": 98593.49,
+      "orders": 569
+    },
+    {
+      "purchase_year_month": "2018-01",
+      "primary_category": "watches_gifts",
+      "revenue": 79516.9,
+      "orders": 322
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "auto",
+      "revenue": 47306.21,
+      "orders": 298
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "bed_bath_table",
+      "revenue": 71669.42,
+      "orders": 587
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "computers_accessories",
+      "revenue": 117125.86,
+      "orders": 790
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "cool_stuff",
+      "revenue": 33284.77,
+      "orders": 175
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "furniture_decor",
+      "revenue": 46140.76,
+      "orders": 329
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "garden_tools",
+      "revenue": 33275.52,
+      "orders": 228
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "health_beauty",
+      "revenue": 95663.17,
+      "orders": 595
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "housewares",
+      "revenue": 43381.4,
+      "orders": 333
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "sports_leisure",
+      "revenue": 86467.7,
+      "orders": 571
+    },
+    {
+      "purchase_year_month": "2018-02",
+      "primary_category": "watches_gifts",
+      "revenue": 66599.36,
+      "orders": 304
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "auto",
+      "revenue": 51965.06,
+      "orders": 315
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "bed_bath_table",
+      "revenue": 82523.41,
+      "orders": 648
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "computers_accessories",
+      "revenue": 99472.97,
+      "orders": 629
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "cool_stuff",
+      "revenue": 43426.56,
+      "orders": 239
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "furniture_decor",
+      "revenue": 64607.21,
+      "orders": 422
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "garden_tools",
+      "revenue": 32155.1,
+      "orders": 192
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "health_beauty",
+      "revenue": 97165.34,
+      "orders": 605
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "housewares",
+      "revenue": 43939.75,
+      "orders": 316
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "sports_leisure",
+      "revenue": 96212.73,
+      "orders": 644
+    },
+    {
+      "purchase_year_month": "2018-03",
+      "primary_category": "watches_gifts",
+      "revenue": 104602.01,
+      "orders": 406
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "auto",
+      "revenue": 55267.34,
+      "orders": 327
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "bed_bath_table",
+      "revenue": 85254.55,
+      "orders": 596
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "computers_accessories",
+      "revenue": 67213.93,
+      "orders": 464
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "cool_stuff",
+      "revenue": 39676.65,
+      "orders": 192
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "furniture_decor",
+      "revenue": 67286.48,
+      "orders": 449
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "garden_tools",
+      "revenue": 39238.05,
+      "orders": 225
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "health_beauty",
+      "revenue": 104492.17,
+      "orders": 615
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "housewares",
+      "revenue": 54853.19,
+      "orders": 407
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "sports_leisure",
+      "revenue": 77271.93,
+      "orders": 518
+    },
+    {
+      "purchase_year_month": "2018-04",
+      "primary_category": "watches_gifts",
+      "revenue": 96394.97,
+      "orders": 460
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "auto",
+      "revenue": 48150.41,
+      "orders": 295
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "bed_bath_table",
+      "revenue": 84078.23,
+      "orders": 594
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "computers_accessories",
+      "revenue": 58926.15,
+      "orders": 396
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "cool_stuff",
+      "revenue": 33490.69,
+      "orders": 164
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "furniture_decor",
+      "revenue": 65098.85,
+      "orders": 451
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "garden_tools",
+      "revenue": 42732.32,
+      "orders": 223
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "health_beauty",
+      "revenue": 108291.37,
+      "orders": 662
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "housewares",
+      "revenue": 76375.99,
+      "orders": 489
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "sports_leisure",
+      "revenue": 68488.08,
+      "orders": 444
+    },
+    {
+      "purchase_year_month": "2018-05",
+      "primary_category": "watches_gifts",
+      "revenue": 128092.41,
+      "orders": 584
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "auto",
+      "revenue": 51910.32,
+      "orders": 265
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "bed_bath_table",
+      "revenue": 87378.51,
+      "orders": 643
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "computers_accessories",
+      "revenue": 50638.36,
+      "orders": 351
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "cool_stuff",
+      "revenue": 22050.78,
+      "orders": 99
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "furniture_decor",
+      "revenue": 51403.34,
+      "orders": 302
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "garden_tools",
+      "revenue": 23333.43,
+      "orders": 147
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "health_beauty",
+      "revenue": 123892.92,
+      "orders": 784
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "housewares",
+      "revenue": 68597.65,
+      "orders": 453
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "sports_leisure",
+      "revenue": 53589.37,
+      "orders": 369
+    },
+    {
+      "purchase_year_month": "2018-06",
+      "primary_category": "watches_gifts",
+      "revenue": 94165.97,
+      "orders": 444
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "auto",
+      "revenue": 50674.26,
+      "orders": 323
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "bed_bath_table",
+      "revenue": 68697.89,
+      "orders": 509
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "computers_accessories",
+      "revenue": 49555.81,
+      "orders": 380
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "cool_stuff",
+      "revenue": 24360.99,
+      "orders": 112
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "furniture_decor",
+      "revenue": 55873.54,
+      "orders": 331
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "garden_tools",
+      "revenue": 30416.07,
+      "orders": 150
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "health_beauty",
+      "revenue": 120617.65,
+      "orders": 697
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "housewares",
+      "revenue": 76830.61,
+      "orders": 457
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "sports_leisure",
+      "revenue": 64473.87,
+      "orders": 406
+    },
+    {
+      "purchase_year_month": "2018-07",
+      "primary_category": "watches_gifts",
+      "revenue": 105090.39,
+      "orders": 506
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "auto",
+      "revenue": 52736.98,
+      "orders": 342
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "bed_bath_table",
+      "revenue": 75633.86,
+      "orders": 551
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "computers_accessories",
+      "revenue": 47937.39,
+      "orders": 379
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "cool_stuff",
+      "revenue": 18398.13,
+      "orders": 115
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "furniture_decor",
+      "revenue": 50728.97,
+      "orders": 327
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "garden_tools",
+      "revenue": 19764.85,
+      "orders": 114
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "health_beauty",
+      "revenue": 135620.25,
+      "orders": 761
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "housewares",
+      "revenue": 72436.25,
+      "orders": 543
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "sports_leisure",
+      "revenue": 59994.15,
+      "orders": 431
+    },
+    {
+      "purchase_year_month": "2018-08",
+      "primary_category": "watches_gifts",
+      "revenue": 76680.98,
+      "orders": 385
+    }
+  ]
+}

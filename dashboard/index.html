@@ -1,0 +1,1026 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Olist E-Commerce Analytics Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+    <style>
+        :root {
+            --bg-primary: #0f172a;
+            --bg-secondary: #1e293b;
+            --bg-tertiary: #334155;
+            --text-primary: #f1f5f9;
+            --text-secondary: #94a3b8;
+            --text-muted: #64748b;
+            --accent-primary: #6366f1;
+            --accent-secondary: #06b6d4;
+            --accent-success: #10b981;
+            --accent-warning: #f59e0b;
+            --accent-danger: #ef4444;
+            --border-color: #334155;
+            --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3), 0 2px 4px -2px rgba(0, 0, 0, 0.2);
+        }
+
+        [data-theme="light"] {
+            --bg-primary: #f8fafc;
+            --bg-secondary: #ffffff;
+            --bg-tertiary: #f1f5f9;
+            --text-primary: #0f172a;
+            --text-secondary: #475569;
+            --text-muted: #94a3b8;
+            --border-color: #e2e8f0;
+            --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.06);
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            line-height: 1.6;
+            min-height: 100vh;
+        }
+
+        /* Header */
+        .header {
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border-color);
+            padding: 1rem 2rem;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 1rem;
+        }
+
+        .header h1 {
+            font-size: 1.5rem;
+            font-weight: 700;
+            background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+        }
+
+        .header-controls {
+            display: flex;
+            gap: 1rem;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+
+        .theme-toggle {
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            color: var(--text-primary);
+            padding: 0.5rem 1rem;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 0.875rem;
+            transition: all 0.2s;
+        }
+        .theme-toggle:hover { background: var(--accent-primary); border-color: var(--accent-primary); }
+
+        .date-range {
+            display: flex;
+            gap: 0.5rem;
+            align-items: center;
+        }
+        .date-range label { font-size: 0.875rem; color: var(--text-secondary); }
+        .date-range input {
+            background: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            color: var(--text-primary);
+            padding: 0.5rem;
+            border-radius: 6px;
+            font-size: 0.875rem;
+        }
+
+        /* KPI Grid */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 1.5rem;
+            padding: 2rem;
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+
+        .kpi-card {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 1.5rem;
+            box-shadow: var(--card-shadow);
+            transition: transform 0.2s, box-shadow 0.2s;
+        }
+        .kpi-card:hover { transform: translateY(-2px); box-shadow: 0 8px 16px -4px rgba(0, 0, 0, 0.3); }
+
+        .kpi-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 0.75rem; }
+        .kpi-label { font-size: 0.875rem; color: var(--text-secondary); font-weight: 500; text-transform: uppercase; letter-spacing: 0.05em; }
+        .kpi-icon { width: 40px; height: 40px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 1.25rem; }
+        .kpi-value { font-size: 2rem; font-weight: 700; color: var(--text-primary); margin-bottom: 0.25rem; }
+        .kpi-change { font-size: 0.875rem; font-weight: 500; }
+        .kpi-change.positive { color: var(--accent-success); }
+        .kpi-change.negative { color: var(--accent-danger); }
+
+        /* Filters */
+        .filters-section {
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border-color);
+            padding: 1.5rem 2rem;
+            position: sticky;
+            top: 72px;
+            z-index: 50;
+        }
+        .filters-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 1rem;
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+        .filter-group { display: flex; flex-direction: column; gap: 0.5rem; }
+        .filter-group label { font-size: 0.75rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; }
+        .filter-group select, .filter-group input {
+            background: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            color: var(--text-primary);
+            padding: 0.625rem 0.875rem;
+            border-radius: 8px;
+            font-size: 0.875rem;
+            cursor: pointer;
+        }
+        .filter-group select:focus, .filter-group input:focus {
+            outline: none;
+            border-color: var(--accent-primary);
+            box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+        }
+
+        /* Charts Grid */
+        .charts-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(500px, 1fr));
+            gap: 1.5rem;
+            padding: 2rem;
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+
+        .chart-card {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 1.5rem;
+            box-shadow: var(--card-shadow);
+        }
+        .chart-card.full-width { grid-column: 1 / -1; }
+        .chart-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
+        .chart-title { font-size: 1rem; font-weight: 600; }
+        .chart-subtitle { font-size: 0.75rem; color: var(--text-muted); }
+        .chart-container { position: relative; height: 300px; }
+        .chart-container.large { height: 400px; }
+
+        /* Insights Panel */
+        .insights-section {
+            padding: 2rem;
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+        .insights-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 1.5rem;
+        }
+        .insight-card {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 1.5rem;
+            box-shadow: var(--card-shadow);
+        }
+        .insight-card h3 { font-size: 1rem; font-weight: 600; margin-bottom: 1rem; display: flex; align-items: center; gap: 0.5rem; }
+        .insight-list { list-style: none; }
+        .insight-item { padding: 0.75rem 0; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; }
+        .insight-item:last-child { border-bottom: none; }
+        .insight-label { color: var(--text-secondary); font-size: 0.875rem; }
+        .insight-value { font-weight: 600; color: var(--text-primary); }
+
+        /* Data Table */
+        .table-section {
+            padding: 0 2rem 2rem;
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+        .table-card {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: var(--card-shadow);
+        }
+        .table-header { padding: 1.5rem; border-bottom: 1px solid var(--border-color); }
+        .table-title { font-size: 1rem; font-weight: 600; }
+        .table-wrapper { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { padding: 0.875rem 1.5rem; text-align: left; font-size: 0.875rem; }
+        th { background: var(--bg-tertiary); font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; font-size: 0.75rem; }
+        td { color: var(--text-primary); border-top: 1px solid var(--border-color); }
+        tr:hover td { background: var(--bg-tertiary); }
+        .badge { display: inline-block; padding: 0.25rem 0.625rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; }
+        .badge-success { background: rgba(16, 185, 129, 0.15); color: var(--accent-success); }
+        .badge-warning { background: rgba(245, 158, 11, 0.15); color: var(--accent-warning); }
+        .badge-danger { background: rgba(239, 68, 68, 0.15); color: var(--accent-danger); }
+        .badge-info { background: rgba(6, 182, 212, 0.15); color: var(--accent-secondary); }
+        .badge-primary { background: rgba(99, 102, 241, 0.15); color: var(--accent-primary); }
+
+        /* Loading */
+        .loading { display: flex; align-items: center; justify-content: center; height: 200px; color: var(--text-muted); }
+        .spinner { width: 32px; height: 32px; border: 3px solid var(--border-color); border-top-color: var(--accent-primary); border-radius: 50%; animation: spin 1s linear infinite; margin-right: 1rem; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        /* Responsive */
+        @media (max-width: 1024px) {
+            .charts-grid { grid-template-columns: 1fr; }
+            .chart-card.full-width { grid-column: auto; }
+        }
+        @media (max-width: 768px) {
+            .header { padding: 1rem; }
+            .kpi-grid, .filters-section, .charts-grid, .insights-section, .table-section { padding: 1rem; }
+            .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+        }
+        @media (max-width: 480px) {
+            .kpi-grid { grid-template-columns: 1fr; }
+        }
+
+        /* Tooltip customization */
+        .chartjs-tooltip {
+            background: var(--bg-secondary) !important;
+            border: 1px solid var(--border-color) !important;
+            border-radius: 8px !important;
+            padding: 0.75rem 1rem !important;
+            box-shadow: var(--card-shadow) !important;
+        }
+    </style>
+</head>
+<body>
+    <header class="header">
+        <h1>Olist E-Commerce Analytics</h1>
+        <div class="header-controls">
+            <div class="date-range">
+                <label for="date-from">From</label>
+                <input type="date" id="date-from">
+                <label for="date-to" style="margin-left: 1rem;">To</label>
+                <input type="date" id="date-to">
+            </div>
+            <button class="theme-toggle" id="theme-toggle" aria-label="Toggle theme">🌙 Dark</button>
+        </div>
+    </header>
+
+    <div class="filters-section" id="filters-section">
+        <div class="filters-grid">
+            <div class="filter-group">
+                <label>Product Category</label>
+                <select id="filter-category" multiple>
+                    <option value="">All Categories</option>
+                </select>
+            </div>
+            <div class="filter-group">
+                <label>Order Status</label>
+                <select id="filter-status" multiple>
+                    <option value="">All Statuses</option>
+                </select>
+            </div>
+            <div class="filter-group">
+                <label>Payment Type</label>
+                <select id="filter-payment" multiple>
+                    <option value="">All Payment Types</option>
+                </select>
+            </div>
+            <div class="filter-group">
+                <label>Customer State</label>
+                <select id="filter-state" multiple>
+                    <option value="">All States</option>
+                </select>
+            </div>
+            <div class="filter-group">
+                <label>Review Score</label>
+                <select id="filter-review" multiple>
+                    <option value="">All Scores</option>
+                    <option value="5">5 Stars</option>
+                    <option value="4">4 Stars</option>
+                    <option value="3">3 Stars</option>
+                    <option value="2">2 Stars</option>
+                    <option value="1">1 Star</option>
+                </select>
+            </div>
+            <div class="filter-group">
+                <label>RFM Segment</label>
+                <select id="filter-rfm" multiple>
+                    <option value="">All Segments</option>
+                </select>
+            </div>
+        </div>
+    </div>
+
+    <div class="kpi-grid" id="kpi-grid"></div>
+
+    <div class="charts-grid" id="charts-grid"></div>
+
+    <section class="insights-section">
+        <div class="insights-grid" id="insights-grid"></div>
+    </section>
+
+    <section class="table-section">
+        <div class="table-card">
+            <div class="table-header">
+                <h2 class="table-title">Top Categories by Revenue</h2>
+            </div>
+            <div class="table-wrapper">
+                <table id="category-table">
+                    <thead>
+                        <tr>
+                            <th>Category</th>
+                            <th>Revenue</th>
+                            <th>Orders</th>
+                            <th>Avg Order Value</th>
+                            <th>Revenue Share</th>
+                            <th>Avg Review</th>
+                            <th>Delay Rate</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <script>
+        // State
+        let allData = {};
+        let charts = {};
+        let currentFilters = {
+            dateFrom: null,
+            dateTo: null,
+            categories: [],
+            statuses: [],
+            payments: [],
+            states: [],
+            reviews: [],
+            rfmSegments: []
+        };
+
+        // Theme handling
+        const themeToggle = document.getElementById('theme-toggle');
+        const savedTheme = localStorage.getItem('theme') || 'dark';
+        document.documentElement.setAttribute('data-theme', savedTheme);
+        updateThemeButton(savedTheme);
+
+        themeToggle.addEventListener('click', () => {
+            const newTheme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+            document.documentElement.setAttribute('data-theme', newTheme);
+            localStorage.setItem('theme', newTheme);
+            updateThemeButton(newTheme);
+            updateAllCharts();
+        });
+
+        function updateThemeButton(theme) {
+            themeToggle.textContent = theme === 'dark' ? '☀️ Light' : '🌙 Dark';
+        }
+
+        // Formatters
+        const fmtCurrency = (val) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(val);
+        const fmtNumber = (val) => new Intl.NumberFormat('en-US').format(val);
+        const fmtPct = (val) => (val * 100).toFixed(1) + '%';
+
+        // Load all data
+        async function loadAllData() {
+            showLoading(true);
+            try {
+                const files = [
+                    'kpis.json',
+                    'clv_summary.json',
+                    'rfm_segments.json',
+                    'delivery_performance.json',
+                    'review_analysis.json',
+                    'payment_analysis.json',
+                    'geographic_data.json',
+                    'category_revenue.json',
+                    'time_series_data.json',
+                    'executive_insights.json'
+                ];
+
+                const promises = files.map(f => fetch(`data/aggregated/${f}`).then(r => r.json()));
+                const results = await Promise.all(promises);
+
+                files.forEach((f, i) => {
+                    const key = f.replace('.json', '');
+                    allData[key] = results[i];
+                });
+
+                initializeFilters();
+                renderKPIs();
+                renderCharts();
+                renderInsights();
+                renderCategoryTable();
+                setupEventListeners();
+            } catch (error) {
+                console.error('Error loading data:', error);
+                document.getElementById('kpi-grid').innerHTML = '<div class="loading">Failed to load data. Please ensure the analytics pipeline has been run.</div>';
+            } finally {
+                showLoading(false);
+            }
+        }
+
+        function showLoading(show) {
+            const grids = ['kpi-grid', 'charts-grid', 'insights-grid'];
+            grids.forEach(id => {
+                const el = document.getElementById(id);
+                if (show) el.innerHTML = '<div class="loading"><div class="spinner"></div>Loading analytics...</div>';
+            });
+        }
+
+        function initializeFilters() {
+            // Categories
+            const cats = [...new Set(allData.category_revenue?.category_summary?.map(c => c.primary_category).filter(Boolean))].sort();
+            populateMultiSelect('filter-category', cats);
+
+            // Statuses
+            const statuses = Object.keys(allData.kpis?.orders_by_status || {}).sort();
+            populateMultiSelect('filter-status', statuses);
+
+            // Payments
+            const payments = [...new Set(allData.payment_analysis?.payment_type_distribution?.map(p => p.payment_type).filter(Boolean))].sort();
+            populateMultiSelect('filter-payment', payments);
+
+            // States
+            const states = [...new Set(allData.geographic_data?.by_state?.map(s => s.customer_state).filter(Boolean))].sort();
+            populateMultiSelect('filter-state', states);
+
+            // RFM Segments
+            const rfmSegments = Object.keys(allData.clv_summary?.rfm_distribution || {}).sort();
+            populateMultiSelect('filter-rfm', rfmSegments);
+
+            // Date range defaults
+            if (allData.kpis?.date_range) {
+                document.getElementById('date-from').value = allData.kpis.date_range.start;
+                document.getElementById('date-to').value = allData.kpis.date_range.end;
+            }
+        }
+
+        function populateMultiSelect(selectId, options) {
+            const select = document.getElementById(selectId);
+            options.forEach(opt => {
+                const option = document.createElement('option');
+                option.value = opt;
+                option.textContent = opt.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+                select.appendChild(option);
+            });
+        }
+
+        function setupEventListeners() {
+            // Multi-select handling
+            document.querySelectorAll('select[multiple]').forEach(select => {
+                select.addEventListener('change', (e) => {
+                    const selected = Array.from(e.target.selectedOptions).map(o => o.value);
+                    currentFilters[e.target.id.replace('filter-', '') + 's'] = selected;
+                    applyFilters();
+                });
+            });
+
+            // Date filters
+            document.getElementById('date-from').addEventListener('change', (e) => {
+                currentFilters.dateFrom = e.target.value || null;
+                applyFilters();
+            });
+            document.getElementById('date-to').addEventListener('change', (e) => {
+                currentFilters.dateTo = e.target.value || null;
+                applyFilters();
+            });
+        }
+
+        function applyFilters() {
+            renderKPIs();
+            updateAllCharts();
+            renderCategoryTable();
+        }
+
+        function renderKPIs() {
+            const kpis = allData.kpis;
+            const clv = allData.clv_summary;
+            const delivery = allData.delivery_performance?.summary;
+            const reviews = allData.review_analysis?.summary;
+
+            if (!kpis) return;
+
+            const kpiGrid = document.getElementById('kpi-grid');
+            const kpiData = [
+                { label: 'Total Revenue', value: fmtCurrency(kpis.total_revenue), icon: '💰', color: 'var(--accent-primary)' },
+                { label: 'Total Orders', value: fmtNumber(kpis.total_orders), icon: '📦', color: 'var(--accent-secondary)' },
+                { label: 'Avg Order Value', value: fmtCurrency(kpis.avg_order_value), icon: '💵', color: 'var(--accent-success)' },
+                { label: 'Total Customers', value: fmtNumber(kpis.total_customers), icon: '👥', color: 'var(--accent-warning)' },
+                { label: 'Avg Review Score', value: kpis.avg_review_score?.toFixed(2) + ' / 5.0', icon: '⭐', color: 'var(--accent-success)' },
+                { label: 'Repeat Customer Rate', value: fmtPct(kpis.repeat_customer_rate || 0), icon: '🔄', color: 'var(--accent-primary)' },
+                { label: 'Delivery Delay Rate', value: fmtPct(delivery?.delay_rate || 0), icon: '⏱️', color: 'var(--accent-danger)' },
+                { label: 'Freight-to-Product', value: fmtPct(kpis.freight_to_product_ratio || 0), icon: '🚚', color: 'var(--accent-warning)' },
+            ];
+
+            kpiGrid.innerHTML = kpiData.map(kpi => `
+                <div class="kpi-card">
+                    <div class="kpi-header">
+                        <span class="kpi-label">${kpi.label}</span>
+                        <div class="kpi-icon" style="background: ${kpi.color}20; color: ${kpi.color};">${kpi.icon}</div>
+                    </div>
+                    <div class="kpi-value">${kpi.value}</div>
+                </div>
+            `).join('');
+        }
+
+        function renderCharts() {
+            const grid = document.getElementById('charts-grid');
+            grid.innerHTML = `
+                <div class="chart-card full-width">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">Revenue Trend Over Time</div>
+                            <div class="chart-subtitle">Monthly revenue with order volume</div>
+                        </div>
+                    </div>
+                    <div class="chart-container large"><canvas id="chart-revenue-trend"></canvas></div>
+                </div>
+                <div class="chart-card">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">Revenue by Category</div>
+                            <div class="chart-subtitle">Top 10 categories by revenue</div>
+                        </div>
+                    </div>
+                    <div class="chart-container"><canvas id="chart-category-revenue"></canvas></div>
+                </div>
+                <div class="chart-card">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">Order Status Distribution</div>
+                            <div class="chart-subtitle">Breakdown of order statuses</div>
+                        </div>
+                    </div>
+                    <div class="chart-container"><canvas id="chart-order-status"></canvas></div>
+                </div>
+                <div class="chart-card">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">RFM Segment Distribution</div>
+                            <div class="chart-subtitle">Customer segments by value</div>
+                        </div>
+                    </div>
+                    <div class="chart-container"><canvas id="chart-rfm"></canvas></div>
+                </div>
+                <div class="chart-card">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">Delivery Delay vs Review Score</div>
+                            <div class="chart-subtitle">Impact of delays on customer satisfaction</div>
+                        </div>
+                    </div>
+                    <div class="chart-container"><canvas id="chart-delay-review"></canvas></div>
+                </div>
+                <div class="chart-card">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">Payment Type Distribution</div>
+                            <div class="chart-subtitle">Orders by payment method</div>
+                        </div>
+                    </div>
+                    <div class="chart-container"><canvas id="chart-payment"></canvas></div>
+                </div>
+                <div class="chart-card full-width">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">Revenue by State (Top 15)</div>
+                            <div class="chart-subtitle">Geographic revenue distribution</div>
+                        </div>
+                    </div>
+                    <div class="chart-container large"><canvas id="chart-geo-revenue"></canvas></div>
+                </div>
+                <div class="chart-card">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">Installment Usage</div>
+                            <div class="chart-subtitle">Orders by installment count</div>
+                        </div>
+                    </div>
+                    <div class="chart-container"><canvas id="chart-installments"></canvas></div>
+                </div>
+                <div class="chart-card">
+                    <div class="chart-header">
+                        <div>
+                            <div class="chart-title">Monthly Cohort Retention</div>
+                            <div class="chart-subtitle">Customer retention by acquisition month</div>
+                        </div>
+                    </div>
+                    <div class="chart-container"><canvas id="chart-cohort"></canvas></div>
+                </div>
+            `;
+
+            createRevenueTrendChart();
+            createCategoryRevenueChart();
+            createOrderStatusChart();
+            createRFMChart();
+            createDelayReviewChart();
+            createPaymentChart();
+            createGeoRevenueChart();
+            createInstallmentsChart();
+            createCohortChart();
+        }
+
+        function updateAllCharts() {
+            Object.values(charts).forEach(chart => chart.destroy());
+            charts = {};
+            createRevenueTrendChart();
+            createCategoryRevenueChart();
+            createOrderStatusChart();
+            createRFMChart();
+            createDelayReviewChart();
+            createPaymentChart();
+            createGeoRevenueChart();
+            createInstallmentsChart();
+            createCohortChart();
+        }
+
+        function getChartColors(count) {
+            const baseColors = [
+                'rgba(99, 102, 241, 0.8)',   // indigo
+                'rgba(6, 182, 212, 0.8)',    // cyan
+                'rgba(16, 185, 129, 0.8)',   // emerald
+                'rgba(245, 158, 11, 0.8)',   // amber
+                'rgba(236, 72, 153, 0.8)',   // pink
+                'rgba(139, 92, 246, 0.8)',   // violet
+                'rgba(249, 115, 22, 0.8)',   // orange
+                'rgba(20, 184, 166, 0.8)',   // teal
+                'rgba(239, 68, 68, 0.8)',    // red
+                'rgba(107, 114, 128, 0.8)',  // gray
+            ];
+            const borderColors = baseColors.map(c => c.replace('0.8', '1'));
+            return { background: baseColors.slice(0, count), border: borderColors.slice(0, count) };
+        }
+
+        function createRevenueTrendChart() {
+            const ctx = document.getElementById('chart-revenue-trend');
+            if (!ctx) return;
+
+            const monthly = allData.time_series_data?.monthly || [];
+            const labels = monthly.map(m => m.purchase_year_month);
+            const revenue = monthly.map(m => m.total_revenue);
+            const orders = monthly.map(m => m.total_orders);
+
+            charts.revenueTrend = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels,
+                    datasets: [
+                        {
+                            label: 'Revenue ($)',
+                            data: revenue,
+                            borderColor: 'rgba(99, 102, 241, 1)',
+                            backgroundColor: 'rgba(99, 102, 241, 0.1)',
+                            fill: true,
+                            tension: 0.3,
+                            yAxisID: 'y',
+                            pointRadius: 3,
+                            pointHoverRadius: 5,
+                        },
+                        {
+                            label: 'Orders',
+                            data: orders,
+                            borderColor: 'rgba(6, 182, 212, 1)',
+                            backgroundColor: 'rgba(6, 182, 212, 0.1)',
+                            fill: false,
+                            tension: 0.3,
+                            yAxisID: 'y1',
+                            pointRadius: 3,
+                            pointHoverRadius: 5,
+                        }
+                    ]
+                },
+                options: getChartOptions({
+                    y: { type: 'linear', position: 'left', title: { display: true, text: 'Revenue ($)' }, ticks: { callback: v => '$' + fmtNumber(v) } },
+                    y1: { type: 'linear', position: 'right', title: { display: true, text: 'Orders' }, grid: { drawOnChartArea: false }, ticks: { callback: v => fmtNumber(v) } }
+                })
+            });
+        }
+
+        function createCategoryRevenueChart() {
+            const ctx = document.getElementById('chart-category-revenue');
+            if (!ctx) return;
+
+            const cats = (allData.category_revenue?.category_summary || []).slice(0, 10);
+            const labels = cats.map(c => c.primary_category?.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) || 'Unknown');
+            const revenue = cats.map(c => c.total_revenue);
+            const colors = getChartColors(labels.length);
+
+            charts.categoryRevenue = new Chart(ctx, {
+                type: 'bar',
+                data: { labels, datasets: [{ label: 'Revenue', data: revenue, backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: 6 }] },
+                options: getChartOptions({ indexAxis: 'y', x: { ticks: { callback: v => '$' + fmtNumber(v) } } })
+            });
+        }
+
+        function createOrderStatusChart() {
+            const ctx = document.getElementById('chart-order-status');
+            if (!ctx) return;
+
+            const statusData = allData.kpis?.orders_by_status || {};
+            const labels = Object.keys(statusData);
+            const values = Object.values(statusData);
+            const colors = getChartColors(labels.length);
+
+            charts.orderStatus = new Chart(ctx, {
+                type: 'doughnut',
+                data: { labels, datasets: [{ data: values, backgroundColor: colors.background, borderColor: colors.border, borderWidth: 2, cutout: '60%' }] },
+                options: { ...getChartOptions(), plugins: { ...getChartOptions().plugins, legend: { position: 'bottom', labels: { padding: 15, usePointStyle: true } } } }
+            });
+        }
+
+        function createRFMChart() {
+            const ctx = document.getElementById('chart-rfm');
+            if (!ctx) return;
+
+            const rfmDist = allData.clv_summary?.rfm_distribution || {};
+            const labels = Object.keys(rfmDist);
+            const values = Object.values(rfmDist);
+            const colors = getChartColors(labels.length);
+
+            charts.rfm = new Chart(ctx, {
+                type: 'bar',
+                data: { labels, datasets: [{ label: 'Customers', data: values, backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: 6 }] },
+                options: getChartOptions({ indexAxis: 'y', x: { ticks: { callback: v => fmtNumber(v) } } })
+            });
+        }
+
+        function createDelayReviewChart() {
+            const ctx = document.getElementById('chart-delay-review');
+            if (!ctx) return;
+
+            const delayImpact = allData.review_analysis?.delay_impact || [];
+            const labels = delayImpact.map(d => d.delay_bucket);
+            const avgScores = delayImpact.map(d => d.avg_score);
+            const counts = delayImpact.map(d => d.order_count);
+
+            charts.delayReview = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels,
+                    datasets: [
+                        {
+                            label: 'Avg Review Score',
+                            data: avgScores,
+                            backgroundColor: 'rgba(99, 102, 241, 0.8)',
+                            borderColor: 'rgba(99, 102, 241, 1)',
+                            borderWidth: 1,
+                            borderRadius: 6,
+                            yAxisID: 'y'
+                        },
+                        {
+                            label: 'Order Count',
+                            data: counts,
+                            backgroundColor: 'rgba(6, 182, 212, 0.3)',
+                            borderColor: 'rgba(6, 182, 212, 1)',
+                            borderWidth: 1,
+                            borderRadius: 6,
+                            yAxisID: 'y1',
+                            type: 'line',
+                            tension: 0.3,
+                            fill: false,
+                            pointRadius: 4
+                        }
+                    ]
+                },
+                options: getChartOptions({
+                    y: { min: 0, max: 5, title: { display: true, text: 'Avg Review Score' } },
+                    y1: { position: 'right', grid: { drawOnChartArea: false }, title: { display: true, text: 'Orders' }, ticks: { callback: v => fmtNumber(v) } }
+                })
+            });
+        }
+
+        function createPaymentChart() {
+            const ctx = document.getElementById('chart-payment');
+            if (!ctx) return;
+
+            const payments = allData.payment_analysis?.payment_type_distribution || [];
+            const labels = payments.map(p => p.payment_type.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()));
+            const values = payments.map(p => p.order_count);
+            const colors = getChartColors(labels.length);
+
+            charts.payment = new Chart(ctx, {
+                type: 'pie',
+                data: { labels, datasets: [{ data: values, backgroundColor: colors.background, borderColor: colors.border, borderWidth: 2 }] },
+                options: { ...getChartOptions(), plugins: { ...getChartOptions().plugins, legend: { position: 'bottom', labels: { padding: 15, usePointStyle: true } } } }
+            });
+        }
+
+        function createGeoRevenueChart() {
+            const ctx = document.getElementById('chart-geo-revenue');
+            if (!ctx) return;
+
+            const states = (allData.geographic_data?.by_state || []).slice(0, 15);
+            const labels = states.map(s => s.customer_state);
+            const revenue = states.map(s => s.total_revenue);
+            const colors = getChartColors(labels.length);
+
+            charts.geoRevenue = new Chart(ctx, {
+                type: 'bar',
+                data: { labels, datasets: [{ label: 'Revenue', data: revenue, backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: 6 }] },
+                options: getChartOptions({ x: { ticks: { callback: v => '$' + fmtNumber(v) } }, indexAxis: 'y' })
+            });
+        }
+
+        function createInstallmentsChart() {
+            const ctx = document.getElementById('chart-installments');
+            if (!ctx) return;
+
+            const installments = allData.payment_analysis?.installment_analysis || [];
+            const labels = installments.map(i => i.installments === 0 ? '1 (No Installments)' : `${i.installments} Installments`);
+            const values = installments.map(i => i.order_count);
+            const colors = getChartColors(labels.length);
+
+            charts.installments = new Chart(ctx, {
+                type: 'bar',
+                data: { labels, datasets: [{ label: 'Orders', data: values, backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: 6 }] },
+                options: getChartOptions({ indexAxis: 'y', x: { ticks: { callback: v => fmtNumber(v) } } })
+            });
+        }
+
+        function createCohortChart() {
+            const ctx = document.getElementById('chart-cohort');
+            if (!ctx) return;
+
+            const cohortData = allData.time_series_data?.cohort_retention || {};
+            const cohorts = Object.keys(cohortData);
+            const periods = cohorts.length > 0 ? Object.keys(cohortData[cohorts[0]]) : [];
+
+            // Create heatmap-like bar chart for first cohort
+            const firstCohort = cohorts[0];
+            if (firstCohort && cohortData[firstCohort]) {
+                const labels = periods;
+                const values = periods.map(p => cohortData[firstCohort][p] * 100);
+                const colors = getChartColors(labels.length);
+
+                charts.cohort = new Chart(ctx, {
+                    type: 'bar',
+                    data: { labels, datasets: [{ label: `Retention % (${firstCohort})`, data: values, backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: 6 }] },
+                    options: getChartOptions({ y: { min: 0, max: 100, ticks: { callback: v => v + '%' } } })
+                });
+            }
+        }
+
+        function getChartOptions(scales = {}) {
+            const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+            const textColor = isDark ? '#94a3b8' : '#64748b';
+            const gridColor = isDark ? '#334155' : '#e2e8f0';
+
+            return {
+                responsive: true,
+                maintainAspectRatio: false,
+                interaction: { intersect: false, mode: 'index' },
+                plugins: {
+                    legend: { display: false },
+                    tooltip: {
+                        backgroundColor: isDark ? '#1e293b' : '#ffffff',
+                        titleColor: isDark ? '#f1f5f9' : '#0f172a',
+                        bodyColor: isDark ? '#cbd5e1' : '#475569',
+                        borderColor: gridColor,
+                        borderWidth: 1,
+                        padding: 12,
+                        cornerRadius: 8,
+                        displayColors: true,
+                        callbacks: {
+                            label: function(context) {
+                                let label = context.dataset.label || '';
+                                if (label) label += ': ';
+                                if (context.parsed.y !== null) {
+                                    label += context.chart.options.scales?.y?.ticks?.callback
+                                        ? context.chart.options.scales.y.ticks.callback(context.parsed.y)
+                                        : (context.parsed.y % 1 === 0 ? fmtNumber(context.parsed.y) : context.parsed.y.toFixed(2));
+                                }
+                                return label;
+                            }
+                        }
+                    }
+                },
+                scales: {
+                    x: { grid: { color: gridColor }, ticks: { color: textColor } },
+                    y: { grid: { color: gridColor }, ticks: { color: textColor } },
+                    ...scales
+                }
+            };
+        }
+
+        function renderInsights() {
+            const grid = document.getElementById('insights-grid');
+            const insights = allData.executive_insights || {};
+
+            let html = '';
+
+            // Key Findings
+            if (insights.key_findings) {
+                html += `
+                    <div class="insight-card">
+                        <h3>🔍 Key Findings</h3>
+                        <ul class="insight-list">
+                            ${insights.key_findings.map(f => `<li class="insight-item"><span class="insight-label">${f}</span></li>`).join('')}
+                        </ul>
+                    </div>
+                `;
+            }
+
+            // Recommendations
+            if (insights.recommendations) {
+                html += `
+                    <div class="insight-card">
+                        <h3>💡 Recommendations</h3>
+                        <ul class="insight-list">
+                            ${insights.recommendations.map(r => `<li class="insight-item"><span class="insight-label">${r}</span></li>`).join('')}
+                        </ul>
+                    </div>
+                `;
+            }
+
+            // Delivery Performance Summary
+            const delivery = allData.delivery_performance?.summary;
+            if (delivery) {
+                html += `
+                    <div class="insight-card">
+                        <h3>🚚 Delivery Performance</h3>
+                        <ul class="insight-list">
+                            <li class="insight-item"><span class="insight-label">Total Delivered Orders</span><span class="insight-value">${fmtNumber(delivery.total_delivered_orders)}</span></li>
+                            <li class="insight-item"><span class="insight-label">Delay Rate</span><span class="insight-value">${fmtPct(delivery.delay_rate)}</span></li>
+                            <li class="insight-item"><span class="insight-label">Avg Delay (days)</span><span class="insight-value">${delivery.avg_delay_days?.toFixed(1)}</span></li>
+                            <li class="insight-item"><span class="insight-label">Avg Fulfillment (days)</span><span class="insight-value">${delivery.avg_fulfillment_days?.toFixed(1)}</span></li>
+                            <li class="insight-item"><span class="insight-label">Avg Carrier Time (days)</span><span class="insight-value">${delivery.avg_carrier_days?.toFixed(1)}</span></li>
+                        </ul>
+                    </div>
+                `;
+            }
+
+            // Payment Insights
+            const payments = allData.payment_analysis?.summary;
+            if (payments) {
+                html += `
+                    <div class="insight-card">
+                        <h3>💳 Payment Insights</h3>
+                        <ul class="insight-list">
+                            <li class="insight-item"><span class="insight-label">Total Transactions</span><span class="insight-value">${fmtNumber(payments.total_transactions)}</span></li>
+                            <li class="insight-item"><span class="insight-label">Total Revenue</span><span class="insight-value">${fmtCurrency(payments.total_revenue)}</span></li>
+                            <li class="insight-item"><span class="insight-label">Avg Installments</span><span class="insight-value">${payments.avg_installments?.toFixed(1)}</span></li>
+                        </ul>
+                    </div>
+                `;
+            }
+
+            // CLV Insights
+            const clv = allData.clv_summary;
+            if (clv) {
+                html += `
+                    <div class="insight-card">
+                        <h3>👑 Customer Lifetime Value</h3>
+                        <ul class="insight-list">
+                            <li class="insight-item"><span class="insight-label">Total Customers</span><span class="insight-value">${fmtNumber(clv.total_customers)}</span></li>
+                            <li class="insight-item"><span class="insight-label">Repeat Customers</span><span class="insight-value">${fmtNumber(clv.repeat_customers)} (${fmtPct(clv.repeat_rate)})</span></li>
+                            <li class="insight-item"><span class="insight-label">Avg Predicted CLV</span><span class="insight-value">${fmtCurrency(clv.avg_clv)}</span></li>
+                            <li class="insight-item"><span class="insight-label">Median CLV</span><span class="insight-value">${fmtCurrency(clv.median_clv)}</span></li>
+                        </ul>
+                    </div>
+                `;
+            }
+
+            grid.innerHTML = html;
+        }
+
+        function renderCategoryTable() {
+            const tbody = document.querySelector('#category-table tbody');
+            const cats = allData.category_revenue?.category_summary || [];
+
+            tbody.innerHTML = cats.slice(0, 20).map(cat => `
+                <tr>
+                    <td><strong>${cat.primary_category?.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) || 'Unknown'}</strong></td>
+                    <td>${fmtCurrency(cat.total_revenue)}</td>
+                    <td>${fmtNumber(cat.total_orders)}</td>
+                    <td>${fmtCurrency(cat.avg_order_value)}</td>
+                    <td><span class="badge badge-primary">${cat.revenue_share_pct?.toFixed(1)}%</span></td>
+                    <td>${cat.avg_review_score?.toFixed(2) || 'N/A'}</td>
+                    <td><span class="badge ${(cat.delay_rate || 0) > 0.1 ? 'badge-danger' : 'badge-success'}">${fmtPct(cat.delay_rate || 0)}</span></td>
+                </tr>
+            `).join('');
+        }
+
+        // Initialize
+        document.addEventListener('DOMContentLoaded', loadAllData);
+    </script>
+</body>
+</html>

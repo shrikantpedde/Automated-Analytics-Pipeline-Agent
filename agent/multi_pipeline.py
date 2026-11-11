@@ -1,0 +1,3122 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import tempfile
+import time
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import escape
+
+import duckdb
+from .format_ingest import SUPPORTED_FORMATS, detect_delimiter, expand_sources
+from .dataset_kpis import build_dataset_kpi_cards
+from .standardize import plan_value_standardization
+from .olist_analysis import build_olist_analysis, write_data_dictionary
+from .methodology import formula_methodology_lines, numeric_correlation_analysis
+from .report_styling import pdf_report as styled_pdf_report, docx_report as styled_docx_report
+from .sql_utils import qi, ql
+from src.cleaning import (
+    detect_iqr_outliers, is_date_like_column, validate_schema_profiles,
+    write_timestamp_flags,
+)
+
+
+LLM_CALLS = 0
+SUPPORTED = SUPPORTED_FORMATS
+
+
+def json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return json_safe(float(value))
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if hasattr(value, "item"):
+        try:
+            return json_safe(value.item())
+        except Exception:
+            pass
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def generate_hash_key(*columns: str) -> str:
+    """Generate a deterministic MD5 surrogate key for Data Vault 2.0.
+
+    Args:
+        *columns: Column values to combine into a hash key
+
+    Returns:
+        MD5 hash string (32 hex characters)
+    """
+    combined = "||".join(str(c) for c in columns)
+    return hashlib.md5(combined.encode("utf-8")).hexdigest()
+
+
+def write_json(path: Path, data: Any) -> None:
+    path.write_text(
+        json.dumps(json_safe(data), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+_OLIST_KPI_LABELS = {
+    "olist_total_orders": "Orders (all statuses)",
+    "olist_eligible_orders": "Eligible orders (excluding canceled/unavailable)",
+    "olist_gross_merchandise_value": "GMV (BRL; item price, freight separate)",
+    "olist_average_order_value": "Average order value (BRL)",
+    "olist_average_delivery_days": "Average purchase-to-delivery days",
+    "olist_delivery_sla_breach_rate": "Delivery SLA breach rate",
+    "olist_unique_customers": "Eligible unique customers",
+    "olist_repeat_customers": "Repeat customers",
+    "olist_repeat_customer_rate": "Repeat-customer rate",
+    "olist_historical_clv_proxy_mean": "Mean historical customer value (BRL; CLV proxy)",
+    "olist_review_score_delivery_delay_correlation": "Review score / delivery-delay Pearson correlation",
+}
+
+
+def format_kpi_line(name: str, value: Any) -> str:
+    label = _OLIST_KPI_LABELS.get(name, name.replace("_", " ").title())
+    if value is None:
+        rendered = "not available"
+    elif name.endswith("_rate") or name.endswith("_pct") or name == "profit_margin_pct" or name == "yoy_growth_pct":
+        rendered = f"{float(value):.1%}"
+    elif name in {"olist_gross_merchandise_value", "olist_average_order_value", "olist_historical_clv_proxy_mean"}:
+        rendered = f"R$ {float(value):,.2f}"
+    elif "correlation" in name:
+        rendered = f"{float(value):.3f}"
+    elif name.endswith("_days"):
+        rendered = f"{float(value):,.1f}"
+    elif isinstance(value, (int, float)):
+        rendered = f"{value:,}" if isinstance(value, int) else f"{value:,.2f}"
+    else:
+        rendered = str(value)
+    return f"{label}: {rendered}"
+
+
+def _display_number(value: Any, decimals: int | None = None) -> str:
+    if value is None:
+        return "—"
+    number = float(value)
+    if decimals is None:
+        decimals = 0 if number.is_integer() else 2
+    return f"{number:,.{decimals}f}"
+
+
+def _generic_joined_dataset(
+    con: duckdb.DuckDBPyConnection,
+    master_sql: str,
+    fact_name: str,
+    table_columns: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Summarize the actual exported master join without loading it into Python memory."""
+    names = [str(column.get("name", "")) for column in table_columns]
+    normalized = {name.casefold().replace(" ", "_").replace("-", "_"): name for name in names}
+
+    def choose_key(needles: tuple[str, ...], preferred: tuple[str, ...]) -> str | None:
+        for candidate in preferred:
+            if candidate in normalized:
+                return normalized[candidate]
+        return next((name for name in names if all(token in name.casefold() for token in needles)), None)
+
+    order_column = choose_key(("order", "id"), ("order_id", "orderid"))
+    customer_column = choose_key(("customer", "id"), ("customer_unique_id", "customer_id", "customerid"))
+    if customer_column is None:
+        customer_column = next((name for name in names if "customer" in name.casefold() and "unique" in name.casefold()), None)
+
+    numeric_columns = [column for column in table_columns if _numeric_type(str(column.get("type", "")))]
+    metric_words = ("revenue", "gmv", "sales", "amount", "payment_value", "price", "freight_value", "profit", "cost")
+    metric_priority = ("revenue", "gmv", "sales", "amount", "payment_value", "price", "freight_value", "profit", "cost")
+    metric = min(
+        (column for column in numeric_columns if any(word in str(column.get("name", "")).casefold() for word in metric_words)),
+        key=lambda column: next(index for index, word in enumerate(metric_priority) if word in str(column.get("name", "")).casefold()),
+        default=None,
+    )
+
+    expressions = ["COUNT(*) AS joined_rows"]
+    result_keys = ["joined_rows"]
+    if order_column:
+        expressions.append(f"COUNT(DISTINCT {qi(order_column)}) AS distinct_orders")
+        result_keys.append("distinct_orders")
+    if customer_column:
+        expressions.append(f"COUNT(DISTINCT {qi(customer_column)}) AS distinct_customers")
+        result_keys.append("distinct_customers")
+    metric_name = str(metric.get("name")) if metric else None
+    if metric_name:
+        expressions.append(f"SUM(TRY_CAST({qi(metric_name)} AS DOUBLE)) AS metric_total")
+        result_keys.append("metric_total")
+
+    result = con.execute(
+        f"SELECT {', '.join(expressions)} FROM ({master_sql}) AS final_joined"
+    ).fetchone()
+    values = dict(zip(result_keys, result or []))
+    row_count = int(values.get("joined_rows") or 0)
+    kpis: dict[str, Any] = {"master_joined_rows": row_count}
+    cards: list[dict[str, str]] = [{
+        "key": "joined_rows", "label": "Joined rows", "display": _display_number(row_count),
+        "note": "Rows in the final joined dataset",
+    }]
+    order_count = int(values.get("distinct_orders") or 0) if order_column else 0
+    customer_count = int(values.get("distinct_customers") or 0) if customer_column else 0
+    if order_column:
+        kpis["distinct_orders"] = order_count
+        cards.append({"key": "distinct_orders", "label": "Distinct orders", "display": _display_number(order_count), "note": f"Unique values in {order_column}"})
+    if customer_column:
+        kpis["distinct_customers"] = customer_count
+        cards.append({"key": "distinct_customers", "label": "Distinct customers", "display": _display_number(customer_count), "note": f"Unique values in {customer_column}"})
+
+    total = values.get("metric_total") if metric_name else None
+    if metric_name:
+        kpis["total_revenue_or_amount"] = json_safe(total)
+        metric_label = next((label for term, label in (
+            ("revenue", "Total revenue"), ("gmv", "Gross merchandise value"),
+            ("sales", "Total sales"), ("amount", "Total amount"),
+            ("payment_value", "Total payment value"), ("price", "Total price"),
+            ("freight_value", "Total freight"), ("profit", "Total profit"),
+            ("cost", "Total cost"),
+        ) if term in metric_name.casefold()), "Total " + metric_name.replace("_", " ").title())
+        cards.append({"key": "metric_total", "label": metric_label, "display": _display_number(total, 2), "note": f"SUM({metric_name}) from the final joined rows"})
+        if order_count:
+            average = float(total) / order_count if total is not None else None
+            kpis["average_order_value"] = average
+            if average is not None:
+                cards.append({"key": "average_per_order", "label": "Average per order", "display": _display_number(average, 2), "note": f"{metric_label} divided by {order_count:,} unique orders"})
+
+    # Cards derived from the columns this dataset actually has (categories, measures, time span),
+    # so non-sales data is not stuck with "Total revenue: Not available".
+    try:
+        cards.extend(build_dataset_kpi_cards(con, master_sql, table_columns))
+    except Exception:  # KPI cards are advisory; they must never fail the analysis run
+        logging.getLogger(__name__).warning("Dataset KPI cards could not be built.", exc_info=True)
+
+    return ({
+        "file": "master_analytics.csv",
+        "row_count": row_count,
+        "grain": f"Fact-table grain: {fact_name}",
+        "kpi_cards": cards[:10],
+    }, kpis)
+
+
+def analyze_joined_business_metrics(
+    con: duckdb.DuckDBPyConnection,
+    table: str,
+    columns: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Calculate only metrics supported by fields in the final fact-grain join."""
+    kpis: dict[str, Any] = {}
+    findings: list[str] = []
+    recommendations: list[str] = []
+    warnings: list[str] = []
+    chart_data: dict[str, Any] = {
+        "monthly": [], "category": [], "category_profit": [],
+        "profit_loss_distribution": [], "region": []
+    }
+    normalized = {
+        str(column["name"]): re.sub(r"[^a-z0-9]", "", str(column["name"]).casefold())
+        for column in columns
+    }
+    numeric = [column for column in columns if _numeric_type(str(column.get("type", "")))]
+    categorical = [
+        column for column in columns
+        if str(column.get("type", "")).upper().startswith(("VARCHAR", "ENUM"))
+    ]
+    dates = [
+        column for column in columns
+        if any(token in str(column.get("type", "")).upper() for token in ("DATE", "TIMESTAMP"))
+        or is_date_like_column(str(column.get("name", "")))
+    ]
+
+    def pick(items: list[dict[str, str]], priorities: tuple[str, ...], *, exclude: tuple[str, ...] = ()) -> dict[str, str] | None:
+        for token in priorities:
+            match = next((item for item in items if token in normalized[str(item["name"])]
+                          and not any(block in normalized[str(item["name"])] for block in exclude)), None)
+            if match:
+                return match
+        return None
+
+    revenue = pick(numeric, ("revenue", "gmv", "grosssales", "salesamount", "sales", "amount", "paymentvalue", "price", "total"), exclude=("profit", "cost", "tax"))
+    profit = pick(numeric, ("netprofit", "grossprofit", "operatingprofit", "profit"))
+    cost = pick(numeric, ("totalcost", "cogs", "cost", "expense"), exclude=("costcenter",))
+    order_date = pick(dates, ("orderdate", "orderdatetime", "purchasedate", "purchasetimestamp", "transactiondate", "saledate", "createdat", "createddate", "date"))
+    ship_date = pick(dates, ("shipdate", "shippedat", "shippingdate", "dispatchdate", "dispatchtime"))
+    region = pick(categorical, ("region", "state", "province", "country", "market", "territory", "city"))
+    category = pick(
+        categorical,
+        ("category", "segment", "department", "producttype", "class"),
+        exclude=("productcategories", "categorylist", "categories"),
+    )
+    return_field = pick(columns, ("isreturned", "returned", "returnstatus", "returnflag", "return_date", "returndate", "isrefunded", "refunded", "refundstatus", "refunddate"))
+
+    def query_one(label: str, sql: str) -> Any:
+        try:
+            return con.execute(sql).fetchone()
+        except Exception as exc:
+            warnings.append(f"{label} was skipped ({type(exc).__name__}: {exc})")
+            return None
+
+    metric_name = str(revenue["name"]) if revenue else None
+    if revenue:
+        metric = qi(metric_name)
+        row = query_one(
+            "revenue summary",
+            f"SELECT SUM(TRY_CAST({metric} AS DOUBLE)), COUNT({metric}) FROM {qi(table)}",
+        )
+        if row:
+            total = json_safe(row[0])
+            kpis["joined_metric_total"] = total
+            kpis["joined_metric_column"] = metric_name
+            if total is not None:
+                findings.append(f"{metric_name.replace('_', ' ').title()} totals {_display_number(total, 2)} across {int(row[1] or 0):,} non-null final-join rows.")
+
+    if revenue and (profit or cost):
+        revenue_col = qi(str(revenue["name"]))
+        if profit:
+            numerator = f"SUM(TRY_CAST({qi(str(profit['name']))} AS DOUBLE))"
+            numerator_name = str(profit["name"])
+        else:
+            numerator = f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) - SUM(TRY_CAST({qi(str(cost['name']))} AS DOUBLE))"
+            numerator_name = f"{revenue['name']} minus {cost['name']}"
+        row = query_one(
+            "profit margin",
+            f"SELECT {numerator} / NULLIF(SUM(TRY_CAST({revenue_col} AS DOUBLE)), 0) FROM {qi(table)}",
+        )
+        if row and row[0] is not None and math.isfinite(float(row[0])):
+            kpis["profit_margin_pct"] = float(row[0])
+            findings.append(f"Profit margin is {float(row[0]):.1%}, calculated from {numerator_name} divided by {revenue['name']}.")
+            if float(row[0]) < 0:
+                recommendations.append("Review the revenue and profit/cost definitions: the observed aggregate margin is below zero.")
+
+    if revenue and order_date:
+        date_col = qi(str(order_date["name"]))
+        revenue_col = qi(str(revenue["name"]))
+        yearly = query_one(
+            "year-over-year comparison",
+            f"SELECT EXTRACT(YEAR FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS year, "
+            f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+            f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+            "GROUP BY 1 ORDER BY 1 DESC LIMIT 2",
+        )
+        if yearly:
+            years = con.execute(
+                f"SELECT EXTRACT(YEAR FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS year, "
+                f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+                "GROUP BY 1 ORDER BY 1 DESC LIMIT 2"
+            ).fetchall()
+            if len(years) >= 2 and years[1][1] not in (None, 0):
+                latest_year, latest_total = int(years[0][0]), float(years[0][1])
+                prior_year, prior_total = int(years[1][0]), float(years[1][1])
+                if latest_year - prior_year == 1:
+                    growth = latest_total / prior_total - 1
+                else:
+                    growth = None
+                    warnings.append(
+                        f"YoY growth was not calculated: latest available calendar years "
+                        f"({latest_year} and {prior_year}) are not consecutive."
+                    )
+                if growth is not None and math.isfinite(growth):
+                    kpis["yoy_growth_pct"] = growth
+                    kpis["yoy_latest_year"] = latest_year
+                    kpis["yoy_prior_year"] = prior_year
+                    findings.append(f"{revenue['name'].replace('_', ' ').title()} changed {growth:+.1%} from {prior_year} to {latest_year} (latest two available calendar years).")
+                    if growth < 0:
+                        recommendations.append(f"Investigate the {abs(growth):.1%} decline between {prior_year} and {latest_year}; compare the same product and region mix before changing targets.")
+
+        monthly = query_one(
+            "monthly seasonality",
+            f"SELECT EXTRACT(MONTH FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS month, "
+            f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+            f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+            "GROUP BY 1 ORDER BY 1",
+        )
+        if monthly:
+            values = con.execute(
+                f"SELECT EXTRACT(MONTH FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS month, "
+                f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+                "GROUP BY 1 ORDER BY 1"
+            ).fetchall()
+            chart_data["seasonality"] = [{"month": int(m), "value": json_safe(v)} for m, v in values]
+            if values:
+                peak_month, peak_value = max(values, key=lambda item: float(item[1] or 0))
+                kpis["seasonality_peak_month"] = int(peak_month)
+                findings.append(f"The strongest month-of-year total is month {int(peak_month)} at {_display_number(peak_value, 2)}; this groups all observed years by calendar month.")
+
+        monthly_series = query_one(
+            "monthly time series",
+            f"SELECT strftime(date_trunc('month', TRY_CAST({date_col} AS TIMESTAMP)), '%Y-%m') AS period, "
+            f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+            f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+            "GROUP BY 1 ORDER BY 1 DESC LIMIT 120",
+        )
+        if monthly_series:
+            series = con.execute(
+                f"SELECT strftime(date_trunc('month', TRY_CAST({date_col} AS TIMESTAMP)), '%Y-%m') AS period, "
+                f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+                "GROUP BY 1 ORDER BY 1 DESC LIMIT 120"
+            ).fetchall()
+            chart_data["monthly"] = [{"period": str(period), "value": json_safe(value)} for period, value in reversed(series)]
+
+    if ship_date and order_date:
+        row = query_one(
+            "shipping lag",
+            f"SELECT AVG(date_diff('second', TRY_CAST({qi(str(order_date['name']))} AS TIMESTAMP), "
+            f"TRY_CAST({qi(str(ship_date['name']))} AS TIMESTAMP)) / 86400.0), "
+            f"COUNT(*) FILTER (WHERE TRY_CAST({qi(str(order_date['name']))} AS TIMESTAMP) IS NOT NULL "
+            f"AND TRY_CAST({qi(str(ship_date['name']))} AS TIMESTAMP) IS NOT NULL), "
+            f"COUNT(*) FILTER (WHERE TRY_CAST({qi(str(order_date['name']))} AS TIMESTAMP) IS NOT NULL "
+            f"AND TRY_CAST({qi(str(ship_date['name']))} AS TIMESTAMP) IS NOT NULL "
+            f"AND TRY_CAST({qi(str(ship_date['name']))} AS TIMESTAMP) < "
+            f"TRY_CAST({qi(str(order_date['name']))} AS TIMESTAMP)) FROM {qi(table)}",
+        )
+        if row and row[0] is not None and math.isfinite(float(row[0])):
+            kpis["shipping_lag_days"] = float(row[0])
+            findings.append(f"Average order-to-ship lag is {float(row[0]):,.2f} days across {int(row[1] or 0):,} rows with both dates.")
+            if int(row[2] or 0):
+                kpis["negative_shipping_lag_rows"] = int(row[2])
+                warnings.append(
+                    f"{int(row[2]):,} rows have a ship/dispatch timestamp earlier than the order timestamp."
+                )
+                recommendations.append(
+                    "Check timezone, source-system, and timestamp parsing for rows where shipping precedes the order date."
+                )
+
+    if return_field:
+        return_col = qi(str(return_field["name"]))
+        return_type = str(return_field.get("type", "")).upper()
+        if "TIMESTAMP" in return_type or return_type.startswith("DATE"):
+            flag = f"CASE WHEN {return_col} IS NOT NULL THEN 1.0 ELSE 0.0 END"
+            observed = f"COUNT(*)"
+        elif _numeric_type(return_type) or return_type == "BOOLEAN":
+            flag = f"CASE WHEN TRY_CAST({return_col} AS DOUBLE) > 0 OR {return_col} IS TRUE THEN 1.0 ELSE 0.0 END"
+            observed = f"COUNT({return_col})"
+        else:
+            text_value = f"lower(trim(CAST({return_col} AS VARCHAR)))"
+            flag = (
+                f"CASE WHEN {text_value} IN ('true','t','1','yes','y','returned','refunded','return','refund') "
+                f"OR ((contains({text_value}, 'returned') OR contains({text_value}, 'refunded') OR contains({text_value}, 'refund')) "
+                f"AND NOT contains({text_value}, 'not ')) THEN 1.0 ELSE 0.0 END"
+            )
+            observed = f"COUNT({return_col})"
+        row = query_one(
+            "return rate",
+            f"SELECT SUM({flag}) / NULLIF({observed}, 0), {observed} FROM {qi(table)} "
+            f"WHERE {return_col} IS NOT NULL" if observed != "COUNT(*)" else
+            f"SELECT SUM({flag}) / NULLIF({observed}, 0), {observed} FROM {qi(table)}",
+        )
+        if row and row[0] is not None and math.isfinite(float(row[0])):
+            kpis["return_rate_pct"] = float(row[0])
+            findings.append(f"Observed return/refund rate is {float(row[0]):.1%} based on {int(row[1] or 0):,} records in {return_field['name']}.")
+            if float(row[0]) > 0:
+                recommendations.append("Review return/refund reasons and compare the observed return rate across product and customer segments before changing policy.")
+
+    if region and revenue:
+        region_col, metric_col = qi(str(region["name"])), qi(str(revenue["name"]))
+        rows = query_one(
+            "regional variance",
+            f"WITH region_totals AS (SELECT CAST({region_col} AS VARCHAR) AS region, "
+            f"SUM(TRY_CAST({metric_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+            f"WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL GROUP BY 1) "
+            "SELECT (MAX(metric_total) - MIN(metric_total)) / NULLIF(ABS(AVG(metric_total)), 0), "
+            "COUNT(*), MAX_BY(region, metric_total), MAX(metric_total), MIN_BY(region, metric_total), MIN(metric_total) "
+            "FROM region_totals",
+        )
+        if rows and int(rows[1] or 0) >= 2:
+            if rows[0] is not None and math.isfinite(float(rows[0])):
+                kpis["regional_variance_pct"] = float(rows[0])
+            findings.append(f"Regional {revenue['name']} ranges from {rows[4]} ({_display_number(rows[5], 2)}) to {rows[2]} ({_display_number(rows[3], 2)}); relative max-to-min spread is {_display_number(rows[0] * 100, 1) if rows[0] is not None else 'not defined'}% of the mean regional total.")
+            region_rows = con.execute(
+                f"SELECT CAST({region_col} AS VARCHAR) AS region, SUM(TRY_CAST({metric_col} AS DOUBLE)) AS metric_total "
+                f"FROM {qi(table)} WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL "
+                "GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
+            ).fetchall()
+            chart_data["region"] = [{"label": str(label), "value": json_safe(value)} for label, value in region_rows]
+
+    if category and revenue:
+        category_col, metric_col = qi(str(category["name"])), qi(str(revenue["name"]))
+        values = query_one(
+            "category performance",
+            f"SELECT COUNT(*) FROM (SELECT CAST({category_col} AS VARCHAR) AS label "
+            f"FROM {qi(table)} WHERE {category_col} IS NOT NULL GROUP BY 1) categories",
+        )
+        if values and int(values[0] or 0) > 1:
+            category_rows = con.execute(
+                f"SELECT CAST({category_col} AS VARCHAR) AS label, SUM(TRY_CAST({metric_col} AS DOUBLE)) AS metric_total "
+                f"FROM {qi(table)} WHERE {category_col} IS NOT NULL AND {metric_col} IS NOT NULL "
+                "GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
+            ).fetchall()
+            chart_data["category"] = [{"label": str(label), "value": json_safe(value)} for label, value in category_rows]
+            if category_rows:
+                label, value = category_rows[0]
+                findings.append(f"Top {category['name']} by {revenue['name']} is {label} ({_display_number(value, 2)}).")
+
+            profit_expression = None
+            profit_label = None
+            if profit:
+                profit_expression = f"SUM(TRY_CAST({qi(str(profit['name']))} AS DOUBLE))"
+                profit_label = str(profit["name"])
+            elif cost:
+                profit_expression = (
+                    f"SUM(TRY_CAST({metric_col} AS DOUBLE)) - "
+                    f"SUM(TRY_CAST({qi(str(cost['name']))} AS DOUBLE))"
+                )
+                profit_label = f"{revenue['name']} minus {cost['name']}"
+            if profit_expression:
+                profit_rows = con.execute(
+                    f"SELECT CAST({category_col} AS VARCHAR) AS label, {profit_expression} AS metric_total "
+                    f"FROM {qi(table)} WHERE {category_col} IS NOT NULL "
+                    f"AND {metric_col} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
+                ).fetchall()
+                chart_data["category_profit"] = [
+                    {"label": str(label), "value": json_safe(value)}
+                    for label, value in profit_rows
+                ]
+                if profit_rows:
+                    label, value = profit_rows[0]
+                    findings.append(
+                        f"Top {category['name']} by calculated profit ({profit_label}) is "
+                        f"{label} ({_display_number(value, 2)})."
+                    )
+                row_profit_expression = (
+                    f"TRY_CAST({qi(str(profit['name']))} AS DOUBLE)"
+                    if profit else
+                    f"TRY_CAST({metric_col} AS DOUBLE) - "
+                    f"TRY_CAST({qi(str(cost['name']))} AS DOUBLE)"
+                )
+                profit_loss_rows = con.execute(
+                    f"SELECT CAST({category_col} AS VARCHAR) AS label, "
+                    f"SUM(CASE WHEN ({row_profit_expression}) > 0 THEN ({row_profit_expression}) ELSE 0 END) AS profit, "
+                    f"SUM(CASE WHEN ({row_profit_expression}) < 0 THEN ({row_profit_expression}) ELSE 0 END) AS loss "
+                    f"FROM {qi(table)} WHERE {category_col} IS NOT NULL "
+                    f"AND {metric_col} IS NOT NULL GROUP BY 1 "
+                    f"ORDER BY SUM(ABS({row_profit_expression})) DESC LIMIT 12"
+                ).fetchall()
+                chart_data["profit_loss_distribution"] = [
+                    {"label": str(label), "profit": json_safe(positive), "loss": json_safe(negative)}
+                    for label, positive, negative in profit_loss_rows
+                ]
+
+    if not findings:
+        findings.append("The final joined dataset did not contain enough typed metric, date, or category fields for the requested business measures; available fields and missingness are documented in the profile and data dictionary.")
+    return {
+        "kpis": kpis,
+        "findings": findings,
+        "recommendations": recommendations,
+        "warnings": warnings,
+        "chart_data": chart_data,
+        "selected_fields": {
+            "metric": metric_name,
+            "profit": str(profit["name"]) if profit else None,
+            "cost": str(cost["name"]) if cost else None,
+            "order_date": str(order_date["name"]) if order_date else None,
+            "ship_date": str(ship_date["name"]) if ship_date else None,
+            "region": str(region["name"]) if region else None,
+            "category": str(category["name"]) if category else None,
+            "return_field": str(return_field["name"]) if return_field else None,
+            "return_type": str(return_field.get("type", "")) if return_field else None,
+        },
+    }
+
+
+def _olist_joined_dataset(olist_analysis: dict[str, Any]) -> dict[str, Any]:
+    kpis = olist_analysis.get("kpis", {})
+    specs = [
+        ("olist_total_orders", "Total orders", "count", "Order-level rows in the final joined dataset"),
+        ("olist_gross_merchandise_value", "Gross merchandise value", "brl", "Eligible item price; freight is reported separately"),
+        ("olist_average_order_value", "Average order value", "brl", "GMV divided by orders with item value"),
+        ("olist_average_delivery_days", "Average delivery time", "days", "Purchase to customer delivery"),
+        ("olist_delivery_sla_breach_rate", "Delivery SLA breach rate", "percent", "Delivered after the estimated date"),
+        ("olist_unique_customers", "Unique customers", "count", "Eligible customer identities in the final joined data"),
+        ("olist_repeat_customer_rate", "Repeat customer rate", "percent", "Eligible customers with at least two orders"),
+    ]
+    cards = []
+    for key, label, kind, note in specs:
+        value = kpis.get(key)
+        if value is None:
+            continue
+        if kind == "brl":
+            display = f"R$ {float(value):,.2f}"
+        elif kind == "percent":
+            display = f"{float(value):.1%}"
+        elif kind == "days":
+            display = f"{float(value):,.1f} days"
+        else:
+            display = _display_number(value, 0)
+        cards.append({"key": key, "label": label, "display": display, "note": note})
+    return {
+        "file": str(olist_analysis.get("master_file") or "final_analytics_dataset.csv"),
+        "row_count": int(kpis.get("olist_total_orders") or 0),
+        "grain": "One row per order",
+        "kpi_cards": cards,
+    }
+
+
+def discover_inputs(input_dir: Path) -> list[Path]:
+    if not input_dir.exists() or not input_dir.is_dir():
+        raise ValueError(f"Input folder does not exist: {input_dir}")
+
+    return sorted(
+        path
+        for path in input_dir.rglob("*")
+        if path.is_file()
+        and path.suffix.lower() in SUPPORTED
+        and not any(
+            part.startswith(".")
+            for part in path.relative_to(input_dir).parts
+        )
+    )
+
+
+def register_sources(
+    con: Any,
+    files: list[Path],
+    staging: Path,
+    allow_pickle: bool = False,
+) -> dict[str, str]:
+    sources = expand_sources(files, staging, allow_pickle=allow_pickle)
+    registry: dict[str, str] = {}
+    used_names: set[str] = set()
+
+    for proposed_name, source_path, reader_kind in sources:
+        name = proposed_name
+        suffix = 2
+        while name.casefold() in used_names:
+            name = f"{proposed_name}_{suffix}"
+            suffix += 1
+        used_names.add(name.casefold())
+
+        raw_table = f"raw_{name}"
+        if reader_kind in {"csv", "tsv", "txt"}:
+            if reader_kind == "tsv":
+                delimiter_option = f", delim={ql(chr(9))}"
+            elif reader_kind == "csv":
+                # Sniff instead of forcing ',' so semicolon/pipe-separated exports split correctly.
+                delimiter_option = f", delim={ql(detect_delimiter(Path(source_path)))}"
+            else:
+                delimiter_option = ""
+            source_query = (
+                "read_csv_auto("
+                f"{ql(source_path)}, header=true{delimiter_option}, "
+                "sample_size=20000, ignore_errors=false)"
+            )
+        elif reader_kind == "json":
+            source_query = f"read_json_auto({ql(source_path)})"
+        elif reader_kind == "jsonl":
+            source_query = (
+                f"read_json_auto({ql(source_path)}, "
+                "format='newline_delimited')"
+            )
+        elif reader_kind == "parquet":
+            source_query = f"read_parquet({ql(source_path)})"
+        else:
+            raise ValueError(f"No DuckDB reader is configured for {reader_kind}.")
+
+        con.execute(
+            f"CREATE TABLE {qi(raw_table)} AS "
+            "SELECT row_number() OVER () AS __agent_source_row__, * "
+            f"FROM {source_query}"
+        )
+        registry[name] = raw_table
+
+    if not registry:
+        raise ValueError("No readable tabular data was found in the input files.")
+
+    return registry
+
+def columns_for(con: Any, table: str) -> list[dict[str, str]]:
+    rows = con.execute(f"DESCRIBE {qi(table)}").fetchall()
+    result = []
+    for row in rows:
+        if row[0] == "__agent_source_row__":
+            continue
+        raw_name = str(row[0])
+        # Use original name directly - DuckDB supports quoted identifiers with spaces
+        result.append({"name": raw_name, "type": str(row[1]), "safe_name": raw_name})
+    return result
+
+
+def _numeric_type(dtype: str) -> bool:
+    return any(
+        token in dtype.upper()
+        for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")
+    )
+
+
+def _numeric_text_candidate(name: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+    if key_like(name):
+        return False
+    measure_tokens = (
+        "revenue", "sales", "gmv", "amount", "price", "cost", "profit",
+        "value", "freight", "fee", "tax", "discount", "quantity", "qty",
+        "count", "weight", "distance", "duration", "age", "salary", "income",
+        "margin", "rate", "percent", "score", "balance", "total", "latitude",
+        "longitude", "payment", "installment", "units", "volume",
+    )
+    return any(token in normalized for token in measure_tokens)
+
+
+def _numeric_text_expression(source_col: str) -> str:
+    """Parse common currency/number strings without changing identifier columns."""
+    cleaned = (
+        f"regexp_replace(trim(CAST({source_col} AS VARCHAR)), "
+        "'[^0-9eE+.,()-]', '', 'g')"
+    )
+    unsigned = f"replace(replace({cleaned}, '(', ''), ')', '')"
+    normalized = (
+        "CASE "
+        f"WHEN contains({unsigned}, ',') AND contains({unsigned}, '.') "
+        f"AND strpos({unsigned}, ',') > strpos({unsigned}, '.') "
+        f"THEN replace(replace({unsigned}, '.', ''), ',', '.') "
+        f"WHEN contains({unsigned}, ',') AND contains({unsigned}, '.') "
+        f"THEN replace({unsigned}, ',', '') "
+        f"WHEN contains({unsigned}, ',') AND regexp_matches({unsigned}, ',[0-9]{{1,2}}$') "
+        f"THEN replace({unsigned}, ',', '.') "
+        f"ELSE replace({unsigned}, ',', '') END"
+    )
+    parsed = f"TRY_CAST(({normalized}) AS DOUBLE)"
+    return (
+        f"CASE WHEN left({cleaned}, 1) = '(' AND right({cleaned}, 1) = ')' "
+        f"THEN -abs({parsed}) ELSE {parsed} END"
+    )
+
+
+def impute_missing_values(
+    con: Any,
+    table: str,
+    columns: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    """Fill eligible measure/category nulls in the cleaned copy and record the exact rule."""
+    checks: list[dict[str, Any]] = []
+    row_count = int(con.execute(f"SELECT COUNT(*) FROM {qi(table)}").fetchone()[0])
+    if not row_count:
+        return checks
+
+    sensitive_tokens = (
+        "name", "email", "phone", "address", "ssn", "passport", "token",
+        "password", "birth", "dob",
+    )
+    for column in columns:
+        name = str(column["name"])
+        dtype = str(column["type"]).upper()
+        normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+        if key_like(name) or is_date_like_column(name) or any(
+            token in normalized for token in sensitive_tokens
+        ) or _COORDINATE_COLUMN.search(re.sub(r"[^a-z0-9]+", "_", name.casefold())):
+            continue  # an average latitude/longitude is a made-up place, not a missing value
+
+        col = '"' + name.replace('"', '""') + '"'
+        missing = int(
+            con.execute(
+                f'SELECT COUNT(*) FROM {qi(table)} WHERE {col} IS NULL'
+            ).fetchone()[0]
+        )
+        if not missing:
+            continue
+
+        if _numeric_type(dtype):
+            stats = con.execute(
+                f"WITH numeric_values AS ("
+                f"SELECT TRY_CAST({col} AS DOUBLE) AS value FROM {qi(table)} "
+                f"WHERE {col} IS NOT NULL AND isfinite(TRY_CAST({col} AS DOUBLE))"
+                f"), scale AS (SELECT NULLIF(MAX(ABS(value)), 0.0) AS factor FROM numeric_values), "
+                f"scaled AS (SELECT value, CASE WHEN factor IS NULL THEN value "
+                f"ELSE value / factor END AS normalized FROM numeric_values CROSS JOIN scale) "
+                f"SELECT AVG(normalized) * COALESCE(MAX(factor), 1.0), "
+                f"MEDIAN(normalized) * COALESCE(MAX(factor), 1.0), "
+                f"SKEWNESS(normalized), COUNT(*) FROM scaled CROSS JOIN scale"
+            ).fetchone()
+            mean, median, skew, observed = stats
+            if not observed or mean is None or median is None:
+                continue
+            strategy = "median" if skew is not None and abs(float(skew)) >= 1.0 else "mean"
+            value = median if strategy == "median" else mean
+            con.execute(
+                f"UPDATE {qi(table)} SET {col} = ? WHERE {col} IS NULL",
+                [value],
+            )
+            checks.append({
+                "column": name,
+                "type": dtype,
+                "strategy": strategy,
+                "value": json_safe(value),
+                "missing_filled": missing,
+                "skewness": json_safe(skew),
+            })
+            continue
+
+        if dtype.startswith(("VARCHAR", "BOOLEAN", "ENUM")):
+            mode = con.execute(
+                f"SELECT {col} FROM {qi(table)} WHERE {col} IS NOT NULL "
+                f"GROUP BY {col} ORDER BY COUNT(*) DESC, CAST({col} AS VARCHAR) LIMIT 1"
+            ).fetchone()
+            if mode is None:
+                continue
+            con.execute(
+                f"UPDATE {qi(table)} SET {col} = ? WHERE {col} IS NULL",
+                [mode[0]],
+            )
+            checks.append({
+                "column": name,
+                "type": dtype,
+                "strategy": "mode",
+                "value": json_safe(mode[0]),
+                "missing_filled": missing,
+                "skewness": None,
+            })
+    return checks
+
+
+# Order is the tie-break priority. Day-first precedes month-first because ties are only
+# possible when every value is ambiguous (day <= 12), and day-first is the common default.
+_DATE_FORMATS = (
+    "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y",
+    "%m-%d-%Y", "%Y/%m/%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y",
+    "%m.%d.%Y", "%Y.%m.%d",
+)
+
+
+def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, list[str], bool]:
+    """Build one SQL expression that parses a text date column holding mixed formats.
+
+    Real columns mix ``03.01.2024``, ``5 May 2024`` and ``03.22.2024`` (month-first, the only
+    reading of day 22). Every known format is counted; the most common one is tried first and
+    the others act as fallbacks, so each row is parsed by the format that actually fits it.
+    Returns (sql expression, formats used in priority order, day/month order was ambiguous).
+    """
+    text = f"NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '')"
+    candidates = [("native", f"TRY_CAST({text} AS TIMESTAMP)")]
+    candidates += [(fmt, f"try_strptime({text}, {ql(fmt)})") for fmt in _DATE_FORMATS]
+    counts = con.execute(
+        "SELECT " + ", ".join(
+            f"COUNT(*) FILTER (WHERE {text} IS NOT NULL AND {expr} IS NOT NULL)"
+            for _, expr in candidates
+        ) + f" FROM {qi(raw_table)}"
+    ).fetchone()
+    ranked = sorted(
+        ((int(count or 0), index) for index, count in enumerate(counts) if count),
+        key=lambda item: (-item[0], item[1]),
+    )[:4]
+    if not ranked:
+        return candidates[0][1], [], False
+    chosen = [candidates[index] for _, index in ranked]
+    ambiguous = (
+        len(ranked) > 1 and ranked[0][0] == ranked[1][0]
+        and all("%d" in name and "%m" in name for name, _ in chosen[:2])
+    )
+    expression = chosen[0][1] if len(chosen) == 1 else "COALESCE(" + ", ".join(e for _, e in chosen) + ")"
+    return expression, [name for name, _ in chosen], ambiguous
+
+
+# Physical quantities that cannot be negative. "amount"/"price"/"balance"/"temperature" are
+# deliberately absent: refunds, credits and sub-zero readings are legitimate negatives.
+_NON_NEGATIVE_QUANTITY = re.compile(
+    r"(^|_)(weight|length|height|width|depth|age|distance|area|volume|duration|quantity_in_stock)(_|$)"
+)
+MAX_SIGN_ERROR_SHARE = 0.02
+
+_COORDINATE_COLUMN = re.compile(r"(^|_)(lat|latitude|lon|lng|long|longitude)(_|$)")
+
+
+def make_clean_table(
+    con: Any,
+    raw_table: str,
+    clean_table: str,
+) -> dict[str, Any]:
+    columns = columns_for(con, raw_table)
+    if not columns:
+        raise ValueError(f"Table {raw_table} has no columns.")
+
+    # Use original column names directly
+    names = [col["name"] for col in columns]
+    expressions = []
+
+    timestamp_checks: list[dict[str, Any]] = []
+    numeric_cast_checks: list[dict[str, Any]] = []
+    nonfinite_numeric_checks: list[dict[str, Any]] = []
+    for column in columns:
+        name = column["name"]
+        dtype = column["type"].upper()
+        # Always use original column name for source queries (DuckDB preserves original names)
+        source_col = '"' + name.replace('"', '""') + '"'
+        if dtype.startswith("VARCHAR") and is_date_like_column(name):
+            parse_expr, date_formats, date_order_ambiguous = _date_parse_plan(con, raw_table, source_col)
+            nonempty, parsed = con.execute(
+                f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL), "
+                f"COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL AND {parse_expr} IS NOT NULL) "
+                f"FROM {qi(raw_table)}"
+            ).fetchone()
+            nonempty, parsed = int(nonempty or 0), int(parsed or 0)
+            parse_ratio = parsed / nonempty if nonempty else 0.0
+            converted = bool(nonempty and parse_ratio >= 0.80)
+            invalid = nonempty - parsed
+            timestamp_checks.append({
+                "column": name, "attempted": bool(nonempty), "converted": converted,
+                "nonempty_values": nonempty, "parsed_values": parsed,
+                "invalid_values": invalid, "parse_ratio": round(parse_ratio, 5),
+                "action": (
+                    "parsed to TIMESTAMP using "
+                    + ", ".join(date_formats or ["native"])
+                    + ("; day/month order ambiguous, day-first assumed" if date_order_ambiguous else "")
+                    + "; unparseable values become NULL"
+                ) if converted else "kept as text; parse rate below 80%",
+                "formats": date_formats,
+                "parse_sql": parse_expr,
+            })
+            if converted:
+                expressions.append(f"{parse_expr} AS {source_col}")
+            else:
+                expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
+        elif dtype.startswith("VARCHAR") and _numeric_text_candidate(name):
+            parse_expr = _numeric_text_expression(source_col)
+            nonempty, parsed = con.execute(
+                f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL), "
+                f"COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL "
+                f"AND {parse_expr} IS NOT NULL AND isfinite({parse_expr})) "
+                f"FROM {qi(raw_table)}"
+            ).fetchone()
+            nonempty, parsed = int(nonempty or 0), int(parsed or 0)
+            parse_ratio = parsed / nonempty if nonempty else 0.0
+            converted = bool(nonempty and parse_ratio >= 0.95)
+            numeric_cast_checks.append({
+                "column": name,
+                "attempted": bool(nonempty),
+                "converted": converted,
+                "nonempty_values": nonempty,
+                "parsed_values": parsed,
+                "invalid_values": nonempty - parsed,
+                "parse_ratio": round(parse_ratio, 5),
+                "action": "currency/numeric text converted to DOUBLE" if converted else "kept as text; parse rate below 95%",
+            })
+            if converted:
+                expressions.append(
+                    f"CASE WHEN isfinite({parse_expr}) THEN {parse_expr} "
+                    f"ELSE NULL END AS {source_col}"
+                )
+            else:
+                expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
+        elif dtype.startswith("VARCHAR"):
+            expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
+        elif dtype.startswith(("DOUBLE", "FLOAT", "REAL")):
+            source_col = '"' + name.replace('"', '""') + '"'
+            nonfinite_count = int(
+                con.execute(
+                    f"SELECT COUNT(*) FILTER (WHERE {source_col} IS NOT NULL "
+                    f"AND NOT isfinite({source_col})) FROM {qi(raw_table)}"
+                ).fetchone()[0] or 0
+            )
+            if nonfinite_count:
+                nonfinite_numeric_checks.append(
+                    {"column": name, "count": nonfinite_count}
+                )
+            expressions.append(
+                f"CASE WHEN isfinite({source_col}) THEN {source_col} "
+                f"ELSE NULL END AS {source_col}"
+            )
+        else:
+            expressions.append(f"{source_col} AS {source_col}")
+
+    row_id = '"__agent_source_row__"'
+    data_cols = ", ".join('"' + name.replace('"', '""') + '"' for name in names)
+    normalized = f"normalized_{clean_table}"
+
+    con.execute(
+        f"CREATE TABLE {qi(normalized)} AS "
+        f"SELECT {row_id}, {', '.join(expressions)} FROM {qi(raw_table)}"
+    )
+
+    # Standardize inconsistent category spellings BEFORE de-duplication, so rows that only
+    # differed by a typo collapse into true duplicates instead of surviving as separate rows.
+    value_standardizations: list[dict[str, Any]] = []
+    for column in columns_for(con, normalized):
+        name = column["name"]
+        if name == "__agent_source_row__" or not str(column["type"]).upper().startswith("VARCHAR"):
+            continue
+        col_ref = '"' + name.replace('"', '""') + '"'
+        counts = dict(con.execute(
+            f"SELECT {col_ref}, COUNT(*) FROM {qi(normalized)} "
+            f"WHERE {col_ref} IS NOT NULL GROUP BY {col_ref}"
+        ).fetchall())
+        for change in plan_value_standardization(counts, column=name):
+            con.execute(
+                f"UPDATE {qi(normalized)} SET {col_ref} = ? WHERE {col_ref} = ?",
+                [change["to"], change["from"]],
+            )
+            value_standardizations.append({"column": name, **change})
+
+    # A negative weight/length/age is a sign typo (-0.251 kg for a squirrel). Flip it, but only
+    # when such values are rare; a column that is often negative is probably legitimately signed.
+    for column in columns_for(con, normalized):
+        name = column["name"]
+        if name == "__agent_source_row__" or not _numeric_type(str(column["type"])):
+            continue
+        if not _NON_NEGATIVE_QUANTITY.search(re.sub(r"[^a-z0-9]+", "_", name.casefold())):
+            continue
+        col_ref = '"' + name.replace('"', '""') + '"'
+        negatives, filled = con.execute(
+            f"SELECT COUNT(*) FILTER (WHERE {col_ref} < 0), COUNT({col_ref}) FROM {qi(normalized)}"
+        ).fetchone()
+        negatives, filled = int(negatives or 0), int(filled or 0)
+        if negatives and filled and negatives <= MAX_SIGN_ERROR_SHARE * filled:
+            con.execute(f"UPDATE {qi(normalized)} SET {col_ref} = ABS({col_ref}) WHERE {col_ref} < 0")
+            value_standardizations.append({
+                "column": name, "from": "negative values", "to": "absolute value",
+                "rows": negatives, "rule": "sign error: this quantity cannot be negative",
+            })
+
+    all_null = " AND ".join(f'"{name.replace('"', '""')}" IS NULL' for name in names)
+
+    # Near-empty rows (e.g. only a date and a compiler filled in) are junk, and imputation would
+    # otherwise turn them into fabricated observations. Only applied when such rows are a small
+    # minority of a table whose typical row is mostly filled, so naturally sparse tables are safe.
+    sparse_rows = 0
+    sparse_predicate = "FALSE"
+    if len(names) >= 6:
+        filled = " + ".join(f'CASE WHEN "{name.replace('"', '""')}" IS NOT NULL THEN 1 ELSE 0 END' for name in names)
+        threshold = int(0.25 * len(names))
+        typical, candidates = con.execute(
+            f"SELECT MEDIAN(filled), COUNT(*) FILTER (WHERE filled > 0 AND filled <= {threshold}) "
+            f"FROM (SELECT {filled} AS filled FROM {qi(normalized)})"
+        ).fetchone()
+        total_rows = int(con.execute(f"SELECT COUNT(*) FROM {qi(normalized)}").fetchone()[0])
+        if (
+            typical is not None and float(typical) >= 0.6 * len(names)
+            and 0 < int(candidates or 0) <= 0.10 * max(total_rows, 1)
+        ):
+            sparse_predicate = f"(({filled}) > 0 AND ({filled}) <= {threshold})"
+            sparse_rows = int(candidates)
+    keep_predicate = f"NOT ({all_null}) AND NOT ({sparse_predicate})"
+    raw_rows = int(
+        con.execute(f"SELECT COUNT(*) FROM {qi(raw_table)}").fetchone()[0]
+    )
+    empty_rows = int(
+        con.execute(
+            f"SELECT COUNT(*) FROM {qi(normalized)} WHERE {all_null}"
+        ).fetchone()[0]
+    )
+
+    duplicate_sql = (
+        f"SELECT COUNT(*) FROM ("
+        f"SELECT row_number() OVER ("
+        f"PARTITION BY {data_cols} ORDER BY {row_id}"
+        f") AS duplicate_number "
+        f"FROM {qi(normalized)} WHERE {keep_predicate}"
+        f") d WHERE duplicate_number > 1"
+    )
+    duplicate_rows = int(con.execute(duplicate_sql).fetchone()[0])
+
+    con.execute(
+        f"CREATE TABLE {qi(clean_table)} AS "
+        f"SELECT {row_id}, {data_cols} FROM {qi(normalized)} "
+        f"WHERE {keep_predicate} "
+        f"QUALIFY row_number() OVER ("
+        f"PARTITION BY {data_cols} ORDER BY {row_id}"
+        f") = 1"
+    )
+
+    clean_columns = columns_for(con, clean_table)
+    imputation_checks = impute_missing_values(con, clean_table, clean_columns)
+    cleaned_rows = int(
+        con.execute(f"SELECT COUNT(*) FROM {qi(clean_table)}").fetchone()[0]
+    )
+
+    null_sql = ", ".join(
+        f'COUNT(*) FILTER (WHERE "{name.replace('"', '""')}" IS NULL)'
+        for name in names
+    )
+    before_nulls = con.execute(
+        f"SELECT {null_sql} FROM {qi(normalized)}"
+    ).fetchone()
+    after_nulls = con.execute(
+        f"SELECT {null_sql} FROM {qi(clean_table)}"
+    ).fetchone()
+
+    dropped_samples = con.execute(
+        f"SELECT {row_id} FROM {qi(normalized)} WHERE {all_null} "
+        f"ORDER BY {row_id} LIMIT 100"
+    ).fetchall()
+
+    return {
+        "columns": clean_columns,
+        "raw_rows": raw_rows,
+        "cleaned_rows": cleaned_rows,
+        "empty_rows_removed": empty_rows,
+        "sparse_rows_removed": sparse_rows,
+        "duplicate_rows_removed": duplicate_rows,
+        "value_standardizations": value_standardizations,
+        "retention": cleaned_rows / raw_rows if raw_rows else 1.0,
+        "before_null_counts": {
+            names[i]: int(before_nulls[i]) for i in range(len(names))
+        },
+        "after_null_counts": {
+            names[i]: int(after_nulls[i]) for i in range(len(names))
+        },
+        "empty_row_number_samples": [
+            int(row[0]) for row in dropped_samples
+        ],
+        "source_row_column": "__agent_source_row__",
+        "data_columns": names,
+        "timestamp_checks": timestamp_checks,
+        "numeric_cast_checks": numeric_cast_checks,
+        "nonfinite_numeric_checks": nonfinite_numeric_checks,
+        "imputation_checks": imputation_checks,
+    }
+
+
+def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, Any]:
+    name = column["name"]
+    col = '"' + name.replace('"', '""') + '"'
+    rows = int(con.execute(f'SELECT COUNT(*) FROM {qi(table)}').fetchone()[0])
+
+    stats = con.execute(
+        f"SELECT COUNT({col}), COUNT(DISTINCT {col}), MIN({col}), MAX({col}) FROM {qi(table)}"
+    ).fetchone()
+
+    numeric_type = any(
+        token in column["type"].upper()
+        for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")
+    )
+    mean = median = None
+    if numeric_type:
+        mean, median = con.execute(
+            f"SELECT AVG({col}), MEDIAN({col}) FROM {qi(table)}"
+        ).fetchone()
+
+    non_null = int(stats[0])
+    return {
+        "name": name,
+        "type": column["type"],
+        "rows": rows,
+        "null_count": rows - non_null,
+        "null_percent": float(round((rows - non_null) * 100 / rows, 2)) if rows else 0.0,
+        "distinct_count": int(stats[1]),
+        "min": stats[2],
+        "max": stats[3],
+        "mean": mean,
+        "median": median,
+    }
+
+
+def key_like(name: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", name.lower())
+    return (
+        normalized in {
+            "id", "key", "code", "sku", "customer", "product",
+            "order", "account", "store", "employee", "vendor",
+        }
+        or normalized.endswith("id")
+        or normalized.endswith("key")
+        or normalized.endswith("code")
+        or normalized.endswith("categoryname")
+    )
+
+
+def detect_joins(
+    con: Any,
+    fact_name: str,
+    clean_tables: dict[str, str],
+    profiles: dict[str, Any],
+) -> list[dict[str, Any]]:
+    fact_table = clean_tables[fact_name]
+    fact_columns = profiles[fact_name]["columns"]
+    candidates: list[dict[str, Any]] = []
+
+    for fact_column in fact_columns:
+        if not key_like(fact_column["name"]):
+            continue
+
+        normalized_fk = re.sub(
+            r"[^a-z0-9]", "", fact_column["name"].lower()
+        )
+
+        for dim_name, dim_table in clean_tables.items():
+            if dim_name == fact_name:
+                continue
+
+            for dim_column in profiles[dim_name]["columns"]:
+                if not key_like(dim_column["name"]):
+                    continue
+
+                normalized_pk = re.sub(
+                    r"[^a-z0-9]", "", dim_column["name"].lower()
+                )
+                if normalized_fk != normalized_pk:
+                    continue
+
+                pk = qi(dim_column["name"])
+                total, non_null, distinct = con.execute(
+                    f"SELECT COUNT(*), COUNT({pk}), "
+                    f"COUNT(DISTINCT {pk}) FROM {qi(dim_table)}"
+                ).fetchone()
+
+                is_unique = (
+                    int(total) > 0
+                    and int(non_null) == int(total)
+                    and int(distinct) == int(total)
+                )
+                if not is_unique:
+                    continue
+
+                fk = qi(fact_column["name"])
+                denominator = con.execute(
+                    f"SELECT COUNT(DISTINCT CAST({fk} AS VARCHAR)) "
+                    f"FROM {qi(fact_table)} WHERE {fk} IS NOT NULL"
+                ).fetchone()[0]
+                numerator = con.execute(
+                    f"SELECT COUNT(DISTINCT CAST(f.{fk} AS VARCHAR)) "
+                    f"FROM {qi(fact_table)} f JOIN {qi(dim_table)} d "
+                    f"ON CAST(f.{fk} AS VARCHAR) = "
+                    f"CAST(d.{pk} AS VARCHAR)"
+                ).fetchone()[0]
+
+                coverage = (
+                    float(numerator) / float(denominator)
+                    if denominator else 0.0
+                )
+                if coverage > 0:
+                    candidates.append(
+                        {
+                            "id": f"J{len(candidates) + 1:04d}",
+                            "fact_table": fact_name,
+                            "fact_column": fact_column["name"],
+                            "dimension_table": dim_name,
+                            "dimension_column": dim_column["name"],
+                            "pk_unique_non_null": True,
+                            "fk_value_coverage": round(coverage, 4),
+                        }
+                    )
+
+    return sorted(
+        candidates,
+        key=lambda item: item["fk_value_coverage"],
+        reverse=True,
+    )
+
+
+def select_fact_table(quality: dict[str, Any], profiles: dict[str, Any]) -> str:
+    """Choose a transaction-grain table instead of blindly choosing max rows."""
+    metric_tokens = (
+        "revenue", "sales", "amount", "total", "price", "payment_value",
+        "freight_value", "quantity", "qty", "cost",
+    )
+    dimension_tokens = (
+        "geolocation", "customer", "product", "seller", "category",
+        "translation", "calendar", "date_dim",
+    )
+    transaction_tokens = (
+        "order_items", "orderitems", "line_items", "lineitems", "transactions",
+        "transaction", "sales", "fact_",
+    )
+
+    def score(name: str) -> float:
+        normalized_name = name.lower()
+        columns = profiles[name]["columns"]
+        score_value = 0.0
+        if any(token in normalized_name for token in transaction_tokens):
+            score_value += 100.0
+        if normalized_name.endswith("orders") or "_orders_" in normalized_name:
+            score_value += 18.0
+        if any(token in normalized_name for token in dimension_tokens):
+            score_value -= 45.0
+        metric_count = sum(
+            1 for column in columns
+            if any(token in column["name"].lower() for token in metric_tokens)
+            and column.get("mean") is not None
+        )
+        score_value += min(metric_count, 5) * 12.0
+        foreign_key_count = sum(
+            1 for column in columns
+            if column["name"].lower().endswith("_id")
+            and column["name"].lower() not in {"id", "order_id"}
+        )
+        score_value += min(foreign_key_count, 6) * 3.0
+        rows = max(0, int(quality[name].get("cleaned_rows", 0)))
+        score_value += min(rows / 1_000_000, 8.0)
+        return score_value
+
+    ranked = sorted(quality, key=score, reverse=True)
+    if not ranked or score(ranked[0]) <= 0:
+        return max(quality, key=lambda name: quality[name]["cleaned_rows"])
+    return ranked[0]
+
+
+def infer_model_relationships(
+    con: Any,
+    clean_tables: dict[str, str],
+    profiles: dict[str, Any],
+    master_fact: str,
+) -> list[dict[str, Any]]:
+    """Infer validated many-to-one relations across every table pair."""
+    relationships: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for source_name in clean_tables:
+        for candidate in detect_joins(con, source_name, clean_tables, profiles):
+            identity = (
+                candidate["fact_table"], candidate["fact_column"],
+                candidate["dimension_table"], candidate["dimension_column"],
+            )
+            if identity in seen:
+                continue
+            seen.add(identity)
+            relationships.append({
+                "fromTable": candidate["fact_table"],
+                "fromColumn": candidate["fact_column"],
+                "toTable": candidate["dimension_table"],
+                "toColumn": candidate["dimension_column"],
+                "cardinality": "many-to-one",
+                "crossFilterDirection": "single",
+                "fkValueCoverage": candidate["fk_value_coverage"],
+                "usedInMasterTable": candidate["fact_table"] == master_fact,
+            })
+    return relationships
+
+
+def table_model_role(name: str, columns: list[dict[str, Any]], fact_name: str) -> str:
+    if name == fact_name:
+        return "fact"
+    normalized = name.lower()
+    if any(token in normalized for token in ("payment", "review", "transaction", "event", "order_item", "orderitem")):
+        return "fact"
+    metric_tokens = ("revenue", "sales", "amount", "payment_value", "price", "freight_value")
+    has_measure = any(
+        any(token in col["name"].lower() for token in metric_tokens)
+        and col.get("mean") is not None
+        for col in columns
+    )
+    has_foreign_key = any(col["name"].lower().endswith("_id") for col in columns)
+    if has_measure and has_foreign_key:
+        return "fact"
+    return "dimension"
+
+
+def llm_choose(
+    candidates: list[dict[str, Any]],
+    profiles: dict[str, Any] | None = None,
+) -> list[str]:
+    """LLM may choose candidate IDs only; never executes generated code or SQL."""
+    global LLM_CALLS
+
+    provider = os.getenv("LLM_PROVIDER", "disabled").strip().lower()
+    model = os.getenv("LLM_MODEL", "").strip()
+    if provider == "disabled" or not model or not candidates:
+        return []
+
+    safe_candidates = [
+        {
+            "id": item["id"],
+            "fact_table": item["fact_table"],
+            "fact_column": item["fact_column"],
+            "dimension_table": item["dimension_table"],
+            "dimension_column": item["dimension_column"],
+            "coverage": item["fk_value_coverage"],
+        }
+        for item in candidates[:50]
+    ]
+    # Send schema-only metadata, never source rows or cell values. Actual FK
+    # coverage and dimension-key uniqueness are computed locally in DuckDB.
+    safe_schema = [
+        {
+            "table": table_name,
+            "columns": [
+                {
+                    "name": str(column.get("name", "")),
+                    "type": str(column.get("type", "")),
+                    "null_count": int(column.get("null_count", 0) or 0),
+                    "distinct_count": int(column.get("distinct_count", 0) or 0),
+                }
+                for column in info.get("columns", [])
+            ],
+        }
+        for table_name, info in (profiles or {}).items()
+    ]
+    allowed = {item["id"] for item in safe_candidates}
+
+    for attempt in range(3):
+        prompt = (
+            "Review the table/column schema metadata and choose useful valid many-to-one joins from the candidate list. "
+            "Use the column names, types, null counts, distinct counts, and FK coverage to rank candidates. "
+            "Do not invent a join that is not in the candidate list. Source rows and cell values are not provided. "
+            'Return JSON only: {"joins":["J0001"]}. '
+            "Never write SQL or Python. "
+            f"Schema metadata: {json.dumps(safe_schema, ensure_ascii=False)}. "
+            f"Candidates: {json.dumps(safe_candidates)}"
+        )
+        try:
+            if provider in {"openai", "openai-compatible", "ollama", "lmstudio"}:
+                from openai import OpenAI
+
+                kwargs: dict[str, Any] = {}
+                if provider == "openai":
+                    kwargs["api_key"] = os.getenv("OPENAI_API_KEY", "")
+                else:
+                    urls = {
+                        "ollama": "http://localhost:11434/v1",
+                        "lmstudio": "http://localhost:1234/v1",
+                        "openai-compatible": "",
+                    }
+                    url = os.getenv("LLM_BASE_URL", urls[provider])
+                    if url:
+                        kwargs["base_url"] = url
+                    kwargs["api_key"] = os.getenv("LLM_API_KEY", "local")
+
+                client = OpenAI(**kwargs)
+                LLM_CALLS += 1
+                answer = client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0,
+                ).choices[0].message.content or ""
+
+            elif provider == "anthropic":
+                import anthropic
+
+                client = anthropic.Anthropic(
+                    api_key=os.getenv("ANTHROPIC_API_KEY", "")
+                )
+                LLM_CALLS += 1
+                response = client.messages.create(
+                    model=model,
+                    max_tokens=300,
+                    messages=[{"role": "user", "content": prompt}],
+                )
+                answer = "".join(
+                    block.text for block in response.content
+                    if getattr(block, "type", "") == "text"
+                )
+
+            elif provider == "gemini":
+                from google import genai
+
+                client = genai.Client(
+                    api_key=os.getenv("GEMINI_API_KEY", "")
+                )
+                LLM_CALLS += 1
+                answer = (
+                    client.models.generate_content(
+                        model=model, contents=prompt
+                    ).text or ""
+                )
+            else:
+                return []
+
+            match = re.search(r"\{.*\}", answer, flags=re.DOTALL)
+            if not match:
+                continue
+            selected = json.loads(match.group(0)).get("joins", [])
+            if (
+                isinstance(selected, list)
+                and all(item in allowed for item in selected)
+            ):
+                return list(dict.fromkeys(selected))
+        except Exception:
+            # Invalid/unavailable LLM falls back to deterministic selection.
+            continue
+
+    return []
+
+
+def pdf_report(path: Path, title: str, lines: list[str], images: list[str] | None = None) -> None:
+    """Render reports with the shared DataPilot typography, spacing, and callouts."""
+    styled_pdf_report(path, title, lines, images or [])
+
+
+def make_docx(path: Path, title: str, lines: list[str], images: list[str] | None = None) -> None:
+    """Render editable Word reports with the shared DataPilot template."""
+    styled_docx_report(path, title, lines, images or [])
+
+
+def write_cleaning_script(path: Path) -> None:
+    script = r'''"""
+Reproducible cleaning recipe used by the agent:
+- trim text values and convert blanks to null
+- remove completely empty rows
+- remove exact duplicate rows
+This script is generated documentation/code, not executed by the agent.
+"""
+from pathlib import Path
+import argparse
+import pandas as pd
+
+SUPPORTED = {".csv", ".tsv", ".xls", ".xlsx", ".xlsm"}
+
+def clean_file(source: Path, destination: Path) -> None:
+    if source.suffix.lower() in {".xls", ".xlsx", ".xlsm"}:
+        frame = pd.read_excel(source)
+    else:
+        sep = "\t" if source.suffix.lower() == ".tsv" else ","
+        frame = pd.read_csv(source, sep=sep)
+
+    for name in frame.select_dtypes(include=["object", "string"]).columns:
+        frame[name] = frame[name].astype("string").str.strip()
+        frame[name] = frame[name].replace("", pd.NA)
+
+    frame = frame.dropna(how="all").drop_duplicates()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(destination, index=False, encoding="utf-8-sig")
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("input_dir", type=Path)
+    parser.add_argument("output_dir", type=Path)
+    args = parser.parse_args()
+
+    for source in args.input_dir.rglob("*"):
+        if source.is_file() and source.suffix.lower() in SUPPORTED:
+            target = args.output_dir / f"{source.stem}_cleaned.csv"
+            clean_file(source, target)
+
+if __name__ == "__main__":
+    main()
+'''
+    path.write_text(script, encoding="utf-8")
+
+
+def make_charts_pdf(
+    con: Any,
+    path: Path,
+    table_profiles: dict[str, Any],
+    clean_tables: dict[str, str],
+    fact_name: str,
+    extra_charts: list[str] | None = None,
+    business_analysis: dict[str, Any] | None = None,
+    correlation_analysis: dict[str, Any] | None = None,
+) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    chart_count = 0
+    with PdfPages(path) as pdf:
+        for table_name, table in clean_tables.items():
+            for column in table_profiles[table_name]["columns"]:
+                typ = column["type"].upper()
+                if not any(
+                    token in typ
+                    for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL")
+                ):
+                    continue
+
+                col_ref = '"' + column['name'].replace('"', '""') + '"'
+                frame = con.execute(
+                    f"SELECT {col_ref} AS value FROM {qi(table)} "
+                    f"WHERE {col_ref} IS NOT NULL LIMIT 10000"
+                ).fetchdf()
+                if frame.empty:
+                    continue
+
+                fig, axis = plt.subplots(figsize=(8, 4.5))
+                axis.hist(frame["value"], bins=30, color="#4472C4")
+                axis.set_title(f"{table_name}: {column['name']} distribution")
+                axis.set_xlabel(column["name"])
+                axis.set_ylabel("Rows")
+                fig.tight_layout()
+                pdf.savefig(fig)
+                plt.close(fig)
+                chart_count += 1
+
+                if chart_count >= 20:
+                    break
+            if chart_count >= 20:
+                break
+
+        # Add a category chart for the first suitable text field.
+        if chart_count < 20:
+            for column in table_profiles[fact_name]["columns"]:
+                if "VARCHAR" not in column["type"].upper():
+                    continue
+                col_ref = '"' + column['name'].replace('"', '""') + '"'
+                query = (
+                    f"SELECT {col_ref} AS label, COUNT(*) AS n "
+                    f"FROM {qi(clean_tables[fact_name])} "
+                    f"WHERE {col_ref} IS NOT NULL "
+                    f"GROUP BY 1 ORDER BY n DESC LIMIT 10"
+                )
+                frame = con.execute(query).fetchdf()
+                if not frame.empty:
+                    fig, axis = plt.subplots(figsize=(8, 4.5))
+                    axis.bar(frame["label"].astype(str), frame["n"])
+                    axis.set_title(f"{fact_name}: top {column['name']} values")
+                    axis.tick_params(axis="x", rotation=35)
+                    fig.tight_layout()
+                    pdf.savefig(fig)
+                    plt.close(fig)
+                    chart_count += 1
+                    break
+
+        # Dataset-specific analytical charts use aggregates from the final joined grain.
+        business_analysis = business_analysis or {}
+        chart_data = business_analysis.get("chart_data", {})
+
+        def add_bar_chart(items: list[dict[str, Any]], title: str, value_label: str) -> None:
+            nonlocal chart_count
+            if len(items) < 2:
+                return
+            labels = [str(item.get("label", "")) for item in items]
+            values = [float(item.get("value") or 0) for item in items]
+            fig, axis = plt.subplots(figsize=(9, 5.2))
+            axis.barh(labels[::-1], values[::-1], color="#6f86f7")
+            axis.set_title(title)
+            axis.set_xlabel(value_label)
+            axis.grid(axis="x", alpha=0.2)
+            fig.tight_layout()
+            pdf.savefig(fig)
+            plt.close(fig)
+            chart_count += 1
+
+        monthly = chart_data.get("monthly", [])
+        if len(monthly) >= 2:
+            labels = [str(item["period"]) for item in monthly]
+            values = [float(item["value"] or 0) for item in monthly]
+            fig, axis = plt.subplots(figsize=(10, 5.4))
+            axis.plot(labels, values, color="#20bfd1", marker="o", markersize=3, label="Observed")
+            if len(values) >= 6 and len(set(values)) > 1:
+                import numpy as np
+                x = np.arange(len(values), dtype=float)
+                slope, intercept = np.polyfit(x, np.asarray(values, dtype=float), 1)
+                future_x = np.arange(len(values), len(values) + 3, dtype=float)
+                forecast = np.maximum(0, slope * future_x + intercept)
+                axis.plot(labels, (slope * x + intercept).tolist(), color="#a78bfa", linestyle="--", label="Linear trend")
+                future_labels = [f"Forecast +{index}m" for index in range(1, 4)]
+                axis.plot(future_labels, forecast.tolist(), color="#f4a261", linestyle="--", marker="o", label="Naive 3-month trend")
+            axis.set_title(f"Monthly {business_analysis.get('selected_fields', {}).get('metric') or 'metric'} trend")
+            axis.set_ylabel("Sum")
+            axis.tick_params(axis="x", rotation=45)
+            axis.grid(alpha=0.2)
+            axis.legend()
+            fig.tight_layout()
+            pdf.savefig(fig)
+            plt.close(fig)
+            chart_count += 1
+
+        seasonality = chart_data.get("seasonality", [])
+        if len(seasonality) > 1:
+            labels = [str(item["month"]) for item in seasonality]
+            values = [float(item["value"] or 0) for item in seasonality]
+            fig, axis = plt.subplots(figsize=(8.5, 4.8))
+            axis.bar(labels, values, color="#8b6fe8")
+            axis.set_title("Seasonality by calendar month (all observed years combined)")
+            axis.set_xlabel("Month number")
+            axis.set_ylabel("Sum")
+            axis.grid(axis="y", alpha=0.2)
+            fig.tight_layout()
+            pdf.savefig(fig)
+            plt.close(fig)
+            chart_count += 1
+
+        add_bar_chart(chart_data.get("category", []), "Category / segment performance", "Metric total")
+        add_bar_chart(chart_data.get("category_profit", []), "Category profitability (profit or revenue minus cost)", "Profit")
+        profit_loss = chart_data.get("profit_loss_distribution", [])
+        if len(profit_loss) > 1:
+            labels = [str(item.get("label", "")) for item in profit_loss]
+            profits = [float(item.get("profit") or 0) for item in profit_loss]
+            losses = [float(item.get("loss") or 0) for item in profit_loss]
+            positions = list(range(len(labels)))
+            fig, axis = plt.subplots(figsize=(9, 5.2))
+            axis.barh(positions, profits, color="#2bbf9f", label="Positive profit")
+            axis.barh(positions, losses, color="#e76f73", label="Loss")
+            axis.set_yticks(positions, labels)
+            axis.axvline(0, color="#666666", linewidth=0.8)
+            axis.set_title("Segmented profit / loss distribution")
+            axis.set_xlabel("Calculated profit or loss")
+            axis.grid(axis="x", alpha=0.2)
+            axis.legend()
+            fig.tight_layout()
+            pdf.savefig(fig)
+            plt.close(fig)
+            chart_count += 1
+        add_bar_chart(chart_data.get("region", []), "Regional performance", "Metric total")
+
+        pairs = [pair for pair in (correlation_analysis or {}).get("pairs", []) if pair.get("pearson_r") is not None]
+        names = list((correlation_analysis or {}).get("columns", []))
+        if len(names) > 1 and pairs:
+            import numpy as np
+            matrix = np.eye(len(names), dtype=float)
+            name_index = {name: index for index, name in enumerate(names)}
+            for pair in pairs:
+                left, right = pair.get("x"), pair.get("y")
+                if left in name_index and right in name_index:
+                    matrix[name_index[left], name_index[right]] = float(pair["pearson_r"])
+                    matrix[name_index[right], name_index[left]] = float(pair["pearson_r"])
+            fig, axis = plt.subplots(figsize=(8.5, 7))
+            image = axis.imshow(matrix, cmap="coolwarm", vmin=-1, vmax=1, aspect="auto")
+            axis.set_xticks(range(len(names)), names, rotation=45, ha="right")
+            axis.set_yticks(range(len(names)), names)
+            axis.set_title("Pearson correlation heatmap (final joined dataset)")
+            fig.colorbar(image, ax=axis, label="Pearson r")
+            fig.tight_layout()
+            pdf.savefig(fig)
+            plt.close(fig)
+            chart_count += 1
+
+        # Include every domain-specific PNG in the downloadable chart PDF.
+        import matplotlib.image as mpimg
+        for chart_path in extra_charts or []:
+            image_path = Path(chart_path)
+            if not image_path.is_file():
+                continue
+            fig, axis = plt.subplots(figsize=(11, 8.5))
+            axis.imshow(mpimg.imread(image_path))
+            axis.set_title(image_path.stem.replace("_", " ").title(), pad=12)
+            axis.axis("off")
+            fig.tight_layout()
+            pdf.savefig(fig)
+            plt.close(fig)
+            chart_count += 1
+
+        if chart_count == 0:
+            fig, axis = plt.subplots(figsize=(8, 4.5))
+            axis.text(0.1, 0.5, "No chartable numeric or category columns found.")
+            axis.axis("off")
+            pdf.savefig(fig)
+            plt.close(fig)
+
+
+
+def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
+    """Render table names and column names with curved arrows attached to related columns."""
+    import textwrap
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
+
+    tables = [t for t in (schema.get("tables", []) or []) if t.get("name") and t.get("name") != "final_analytics_dataset"]
+    if not tables:
+        return
+    table_by_name = {str(table["name"]): table for table in tables if table.get("name")}
+    names = list(table_by_name)
+    relationships = []
+    for rel in (schema.get("relationships", schema.get("applied_relationships", [])) or []):
+        source_name = str(rel.get("fromTable", rel.get("from_table", "")))
+        target_name = str(rel.get("toTable", rel.get("to_table", "")))
+        source_column = str(rel.get("fromColumn", rel.get("from_column", "")))
+        target_column = str(rel.get("toColumn", rel.get("to_column", "")))
+        if source_name not in table_by_name or target_name not in table_by_name:
+            continue
+        source_columns = {str(col.get("name", "")) for col in table_by_name[source_name].get("columns", []) or []}
+        target_columns = {str(col.get("name", "")) for col in table_by_name[target_name].get("columns", []) or []}
+        if source_column in source_columns and target_column in target_columns:
+            relationships.append((source_name, source_column, target_name, target_column))
+
+    source_names = {source for source, _, _, _ in relationships}
+    target_names = {target for _, _, target, _ in relationships}
+    fact_name = str(schema.get("factTable", ""))
+    groups: list[list[str]] = [[], [], []]
+    for name in names:
+        if name == fact_name or (name in source_names and name not in target_names):
+            groups[2].append(name)
+        elif name in source_names and name in target_names:
+            groups[1].append(name)
+        else:
+            groups[0].append(name)
+    degree = {name: 0 for name in names}
+    for source, _, target, _ in relationships:
+        degree[source] += 1
+        degree[target] += 1
+    for group in groups:
+        group.sort(key=lambda name: (-degree[name], name.casefold()))
+
+    role_colors = {"fact": ("#282448", "#a78bfa"), "dimension": ("#102e3b", "#22d3ee"), "transaction": ("#352b1d", "#fbbf24")}
+    x_positions = [0.45, 6.18, 11.91]
+    card_width, line_height, card_gap, body_top = 5.05, 0.145, 0.20, 0.64
+    cards: dict[str, dict[str, Any]] = {}
+    group_heights = [0.0, 0.0, 0.0]
+
+    for group_index, group in enumerate(groups):
+        y = 1.04
+        for name in group:
+            table = table_by_name[name]
+            role = str(table.get("role", "dimension")).lower()
+            column_rows, cursor, anchors, text_ends = [], 0.0, {}, {}
+            for column in table.get("columns", []) or []:
+                column_name = str(column.get("name", ""))
+                if not column_name:
+                    continue
+                wrapped = textwrap.wrap(column_name, width=62, break_long_words=True) or [column_name]
+                row_height = max(0.205, len(wrapped) * line_height + 0.045)
+                anchors[column_name] = y + body_top + cursor + row_height / 2
+                visible_chars = max(len(line) for line in wrapped)
+                text_ends[column_name] = x_positions[group_index] + 0.17 + min(visible_chars * 0.057, card_width - 0.44)
+                column_rows.append((wrapped, cursor, row_height))
+                cursor += row_height
+            card_height = body_top + max(cursor, 0.22) + 0.12
+            cards[name] = {"x": x_positions[group_index], "y": y, "w": card_width, "h": card_height,
+                           "role": role, "column_rows": column_rows, "column_anchors": anchors, "column_text_ends": text_ends}
+            y += card_height + card_gap
+        group_heights[group_index] = max(0.0, y - 1.04)
+
+    figure_height = max(5.0, 1.15 + max(group_heights, default=0.0))
+    fig, axis = plt.subplots(figsize=(17.4, figure_height), dpi=190)
+    background = "#0b1220"
+    fig.patch.set_facecolor(background)
+    axis.set_facecolor(background)
+    axis.set_xlim(0, 17.4)
+    axis.set_ylim(figure_height, 0)
+    axis.axis("off")
+    axis.text(0.45, 0.32, "Data model schema", color="#edf3ff", fontsize=20, fontweight="bold", va="center")
+    axis.text(0.47, 0.70, f"{len(tables)} tables · {len(relationships)} column relationships shown with arrows",
+              color="#a5b4cf", fontsize=10, va="center")
+
+    for name, card in cards.items():
+        fill, accent = role_colors.get(card["role"], ("#172941", "#60a5fa"))
+        x, y, width, height = card["x"], card["y"], card["w"], card["h"]
+        axis.add_patch(FancyBboxPatch((x, y), width, height, boxstyle="round,pad=0.025,rounding_size=0.10",
+                                     linewidth=1.15, edgecolor=accent, facecolor=fill, zorder=2))
+        axis.text(x + 0.17, y + 0.23, name, color="#f1f5ff", fontsize=9.2, fontweight="bold", va="center", zorder=3)
+        axis.plot([x + 0.15, x + width - 0.15], [y + 0.46, y + 0.46], color="#ffffff24", linewidth=0.7, zorder=3)
+        for wrapped, cursor, row_height in card["column_rows"]:
+            text_y = y + body_top + cursor + row_height / 2
+            axis.text(x + 0.17, text_y, "\n".join(wrapped), color="#dce6f6", fontsize=6.8,
+                      family="DejaVu Sans Mono", va="center", linespacing=1.0, zorder=5)
+
+    pair_offsets: dict[tuple[str, str], int] = {}
+    for source_name, source_column, target_name, target_column in relationships:
+        source, target = cards[source_name], cards[target_name]
+        source_y = source["column_anchors"][source_column]
+        target_y = target["column_anchors"][target_column]
+        sx, sy, sw, sh = source["x"], source["y"], source["w"], source["h"]
+        tx, ty, tw, th = target["x"], target["y"], target["w"], target["h"]
+        source_center_x, target_center_x = sx + sw / 2, tx + tw / 2
+        if source_center_x < target_center_x:
+            source_side, target_side = "right", "left"
+        elif source_center_x > target_center_x:
+            source_side, target_side = "left", "right"
+        else:
+            source_side, target_side = "right", "right"
+
+        source_text_end = source["column_text_ends"][source_column] + 0.07
+        target_text_end = target["column_text_ends"][target_column] + 0.07
+        source_anchor_x = sx + 0.12 if source_side == "left" else source_text_end
+        target_anchor_x = tx + 0.12 if target_side == "left" else target_text_end
+        source_edge_x = sx if source_side == "left" else sx + sw
+        target_edge_x = tx if target_side == "left" else tx + tw
+
+        # These field-level stubs make each curved relationship visibly start
+        # at the exact source column and continue to the exact target column.
+        if source_side == "left":
+            axis.plot([source_edge_x, source_anchor_x], [source_y, source_y],
+                      color="#72cce1", alpha=0.82, linewidth=1.0, zorder=4)
+        else:
+            axis.plot([source_anchor_x, source_edge_x], [source_y, source_y],
+                      color="#72cce1", alpha=0.82, linewidth=1.0, zorder=4)
+        if target_side == "left":
+            axis.plot([target_edge_x, target_anchor_x], [target_y, target_y],
+                      color="#a99af5", alpha=0.82, linewidth=1.0, zorder=4)
+        else:
+            axis.plot([target_anchor_x, target_edge_x], [target_y, target_y],
+                      color="#a99af5", alpha=0.82, linewidth=1.0, zorder=4)
+        axis.scatter([source_anchor_x], [source_y], s=8, color="#72cce1", zorder=6, linewidths=0)
+        axis.scatter([target_anchor_x], [target_y], s=8, color="#c0b4ff", zorder=6, linewidths=0)
+
+        pair = (source_name, target_name)
+        offset = pair_offsets.get(pair, 0)
+        pair_offsets[pair] = offset + 1
+        bend = (0.10 if offset % 2 == 0 else -0.10)
+        if source_side == target_side:
+            bend = 0.20 if source_y <= target_y else -0.20
+        start_point, end_point = (source_edge_x, source_y), (target_edge_x, target_y)
+        axis.add_patch(FancyArrowPatch(start_point, end_point, arrowstyle="-|>", mutation_scale=12,
+                                      linewidth=1.25, color="#9aaee0", alpha=0.94,
+                                      connectionstyle=f"arc3,rad={bend}", zorder=4.5))
+
+    fig.savefig(path, facecolor=background, bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+def _retention_gate_exemption(name: str, item: dict[str, Any]) -> str | None:
+    """Avoid a false retention failure for the Olist geolocation lookup.
+
+    Its source intentionally repeats identical postal-code coordinate samples.
+    Only exempt it when every removed row is an exact duplicate and no blank
+    row was dropped; the raw retention and duplicate count remain in reports.
+    """
+    columns = {
+        str(column.get("name", "")).casefold()
+        for column in item.get("columns", [])
+        if isinstance(column, dict)
+    }
+    required = {
+        "geolocation_zip_code_prefix",
+        "geolocation_lat",
+        "geolocation_lng",
+    }
+    raw_rows = int(item.get("raw_rows", 0) or 0)
+    cleaned_rows = int(item.get("cleaned_rows", 0) or 0)
+    duplicates = int(item.get("duplicate_rows_removed", 0) or 0)
+    blank_rows = int(item.get("empty_rows_removed", 0) or 0)
+    if (
+        "geolocation" in name.casefold()
+        and required.issubset(columns)
+        and duplicates > 0
+        and blank_rows == 0
+        and raw_rows - cleaned_rows == duplicates
+    ):
+        return (
+            "Olist-style geolocation lookup: all removed rows were exact "
+            "duplicates and no blank rows were removed. The raw retention "
+            "and duplicate count remain reported; this table does not fail "
+            "the minimum-retention gate for intentional exact deduplication."
+        )
+    return None
+
+
+def write_value_standardization_log(path: Path, quality: dict[str, Any]) -> int:
+    """Write every category rewrite (table, column, from, to, rows, rule); returns the row count."""
+    import csv as _csv
+
+    written = 0
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = _csv.writer(handle)
+        writer.writerow(["table", "column", "original_value", "standardized_value", "rows_changed", "rule"])
+        for table, details in quality.items():
+            for item in details.get("value_standardizations", []):
+                writer.writerow([table, item["column"], item["from"], item["to"], item["rows"], item["rule"]])
+                written += 1
+    return written
+
+
+def run_pipeline(
+    input_dir: str | Path,
+    output_dir: str | Path,
+    memory_limit: str = "2GB",
+    min_retention: float = 0.80,
+    use_ai: bool = True,
+    allow_pickle: bool = False,
+) -> dict[str, Any]:
+    global LLM_CALLS
+    LLM_CALLS = 0
+    started = time.time()
+
+    from dotenv import load_dotenv
+    load_dotenv()
+
+    input_dir = Path(input_dir).resolve()
+    output_dir = Path(output_dir).resolve()
+    files = discover_inputs(input_dir)
+    if not files:
+        raise ValueError(f"No supported data files found in {input_dir}")
+
+    run_name = datetime.now().strftime("run_%Y%m%d_%H%M%S")
+    run_dir = output_dir / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    temp_root = Path(tempfile.mkdtemp(prefix="analytics_agent_"))
+    db_path = temp_root / "work.duckdb"
+    con = duckdb.connect(str(db_path))
+    con.execute(f"SET memory_limit = {ql(memory_limit)}")
+    con.execute(f"SET temp_directory = {ql(temp_root)}")
+
+    try:
+        registry = register_sources(
+            con,
+            files,
+            temp_root / "format_staging",
+            allow_pickle=allow_pickle,
+        )
+        clean_tables: dict[str, str] = {}
+        raw_tables = dict(registry)
+        quality: dict[str, Any] = {}
+        profiles: dict[str, Any] = {}
+        audit_records: list[str] = []
+
+        for name, raw_table in registry.items():
+            clean_table = f"clean_{name}"
+            quality[name] = make_clean_table(con, raw_table, clean_table)
+            clean_tables[name] = clean_table
+            profiles[name] = {
+                "rows": quality[name]["cleaned_rows"],
+                "columns": [
+                    column_profile(con, clean_table, column)
+                    for column in quality[name]["columns"]
+                ],
+            }
+            audit_records.extend(
+                [
+                    f"{name}: input rows={quality[name]['raw_rows']}",
+                    f"{name}: cleaned rows={quality[name]['cleaned_rows']}",
+                    f"{name}: blank rows removed="
+                    f"{quality[name]['empty_rows_removed']}",
+                    f"{name}: near-empty rows removed (<=25% of columns filled)="
+                    f"{quality[name]['sparse_rows_removed']}",
+                    f"{name}: exact duplicate rows removed="
+                    f"{quality[name]['duplicate_rows_removed']}",
+                    f"{name}: text values were trimmed; blank text normalized "
+                    "to NULL.",
+                    f"{name}: sample source row numbers for fully blank rows="
+                    f"{quality[name]['empty_row_number_samples']}",
+                ]
+            )
+            changes = quality[name].get("value_standardizations", [])
+            if changes:
+                audit_records.append(
+                    f"{name}: standardized {len(changes)} inconsistent category value(s) "
+                    f"covering {sum(item['rows'] for item in changes)} row(s); every change is listed "
+                    "in value_standardization_log.csv."
+                )
+            for check in quality[name].get("timestamp_checks", []):
+                audit_records.append(
+                    f"{name}.{check['column']}: {check['action']}; "
+                    f"parsed={check['parsed_values']}/{check['nonempty_values']}; invalid={check['invalid_values']}."
+                )
+            for check in quality[name].get("numeric_cast_checks", []):
+                if check.get("attempted"):
+                    audit_records.append(
+                        f"{name}.{check['column']}: {check['action']}; "
+                        f"parsed={check['parsed_values']}/{check['nonempty_values']}; "
+                        f"invalid={check['invalid_values']}; "
+                        f"parse_rate={check['parse_ratio']:.1%}."
+                    )
+            for check in quality[name].get("nonfinite_numeric_checks", []):
+                audit_records.append(
+                    f"{name}.{check['column']}: NaN/Infinity values normalized "
+                    f"to NULL in the cleaned copy; count={check['count']}."
+                )
+            for check in quality[name].get("imputation_checks", []):
+                audit_records.append(
+                    f"{name}.{check['column']}: filled {check['missing_filled']} missing value(s) "
+                    f"with {check['strategy']}={check['value']}; "
+                    f"skewness={check.get('skewness')} where applicable."
+                )
+
+        write_value_standardization_log(run_dir / "value_standardization_log.csv", quality)
+
+        schema_validation = validate_schema_profiles(profiles)
+        date_validation = write_timestamp_flags(
+            con, raw_tables, clean_tables, profiles, quality,
+            run_dir / "invalid_timestamp_flags.csv", run_dir / "future_date_flags.csv",
+        )
+        audit_records.extend([
+            f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']} (see {date_validation['invalid_file']}); no source rows deleted.",
+            f"Future date values flagged: {date_validation['future_date_values']} (see {date_validation['future_file']}); no source rows deleted.",
+        ])
+        outlier_summary = detect_iqr_outliers(
+            con, clean_tables, profiles, run_dir / "outlier_flags.csv"
+        )
+        audit_records.append(
+            f"IQR outliers flagged={outlier_summary['flagged_rows']} across {len(outlier_summary['columns'])} target column(s); no values or rows were removed."
+        )
+        audit_records.extend(
+            f"IQR {check['table']}.{check['column']}: flagged {check['flagged_rows']} of "
+            f"{check['non_null_values']} non-null values ({check['flagged_percent']:.3f}%); "
+            "flagged only, not removed."
+            for check in outlier_summary.get("columns", [])
+        )
+        fact_name = select_fact_table(quality, profiles)
+        candidates = detect_joins(con, fact_name, clean_tables, profiles)
+        model_relationships = infer_model_relationships(
+            con, clean_tables, profiles, fact_name
+        )
+
+        if use_ai:
+            selected_ids = llm_choose(candidates, profiles)
+        else:
+            selected_ids = []
+
+        if not selected_ids:
+            selected_ids = [
+                item["id"] for item in candidates
+            ]
+
+        candidate_map = {item["id"]: item for item in candidates}
+        # The model may rank candidate relationships, but it must not suppress
+        # a validated PK/FK join. Try AI-preferred candidates first, then every
+        # remaining deterministic candidate; fanout validation below still gates use.
+        ordered_ids = list(dict.fromkeys([
+            *selected_ids,
+            *(item["id"] for item in candidates),
+        ]))
+        selected = [
+            candidate_map[item]
+            for item in ordered_ids
+            if item in candidate_map
+        ]
+
+        fact_table = clean_tables[fact_name]
+        fact_columns = [
+            column["name"]
+            for column in profiles[fact_name]["columns"]
+        ]
+        master_select = [f'f."{name.replace("\"", "\"\"")}"' for name in fact_columns]
+        join_sql: list[str] = []
+        applied_relationships: list[dict[str, Any]] = []
+        used_dimensions: set[str] = set()
+
+        for index, candidate in enumerate(selected):
+            dim_name = candidate["dimension_table"]
+            if dim_name in used_dimensions:
+                continue
+
+            alias = f"d{index}"
+            dim_table = clean_tables[dim_name]
+            fk = candidate["fact_column"]
+            pk = candidate["dimension_column"]
+            sensitive_tokens = ("email", "phone", "address", "password", "token", "ssn", "passport")
+            dim_cols = [
+                column["name"]
+                for column in profiles[dim_name]["columns"]
+                if column["name"] != pk
+                and not any(token in column["name"].casefold() for token in sensitive_tokens)
+            ][:12]
+            if not dim_cols:
+                continue
+
+            proposed_join = (
+                f"LEFT JOIN {qi(dim_table)} {alias} "
+                f"ON CAST(f.{qi(fk)} AS VARCHAR) = "
+                f"CAST({alias}.{qi(pk)} AS VARCHAR)"
+            )
+            proposed_select = master_select + [
+                f"{alias}.{qi(col)} AS {qi(dim_name + '__' + col)}"
+                for col in dim_cols
+            ]
+            proposed_sql = (
+                f"SELECT {', '.join(proposed_select)} "
+                f"FROM {qi(fact_table)} f "
+                + " ".join(join_sql + [proposed_join])
+            )
+
+            try:
+                result_rows = int(
+                    con.execute(
+                        f"SELECT COUNT(*) FROM ({proposed_sql}) joined"
+                    ).fetchone()[0]
+                )
+            except Exception:
+                continue
+
+            fact_rows = quality[fact_name]["cleaned_rows"]
+            if result_rows != fact_rows:
+                continue
+
+            master_select = proposed_select
+            join_sql.append(proposed_join)
+            used_dimensions.add(dim_name)
+            applied_relationships.append(
+                {
+                    "fromTable": fact_name,
+                    "fromColumn": fk,
+                    "toTable": dim_name,
+                    "toColumn": pk,
+                    "cardinality": "many-to-one",
+                    "crossFilterDirection": "single",
+                    "fkValueCoverage": candidate["fk_value_coverage"],
+                }
+            )
+
+        fact_projection = ", ".join('"' + name.replace('"', '""') + '"' for name in fact_columns)
+        master_sql = (
+            f"WITH fact_base AS (SELECT {fact_projection} FROM {qi(fact_table)}) "
+            f"SELECT {', '.join(master_select)} FROM fact_base f "
+            + " ".join(join_sql)
+        )
+
+        # Export cleaned tables and master analytics as CSV and/or Parquet with Hive partitioning
+        def export_table(
+            con: Any,
+            table: str,
+            columns: list[str],
+            output_path: Path,
+            format: str = "both",
+            partition_by: list[str] | None = None,
+            compression: str = "snappy",
+            hash_keys: list[str] | None = None,
+        ) -> None:
+            """Export a table to CSV and/or Parquet with optional Hive partitioning and Data Vault hash keys."""
+            # Build column list with hash keys if specified
+            export_columns = list(columns)
+            if hash_keys:
+                # Generate hash key expressions for Data Vault 2.0
+                for hk in hash_keys:
+                    if hk not in export_columns:
+                        # Create hash key as first column
+                        key_cols = [c.strip() for c in hk.split("+")]
+                        if all(kc in columns for kc in key_cols):
+                            hash_expr = "md5(" + " || '||' || ".join(f'CAST("{kc.replace(chr(34), chr(34)+chr(34))}" AS VARCHAR)' for kc in key_cols) + f") AS {hk}"
+                            export_columns = [hash_expr] + export_columns
+
+            # For the actual SELECT, we need the full expressions
+            select_expressions = []
+            for c in export_columns:
+                if c.startswith("md5("):
+                    select_expressions.append(c)
+                elif c.startswith('f."') or (c.count('"') >= 2 and not c.startswith('"')):
+                    # Already a qualified expression - strip the table prefix since export_table uses its own FROM
+                    if c.startswith('d') and '.' in c:
+                        # Has alias prefix like d0."column" - keep as-is
+                        select_expressions.append(c)
+                    else:
+                        # Has f. prefix - strip it since export_table uses its own FROM clause
+                        inner = c[2:]  # strip "f."
+                        select_expressions.append(inner)
+                else:
+                    select_expressions.append('"' + c.replace('"', '""') + '"')
+            select_sql = ", ".join(select_expressions)
+
+            # CSV export (default format for cleaned tables to avoid partitioning conflict)
+            if format in ("csv", "both"):
+                csv_path = output_path.with_suffix(".csv")
+                con.execute(
+                    f"COPY (SELECT {select_sql} "
+                    f"FROM {qi(table)}) TO {ql(csv_path)} "
+                    "(HEADER, DELIMITER ',')"
+                )
+
+            # Parquet export with optional Hive partitioning
+            # Note: Partitioning uses OVERWRITE on the parent directory, which can delete CSV files
+            # So when partition_by is used, export CSV first, then Parquet uses a subpath
+            if format in ("parquet", "both"):
+                parquet_path = output_path.with_suffix(".parquet")
+                if partition_by and all(p in columns for p in partition_by):
+                    # Quote partition column names for Hive partitioning (handles spaces in column names)
+                    partition_sql = ", ".join(f'"{p}"' for p in partition_by)
+                    # Export to a separate parquet directory to avoid overwriting CSV
+                    parquet_dir = output_path.with_suffix(".parquet")
+                    con.execute(
+                        f"COPY (SELECT {select_sql} "
+                        f"FROM {qi(table)}) TO {ql(parquet_dir)} "
+                        f"(FORMAT PARQUET, PARTITION_BY ({partition_sql}), COMPRESSION '{compression.upper()}', OVERWRITE true)"
+                    )
+                else:
+                    con.execute(
+                        f"COPY (SELECT {select_sql} "
+                        f"FROM {qi(table)}) TO {ql(parquet_path)} "
+                        f"(FORMAT PARQUET, COMPRESSION '{compression.upper()}', OVERWRITE true)"
+                    )
+
+
+        # Determine partition columns from date fields in the fact table
+        fact_columns_list = [c["name"] for c in profiles[fact_name]["columns"]]
+        date_columns = [c for c in fact_columns_list if is_date_like_column(c)]
+        partition_columns = date_columns[:2] if date_columns else []  # Use first 2 date columns (e.g., year, month)
+
+        # Export cleaned tables (CSV only - no partitioning for individual cleaned tables)
+        for name, table in clean_tables.items():
+            columns = [c["name"] for c in profiles[name]["columns"]]
+            path = run_dir / f"cleaned_{name}"
+            export_table(con, table, columns, path, format="csv")
+
+        # Export master analytics
+        # Moved after analysis_table and master_select are defined (after line 2281)
+
+        # SQL is documented so projections, grain, key checks, and joins are reviewable.
+        sql_lines = ["-- Load each cleaned source CSV as a named view using explicit projections."]
+        for name in clean_tables:
+            source_columns = [column["name"] for column in profiles[name]["columns"]]
+            projection = ", ".join('"' + column.replace('"', '""') + '"' for column in source_columns)
+            sql_lines.extend([
+                f"-- Source view for cleaned table {name}; explicit schema column list.",
+                f"CREATE OR REPLACE VIEW {qi(name)} AS "
+                f"SELECT {projection} FROM read_csv_auto("
+                f"{ql('cleaned_' + name + '.csv')}, header=true);",
+                "",
+            ])
+        sql_lines.extend([
+            "-- DuckDB uses hash joins; ART indexes do not accelerate joins/aggregations.",
+            "-- Keep projections narrow and inspect actual plans with EXPLAIN ANALYZE.",
+            "-- The fact CTE preserves the fact grain; each joined dimension contributes at most 12 non-key, non-sensitive columns.",
+            "CREATE OR REPLACE VIEW master_analytics AS",
+            f"WITH fact_base AS (SELECT {fact_projection} FROM {qi(fact_name)})",
+            f"SELECT {', '.join(master_select)}",
+            "FROM fact_base f",
+        ])
+        for join, relationship in zip(join_sql, applied_relationships):
+            sql_lines.extend([
+                f"-- {relationship['cardinality']} relationship: "
+                f"{relationship['fromTable']}.{relationship['fromColumn']} -> "
+                f"{relationship['toTable']}.{relationship['toColumn']}; "
+                f"FK value coverage={relationship['fkValueCoverage']:.1%}. "
+                "LEFT JOIN preserves unmatched fact rows.",
+                join,
+            ])
+        sql_lines[-1] += ";"
+        diagnostic_projection = ", ".join('"' + name.replace('"', '""') + '"' for name in fact_columns[:8])
+        sql_lines.append(
+            "-- To inspect its plan in DuckDB, run: EXPLAIN ANALYZE SELECT "
+            f"{diagnostic_projection} FROM master_analytics;"
+        )
+        (run_dir / "master_join_query.sql").write_text(
+            "\n".join(sql_lines) + "\n",
+            encoding="utf-8",
+        )
+
+        # Detect same-named columns whose inferred types disagree.
+        type_map: dict[str, dict[str, list[str]]] = {}
+        for table_name, info in profiles.items():
+            for column in info["columns"]:
+                key = re.sub(r"[^a-z0-9]", "", column["name"].lower())
+                type_map.setdefault(key, {}).setdefault(
+                    column["type"], []
+                ).append(table_name)
+
+        drift = []
+        for normalized_name, types in type_map.items():
+            if len(types) > 1:
+                drift.append(
+                    {"normalized_column": normalized_name, "types": types}
+                )
+
+        # KPI cards and business metrics share the actual exported final join.
+        kpis: dict[str, Any] = {
+            "fact_table": fact_name,
+            "fact_rows": quality[fact_name]["cleaned_rows"],
+        }
+
+        # Domain-specific Olist analysis builds its own order-grain final mart.
+        olist_analysis = build_olist_analysis(con, clean_tables, profiles, run_dir)
+        if olist_analysis.get("detected"):
+            analysis_table = "_olist_order_analytics"
+            joined_dataset = _olist_joined_dataset(olist_analysis)
+            analysis_master_sql = f"SELECT * FROM {qi(analysis_table)}"
+        else:
+            analysis_table = "_agent_final_joined"
+            con.execute(f"CREATE OR REPLACE TEMP VIEW {qi(analysis_table)} AS {master_sql}")
+            analysis_master_sql = f"SELECT * FROM {qi(analysis_table)}"
+            joined_dataset, joined_kpis = _generic_joined_dataset(
+                con, analysis_master_sql, fact_name, columns_for(con, analysis_table)
+            )
+            kpis.update(joined_kpis)
+
+        # Export master analytics
+        master_path = run_dir / "master_analytics"
+        # Use actual columns from the analysis table to avoid BinderException when Olist analysis changes grain
+        if olist_analysis.get("detected"):
+            # Olist analysis builds its own table with specific columns - use actual table schema
+            actual_columns = [col["name"] for col in columns_for(con, analysis_table)]
+            export_table(con, analysis_table, actual_columns, master_path, format="both", partition_by=partition_columns)
+        else:
+            export_table(con, analysis_table, master_select, master_path, format="both", partition_by=partition_columns)
+
+        business_analysis = analyze_joined_business_metrics(
+            con, analysis_table, columns_for(con, analysis_table)
+        )
+        kpis.update(business_analysis.get("kpis", {}))
+        kpis.update(olist_analysis.get("kpis", {}))
+        if olist_analysis.get("detected"):
+            write_json(
+                run_dir / "olist_analysis.json",
+                {
+                    "tables": olist_analysis.get("tables", {}),
+                    "master_file": olist_analysis.get("master_file"),
+                    "kpis": olist_analysis.get("kpis", {}),
+                    "insights": olist_analysis.get("insights", []),
+                    "warnings": olist_analysis.get("warnings", []),
+                    "correlations": olist_analysis.get("correlations", []),
+                    "statistical_tests": olist_analysis.get("statistical_tests", []),
+                    "feature_importance": olist_analysis.get("feature_importance", []),
+                    "analysis_warnings": olist_analysis.get("analysis_warnings", []),
+                    "chart_files": [Path(item).name for item in olist_analysis.get("charts", [])],
+                },
+            )
+
+        def quote_identifier_safe(name: str) -> str:
+            return '"' + name.replace('"', '""') + '"'
+        correlation_analysis = numeric_correlation_analysis(
+            con, analysis_table, columns_for(con, analysis_table), quote_identifier_safe
+        )
+
+        domain_correlations = olist_analysis.get("correlations", [])
+        if domain_correlations:
+            correlation_analysis["domain_pair"] = domain_correlations[0]
+        audit_records.extend(
+            f"Correlation warning: {warning}"
+            for warning in correlation_analysis.get("warnings", [])
+        )
+        audit_records.extend(
+            f"Business metric warning: {warning}"
+            for warning in business_analysis.get("warnings", [])
+        )
+
+        retention_gate_exemptions = []
+        for table_name, item in quality.items():
+            reason = _retention_gate_exemption(table_name, item)
+            item["retention_gate_exempt"] = reason is not None
+            if reason is not None:
+                item["retention_gate_reason"] = reason
+                retention_gate_exemptions.append({"table": table_name, "reason": reason})
+                audit_records.append(f"{table_name}: retention gate exception applied; {reason}")
+            else:
+                item["retention_gate_reason"] = None
+
+        quality_warnings: list[str] = []
+        if not schema_validation["valid"]:
+            schema_errors = schema_validation.get("errors", [])
+            if schema_errors:
+                quality_warnings.extend(f"Schema check: {error}" for error in schema_errors[:5])
+            else:
+                quality_warnings.append("Schema validation flagged one or more fields.")
+        for table_name, item in quality.items():
+            if item["retention"] < min_retention and not item["retention_gate_exempt"]:
+                quality_warnings.append(f"{table_name}: retained {item['retention']:.1%}, below the {min_retention:.1%} review threshold.")
+        if date_validation.get("invalid_timestamp_values", 0):
+            quality_warnings.append(f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']}.")
+        if date_validation.get("future_date_values", 0):
+            quality_warnings.append(f"Future date values flagged: {date_validation['future_date_values']}.")
+        if drift:
+            quality_warnings.append(f"{len(drift)} possible schema drift warning(s) recorded.")
+        quality_check_status = "WARN" if quality_warnings else "PASS"
+        analysis_status = "PASS" if quality_check_status == "PASS" else "REVIEW"
+
+        risk_signals: list[str] = []
+        risk_signals.extend(quality_warnings[:3])
+        if business_analysis.get("kpis", {}).get("profit_margin_pct") is not None and float(business_analysis["kpis"]["profit_margin_pct"]) < 0:
+            risk_signals.append("The calculated aggregate profit margin is below zero; validate metric definitions, costs, and revenue before decisions.")
+        if business_analysis.get("kpis", {}).get("yoy_growth_pct") is not None and float(business_analysis["kpis"]["yoy_growth_pct"]) < 0:
+            risk_signals.append("The selected metric declined between the latest two consecutive available calendar years.")
+        if business_analysis.get("kpis", {}).get("negative_shipping_lag_rows", 0):
+            risk_signals.append(
+                f"{business_analysis['kpis']['negative_shipping_lag_rows']:,} rows show shipping before ordering; check timestamps and timezone handling."
+            )
+        for check in sorted(
+            outlier_summary.get("columns", []),
+            key=lambda item: float(item.get("flagged_percent", 0)),
+            reverse=True,
+        ):
+            if int(check.get("flagged_rows", 0)) > 0 and len(risk_signals) < 3:
+                risk_signals.append(
+                    f"{check['table']}.{check['column']}: {check['flagged_rows']:,} IQR outlier value(s) flagged ({check['flagged_percent']:.2f}%); values were retained."
+                )
+        for relation in sorted(
+            applied_relationships,
+            key=lambda item: float(item.get("fkValueCoverage", 1.0)),
+        ):
+            coverage = float(relation.get("fkValueCoverage", 1.0))
+            if coverage < 1.0 and len(risk_signals) < 3:
+                risk_signals.append(
+                    f"Join coverage is {coverage:.1%} for {relation['fromTable']}.{relation['fromColumn']} -> {relation['toTable']}.{relation['toColumn']}; unmatched fact keys remain in the LEFT JOIN."
+                )
+        risk_signals = risk_signals[:3]
+        if not risk_signals:
+            risk_signals = [
+                "No schema, timestamp, retention, or IQR review flags were detected by the configured checks for this run."
+            ]
+        business_recommendations = list(business_analysis.get("recommendations", []))
+        if outlier_summary.get("flagged_rows", 0):
+            top_outlier = max(outlier_summary.get("columns", []), key=lambda item: int(item.get("flagged_rows", 0)), default=None)
+            if top_outlier:
+                business_recommendations.append(
+                    f"Review the {top_outlier['flagged_rows']:,} IQR-flagged values in {top_outlier['table']}.{top_outlier['column']} against source records; do not remove them without domain validation."
+                )
+        if date_validation.get("invalid_timestamp_values", 0):
+            business_recommendations.append(
+                f"Resolve or document the {date_validation['invalid_timestamp_values']:,} invalid timestamp value(s) listed in invalid_timestamp_flags.csv before time-based comparisons."
+            )
+        for relation in sorted(
+            applied_relationships,
+            key=lambda item: float(item.get("fkValueCoverage", 1.0)),
+        ):
+            coverage = float(relation.get("fkValueCoverage", 1.0))
+            if coverage < 1.0:
+                business_recommendations.append(
+                    f"Map unmatched values for {relation['fromTable']}.{relation['fromColumn']} before interpreting the related dimension breakdown; measured FK coverage is {coverage:.1%}."
+                )
+                break
+        if not business_recommendations and risk_signals[0].startswith("No schema,"):
+            business_recommendations.append(
+                "Use the documented grain, units, and relationship coverage when interpreting the computed metrics."
+            )
+        quality_report = {
+            "gate_status": analysis_status,
+            "quality_check_status": quality_check_status,
+            "quality_warnings": quality_warnings,
+            "minimum_retention": min_retention,
+            "retention_gate_exemptions": retention_gate_exemptions,
+            "tables": quality,
+            "schema_validation": schema_validation,
+            "timestamp_validation": date_validation,
+            "outlier_summary": outlier_summary,
+            "business_analysis": business_analysis,
+            "analysis_warnings": business_analysis.get("warnings", []),
+            "top_risks": risk_signals,
+            "recommendations": business_recommendations,
+            "schema_drift_warnings": drift,
+            "join_candidates": candidates,
+            "applied_relationships": applied_relationships,
+            "domain_analysis": {
+                "detected": olist_analysis.get("detected", False),
+                "warnings": olist_analysis.get("warnings", []),
+            },
+        }
+
+        profile_json = {
+            "tables": profiles,
+            "schema_drift_warnings": drift,
+            "schema_validation": schema_validation,
+        }
+        eda_json = {
+            "kpis": kpis,
+            "joined_dataset": joined_dataset,
+            "table_row_counts": {
+                name: item["cleaned_rows"]
+                for name, item in quality.items()
+            },
+            "relationship_count": len(applied_relationships),
+            "correlation_analysis": correlation_analysis,
+            "key_insights": [
+                f"Fact table selected: {fact_name}.",
+                f"{len(applied_relationships)} validated relationships applied.",
+                (
+                    f"Data-quality check status: {quality_check_status}; no automated review warnings were found."
+                    if quality_check_status == "PASS" else
+                    f"Data-quality review needed: {len(quality_warnings)} warning(s); see quality_report.pdf."
+                ),
+                *[f"Retention gate exception: {item['table']}. {item['reason']}" for item in retention_gate_exemptions],
+                *business_analysis.get("findings", []),
+                *[f"Risk alert: {item}" for item in risk_signals],
+                *olist_analysis.get("insights", []),
+                *olist_analysis.get("analysis_warnings", []),
+            ],
+            "delivery_driver_analysis": {
+                "statistical_tests": olist_analysis.get("statistical_tests", []),
+                "feature_importance": olist_analysis.get("feature_importance", []),
+                "warnings": olist_analysis.get("analysis_warnings", []),
+            },
+            "domain_analysis": {
+                "detected": olist_analysis.get("detected", False),
+                "master_file": olist_analysis.get("master_file"),
+                "warnings": olist_analysis.get("warnings", []),
+            },
+            "business_analysis": business_analysis,
+            "analysis_warnings": business_analysis.get("warnings", []),
+            "top_risks": risk_signals,
+            "recommendations": business_recommendations,
+        }
+        write_data_dictionary(run_dir / "data_dictionary.md", profiles, model_relationships)
+        write_json(run_dir / "profile.json", profile_json)
+        write_json(run_dir / "eda.json", eda_json)
+        write_json(run_dir / "quality_report.json", quality_report)
+
+        # Flat Power BI deliverables.
+        model_schema = {
+            "modelName": "Multi Dataset Star Schema",
+            "factTable": fact_name,
+            "tables": [
+                {
+                    "name": name,
+                    "role": table_model_role(name, profiles[name]["columns"], fact_name),
+                    "rows": quality[name]["cleaned_rows"],
+                    "columns": profiles[name]["columns"],
+                    "cleanedFile": f"cleaned_{name}.csv",
+                }
+                for name in profiles
+            ],
+            "relationships": model_relationships,
+            "masterTableRelationships": applied_relationships,
+            "factTables": [name for name in profiles if table_model_role(name, profiles[name]["columns"], fact_name) == "fact"],
+            "design": "fact and dimension tables with validated many-to-one, single-direction relationships; master query caps dimension projections at 12 non-key, non-sensitive columns per dimension",
+            "powerQueryParameters": {"FolderPath": "directory containing cleaned CSVs", "FileName": "cleaned_<table>.csv"},
+        }
+        # final_analytics_dataset is an aggregate wide reporting view, excluded from relational star schema
+        write_json(run_dir / "model_schema.json", model_schema)
+        power_query_template = [
+            "// Define FolderPath and FileName as Text parameters in Power Query.",
+            "// FolderPath is a user parameter; no computer-specific path is embedded.",
+            "let",
+            '    Source = Csv.Document(File.Contents(FolderPath & FileName), [Delimiter=",", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),',
+            '    Headers = Table.PromoteHeaders(Source, [PromoteAllScalars=true])',
+            "in",
+            "    Headers",
+        ]
+        (run_dir / "power_query_parameters.m").write_text("\n".join(power_query_template) + "\n", encoding="utf-8")
+        power_query_guide = [
+            "# Power Query refresh parameters", "",
+            "1. In Power BI Desktop, create Text parameters named `FolderPath` and `FileName`.",
+            "2. Set `FolderPath` to the cleaned-output directory (include the trailing slash).",
+            "3. Set `FileName` to a model table CSV, such as `cleaned_orders.csv` or `final_analytics_dataset.csv`.",
+            "4. Open Advanced Editor and paste `power_query_parameters.m`; refresh by changing the parameters.",
+            "5. Import fact tables at their documented grain and dimensions separately; create only the validated relationships in `model_schema.json`.",
+            "No machine-specific path is embedded in the generated M template.",
+        ]
+        (run_dir / "powerbi_setup.md").write_text("\n".join(power_query_guide) + "\n", encoding="utf-8")
+        make_model_schema_image(run_dir / "model_schema.png", model_schema)
+
+        # These fact-table fields are used by the DAX measure generator below.
+        fact_profile = profiles[fact_name]["columns"]
+        metric = next(
+            (
+                column for column in fact_profile
+                if any(
+                    term in column["name"].lower()
+                    for term in (
+                        "revenue", "sales", "amount", "total", "price",
+                        "payment_value", "freight_value",
+                    )
+                )
+                and column.get("mean") is not None
+            ),
+            None,
+        )
+
+        dax_measures: list[dict[str, Any]] = []
+
+        def add_dax_measure(name: str, business_logic: str, formula: str, steps: list[str]) -> None:
+            dax_measures.append({
+                "name": name,
+                "business_logic": business_logic,
+                "formula": formula,
+                "steps": steps,
+            })
+
+        dax_table = "'" + fact_name.replace("'", "''") + "'"
+        add_dax_measure(
+            "Fact Rows",
+            f"Counts rows in the selected fact table ({fact_name}) in the current filter context.",
+            f"Fact Rows = COUNTROWS({dax_table})",
+            ["COUNTROWS evaluates rows after report filters and active model relationships."],
+        )
+        order_col = next(
+            (column["name"] for column in fact_profile
+             if "order" in column["name"].lower() and "id" in column["name"].lower()),
+            None,
+        )
+        if metric:
+            metric_name = metric["name"]
+            dax_column = "[" + metric_name.replace("]", "]]") + "]"
+            metric_label = metric_name.replace("_", " ").title()
+            total_measure = f"Total {metric_label}"
+            add_dax_measure(
+                total_measure,
+                f"Sums {metric_name} from {fact_name} within the active filter context.",
+                f"{total_measure} = SUM({dax_table}{dax_column})",
+                [f"SUM adds nonblank {metric_name} values.", "Active report filters and model relationships define the included rows."],
+            )
+            if order_col:
+                order_ref = "[" + order_col.replace("]", "]]") + "]"
+                aov_name = "Average Order Value"
+                add_dax_measure(
+                    aov_name,
+                    f"Divides the selected {metric_name} total by distinct {order_col} values.",
+                    f"{aov_name} = DIVIDE([{total_measure}], DISTINCTCOUNT({dax_table}{order_ref}))",
+                    [f"SUM uses the current filter context for {metric_name}.", f"DISTINCTCOUNT counts {order_col}; DIVIDE returns blank for a zero denominator."],
+                )
+
+        # Generic measures target the exported fact-grain master CSV and use
+        # only fields detected in that actual final join.
+        if not olist_analysis.get("detected"):
+            selected_fields = business_analysis.get("selected_fields", {})
+            joined_ref = "'master_analytics'"
+            joined_columns = {str(column["name"]): column for column in columns_for(con, analysis_table)}
+            joined_metric = selected_fields.get("metric")
+            joined_profit = selected_fields.get("profit")
+            joined_cost = selected_fields.get("cost")
+            joined_date = selected_fields.get("order_date")
+            joined_ship_date = selected_fields.get("ship_date")
+            joined_return = selected_fields.get("return_field")
+            if joined_metric in joined_columns:
+                metric_ref = f"{joined_ref}[{str(joined_metric).replace(']', ']]')}]"
+                joined_total_name = "Joined Total " + str(joined_metric).replace("_", " ").title()
+                add_dax_measure(
+                    joined_total_name,
+                    f"Sums {joined_metric} from the exported fact-grain master analytics dataset.",
+                    f"{joined_total_name} = SUM({metric_ref})",
+                    ["SUM adds nonblank values in the current filter context.", "The imported master_analytics table preserves the validated fact grain."],
+                )
+                if joined_profit in joined_columns or joined_cost in joined_columns:
+                    if joined_profit in joined_columns:
+                        numerator = f"SUM({joined_ref}[{str(joined_profit).replace(']', ']]')}])"
+                        logic = f"Sum of {joined_profit} divided by summed {joined_metric}."
+                    else:
+                        numerator = f"SUM({metric_ref}) - SUM({joined_ref}[{str(joined_cost).replace(']', ']]')}])"
+                        logic = f"Summed {joined_metric} less summed {joined_cost}, divided by summed {joined_metric}."
+                    add_dax_measure(
+                        "Profit Margin %",
+                        logic,
+                        f"Profit Margin % = DIVIDE({numerator}, SUM({metric_ref}))",
+                        ["SUM aggregates the numerator and denominator under the active filters.", "DIVIDE returns blank when total revenue is zero."],
+                    )
+                if joined_date in joined_columns:
+                    date_ref = f"{joined_ref}[{str(joined_date).replace(']', ']]')}]"
+                    add_dax_measure(
+                        "Prior Year Joined Total",
+                        f"Calculates the prior-year value of {joined_total_name} using {joined_date}.",
+                        f"Prior Year Joined Total = CALCULATE([{joined_total_name}], DATEADD({date_ref}, -1, YEAR))",
+                        ["DATEADD shifts the active date context back one year.", "Use a proper contiguous date dimension for production Power BI models."],
+                    )
+                    add_dax_measure(
+                        "Joined Total YoY Growth %",
+                        "Compares the joined total with its prior-year value in the current filter context.",
+                        f"Joined Total YoY Growth % = DIVIDE([{joined_total_name}] - [Prior Year Joined Total], [Prior Year Joined Total])",
+                        ["The numerator is current-year total minus prior-year total.", "DIVIDE returns blank if the prior-year denominator is missing or zero."],
+                    )
+                if joined_date in joined_columns and joined_ship_date in joined_columns:
+                    date_ref = f"{joined_ref}[{str(joined_date).replace(']', ']]')}]"
+                    ship_ref = f"{joined_ref}[{str(joined_ship_date).replace(']', ']]')}]"
+                    add_dax_measure(
+                        "Average Shipping Lag Days",
+                        f"Averages calendar days between {joined_date} and {joined_ship_date} for rows where both values are present.",
+                        f"Average Shipping Lag Days = AVERAGEX(FILTER({joined_ref}, NOT ISBLANK({date_ref}) && NOT ISBLANK({ship_ref})), DATEDIFF({date_ref}, {ship_ref}, DAY))",
+                        ["FILTER excludes rows without either timestamp.", "DATEDIFF calculates per-row calendar-day lag; AVERAGEX averages those row-level lags."],
+                    )
+            if joined_return in joined_columns:
+                return_ref = f"{joined_ref}[{str(joined_return).replace(']', ']]')}]"
+                return_type = str(joined_columns[joined_return].get("type", "")).upper()
+                if return_type.startswith(("DATE", "TIMESTAMP")):
+                    return_formula = f"Return Rate % = DIVIDE(COUNT({return_ref}), COUNTROWS({joined_ref}))"
+                    return_logic = f"Nonblank {joined_return} return timestamps divided by all master rows."
+                elif return_type == "BOOLEAN":
+                    return_formula = f"Return Rate % = DIVIDE(CALCULATE(COUNTROWS({joined_ref}), {return_ref} = TRUE()), COUNT({return_ref}))"
+                    return_logic = f"True {joined_return} flags divided by nonblank flags."
+                elif _numeric_type(return_type):
+                    return_formula = f"Return Rate % = DIVIDE(CALCULATE(COUNTROWS({joined_ref}), {return_ref} > 0), COUNT({return_ref}))"
+                    return_logic = f"Positive {joined_return} flags divided by nonblank flags."
+                else:
+                    return_formula = f"Return Rate % = DIVIDE(CALCULATE(COUNTROWS({joined_ref}), FILTER({joined_ref}, LOWER(TRIM({return_ref})) IN {{\"true\", \"t\", \"1\", \"yes\", \"y\", \"returned\", \"refunded\", \"return\", \"refund\"}})), COUNT({return_ref}))"
+                    return_logic = f"Recognized return/refund values in {joined_return} divided by nonblank status values."
+                add_dax_measure(
+                    "Return Rate %",
+                    return_logic,
+                    return_formula,
+                    ["The current report context is preserved for numerator and denominator.", "Confirm the source field's return-status meaning before comparing across datasets."],
+                )
+
+        if olist_analysis.get("detected"):
+            mart_table_name = "final_analytics_dataset"
+            mart_ref = "'final_analytics_dataset'"
+            mart_columns = {column["name"] for column in columns_for(con, "_olist_order_analytics")}
+            if {"order_id", "gmv"}.issubset(mart_columns):
+                add_dax_measure(
+                    "Olist Total GMV",
+                    "Sums order-level GMV from the prepared Olist data mart; item price excludes freight.",
+                    f"Olist Total GMV = SUM({mart_ref}[gmv])",
+                    ["SUM aggregates the materialized order-level gmv column.", "Report filters propagate through the current table context."],
+                )
+            if "order_id" in mart_columns:
+                add_dax_measure(
+                    "Olist Orders",
+                    "Counts distinct orders in the order-grain Olist mart.",
+                    f"Olist Orders = DISTINCTCOUNT({mart_ref}[order_id])",
+                    ["DISTINCTCOUNT protects the measure if the imported table later contains repeated order IDs."],
+                )
+                if {"order_status", "gmv"}.issubset(mart_columns):
+                    add_dax_measure(
+                        "Olist Eligible Orders",
+                        "Counts orders after excluding canceled, cancelled, and unavailable statuses.",
+                        f"Olist Eligible Orders = CALCULATE([Olist Orders], {mart_ref}[order_status] <> \"canceled\" && {mart_ref}[order_status] <> \"cancelled\" && {mart_ref}[order_status] <> \"unavailable\")",
+                        ["CALCULATE applies the three status filters to the existing report context.", "The base measure counts distinct order IDs."],
+                    )
+                if "gmv" in mart_columns and {"order_status", "order_id"}.issubset(mart_columns):
+                    add_dax_measure(
+                        "Olist Average Order Value",
+                        "Divides eligible order GMV by eligible distinct orders.",
+                        "Olist Average Order Value = DIVIDE([Olist Total GMV], [Olist Eligible Orders])",
+                        ["The numerator is the direct SUM-based GMV measure.", "DIVIDE returns blank when the eligible-order denominator is zero."],
+                    )
+            if "sla_breach" in mart_columns:
+                add_dax_measure(
+                    "Olist Delivery SLA Breach Rate",
+                    "Average of the order-level 0/1 breach flag; blank when delivery dates are unavailable.",
+                    f"Olist Delivery SLA Breach Rate = AVERAGE({mart_ref}[sla_breach])",
+                    ["AVERAGE ignores blank SLA flags.", "The result is the fraction of observed orders delivered after estimate."],
+                )
+            if "delivery_delay_days" in mart_columns:
+                add_dax_measure(
+                    "Olist Average Delivery Delay Days",
+                    "Averages delivery delay in days; negative means early, positive means late.",
+                    f"Olist Average Delivery Delay Days = AVERAGE({mart_ref}[delivery_delay_days])",
+                    ["AVERAGE ignores blank delay values where delivery dates are unavailable."],
+                )
+
+        dax_blocks = []
+        for measure_item in dax_measures:
+            dax_blocks.extend([
+                f"// Measure Name: {measure_item['name']}",
+                f"// Business Logic: {measure_item['business_logic']}",
+                "// Formula / DAX Code:",
+                measure_item["formula"],
+                "// Filter Context & Logic Breakdown:",
+                *[f"// Step {index}: {step}" for index, step in enumerate(measure_item["steps"], start=1)],
+                "",
+            ])
+        (run_dir / "measures.dax").write_text("\n".join(dax_blocks).rstrip() + "\n", encoding="utf-8")
+
+        # Formula registry distinguishes computed methods from reference methods that are not run.
+        methodology_lines = formula_methodology_lines(
+            correlation_analysis,
+            {
+                "tables": quality,
+                "outlier_summary": outlier_summary,
+                "relationships": applied_relationships,
+                "business_analysis": business_analysis,
+            },
+        )
+        methodology_md = []
+        for line in methodology_lines:
+            if line.startswith("### "):
+                methodology_md.extend(["", "## " + line[4:], ""])
+            elif line.startswith("CODE |"):
+                methodology_md.append("    " + line.split("|", 1)[1].strip())
+            else:
+                methodology_md.append(line)
+        (run_dir / "methodology.md").write_text("\n".join(methodology_md).strip() + "\n", encoding="utf-8")
+
+        kpi_lines = [f"KPI | {name} | {format_kpi_line(name, value)}" for name, value in kpis.items()]
+        # Executive KPI callout cards for Olist data
+        exec_kpi_lines = []
+        if olist_analysis.get("detected"):
+            olist_kpis = olist_analysis.get("kpis", {})
+            total_gmv = olist_kpis.get("olist_gross_merchandise_value")
+            breakeven_orders = olist_kpis.get("olist_eligible_orders", 0)
+            breakeven_gmv = olist_kpis.get("olist_average_order_value")
+            sla_breach = olist_kpis.get("olist_delivery_sla_breach_rate")
+            repeat_rate = olist_kpis.get("olist_repeat_customer_rate")
+            review_corr = olist_kpis.get("olist_review_score_delivery_delay_correlation")
+
+            exec_kpi_lines = []
+            if total_gmv is not None:
+                exec_kpi_lines.append(f"EXEC_KPI | Total Revenue (GMV) | R$ {total_gmv:,.2f} | Gross Merchandise Value from Olist orders")
+            if breakeven_orders:
+                exec_kpi_lines.append(f"EXEC_KPI | Eligible Orders | {breakeven_orders:,} | Orders counted for GMV calculation")
+            if breakeven_gmv is not None:
+                exec_kpi_lines.append(f"EXEC_KPI | Avg Order Value | R$ {breakeven_gmv:,.2f} | Revenue per eligible order")
+            if sla_breach is not None:
+                exec_kpi_lines.append(f"EXEC_KPI | Delivery SLA Breach | {sla_breach:.1%} | Orders delivered late vs estimated")
+            if repeat_rate is not None:
+                exec_kpi_lines.append(f"EXEC_KPI | Repeat Customer Rate | {repeat_rate:.1%} | Customers with 2+ orders")
+            if review_corr is not None:
+                exec_kpi_lines.append(f"EXEC_KPI | Delay/Satisfaction Correlation | r={review_corr:.3f} | Delivery delay vs review score")
+
+        # Impact/Effort Matrix
+        impact_effort_lines = [
+            "Impact vs. Effort Matrix for Actionable Insights:",
+            "### High Impact / Low Effort",
+            "- Standardize delivery scheduling in high-delay destination states (e.g., São Paulo, Rio de Janeiro)",
+            "- Implement automated order confirmation to reduce processing delays",
+            "### High Impact / High Effort",
+            "- Negotiate carrier contracts for top-delay delivery routes",
+            "- Implement advanced inventory forecasting for category optimization",
+            "### Low Impact / Low Effort",
+            "- Optimize packaging for high-volume product categories",
+            "- Implement customer communication templates for delivery updates",
+            "### Low Impact / High Effort",
+            "- Consider dropping manual shipping rate calculations; automate instead",
+        ]
+        finding_lines = [
+            f"- {line}"
+            for line in [
+                *business_analysis.get("findings", []),
+                *olist_analysis.get("insights", []),
+            ]
+        ]
+        risk_lines = [f"- {item}" for item in risk_signals]
+        analysis_warning_lines = [
+            f"- Metric availability / analysis warning: {item}"
+            for item in business_analysis.get("warnings", [])
+        ]
+        schema_lines = [
+            f"Selected fact table: {fact_name}.",
+            f"Tables analysed: {len(profiles)}; validated relationships applied: {len(applied_relationships)}.",
+            f"Schema drift warnings: {len(drift)}.",
+            "Column types, null rates, ranges, and inferred relationships are listed in data_dictionary.md, profile.json, and model_schema.json.",
+            "Cleaning steps use deterministic rules: trim text and map empty strings to NULL; remove only fully blank rows and exact duplicate rows.",
+            *[f"- {entry}" for entry in audit_records],
+        ]
+        sql_dax_lines = [
+            "SQL output: master_join_query.sql. It documents each selected many-to-one LEFT JOIN, relationship keys, FK coverage, and fact-table grain.",
+            "The exported master query uses explicit projections and a fact CTE; use EXPLAIN ANALYZE in DuckDB to inspect actual costs.",
+            "DAX output: measures.dax. Every generated measure includes its business logic, executable formula, and filter-context breakdown.",
+            *[
+                f"- {measure_item['name']}: {measure_item['business_logic']} Formula: {measure_item['formula']}"
+                for measure_item in dax_measures
+            ],
+        ]
+        recommendations = [f"- {item}" for item in business_recommendations]
+        if not recommendations:
+            recommendations = [
+                "- Review the data-backed risk alerts and the data dictionary before making operational or financial decisions."
+            ]
+        core_sections = [
+            "## 1. Executive Summary & Key KPIs",
+            f"Run {run_name} analysed {len(profiles)} table(s); the selected fact table has {quality[fact_name]['cleaned_rows']:,} cleaned rows.",
+            f"CALLOUT | Pipeline status: {analysis_status}; data-quality checks: {quality_check_status}; review threshold={min_retention:.1%}.",
+            *exec_kpi_lines,
+            *kpi_lines,
+            "## 2. Dataset Schema & Data Cleaning Log",
+            *schema_lines,
+            "## 3. Exploratory Data Analysis & Insights",
+            *finding_lines,
+            *analysis_warning_lines,
+            "Data-backed risk alerts (maximum three):",
+            *risk_lines,
+            f"Numeric correlation pairs calculated on the selected fact table: {sum(1 for pair in correlation_analysis.get('pairs', []) if pair.get('pearson_r') is not None)}.",
+            *[f"- Pearson {pair['x']} vs {pair['y']}: r={pair['pearson_r']:.3f} across {pair['paired_rows']:,} paired rows." for pair in correlation_analysis.get("pairs", []) if pair.get("pearson_r") is not None][:5],
+            *([f"- Domain correlation {correlation_analysis['domain_pair']['x']} vs {correlation_analysis['domain_pair']['y']}: r={correlation_analysis['domain_pair']['pearson_r']:.3f} across {correlation_analysis['domain_pair']['paired_rows']:,} paired rows."] if correlation_analysis.get("domain_pair") else []),
+            "Chart preview and all generated charts are in visualizations.pdf; Olist-specific PNG charts are also embedded when available.",
+            *methodology_lines,
+            "## 4. SQL & DAX Logic Documentation",
+            *sql_dax_lines,
+            "## 5. Impact vs. Effort Matrix",
+            "### High Impact / Low Effort Priorities",
+            "- Standardize delivery scheduling in high-delay destination states",
+            "- Implement automated order confirmation to reduce processing delays",
+            "### High Impact / High Effort Initiatives",
+            "- Negotiate carrier contracts for top-delay delivery routes",
+            "- Implement advanced inventory forecasting for category optimization",
+            "### Low Impact / Low Effort Optimizations",
+            "- Optimize packaging for high-volume product categories",
+            "- Implement customer communication templates for delivery updates",
+            "### Low Impact / High Effort Considerations",
+            "- Consolidate manual shipping rate calculations to automated system",
+            "## 6. Final Actionable Recommendations",
+            *recommendations,
+        ]
+
+        report_images = list(olist_analysis.get("charts", []))
+        make_docx(run_dir / "business_report.docx", "Business Report", core_sections, report_images)
+        pdf_report(run_dir / "business_report.pdf", "Business Report", core_sections, report_images)
+
+        summary_sections = [
+            "## 1. Executive Summary & Key KPIs",
+            f"Run {run_name}: {len(profiles)} table(s), {quality[fact_name]['cleaned_rows']:,} selected fact rows, gate status {analysis_status}; data-quality checks {quality_check_status}.",
+            *exec_kpi_lines,
+            *kpi_lines,
+            "## 2. Dataset Schema & Data Cleaning Log",
+            f"Fact table: {fact_name}; validated relationships: {len(applied_relationships)}; schema drift warnings: {len(drift)}.",
+            "Cleaning: text trim/blank-to-NULL, fully blank row removal, exact duplicate removal. Detailed counts and source-row samples are in cleaning_audit.pdf.",
+            "## 3. Exploratory Data Analysis & Insights",
+            *finding_lines,
+            *analysis_warning_lines,
+            "Data-backed risk alerts:",
+            *risk_lines,
+            f"Pearson pairs calculated: {len(correlation_analysis.get('pairs', []))}; formula and interpretation are included below.",
+            *methodology_lines,
+            "## 4. SQL & DAX Logic Documentation",
+            f"SQL: {len(applied_relationships)} validated LEFT JOIN relationship(s) documented in master_join_query.sql.",
+            f"DAX: {len(dax_measures)} documented measure(s) in measures.dax.",
+            "## 5. Impact vs. Effort Matrix",
+            "### High Impact / Low Effort Priorities",
+            "- Standardize delivery scheduling in high-delay destination states",
+            "- Implement automated order confirmation to reduce processing delays",
+            "### High Impact / High Effort Initiatives",
+            "- Negotiate carrier contracts for top-delay delivery routes",
+            "- Implement advanced inventory forecasting for category optimization",
+            "### Low Impact / Low Effort Optimizations",
+            "- Optimize packaging for high-volume product categories",
+            "- Implement customer communication templates for delivery updates",
+            "### Low Impact / High Effort Considerations",
+            "- Consolidate manual shipping rate calculations to automated system",
+            "## 6. Final Actionable Recommendations",
+            *recommendations,
+        ]
+        pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_sections)
+        md_lines = [
+            "# Executive Summary",
+            "",
+            f"Run: {run_name}",
+            "",
+            *summary_sections,
+            "",
+            "Detailed outputs: business_report.docx, business_report.pdf, visualizations.pdf, data_dictionary.md, methodology.md, master_join_query.sql, and measures.dax.",
+        ]
+        markdown_lines = []
+        for line in md_lines:
+            if line.startswith("KPI |"):
+                _, label, value = [part.strip() for part in line.split("|", 2)]
+                markdown_lines.append(f"- **{label}:** {value}")
+            elif line.startswith("CALLOUT |"):
+                markdown_lines.append("> " + line.split("|", 1)[1].strip())
+            elif line.startswith("CODE |"):
+                markdown_lines.append("    " + line.split("|", 1)[1].strip())
+            else:
+                markdown_lines.append(line)
+        (run_dir / "executive_summary.md").write_text("\n".join(markdown_lines).strip() + "\n", encoding="utf-8")
+
+        audit_pdf_lines = [
+            "Audit rules applied:",
+            *audit_records,
+            "Missing values were measured and reported; rows were not dropped "
+            "just because an arbitrary business field was null.",
+        ]
+        pdf_report(
+            run_dir / "cleaning_audit.pdf",
+            "Cleaning Audit",
+            audit_pdf_lines,
+        )
+
+        quality_lines = [
+            f"Pipeline completed; data-quality gate status: {analysis_status}",
+            f"Data-quality checks: {quality_check_status}",
+            *[f"Review warning: {warning}" for warning in quality_warnings],
+            f"Retention review threshold: {min_retention:.1%}",
+            f"Pydantic schema contract: {'PASS' if schema_validation['valid'] else 'WARN'}; details={schema_validation['errors']}",
+            f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']}",
+            f"Future date values flagged: {date_validation['future_date_values']}",
+            f"IQR outlier values flagged (not removed): {outlier_summary['flagged_rows']}",
+        ]
+        for name, item in quality.items():
+            quality_lines.extend(
+                [
+                    f"{name}: before={item['raw_rows']}, "
+                    f"after={item['cleaned_rows']}, "
+                    f"retention={item['retention']:.1%}",
+                    f"{name}: blank rows removed="
+                    f"{item['empty_rows_removed']}; duplicates removed="
+                    f"{item['duplicate_rows_removed']}",
+                    f"{name}: nulls before={item['before_null_counts']}",
+                    f"{name}: nulls after={item['after_null_counts']}",
+                ]
+            )
+        pdf_report(
+            run_dir / "quality_report.pdf",
+            "Quality Report",
+            quality_lines,
+        )
+
+        profile_lines = []
+        for name, info in profiles.items():
+            profile_lines.append(
+                f"{name}: {info['rows']} rows, "
+                f"{len(info['columns'])} columns"
+            )
+            for column in info["columns"]:
+                profile_lines.append(
+                    f"{column['name']} ({column['type']}): "
+                    f"nulls={column['null_count']} "
+                    f"({column['null_percent']}%), min={column['min']}, "
+                    f"max={column['max']}, mean={column['mean']}, "
+                    f"median={column['median']}"
+                )
+        pdf_report(run_dir / "profile.pdf", "Data Profile", profile_lines)
+
+        eda_lines = [
+            "## 3. Exploratory Data Analysis & Insights",
+            *[f"- {line}" for line in eda_json["key_insights"]],
+            *[f"KPI | {name} | {format_kpi_line(name, value)}" for name, value in kpis.items()],
+            f"Schema drift warnings: {drift}",
+            *methodology_lines,
+        ]
+        pdf_report(run_dir / "eda.pdf", "Exploratory Data Analysis", eda_lines)
+
+        make_charts_pdf(
+            con,
+            run_dir / "visualizations.pdf",
+            profiles,
+            clean_tables,
+            fact_name,
+            extra_charts=olist_analysis.get("charts", []),
+            business_analysis=business_analysis,
+            correlation_analysis=correlation_analysis,
+        )
+
+        write_cleaning_script(run_dir / "generated_cleaning_steps.py")
+
+        # Record generated artifacts and execution details. No ZIP is made.
+        elapsed = round(time.time() - started, 2)
+        try:
+            import psutil
+            memory = {
+                "process_rss_mb": round(
+                    psutil.Process().memory_info().rss / (1024 * 1024), 2
+                ),
+                "system_memory_percent": psutil.virtual_memory().percent,
+            }
+        except Exception:
+            memory = {"status": "psutil unavailable"}
+
+        log_text = (
+            f"Started: {datetime.fromtimestamp(started).isoformat()}\n"
+            f"Elapsed seconds: {elapsed}\n"
+            f"LLM API calls: {LLM_CALLS}\n"
+            f"Memory: {memory}\n"
+            f"Analysis status: {analysis_status}\n"
+            f"Data-quality checks: {quality_check_status}\n"
+            f"Data-quality warnings: {len(quality_warnings)}\n"
+            f"Schema validation: {'PASS' if schema_validation['valid'] else 'WARN'}\n"
+            f"Outlier values flagged (not removed): {outlier_summary['flagged_rows']}\n"
+            f"Invalid timestamps flagged: {date_validation['invalid_timestamp_values']}\n"
+            f"Future dates flagged: {date_validation['future_date_values']}\n"
+        )
+        (run_dir / "execution.log").write_text(log_text, encoding="utf-8")
+
+        generated = sorted(
+            path.name for path in run_dir.iterdir() if path.is_file()
+        )
+        manifest = {
+            "run_id": run_name,
+            "input_files": [str(path) for path in files],
+            "input_rows": {
+                name: item["raw_rows"] for name, item in quality.items()
+            },
+            "cleaned_rows": {
+                name: item["cleaned_rows"] for name, item in quality.items()
+            },
+            "gate_status": analysis_status,
+            "quality_check_status": quality_check_status,
+            "quality_warnings": quality_warnings,
+            "llm_calls": LLM_CALLS,
+            "generated_files": generated + ["manifest.json"],
+        }
+        write_json(run_dir / "manifest.json", manifest)
+
+        return {
+            "output_dir": str(run_dir),
+            "files": sorted(path for path in run_dir.iterdir() if path.is_file()),
+            "quality": quality_report,
+            "kpis": kpis,
+            "domain_analysis": {
+                "detected": olist_analysis.get("detected", False),
+                "warnings": olist_analysis.get("warnings", []),
+            },
+        }
+    finally:
+        con.close()
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Multi-dataset analytics agent"
+    )
+    parser.add_argument("--input-dir", default="./data", help="Input data directory (default: ./data)")
+    parser.add_argument("--output-dir", default="outputs", help="Output directory (default: outputs)")
+    parser.add_argument("--format", choices=["csv", "parquet", "both"], default="both", help="Output format: csv, parquet, or both (default: both)")
+    parser.add_argument("--partition-by", nargs="+", help="Columns to partition Parquet by (e.g., year month)")
+    parser.add_argument("--partition-keys", nargs="+", help="Key columns for Data Vault hash keys")
+    parser.add_argument("--compression", choices=["snappy", "zstd", "gzip", "none"], default="snappy", help="Parquet compression (default: snappy)")
+    parser.add_argument("--memory-limit", default="2GB")
+    parser.add_argument("--min-retention", type=float, default=0.80)
+    parser.add_argument("--no-ai", action="store_true")
+    parser.add_argument(
+        "--allow-pickle",
+        action="store_true",
+        help="Allow trusted .pkl/.pickle input (loading can execute code).",
+    )
+    args = parser.parse_args()
+
+    # Validate input directory exists or can be created
+    input_dir = Path(args.input_dir).resolve()
+    if not input_dir.exists():
+        print(f"Input directory does not exist: {input_dir}")
+        print("Creating directory with sample data structure...")
+        input_dir.mkdir(parents=True, exist_ok=True)
+
+    result = run_pipeline(
+        input_dir=args.input_dir,
+        output_dir=args.output_dir,
+        memory_limit=args.memory_limit,
+        min_retention=args.min_retention,
+        use_ai=not args.no_ai,
+        allow_pickle=args.allow_pickle,
+    )
+    print(f"Output folder: {result['output_dir']}")
+    print(f"Generated files: {len(result['files'])}")
+    print("Analysis status:", result["quality"]["gate_status"])
+    print("Data-quality checks:", result["quality"]["quality_check_status"])
+
+
+if __name__ == "__main__":
+    main()

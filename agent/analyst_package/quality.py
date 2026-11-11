@@ -1,0 +1,322 @@
+"""Data-quality scorecard, cleaning log and issues register.
+
+These are the governance deliverables a senior analyst hands over with every dataset:
+  * data_quality_scorecard.csv  - per-table scores on four DQ dimensions, before vs after cleaning
+  * column_quality.csv          - per-column diagnostics
+  * cleaning_log.csv            - every transformation, with rows affected (an audit trail)
+  * data_issues_register.csv    - what is still wrong / risky, how severe, who should fix it
+
+All inputs are structures the pipeline already produces (`quality`, `profiles`, validation
+summaries); nothing is re-read from the source files.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Any
+
+import pandas as pd
+
+from .engine import snake
+
+# Documented weights. Completeness is exact; the others are rule-conformance measures (see README).
+WEIGHTS = {"completeness": 0.35, "validity": 0.25, "uniqueness": 0.20, "consistency": 0.20}
+RAG_GREEN, RAG_AMBER = 95.0, 85.0
+_NON_NEGATIVE = re.compile(r"(^|_)(price|amount|qty|quantity|age|weight|height|length|width|revenue|sales|cost|freight|count|units)(_|$)")
+
+
+def rag(score: float) -> str:
+    return "GREEN" if score >= RAG_GREEN else "AMBER" if score >= RAG_AMBER else "RED"
+
+
+def _num(x: Any, default: float = 0.0) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+
+def _sign_error(item: dict[str, Any]) -> bool:
+    return "sign error" in str(item.get("rule", ""))
+
+
+def table_scorecard(quality: dict[str, Any], profiles: dict[str, Any], date_validation: dict[str, Any] | None = None) -> pd.DataFrame:
+    """One row per table: DQ dimensions before and after cleaning plus the weighted score."""
+    rows = []
+    for name, q in quality.items():
+        prof = profiles.get(name, {})
+        n_cols = max(1, len(q.get("data_columns") or q.get("columns") or prof.get("columns") or []))
+        raw, clean = int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)
+        cells_before, cells_after = max(1, raw * n_cols), max(1, clean * n_cols)
+
+        nulls_before = sum(int(v) for v in (q.get("before_null_counts") or {}).values())
+        nulls_after = sum(int(c.get("null_count", 0)) for c in prof.get("columns", [])) or \
+            sum(int(v) for v in (q.get("after_null_counts") or {}).values())
+        imputed = sum(int(c.get("missing_filled", 0) or 0) for c in q.get("imputation_checks", []))
+        comp_before = 1 - nulls_before / cells_before
+        comp_after = 1 - nulls_after / cells_after
+        # nulls that were filled by imputation are not observed data, so the score excludes them
+        comp_native = max(0.0, 1 - (nulls_after + imputed) / cells_after)
+
+        dup = int(q.get("duplicate_rows_removed", 0) or 0)
+        uniq_before = 1 - dup / raw if raw else 1.0
+
+        checks = [c for c in (q.get("timestamp_checks", []) + q.get("numeric_cast_checks", [])) if c.get("attempted")]
+        invalid = sum(int(c.get("invalid_values", 0) or 0) for c in checks)
+        checked = sum(int(c.get("nonempty_values", 0) or 0) for c in checks)
+        sign = [i for i in q.get("value_standardizations", []) if _sign_error(i)]
+        invalid += sum(int(i.get("rows", 0) or 0) for i in sign)
+        checked += raw * len(sign)
+        valid_before = 1 - invalid / checked if checked else 1.0
+
+        std = [i for i in q.get("value_standardizations", []) if not _sign_error(i)]
+        std_cols = {i.get("column") for i in std}
+        incons = sum(int(i.get("rows", 0) or 0) for i in std)
+        cons_before = max(0.0, 1 - incons / (raw * len(std_cols))) if std_cols and raw else 1.0
+
+        # ---- residual defects that cleaning could NOT remove (measured, not assumed) ----
+        # validity: columns left as text because too few values parsed, plus future-dated values that were only flagged
+        left_invalid = sum(int(c.get("invalid_values", 0) or 0) for c in checks if not c.get("converted"))
+        left_checked = sum(int(c.get("nonempty_values", 0) or 0) for c in checks if not c.get("converted"))
+        future = {k.partition(".")[2]: int(v) for k, v in ((date_validation or {}).get("future_date_by_column") or {}).items() if k.partition(".")[0] == name}
+        future_n = sum(future.values())
+        denom = max(1, (clean * max(1, len(future))) + left_checked)
+        valid_after = 1 - (left_invalid + future_n) / denom if (left_invalid or future_n) else 1.0
+        # uniqueness: a column that is almost, but not quite, unique is a key with duplicates (a legitimately repeating
+        # foreign key sits well below 98%, so it is not penalised)
+        n_clean = max(1, int(prof.get("rows", clean) or clean))
+        key_ratios = [int(c.get("distinct_count", 0) or 0) / max(1, n_clean - int(c.get("null_count", 0) or 0))
+                      for c in prof.get("columns", []) if re.search(r"(^|_)(id|key|uuid|guid)$", snake(c["name"])) and n_clean > 100]
+        uniq_after = min([r for r in key_ratios if 0.98 <= r < 1.0] or [1.0])
+
+        def score(c: float, v: float, u: float, k: float) -> float:
+            return 100 * (WEIGHTS["completeness"] * c + WEIGHTS["validity"] * v + WEIGHTS["uniqueness"] * u + WEIGHTS["consistency"] * k)
+
+        before, after = score(comp_before, valid_before, uniq_before, cons_before), score(comp_native, valid_after, uniq_after, 1.0)
+        rows.append({
+            "table": name, "rows_raw": raw, "rows_clean": clean, "columns": n_cols,
+            "completeness_before": comp_before, "completeness_after": comp_after, "imputed_cells": imputed,
+            "completeness_after_native": comp_native,
+            "validity_before": valid_before, "validity_after": valid_after,
+            "uniqueness_before": uniq_before, "uniqueness_after": uniq_after,
+            "consistency_before": cons_before, "consistency_after": 1.0,
+            "dq_score_before": before, "dq_score_after": after, "improvement_pts": after - before,
+            "rag_before": rag(before), "rag_after": rag(after),
+        })
+    return pd.DataFrame(rows)
+
+
+def overall_score(sc: pd.DataFrame) -> dict[str, Any]:
+    if sc.empty:
+        return {"before": None, "after": None, "rag": "n/a"}
+    w = sc["rows_raw"].clip(lower=1)
+    before = float((sc["dq_score_before"] * w).sum() / w.sum())
+    after = float((sc["dq_score_after"] * w).sum() / w.sum())
+    return {"before": before, "after": after, "rag": rag(after), "rag_before": rag(before)}
+
+
+def column_quality(quality: dict[str, Any], profiles: dict[str, Any], today: datetime | None = None) -> pd.DataFrame:
+    today = today or datetime.now()
+    rows = []
+    for tname, prof in profiles.items():
+        q = quality.get(tname, {})
+        imp = {c["column"]: c for c in q.get("imputation_checks", [])}
+        std: dict[str, int] = {}
+        for i in q.get("value_standardizations", []):
+            std[i.get("column")] = std.get(i.get("column"), 0) + int(i.get("rows", 0) or 0)
+        casts = {c["column"]: c for c in (q.get("timestamp_checks", []) + q.get("numeric_cast_checks", []))}
+        n = max(1, int(prof.get("rows", 0) or 0))
+        for c in prof.get("columns", []):
+            name, typ = c["name"], str(c.get("type", ""))
+            flags = []
+            distinct = int(c.get("distinct_count", 0) or 0)
+            nn = n - int(c.get("null_count", 0) or 0)
+            if distinct <= 1 and nn:
+                flags.append("constant")
+            if _num(c.get("null_percent")) >= 30:
+                flags.append("high_missing")
+            if typ.upper().startswith("VARCHAR") and nn and distinct / max(nn, 1) > 0.9 and nn > 100:
+                flags.append("high_cardinality_text")
+            mn = c.get("min")
+            if _NON_NEGATIVE.search(snake(name)) and isinstance(mn, (int, float)) and mn < 0:
+                flags.append("negative_values")
+            if any(t in typ.upper() for t in ("DATE", "TIMESTAMP")) and c.get("max") is not None:
+                try:
+                    if pd.Timestamp(c["max"]) > pd.Timestamp(today):
+                        flags.append("future_dates")
+                except Exception:
+                    pass
+            cast = casts.get(name, {})
+            rows.append({
+                "table": tname, "column": name, "type": typ, "rows": n,
+                "null_count": int(c.get("null_count", 0) or 0), "null_pct": _num(c.get("null_percent")) / 100,
+                "null_before": int((q.get("before_null_counts") or {}).get(name, 0)),
+                "distinct": distinct, "distinct_ratio": distinct / max(nn, 1),
+                "min": c.get("min"), "max": c.get("max"), "mean": c.get("mean"), "median": c.get("median"),
+                "imputed": int(imp.get(name, {}).get("missing_filled", 0) or 0),
+                "imputation": f"{imp[name]['strategy']}={imp[name]['value']}" if name in imp else "",
+                "values_standardised": std.get(name, 0),
+                "unparseable_values": int(cast.get("invalid_values", 0) or 0),
+                "flags": ", ".join(flags),
+            })
+    return pd.DataFrame(rows)
+
+
+def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, Any]] | None = None,
+                 outlier_summary: dict[str, Any] | None = None, date_validation: dict[str, Any] | None = None) -> pd.DataFrame:
+    """Step-by-step audit trail. Every row says what was done, to what, and how many rows/cells it touched."""
+    out: list[dict[str, Any]] = []
+
+    def add(stage: str, table: str, column: str, rule: str, detail: str, affected: int | str, before: int | None,
+            after: int | None, evidence: str = "", row_loss: str = "No") -> None:
+        pct = (float(affected) / before) if isinstance(affected, (int, float)) and before else None
+        out.append({"step": len(out) + 1, "stage": stage, "table": table, "column": column, "rule": rule, "detail": detail,
+                    "rows_or_cells_affected": affected, "rows_before": before, "rows_after": after,
+                    "pct_of_table": pct, "removes_rows": row_loss, "evidence": evidence})
+
+    for t, q in quality.items():
+        raw, clean = int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)
+        add("Ingest", t, "(all)", "Load source", f"Loaded {raw:,} source rows into an isolated working copy; source files are never modified.", raw, raw, raw)
+        add("Standardise", t, "(text columns)", "Trim whitespace; blank text -> NULL",
+            "Leading/trailing spaces removed and empty strings converted to NULL so they count as missing, not as a value.", "all text cells", raw, raw)
+        for i in q.get("value_standardizations", []):
+            sign = _sign_error(i)
+            add("Fix sign error" if sign else "Standardise category", t, i.get("column", ""), i.get("rule", ""),
+                f"'{i.get('from')}' -> '{i.get('to')}'", int(i.get("rows", 0) or 0), raw, raw, "value_standardization_log.csv")
+        for c in q.get("timestamp_checks", []):
+            if c.get("attempted"):
+                add("Type conversion", t, c["column"], "Parse text to TIMESTAMP",
+                    f"{c.get('action', '')}; {int(c.get('invalid_values', 0)):,} of {int(c.get('nonempty_values', 0)):,} values unparseable -> NULL, listed in invalid_timestamp_flags.csv",
+                    int(c.get("invalid_values", 0) or 0), raw, raw, "invalid_timestamp_flags.csv")
+        for c in q.get("numeric_cast_checks", []):
+            if c.get("attempted"):
+                add("Type conversion", t, c["column"], "Parse numeric text (currency, separators) to DOUBLE",
+                    f"{c.get('action', '')}; {int(c.get('invalid_values', 0)):,} unparseable -> NULL", int(c.get("invalid_values", 0) or 0), raw, raw)
+        for c in q.get("nonfinite_numeric_checks", []):
+            add("Type conversion", t, c["column"], "NaN/Infinity -> NULL", "Non-finite numbers cannot be summed or averaged.", int(c.get("count", 0)), raw, raw)
+        e, s_, d = int(q.get("empty_rows_removed", 0) or 0), int(q.get("sparse_rows_removed", 0) or 0), int(q.get("duplicate_rows_removed", 0) or 0)
+        add("Remove rows", t, "(row)", "Remove fully blank rows", "Rows with every field empty carry no information.", e, raw, raw - e, "", "Yes" if e else "No")
+        add("Remove rows", t, "(row)", "Remove near-empty rows (<=25% of columns filled)",
+            "Applied only when such rows are a small minority of a mostly-filled table, so naturally sparse tables are untouched.", s_, raw - e, raw - e - s_, "", "Yes" if s_ else "No")
+        add("Remove rows", t, "(row)", "Remove exact duplicate rows", "Entire row identical to another after standardisation (keeps the first).", d, raw - e - s_, clean, "", "Yes" if d else "No")
+        for c in q.get("imputation_checks", []):
+            add("Impute missing", t, c["column"], f"Fill NULL with {c['strategy']}",
+                f"{c['strategy']} = {c['value']}" + (f" (skewness {c['skewness']:.2f})" if c.get("skewness") is not None else ""),
+                int(c.get("missing_filled", 0) or 0), clean, clean, "Imputed values are model assumptions, not observations.")
+        add("Validate", t, "(all)", "Retention check", f"{clean:,} of {raw:,} rows retained ({clean / raw:.1%}).", raw - clean, raw, clean)
+    for r in applied_relationships or []:
+        add("Join", f"{r['fromTable']} -> {r['toTable']}", f"{r['fromColumn']} = {r['toColumn']}", "LEFT JOIN many-to-one (fan-out checked)",
+            f"Foreign-key coverage {float(r.get('fkValueCoverage', 1)):.1%}; unmatched facts are kept with NULL dimension values.", "n/a", None, None, "master_join_query.sql")
+    if outlier_summary:
+        for c in outlier_summary.get("columns", []):
+            if c.get("flagged_rows"):
+                add("Flag only", c["table"], c["column"], "IQR 1.5x outlier flag", "Flagged for review; values retained.", int(c["flagged_rows"]),
+                    int(c.get("non_null_values", 0)), int(c.get("non_null_values", 0)), "outlier_flags.csv")
+    if date_validation and date_validation.get("future_date_values"):
+        for k, v in (date_validation.get("future_date_by_column") or {}).items():
+            tb, _, col = k.partition(".")
+            add("Flag only", tb, col, "Future date flag", "Date later than the run time; retained and flagged.", int(v), None, None, date_validation.get("future_file", ""))
+    return pd.DataFrame(out)
+
+
+def _sev_by_pct(pct: float, hi: float, mid: float) -> str:
+    return "High" if pct >= hi else "Medium" if pct >= mid else "Low"
+
+
+def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_retention: float = 0.8,
+                    outlier_summary: dict[str, Any] | None = None, date_validation: dict[str, Any] | None = None,
+                    schema_validation: dict[str, Any] | None = None, applied_relationships: list[dict[str, Any]] | None = None,
+                    drift: list[dict[str, Any]] | None = None, business_warnings: list[str] | None = None,
+                    colq: pd.DataFrame | None = None) -> pd.DataFrame:
+    issues: list[dict[str, Any]] = []
+
+    def add(sev: str, cat: str, table: str, col: str, desc: str, affected: Any, pct: float | None, action: str,
+            residual: str, follow: str, owner: str, status: str) -> None:
+        issues.append({"issue_id": f"DQ-{len(issues) + 1:03d}", "severity": sev, "category": cat, "table": table, "column": col,
+                       "description": desc, "rows_affected": affected, "pct_affected": pct, "action_taken": action,
+                       "residual_risk": residual, "recommended_follow_up": follow, "owner": owner, "status": status})
+
+    for t, q in quality.items():
+        raw = max(1, int(q.get("raw_rows", 0) or 0))
+        ret = float(q.get("retention", 1.0) or 1.0)
+        if ret < min_retention and not q.get("retention_gate_exempt"):
+            add("High", "Retention", t, "(table)", f"Only {ret:.1%} of rows survived cleaning (threshold {min_retention:.0%}).", raw - int(q.get("cleaned_rows", 0)), 1 - ret,
+                "Rows removed per documented rules.", "Results may not represent the source population.", "Review removed rows in cleaning_log.csv with the data owner.", "Data owner", "Open")
+        d = int(q.get("duplicate_rows_removed", 0) or 0)
+        if d:
+            add(_sev_by_pct(d / raw, 0.05, 0.01), "Uniqueness", t, "(row)", f"{d:,} exact duplicate rows found in the source.", d, d / raw,
+                "Duplicates removed (first kept).", "Duplicates suggest a double-load or missing de-dup upstream; totals from the raw source would be overstated.",
+                "Add a unique constraint / idempotent load at the source.", "Data engineering", "Mitigated in cleaned copy; source fix open")
+        s_ = int(q.get("sparse_rows_removed", 0) or 0)
+        if s_:
+            add(_sev_by_pct(s_ / raw, 0.05, 0.01), "Completeness", t, "(row)", f"{s_:,} near-empty rows (<=25% of fields filled).", s_, s_ / raw,
+                "Removed to avoid fabricating observations through imputation.", "Low.", "Check the extract/export that produced partial rows.", "Data engineering", "Mitigated")
+        e = int(q.get("empty_rows_removed", 0) or 0)
+        if e:
+            add("Low", "Completeness", t, "(row)", f"{e:,} fully blank rows.", e, e / raw, "Removed.", "None.", "Trim blank lines at export.", "Data engineering", "Mitigated")
+        for c in q.get("timestamp_checks", []) + q.get("numeric_cast_checks", []):
+            inv, ne = int(c.get("invalid_values", 0) or 0), max(1, int(c.get("nonempty_values", 0) or 0))
+            if c.get("attempted") and inv:
+                kind = "date" if "TIMESTAMP" in str(c.get("action", "")) else "numeric"
+                add(_sev_by_pct(inv / ne, 0.05, 0.01), "Validity", t, c["column"], f"{inv:,} {kind} values could not be parsed ({inv / ne:.1%}).", inv, inv / ne,
+                    "Set to NULL and listed for review.", "Time- or value-based analysis excludes these rows.", "Validate formats at data entry; map the listed values.", "Source system owner", "Mitigated in cleaned copy; source fix open")
+        for c in q.get("imputation_checks", []):
+            m = int(c.get("missing_filled", 0) or 0)
+            if m:
+                pct = m / max(1, int(q.get("cleaned_rows", 1)))
+                add(_sev_by_pct(pct, 0.2, 0.05), "Completeness", t, c["column"], f"{m:,} missing values ({pct:.1%}) filled with {c['strategy']} {c['value']}.", m, pct,
+                    "Imputed in the cleaned copy.", "Imputation shrinks variance and biases segment comparisons toward the fill value." if pct >= 0.05 else "Minor.",
+                    "Treat results on this column as estimates; capture the real value upstream.", "Data owner", "Mitigated (estimated)")
+        std = [i for i in q.get("value_standardizations", []) if not _sign_error(i)]
+        if std:
+            rows = sum(int(i.get("rows", 0) or 0) for i in std)
+            add(_sev_by_pct(rows / raw, 0.10, 0.02), "Consistency", t, ", ".join(sorted({str(i.get('column')) for i in std}))[:80],
+                f"{len(std)} inconsistent spellings/cases/abbreviations merged across {rows:,} values.", rows, rows / raw, "Standardised to the dominant form.",
+                "A merge is a judgement; review the mapping.", "Use a controlled vocabulary / lookup at entry.", "Data governance", "Mitigated; review mapping")
+        sg = [i for i in q.get("value_standardizations", []) if _sign_error(i)]
+        for i in sg:
+            add("Medium", "Validity", t, i.get("column", ""), f"{int(i.get('rows', 0)):,} negative values in a quantity that cannot be negative.", int(i.get("rows", 0)), int(i.get("rows", 0)) / raw,
+                "Sign flipped to absolute value (rare-typo rule).", "If the negatives were real (returns), totals are now overstated.", "Confirm whether negatives are returns/credits.", "Source system owner", "Mitigated (assumption)")
+
+    if colq is not None and not colq.empty:
+        for r in colq.itertuples():
+            fl = r.flags or ""
+            if "high_missing" in fl:
+                add(_sev_by_pct(r.null_pct, 0.5, 0.3), "Completeness", r.table, r.column, f"{r.null_pct:.1%} of values are still missing after cleaning.", int(r.null_count), r.null_pct,
+                    "Left as NULL (or imputed - see column_quality.csv).", "Analyses using this column cover only part of the data.", "Improve capture or drop from analyses.", "Data owner", "Open")
+            if "constant" in fl:
+                add("Low", "Relevance", r.table, r.column, "Column has a single value; it carries no analytical information.", int(r.rows), 1.0, "None.", "None.", "Drop from the model.", "Analytics", "Open")
+            if "future_dates" in fl:
+                add("Medium", "Validity", r.table, r.column, f"Dates extend beyond the run date (max {r.max}).", None, None, "Flagged in future_date_flags.csv; not removed.",
+                    "Forecast/scheduled dates mixed with actuals would distort time series.", "Confirm whether these are scheduled/planned values.", "Source system owner", "Open")
+            if "negative_values" in fl:
+                add("Low", "Validity", r.table, r.column, f"Negative values present (min {r.min}).", None, None, "Retained.", "May be refunds/credits or errors.", "Confirm business meaning.", "Business owner", "Open")
+    if date_validation:
+        for k, v in (date_validation.get("future_date_by_column") or {}).items():
+            tb, _, col = k.partition(".")
+            add("Medium", "Validity", tb, col, f"{int(v):,} future-dated values.", int(v), None, "Flagged; rows retained.", "Distorts recency and time series.", "Confirm they are planned dates.", "Source system owner", "Open")
+    for c in (outlier_summary or {}).get("columns", []):
+        if c.get("flagged_rows") and float(c.get("flagged_percent", 0)) >= 1.0:
+            add("Medium" if float(c["flagged_percent"]) >= 5 else "Low", "Outliers", c["table"], c["column"],
+                f"{int(c['flagged_rows']):,} values ({float(c['flagged_percent']):.2f}%) outside the 1.5xIQR fences.", int(c["flagged_rows"]), float(c["flagged_percent"]) / 100,
+                "Flagged in outlier_flags.csv; retained.", "A few extreme rows can dominate totals and averages.", "Verify against source; keep if genuine.", "Domain expert", "Open - needs review")
+    for r in applied_relationships or []:
+        cov = float(r.get("fkValueCoverage", 1.0))
+        if cov < 1.0:
+            add("High" if cov < 0.9 else "Medium", "Referential integrity", r["fromTable"], r["fromColumn"],
+                f"Only {cov:.1%} of {r['fromColumn']} values exist in {r['toTable']}.{r['toColumn']}.", None, 1 - cov,
+                "LEFT JOIN keeps unmatched rows with NULL dimension attributes.", "Breakdowns by the joined dimension omit the unmatched share.", "Fix missing dimension rows or orphan keys.", "Data engineering", "Open")
+    for w in drift or []:
+        add("Medium", "Schema drift", "(multiple)", str(w.get("normalized_column", "")), f"Same-named column has differing types across tables: {w.get('types')}.", None, None,
+            "None.", "Joins/unions may silently coerce values.", "Align types in the source schemas.", "Data engineering", "Open")
+    for err in (schema_validation or {}).get("errors", [])[:10]:
+        add("Medium", "Schema", "(multiple)", "", str(err)[:240], None, None, "None.", "Contract violation.", "Review against the profile contract.", "Data engineering", "Open")
+    for w in business_warnings or []:
+        add("Medium", "Business logic", "(analysis)", "", str(w)[:240], None, None, "Reported in the analysis.", "Derived metrics may be misleading.", "Check timestamp/timezone handling and metric definitions.", "Analytics", "Open")
+
+    df = pd.DataFrame(issues)
+    if not df.empty:
+        order = {"High": 0, "Medium": 1, "Low": 2}
+        df = df.sort_values(by=["severity", "category"], key=lambda s: s.map(order) if s.name == "severity" else s, kind="stable").reset_index(drop=True)
+        df["issue_id"] = [f"DQ-{i:03d}" for i in range(1, len(df) + 1)]
+    return df

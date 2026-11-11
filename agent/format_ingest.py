@@ -1,0 +1,488 @@
+"""Input format discovery and conversion for the multi-dataset pipeline.
+
+Readers return DuckDB-friendly CSV staging files for formats that DuckDB
+does not read directly. Staging files live under the pipeline's temp folder
+and are removed after the run.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+from urllib.parse import quote
+
+from .ingest import detect_file_encoding
+
+
+SUPPORTED_FORMATS = {
+    ".csv", ".xlsx", ".xls", ".xlsm", ".tsv", ".json", ".jsonl",
+    ".parquet", ".sqlite", ".db", ".sql", ".feather", ".orc",
+    ".h5", ".hdf5", ".sav", ".sas7bdat", ".dta", ".pkl",
+    ".pickle", ".txt", ".xml",
+}
+PICKLE_FORMATS = {".pkl", ".pickle"}
+
+
+def safe_name(value: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9_]+", "_", value).strip("_").lower()
+    value = value or "table"
+    if value[0].isdigit():
+        value = "t_" + value
+    return value[:100]
+
+
+def unique_headers(values: Iterable[Any]) -> list[str]:
+    headers: list[str] = []
+    used: set[str] = set()
+    for index, value in enumerate(values, start=1):
+        name = str(value).strip() if value is not None else ""
+        name = name or f"column_{index}"
+        base = name
+        suffix = 2
+        while name.casefold() in used:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        used.add(name.casefold())
+        headers.append(name)
+    return headers
+
+
+def _staging_token(path: Path) -> str:
+    identity = path.resolve().as_posix().casefold().encode("utf-8")
+    return hashlib.sha1(identity).hexdigest()[:10]
+
+def _excel_xlsx_to_csv(path: Path, staging: Path) -> list[tuple[str, Path]]:
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    results: list[tuple[str, Path]] = []
+    try:
+        for index, sheet in enumerate(workbook.worksheets, start=1):
+            rows = sheet.iter_rows(values_only=True)
+            first = next(rows, None)
+            if first is None:
+                continue
+            headers = unique_headers(first)
+            target = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_{index}.csv"
+            with target.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(headers)
+                for row in rows:
+                    values = list(row[: len(headers)])
+                    values.extend([None] * (len(headers) - len(values)))
+                    writer.writerow(values)
+            results.append((safe_name(f"{path.stem}_{sheet.title}"), target))
+    finally:
+        workbook.close()
+    return results
+
+
+def _excel_xls_to_csv(path: Path, staging: Path) -> list[tuple[str, Path]]:
+    import xlrd
+
+    workbook = xlrd.open_workbook(str(path), on_demand=True)
+    results: list[tuple[str, Path]] = []
+    try:
+        for index, sheet in enumerate(workbook.sheets(), start=1):
+            if sheet.nrows == 0:
+                continue
+            headers = unique_headers(sheet.row_values(0))
+            target = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_{index}.csv"
+            with target.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(headers)
+                for row_index in range(1, sheet.nrows):
+                    row = []
+                    for cell in sheet.row(row_index)[: len(headers)]:
+                        value = cell.value
+                        if cell.ctype == xlrd.XL_CELL_DATE:
+                            try:
+                                value = xlrd.xldate.xldate_as_datetime(
+                                    value, workbook.datemode
+                                ).isoformat()
+                            except (ValueError, OverflowError):
+                                value = str(value)
+                        row.append(value)
+                    row.extend([None] * (len(headers) - len(row)))
+                    writer.writerow(row)
+            results.append((safe_name(f"{path.stem}_{sheet.name}"), target))
+    finally:
+        workbook.release_resources()
+    return results
+
+
+def _write_frames(
+    table_name: str,
+    frames: Iterable[Any],
+    target: Path,
+) -> tuple[str, Path]:
+    first = True
+    wrote_header = False
+    for frame in frames:
+        if frame is None:
+            continue
+        if not hasattr(frame, "to_csv"):
+            import pandas as pd
+
+            frame = pd.DataFrame(frame)
+        headers = unique_headers(frame.columns)
+        frame = frame.copy()
+        frame.columns = headers
+        frame.to_csv(
+            target,
+            index=False,
+            mode="w" if first else "a",
+            header=first,
+            encoding="utf-8-sig" if first else "utf-8",
+        )
+        first = False
+        wrote_header = True
+
+    if not wrote_header:
+        raise ValueError(f"No tabular data found in {table_name}.")
+    return safe_name(table_name), target
+
+
+def _generic_hdf5_frames(path: Path) -> Iterator[tuple[str, Iterable[Any]]]:
+    import h5py
+    import pandas as pd
+
+    found = False
+    with h5py.File(path, "r") as hdf:
+        datasets: list[tuple[str, Any]] = []
+
+        def collect(name: str, node: Any) -> None:
+            if isinstance(node, h5py.Dataset) and node.ndim in {1, 2}:
+                datasets.append((name, node))
+
+        hdf.visititems(collect)
+        for name, dataset in datasets:
+            found = True
+            table_name = name.replace("/", "_")
+
+            def chunks(dataset=dataset, table_name=table_name):
+                for offset in range(0, dataset.shape[0], 100_000):
+                    values = dataset[offset : offset + 100_000]
+                    if dataset.dtype.names:
+                        frame = pd.DataFrame.from_records(values)
+                    elif dataset.ndim == 1:
+                        frame = pd.DataFrame({table_name: values})
+                    else:
+                        raw_columns = dataset.attrs.get("columns")
+                        if raw_columns is not None and len(raw_columns) == values.shape[1]:
+                            columns = [
+                                item.decode("utf-8") if isinstance(item, bytes) else str(item)
+                                for item in raw_columns
+                            ]
+                        else:
+                            columns = [f"column_{index + 1}" for index in range(values.shape[1])]
+                        frame = pd.DataFrame(values, columns=columns)
+                    yield frame
+
+            yield table_name, chunks()
+
+    if not found:
+        raise ValueError(
+            f"No one- or two-dimensional datasets found in HDF5 file {path.name}."
+        )
+
+def _pandas_frames(path: Path, suffix: str) -> Iterator[tuple[str, Iterable[Any]]]:
+    if suffix in {".sav", ".sas7bdat"}:
+        import pyreadstat
+
+        reader = pyreadstat.read_sav if suffix == ".sav" else pyreadstat.read_sas7bdat
+
+        def chunks():
+            for frame, _metadata in pyreadstat.read_file_in_chunks(
+                reader, str(path), chunksize=100_000
+            ):
+                yield frame
+
+        yield path.stem, chunks()
+        return
+
+    if suffix == ".dta":
+        import pandas as pd
+
+        reader = pd.read_stata(path, iterator=True, chunksize=100_000)
+        try:
+            yield path.stem, iter(reader)
+        finally:
+            reader.close()
+        return
+
+    if suffix in {".h5", ".hdf5"}:
+        import pandas as pd
+
+        try:
+            store = pd.HDFStore(path, mode="r")
+        except Exception:
+            yield from _generic_hdf5_frames(path)
+            return
+        with store:
+            keys = store.keys()
+            if not keys:
+                store.close()
+                yield from _generic_hdf5_frames(path)
+                return
+            for index, key in enumerate(keys, start=1):
+                try:
+                    frames = store.select(key, chunksize=100_000)
+                except (TypeError, ValueError):
+                    frames = (store.select(key),)
+                yield f"{path.stem}_{key.strip('/') or index}", frames
+        return
+
+    if suffix in {".pkl", ".pickle"}:
+        import pandas as pd
+
+        value = pd.read_pickle(path)
+        if isinstance(value, pd.Series):
+            value = value.to_frame()
+        if not isinstance(value, pd.DataFrame):
+            raise ValueError(
+                f"{path.name} contains {type(value).__name__}; only a pandas "
+                "DataFrame or Series can be analyzed from a pickle file."
+            )
+        yield path.stem, (value,)
+        return
+
+    if suffix == ".xml":
+        import pandas as pd
+
+        try:
+            frame = pd.read_xml(path)
+        except Exception as exc:
+            raise ValueError(
+                f"Could not read XML file {path.name}. Ensure it contains a "
+                "repeating record/row structure."
+            ) from exc
+        if frame is None:
+            raise ValueError(f"XML file {path.name} has no tabular records.")
+        yield path.stem, (frame,)
+        return
+
+    if suffix == ".feather":
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        try:
+            with pa.memory_map(str(path), "r") as source:
+                reader = ipc.open_file(source)
+                yield path.stem, (
+                    reader.get_batch(index).to_pandas()
+                    for index in range(reader.num_record_batches)
+                )
+            return
+        except (pa.ArrowInvalid, OSError):
+            import pandas as pd
+
+            # Feather v1 files do not support record-batch iteration.
+            yield path.stem, (pd.read_feather(path),)
+        return
+
+    if suffix == ".orc":
+        import pyarrow.orc as orc
+
+        reader = orc.ORCFile(path)
+        yield path.stem, (
+            reader.read_stripe(index).to_pandas()
+            for index in range(reader.nstripes)
+        )
+        return
+
+    raise ValueError(f"No conversion reader is configured for {suffix}.")
+
+
+def _convert_tabular_file(path: Path, staging: Path) -> list[tuple[str, Path]]:
+    suffix = path.suffix.lower()
+    results: list[tuple[str, Path]] = []
+    for table_name, frames in _pandas_frames(path, suffix):
+        target = staging / f"{safe_name(table_name)}_{_staging_token(path)}.csv"
+        results.append(_write_frames(table_name, frames, target))
+    return results
+
+
+def _sqlite_uri(path: Path) -> str:
+    absolute = path.resolve().as_posix()
+    return f"file:{quote(absolute, safe='/:')}?mode=ro"
+
+
+def _sqlite_tables_to_csv(
+    database: Path,
+    staging: Path,
+    source_name: str,
+) -> list[tuple[str, Path]]:
+    connection = sqlite3.connect(_sqlite_uri(database), uri=True)
+    results: list[tuple[str, Path]] = []
+    try:
+        tables = connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        for index, (table_name,) in enumerate(tables, start=1):
+            escaped = str(table_name).replace('"', '""')
+            cursor = connection.execute(f'SELECT * FROM "{escaped}"')
+            headers = [item[0] for item in cursor.description or []]
+            if not headers:
+                continue
+            headers = unique_headers(headers)
+            target = staging / f"{safe_name(source_name)}_{_staging_token(database)}_{index}.csv"
+            with target.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(headers)
+                while batch := cursor.fetchmany(10_000):
+                    writer.writerows(
+                        [value.hex() if isinstance(value, bytes) else value for value in row]
+                        for row in batch
+                    )
+            results.append((safe_name(f"{source_name}_{table_name}"), target))
+    finally:
+        connection.close()
+    if not results:
+        raise ValueError(f"No user tables found inside {database.name}.")
+    return results
+
+
+def _sql_dump_to_sqlite(path: Path, staging: Path) -> list[tuple[str, Path]]:
+    import sqlparse
+
+    database = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_import.sqlite"
+    connection = sqlite3.connect(database)
+    try:
+        sql_text = path.read_text(encoding="utf-8-sig")
+        for statement in sqlparse.split(sql_text):
+            statement = sqlparse.format(statement, strip_comments=True).strip().rstrip(";").strip()
+            if not statement:
+                continue
+            allowed = re.match(
+                r"^(?:CREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?TABLE\b|"
+                r"CREATE\s+(?:UNIQUE\s+)?INDEX\b|"
+                r"INSERT(?:\s+OR\s+(?:ROLLBACK|ABORT|REPLACE|FAIL|IGNORE))?\s+INTO\b|"
+                r"REPLACE\s+INTO\b|BEGIN(?:\s+TRANSACTION)?\b|"
+                r"COMMIT\b|END(?:\s+TRANSACTION)?\b|"
+                r"ROLLBACK(?:\s+TRANSACTION)?\b|"
+                r"DELETE\s+FROM\s+sqlite_sequence\b|"
+                r"PRAGMA\s+foreign_keys\s*=\s*(?:ON|OFF)\b)",
+                statement,
+                flags=re.IGNORECASE,
+            )
+            if not allowed:
+                raise ValueError(
+                    f"SQL file {path.name} contains a statement this importer "
+                    "does not allow. Only SQLite CREATE TABLE, CREATE INDEX, "
+                    "INSERT/REPLACE, transaction, and foreign_keys PRAGMA "
+                    "statements are accepted."
+                )
+            connection.executescript(statement + ";")
+    except sqlite3.Error as exc:
+        raise ValueError(f"Could not import SQLite SQL dump {path.name}: {exc}") from exc
+    finally:
+        connection.close()
+    return _sqlite_tables_to_csv(database, staging, path.stem)
+
+
+def detect_delimiter(path: Path, candidates: tuple[str, ...] = (",", ";", "\t", "|")) -> str:
+    """Pick the field delimiter of a UTF-8 text table by how consistently it splits rows.
+
+    A hardcoded ``,`` turns every semicolon-separated export (the default of Excel in many
+    locales) into a single giant column, so nothing downstream can clean or analyse it.
+    Each candidate is scored on the first rows with the csv module (so quoted fields that
+    contain the delimiter are respected): it must yield 2+ fields, and the same field count
+    on at least 80% of rows. Ties keep the order of ``candidates``; no signal means ``,``.
+    """
+    limit = 256_000
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+        sample = handle.read(limit)
+    if len(sample) >= limit and "\n" in sample:
+        sample = sample[: sample.rindex("\n")]  # drop a record cut in half by the read limit
+
+    best, best_score = ",", 0.0
+    for delimiter in candidates:
+        try:
+            rows = [r for r in csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter) if r][:300]
+        except csv.Error:
+            continue
+        if len(rows) < 1:
+            continue
+        counts: dict[int, int] = {}
+        for row in rows:
+            counts[len(row)] = counts.get(len(row), 0) + 1
+        modal_fields, modal_rows = max(counts.items(), key=lambda item: (item[1], item[0]))
+        consistency = modal_rows / len(rows)
+        if modal_fields >= 2 and consistency >= 0.8 and consistency > best_score:
+            best, best_score = delimiter, consistency
+    return best
+
+
+def _ensure_utf8_text(path: Path, staging: Path) -> Path:
+    """Return a path DuckDB can read as UTF-8.
+
+    DuckDB's CSV reader is strict UTF-8 and raises InvalidInputException on cp1252 /
+    latin-1 / UTF-16 files (e.g. Northwind's customers.csv). Files that are already valid
+    UTF-8 are used in place; anything else is streamed into a UTF-8 copy in ``staging``.
+    Line endings are preserved byte-for-byte (newline="").
+    """
+    encoding = detect_file_encoding(path)
+    if encoding in {"utf-8", "utf-8-sig"}:  # DuckDB reads a UTF-8 BOM natively
+        return path
+    target = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_utf8{path.suffix.lower()}"
+    with path.open("r", encoding=encoding, newline="") as src, \
+            target.open("w", encoding="utf-8", newline="") as dst:
+        while True:
+            chunk = src.read(1024 * 1024)
+            if not chunk:
+                break
+            dst.write(chunk)
+    return target
+
+
+def expand_sources(
+    files: list[Path],
+    staging: Path,
+    allow_pickle: bool = False,
+) -> list[tuple[str, Path, str]]:
+    """Return (table name, path, reader kind) tuples for the DuckDB loader."""
+    staging.mkdir(parents=True, exist_ok=True)
+    sources: list[tuple[str, Path, str]] = []
+
+    for path in files:
+        suffix = path.suffix.lower()
+        if suffix in PICKLE_FORMATS and not allow_pickle:
+            raise ValueError(
+                f"{path.name} is a pickle file. Pickle can execute code while "
+                "loading. Only continue if you trust this file; enable the "
+                "pickle trust option in the UI or use --allow-pickle in CLI."
+            )
+
+        if suffix in {".xlsx", ".xlsm"}:
+            converted = _excel_xlsx_to_csv(path, staging)
+            sources.extend((name, target, "csv") for name, target in converted)
+        elif suffix == ".xls":
+            converted = _excel_xls_to_csv(path, staging)
+            sources.extend((name, target, "csv") for name, target in converted)
+        elif suffix in {".sqlite", ".db"}:
+            converted = _sqlite_tables_to_csv(path, staging, path.stem)
+            sources.extend((name, target, "csv") for name, target in converted)
+        elif suffix == ".sql":
+            converted = _sql_dump_to_sqlite(path, staging)
+            sources.extend((name, target, "csv") for name, target in converted)
+        elif suffix in {
+            ".feather", ".orc", ".h5", ".hdf5", ".sav", ".sas7bdat",
+            ".dta", ".pkl", ".pickle", ".xml",
+        }:
+            converted = _convert_tabular_file(path, staging)
+            sources.extend((name, target, "csv") for name, target in converted)
+        elif suffix in {".csv", ".tsv", ".txt"}:
+            sources.append((safe_name(path.stem), _ensure_utf8_text(path, staging), suffix[1:]))
+        elif suffix in {".json", ".jsonl", ".parquet"}:
+            sources.append((safe_name(path.stem), path, suffix[1:]))
+        else:
+            raise ValueError(f"Unsupported input extension: {path.suffix}")
+
+    return sources

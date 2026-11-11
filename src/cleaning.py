@@ -1,0 +1,229 @@
+"""Schema, timestamp and scalable outlier checks used by the DuckDB pipeline."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+import re
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+
+class ColumnProfileContract(BaseModel):
+    """Strict shape for a measured column profile."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str = Field(min_length=1)
+    type: str = Field(min_length=1)
+    rows: int = Field(ge=0)
+    null_count: int = Field(ge=0)
+    null_percent: float = Field(ge=0, le=100)
+    distinct_count: int = Field(ge=0)
+    min: Any = None
+    max: Any = None
+    mean: Any = None
+    median: Any = None
+
+
+class TableProfileContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    rows: int = Field(ge=0)
+    columns: list[ColumnProfileContract]
+
+
+def validate_schema_profiles(profiles: dict[str, Any]) -> dict[str, Any]:
+    """Validate generated schema metadata and report all table-level issues."""
+    errors: list[str] = []
+    for table_name, payload in profiles.items():
+        try:
+            table = TableProfileContract.model_validate(payload)
+            names = [column.name.casefold() for column in table.columns]
+            if len(names) != len(set(names)):
+                errors.append(f"{table_name}: duplicate column names after case folding")
+            numeric_contract = {
+                "price", "freightvalue", "paymentvalue", "reviewscore",
+                "latitude", "longitude", "productweightg", "paymentinstallments",
+            }
+            for column in table.columns:
+                if column.rows != table.rows:
+                    errors.append(f"{table_name}.{column.name}: profile row count mismatch")
+                if column.null_count > table.rows:
+                    errors.append(f"{table_name}.{column.name}: null_count exceeds row count")
+                normalized = re.sub(r"[^a-z0-9]", "", column.name.casefold())
+                dtype = column.type.upper()
+                if normalized in numeric_contract and not any(
+                    token in dtype for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")
+                ):
+                    errors.append(f"{table_name}.{column.name}: expected numeric type, got {column.type}")
+                if is_date_like_column(column.name) and "VARCHAR" in dtype:
+                    errors.append(f"{table_name}.{column.name}: date-like column remains text; review invalid timestamp flags")
+        except ValidationError as exc:
+            errors.append(f"{table_name}: {exc.errors(include_url=False)}")
+    return {"valid": not errors, "errors": errors, "tables_checked": len(profiles), "validator": "pydantic strict profile contract"}
+
+
+def is_date_like_column(name: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+    if normalized.endswith(("createdby", "updatedby", "lastupdatedby")):
+        return False
+    return any(token in normalized for token in (
+        "date", "timestamp", "datetime", "_at", "created", "updated",
+        "purchase", "delivery", "approved", "shipped", "delivered",
+    ))
+
+
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _sql_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def detect_iqr_outliers(
+    con: Any,
+    clean_tables: dict[str, str],
+    profiles: dict[str, Any],
+    output_path: Path,
+) -> dict[str, Any]:
+    """Flag IQR outliers in numeric measures across every table; never delete rows."""
+    queries: list[str] = []
+    summary: list[dict[str, Any]] = []
+    for source_name, physical_table in clean_tables.items():
+        for column in profiles[source_name]["columns"]:
+            name = str(column["name"])
+            normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+            dtype = str(column["type"]).upper()
+            identifier_like = normalized.endswith(("id", "key", "code", "zipcode", "postalcode", "phonenumber"))
+            if not any(token in dtype for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")) or identifier_like or is_date_like_column(name):
+                continue
+            col = _sql_identifier(name)
+            table = _sql_identifier(physical_table)
+            query = (
+                "WITH numeric_values AS (SELECT "
+                f"CAST(t.{_sql_identifier('__agent_source_row__')} AS BIGINT) AS source_row, "
+                f"TRY_CAST(t.{col} AS DOUBLE) AS value FROM {table} t "
+                f"WHERE t.{col} IS NOT NULL AND isfinite(TRY_CAST(t.{col} AS DOUBLE))"
+                "), scale AS (SELECT NULLIF(MAX(ABS(value)), 0.0) AS factor FROM numeric_values), "
+                "scaled AS (SELECT source_row, value, "
+                "CASE WHEN factor IS NULL THEN value ELSE value / factor END AS scaled_value "
+                "FROM numeric_values CROSS JOIN scale), "
+                "bounds AS (SELECT quantile_cont(scaled_value, 0.25) AS q1, "
+                "quantile_cont(scaled_value, 0.75) AS q3 FROM scaled), scored AS (SELECT "
+                "scaled.source_row, scaled.value, scaled.scaled_value, bounds.q1, bounds.q3, "
+                "(bounds.q3 - bounds.q1) AS iqr, scale.factor "
+                "FROM scaled CROSS JOIN bounds CROSS JOIN scale) SELECT "
+                f"{_sql_literal(source_name)} AS source_table, source_row, "
+                f"{_sql_literal(name)} AS column_name, value, "
+                "q1 * COALESCE(factor, 1.0) AS q1, q3 * COALESCE(factor, 1.0) AS q3, "
+                "iqr * COALESCE(factor, 1.0) AS iqr, "
+                "(q1 - 1.5 * iqr) * COALESCE(factor, 1.0) AS lower_bound, "
+                "(q3 + 1.5 * iqr) * COALESCE(factor, 1.0) AS upper_bound "
+                "FROM scored WHERE scaled_value < q1 - 1.5 * iqr "
+                "OR scaled_value > q3 + 1.5 * iqr"
+            )
+            count, non_null = con.execute(
+                f"SELECT (SELECT COUNT(*) FROM ({query}) flagged), "
+                f"(SELECT COUNT(*) FROM {table} WHERE {col} IS NOT NULL)"
+            ).fetchone()
+            count, non_null = int(count or 0), int(non_null or 0)
+            summary.append({
+                "table": source_name,
+                "column": name,
+                "method": "IQR 1.5x",
+                "flagged_rows": count,
+                "non_null_values": non_null,
+                "flagged_percent": round(count * 100 / non_null, 3) if non_null else 0.0,
+            })
+            queries.append(query)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if queries:
+        union = " UNION ALL ".join(f"({query})" for query in queries)
+        con.execute(f"COPY ({union}) TO {_sql_literal(str(output_path))} (HEADER, DELIMITER ',')")
+    else:
+        output_path.write_text("source_table,source_row,column_name,value,q1,q3,iqr,lower_bound,upper_bound\n", encoding="utf-8")
+    return {
+        "method": "IQR 1.5x",
+        "flagged_rows": sum(item["flagged_rows"] for item in summary),
+        "columns": summary,
+        "file": output_path.name,
+        "rows_removed": 0,
+    }
+
+
+def write_timestamp_flags(
+    con: Any,
+    raw_tables: dict[str, str],
+    clean_tables: dict[str, str],
+    profiles: dict[str, Any],
+    quality: dict[str, Any],
+    invalid_output: Path,
+    future_output: Path,
+) -> dict[str, Any]:
+    """Write row-level invalid and future date flags without dropping rows."""
+    qi = _sql_identifier
+    ql = _sql_literal
+    invalid_queries: list[str] = []
+    future_queries: list[str] = []
+    invalid_counts: dict[str, int] = {}
+    future_counts: dict[str, int] = {}
+
+    for name, details in quality.items():
+        raw = qi(raw_tables[name])
+        parsers = {
+            str(item["column"]): item["parse_sql"]
+            for item in details.get("timestamp_checks", [])
+            if item.get("converted") and item.get("parse_sql")
+        }
+        for item in details.get("timestamp_checks", []):
+            if not item.get("attempted") or not item.get("invalid_values"):
+                continue
+            col_name = str(item["column"])
+            col = qi(col_name)
+            # Same parser the cleaning step used (multi-format), so the flagged rows match the count.
+            expr = item.get("parse_sql") or f"TRY_CAST(NULLIF(TRIM(CAST({col} AS VARCHAR)), '') AS TIMESTAMP)"
+            query = (
+                f"SELECT {ql(name)} AS source_table, CAST({qi('__agent_source_row__')} AS BIGINT) AS source_row, "
+                f"{ql(item['column'])} AS column_name, CAST({col} AS VARCHAR) AS raw_value "
+                f"FROM {raw} WHERE NULLIF(TRIM(CAST({col} AS VARCHAR)), '') IS NOT NULL AND {expr} IS NULL"
+            )
+            invalid_queries.append(query)
+            invalid_counts[f"{name}.{item['column']}"] = int(item["invalid_values"])
+
+        for column in details.get("columns", []):
+            col_name = str(column["name"])
+            source_type = str(column.get("type", "")).upper()
+            if not is_date_like_column(col_name) or not any(
+                token in source_type for token in ("VARCHAR", "DATE", "TIMESTAMP")
+            ):
+                continue
+            col = qi(col_name)
+            table = raw
+            query = (
+                f"SELECT {ql(name)} AS source_table, CAST({qi('__agent_source_row__')} AS BIGINT) AS source_row, "
+                f"{ql(col_name)} AS column_name, CAST({col} AS VARCHAR) AS future_value "
+                f"FROM {table} WHERE {parsers.get(col_name, f'TRY_CAST({col} AS TIMESTAMP)')} > CURRENT_TIMESTAMP"
+            )
+            count = int(con.execute(f"SELECT COUNT(*) FROM ({query}) future_rows").fetchone()[0])
+            if count:
+                future_queries.append(query)
+                future_counts[f"{name}.{col_name}"] = count
+
+    invalid_output.parent.mkdir(parents=True, exist_ok=True)
+    future_output.parent.mkdir(parents=True, exist_ok=True)
+    if invalid_queries:
+        con.execute(f"COPY ({' UNION ALL '.join(f'({q})' for q in invalid_queries)}) TO {ql(str(invalid_output))} (HEADER, DELIMITER ',')")
+    else:
+        invalid_output.write_text("source_table,source_row,column_name,raw_value\n", encoding="utf-8")
+    if future_queries:
+        con.execute(f"COPY ({' UNION ALL '.join(f'({q})' for q in future_queries)}) TO {ql(str(future_output))} (HEADER, DELIMITER ',')")
+    else:
+        future_output.write_text("source_table,source_row,column_name,future_value\n", encoding="utf-8")
+    return {
+        "invalid_timestamp_values": sum(invalid_counts.values()),
+        "invalid_timestamp_by_column": invalid_counts,
+        "future_date_values": sum(future_counts.values()),
+        "future_date_by_column": future_counts,
+        "invalid_file": invalid_output.name,
+        "future_file": future_output.name,
+        "rows_removed": 0,
+    }

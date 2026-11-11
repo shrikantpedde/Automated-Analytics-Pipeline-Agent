@@ -1,0 +1,1010 @@
+{
+  "summary": {
+    "total_delivered_orders": 96478,
+    "delayed_orders": 7826,
+    "delay_rate": 0.08111693857667032,
+    "avg_delay_days": 9.551775917880569,
+    "avg_fulfillment_days": 2.799076084556805,
+    "avg_carrier_days": 9.330297057983126
+  },
+  "delay_by_category": [
+    {
+      "primary_category": "agro_industry_and_commerce",
+      "total_orders": 177,
+      "delayed_orders": 9,
+      "avg_delay_days": -10.564726145637163,
+      "avg_fulfillment_days": 2.4551681837204438,
+      "avg_carrier_days": 8.32992368957941,
+      "delay_rate": 0.05084745762711865
+    },
+    {
+      "primary_category": "air_conditioning",
+      "total_orders": 245,
+      "delayed_orders": 10,
+      "avg_delay_days": -13.21212178760393,
+      "avg_fulfillment_days": 3.3372817932728647,
+      "avg_carrier_days": 8.100875992063491,
+      "delay_rate": 0.04081632653061224
+    },
+    {
+      "primary_category": "art",
+      "total_orders": 193,
+      "delayed_orders": 15,
+      "avg_delay_days": -12.191190630397237,
+      "avg_fulfillment_days": 3.430581582229898,
+      "avg_carrier_days": 7.287282011610055,
+      "delay_rate": 0.07772020725388601
+    },
+    {
+      "primary_category": "arts_and_craftmanship",
+      "total_orders": 22,
+      "delayed_orders": 2,
+      "avg_delay_days": -6.070763362794613,
+      "avg_fulfillment_days": 1.43583648989899,
+      "avg_carrier_days": 3.5885637626262623,
+      "delay_rate": 0.09090909090909091
+    },
+    {
+      "primary_category": "audio",
+      "total_orders": 344,
+      "delayed_orders": 45,
+      "avg_delay_days": -9.327265793227822,
+      "avg_fulfillment_days": 2.5494622093023254,
+      "avg_carrier_days": 10.4861534708764,
+      "delay_rate": 0.1308139534883721
+    },
+    {
+      "primary_category": "auto",
+      "total_orders": 3795,
+      "delayed_orders": 328,
+      "avg_delay_days": -10.492799711776879,
+      "avg_fulfillment_days": 2.48834350753916,
+      "avg_carrier_days": 9.421244890201878,
+      "delay_rate": 0.08642951251646903
+    },
+    {
+      "primary_category": "baby",
+      "total_orders": 2760,
+      "delayed_orders": 256,
+      "avg_delay_days": -10.760040635064412,
+      "avg_fulfillment_days": 2.9460503723832527,
+      "avg_carrier_days": 9.360934468095813,
+      "delay_rate": 0.0927536231884058
+    },
+    {
+      "primary_category": "bed_bath_table",
+      "total_orders": 9184,
+      "delayed_orders": 808,
+      "avg_delay_days": -10.652477662188266,
+      "avg_fulfillment_days": 2.7643082565509536,
+      "avg_carrier_days": 9.856495088327929,
+      "delay_rate": 0.08797909407665505
+    },
+    {
+      "primary_category": "books_general_interest",
+      "total_orders": 493,
+      "delayed_orders": 34,
+      "avg_delay_days": -11.187854938271604,
+      "avg_fulfillment_days": 2.609225030050334,
+      "avg_carrier_days": 8.441883139491118,
+      "delay_rate": 0.06896551724137931
+    },
+    {
+      "primary_category": "books_imported",
+      "total_orders": 50,
+      "delayed_orders": 2,
+      "avg_delay_days": -10.441372685185186,
+      "avg_fulfillment_days": 2.5202604166666664,
+      "avg_carrier_days": 5.243503935185186,
+      "delay_rate": 0.04
+    },
+    {
+      "primary_category": "books_technical",
+      "total_orders": 253,
+      "delayed_orders": 28,
+      "avg_delay_days": -10.540921122456448,
+      "avg_fulfillment_days": 1.7313620352071437,
+      "avg_carrier_days": 8.407073131679109,
+      "delay_rate": 0.11067193675889328
+    },
+    {
+      "primary_category": "cds_dvds_musicals",
+      "total_orders": 12,
+      "delayed_orders": 0,
+      "avg_delay_days": -15.076795910493827,
+      "avg_fulfillment_days": 2.3880555555555554,
+      "avg_carrier_days": 8.188052662037036,
+      "delay_rate": 0.0
+    },
+    {
+      "primary_category": "christmas_supplies",
+      "total_orders": 124,
+      "delayed_orders": 12,
+      "avg_delay_days": -11.463483236260455,
+      "avg_fulfillment_days": 3.106731817502987,
+      "avg_carrier_days": 11.935507392473118,
+      "delay_rate": 0.0967741935483871
+    },
+    {
+      "primary_category": "cine_photo",
+      "total_orders": 62,
+      "delayed_orders": 5,
+      "avg_delay_days": -9.980502538829152,
+      "avg_fulfillment_days": 1.4216980286738352,
+      "avg_carrier_days": 8.351413343787335,
+      "delay_rate": 0.08064516129032258
+    },
+    {
+      "primary_category": "computers",
+      "total_orders": 177,
+      "delayed_orders": 13,
+      "avg_delay_days": -10.853418079096045,
+      "avg_fulfillment_days": 2.8657251778614774,
+      "avg_carrier_days": 10.522603055032434,
+      "delay_rate": 0.07344632768361582
+    },
+    {
+      "primary_category": "computers_accessories",
+      "total_orders": 6513,
+      "delayed_orders": 503,
+      "avg_delay_days": -11.664732852525821,
+      "avg_fulfillment_days": 3.1206282964697385,
+      "avg_carrier_days": 9.5938476758008,
+      "delay_rate": 0.07723015507446646
+    },
+    {
+      "primary_category": "consoles_games",
+      "total_orders": 1013,
+      "delayed_orders": 83,
+      "avg_delay_days": -10.793557433914666,
+      "avg_fulfillment_days": 3.583030693576103,
+      "avg_carrier_days": 9.770181894629081,
+      "delay_rate": 0.08193484698914116
+    },
+    {
+      "primary_category": "construction_tools_construction",
+      "total_orders": 724,
+      "delayed_orders": 67,
+      "avg_delay_days": -10.308649478207489,
+      "avg_fulfillment_days": 1.9951739947820748,
+      "avg_carrier_days": 8.433100189277676,
+      "delay_rate": 0.0925414364640884
+    },
+    {
+      "primary_category": "construction_tools_lights",
+      "total_orders": 230,
+      "delayed_orders": 21,
+      "avg_delay_days": -10.571640046296297,
+      "avg_fulfillment_days": 2.6612360104669888,
+      "avg_carrier_days": 6.586730374396135,
+      "delay_rate": 0.09130434782608696
+    },
+    {
+      "primary_category": "construction_tools_safety",
+      "total_orders": 154,
+      "delayed_orders": 7,
+      "avg_delay_days": -12.266200321669071,
+      "avg_fulfillment_days": 2.9064153655289275,
+      "avg_carrier_days": 8.34590879028379,
+      "delay_rate": 0.045454545454545456
+    },
+    {
+      "primary_category": "cool_stuff",
+      "total_orders": 3531,
+      "delayed_orders": 242,
+      "avg_delay_days": -11.6972564134334,
+      "avg_fulfillment_days": 2.450556559429327,
+      "avg_carrier_days": 9.516361617210526,
+      "delay_rate": 0.06853582554517133
+    },
+    {
+      "primary_category": "costruction_tools_garden",
+      "total_orders": 187,
+      "delayed_orders": 13,
+      "avg_delay_days": -12.677263071895425,
+      "avg_fulfillment_days": 2.59399720241632,
+      "avg_carrier_days": 8.912165094573183,
+      "delay_rate": 0.06951871657754011
+    },
+    {
+      "primary_category": "costruction_tools_tools",
+      "total_orders": 97,
+      "delayed_orders": 6,
+      "avg_delay_days": -11.513747016991218,
+      "avg_fulfillment_days": 2.31396083906071,
+      "avg_carrier_days": 9.573011526345935,
+      "delay_rate": 0.061855670103092786
+    },
+    {
+      "primary_category": "diapers_and_hygiene",
+      "total_orders": 25,
+      "delayed_orders": 1,
+      "avg_delay_days": -11.759077777777778,
+      "avg_fulfillment_days": 3.7123541666666666,
+      "avg_carrier_days": 6.2838259259259255,
+      "delay_rate": 0.04
+    },
+    {
+      "primary_category": "drinks",
+      "total_orders": 282,
+      "delayed_orders": 19,
+      "avg_delay_days": -10.171222665484633,
+      "avg_fulfillment_days": 2.8522014545573944,
+      "avg_carrier_days": 7.303890120173365,
+      "delay_rate": 0.0673758865248227
+    },
+    {
+      "primary_category": "dvds_blu_ray",
+      "total_orders": 55,
+      "delayed_orders": 4,
+      "avg_delay_days": -12.330240951178451,
+      "avg_fulfillment_days": 2.4980982744107747,
+      "avg_carrier_days": 10.080789983164983,
+      "delay_rate": 0.07272727272727272
+    },
+    {
+      "primary_category": "electronics",
+      "total_orders": 2503,
+      "delayed_orders": 247,
+      "avg_delay_days": -10.266237089566594,
+      "avg_fulfillment_days": 2.3028559524866457,
+      "avg_carrier_days": 10.209028850564508,
+      "delay_rate": 0.09868158210147823
+    },
+    {
+      "primary_category": "fashio_female_clothing",
+      "total_orders": 35,
+      "delayed_orders": 2,
+      "avg_delay_days": -11.364453042328043,
+      "avg_fulfillment_days": 4.707133267195767,
+      "avg_carrier_days": 7.588114087301586,
+      "delay_rate": 0.05714285714285714
+    },
+    {
+      "primary_category": "fashion_bags_accessories",
+      "total_orders": 1814,
+      "delayed_orders": 121,
+      "avg_delay_days": -12.45193610524113,
+      "avg_fulfillment_days": 2.1707450794234147,
+      "avg_carrier_days": 8.639988279176364,
+      "delay_rate": 0.06670341786108049
+    },
+    {
+      "primary_category": "fashion_childrens_clothes",
+      "total_orders": 6,
+      "delayed_orders": 0,
+      "avg_delay_days": -14.646876929012345,
+      "avg_fulfillment_days": 1.4577893518518517,
+      "avg_carrier_days": 6.92997299382716,
+      "delay_rate": 0.0
+    },
+    {
+      "primary_category": "fashion_male_clothing",
+      "total_orders": 106,
+      "delayed_orders": 5,
+      "avg_delay_days": -12.725209206848357,
+      "avg_fulfillment_days": 4.300075449860238,
+      "avg_carrier_days": 8.249072763801538,
+      "delay_rate": 0.04716981132075472
+    },
+    {
+      "primary_category": "fashion_shoes",
+      "total_orders": 234,
+      "delayed_orders": 15,
+      "avg_delay_days": -13.626705147989869,
+      "avg_fulfillment_days": 5.228903381212409,
+      "avg_carrier_days": 10.168191377809434,
+      "delay_rate": 0.0641025641025641
+    },
+    {
+      "primary_category": "fashion_sport",
+      "total_orders": 25,
+      "delayed_orders": 2,
+      "avg_delay_days": -11.415800925925925,
+      "avg_fulfillment_days": 2.231072222222222,
+      "avg_carrier_days": 8.212754166666667,
+      "delay_rate": 0.08
+    },
+    {
+      "primary_category": "fashion_underwear_beach",
+      "total_orders": 117,
+      "delayed_orders": 15,
+      "avg_delay_days": -9.781304210193099,
+      "avg_fulfillment_days": 3.847326883507439,
+      "avg_carrier_days": 9.786499287749288,
+      "delay_rate": 0.1282051282051282
+    },
+    {
+      "primary_category": "fixed_telephony",
+      "total_orders": 212,
+      "delayed_orders": 11,
+      "avg_delay_days": -14.24392754192872,
+      "avg_fulfillment_days": 3.4131524611285817,
+      "avg_carrier_days": 8.661180391771488,
+      "delay_rate": 0.05188679245283019
+    },
+    {
+      "primary_category": "flowers",
+      "total_orders": 29,
+      "delayed_orders": 1,
+      "avg_delay_days": -11.165110153256705,
+      "avg_fulfillment_days": 2.8544165070242653,
+      "avg_carrier_days": 8.251267560664113,
+      "delay_rate": 0.034482758620689655
+    },
+    {
+      "primary_category": "food",
+      "total_orders": 436,
+      "delayed_orders": 44,
+      "avg_delay_days": -9.019570830147808,
+      "avg_fulfillment_days": 1.6181463430173293,
+      "avg_carrier_days": 7.8444759545956515,
+      "delay_rate": 0.10091743119266056
+    },
+    {
+      "primary_category": "food_drink",
+      "total_orders": 219,
+      "delayed_orders": 14,
+      "avg_delay_days": -10.65892519660071,
+      "avg_fulfillment_days": 2.5687550735667175,
+      "avg_carrier_days": 7.875064846524607,
+      "delay_rate": 0.0639269406392694
+    },
+    {
+      "primary_category": "furniture_bedroom",
+      "total_orders": 90,
+      "delayed_orders": 7,
+      "avg_delay_days": -12.645431327160493,
+      "avg_fulfillment_days": 4.11593878600823,
+      "avg_carrier_days": 9.075309799382715,
+      "delay_rate": 0.07777777777777778
+    },
+    {
+      "primary_category": "furniture_decor",
+      "total_orders": 6189,
+      "delayed_orders": 532,
+      "avg_delay_days": -11.572258646239145,
+      "avg_fulfillment_days": 3.2684940548369714,
+      "avg_carrier_days": 9.402029688210755,
+      "delay_rate": 0.08595895944417514
+    },
+    {
+      "primary_category": "furniture_living_room",
+      "total_orders": 409,
+      "delayed_orders": 35,
+      "avg_delay_days": -10.894241685909627,
+      "avg_fulfillment_days": 3.3930758455582724,
+      "avg_carrier_days": 10.117204790364935,
+      "delay_rate": 0.08557457212713937
+    },
+    {
+      "primary_category": "furniture_mattress_and_upholstery",
+      "total_orders": 37,
+      "delayed_orders": 5,
+      "avg_delay_days": -6.47840746996997,
+      "avg_fulfillment_days": 2.4858908908908908,
+      "avg_carrier_days": 11.645486736736737,
+      "delay_rate": 0.13513513513513514
+    },
+    {
+      "primary_category": "garden_tools",
+      "total_orders": 3400,
+      "delayed_orders": 274,
+      "avg_delay_days": -11.094008605664488,
+      "avg_fulfillment_days": 2.618167250988853,
+      "avg_carrier_days": 10.573191169662309,
+      "delay_rate": 0.08058823529411764
+    },
+    {
+      "primary_category": "health_beauty",
+      "total_orders": 8613,
+      "delayed_orders": 774,
+      "avg_delay_days": -11.266566640220853,
+      "avg_fulfillment_days": 2.6241833202716824,
+      "avg_carrier_days": 9.033713657165526,
+      "delay_rate": 0.08986415882967608
+    },
+    {
+      "primary_category": "home_appliances",
+      "total_orders": 747,
+      "delayed_orders": 50,
+      "avg_delay_days": -11.894803504140016,
+      "avg_fulfillment_days": 2.6559390803956564,
+      "avg_carrier_days": 8.265557073974913,
+      "delay_rate": 0.06693440428380187
+    },
+    {
+      "primary_category": "home_appliances_2",
+      "total_orders": 227,
+      "delayed_orders": 16,
+      "avg_delay_days": -11.677609112416382,
+      "avg_fulfillment_days": 4.087104136074401,
+      "avg_carrier_days": 9.302849975526188,
+      "delay_rate": 0.07048458149779736
+    },
+    {
+      "primary_category": "home_comfort_2",
+      "total_orders": 22,
+      "delayed_orders": 4,
+      "avg_delay_days": -7.250162563131313,
+      "avg_fulfillment_days": 2.1211742424242424,
+      "avg_carrier_days": 12.568368055555556,
+      "delay_rate": 0.18181818181818182
+    },
+    {
+      "primary_category": "home_confort",
+      "total_orders": 371,
+      "delayed_orders": 39,
+      "avg_delay_days": -8.9942232267645,
+      "avg_fulfillment_days": 2.3307833557951483,
+      "avg_carrier_days": 10.934461103623839,
+      "delay_rate": 0.10512129380053908
+    },
+    {
+      "primary_category": "home_construction",
+      "total_orders": 473,
+      "delayed_orders": 39,
+      "avg_delay_days": -10.598366513976979,
+      "avg_fulfillment_days": 4.117957310508182,
+      "avg_carrier_days": 8.940923625792813,
+      "delay_rate": 0.0824524312896406
+    },
+    {
+      "primary_category": "housewares",
+      "total_orders": 5687,
+      "delayed_orders": 399,
+      "avg_delay_days": -11.347130254430182,
+      "avg_fulfillment_days": 2.6671926083041892,
+      "avg_carrier_days": 8.038469177591518,
+      "delay_rate": 0.07016001406717073
+    },
+    {
+      "primary_category": "industry_commerce_and_business",
+      "total_orders": 230,
+      "delayed_orders": 19,
+      "avg_delay_days": -11.478940492075045,
+      "avg_fulfillment_days": 2.293768870772947,
+      "avg_carrier_days": 8.181059912259421,
+      "delay_rate": 0.08260869565217391
+    },
+    {
+      "primary_category": "kitchen_dining_laundry_garden_furniture",
+      "total_orders": 237,
+      "delayed_orders": 11,
+      "avg_delay_days": -11.535744354586654,
+      "avg_fulfillment_days": 3.1105537974683544,
+      "avg_carrier_days": 8.37189668307548,
+      "delay_rate": 0.046413502109704644
+    },
+    {
+      "primary_category": "la_cuisine",
+      "total_orders": 13,
+      "delayed_orders": 0,
+      "avg_delay_days": -15.714803240740743,
+      "avg_fulfillment_days": 1.3257104700854703,
+      "avg_carrier_days": 6.232953169515669,
+      "delay_rate": 0.0
+    },
+    {
+      "primary_category": "luggage_accessories",
+      "total_orders": 1013,
+      "delayed_orders": 55,
+      "avg_delay_days": -11.904417057420204,
+      "avg_fulfillment_days": 1.648110478136083,
+      "avg_carrier_days": 8.866140154838945,
+      "delay_rate": 0.054294175715695954
+    },
+    {
+      "primary_category": "market_place",
+      "total_orders": 268,
+      "delayed_orders": 13,
+      "avg_delay_days": -13.15674483485351,
+      "avg_fulfillment_days": 3.3210361819375342,
+      "avg_carrier_days": 8.630080241155333,
+      "delay_rate": 0.048507462686567165
+    },
+    {
+      "primary_category": "music",
+      "total_orders": 37,
+      "delayed_orders": 3,
+      "avg_delay_days": -13.251539664664664,
+      "avg_fulfillment_days": 3.110558058058058,
+      "avg_carrier_days": 8.289370933433434,
+      "delay_rate": 0.08108108108108109
+    },
+    {
+      "primary_category": "musical_instruments",
+      "total_orders": 608,
+      "delayed_orders": 54,
+      "avg_delay_days": -10.753069794712475,
+      "avg_fulfillment_days": 2.879054124025341,
+      "avg_carrier_days": 9.692998522782652,
+      "delay_rate": 0.08881578947368421
+    },
+    {
+      "primary_category": "office_furniture",
+      "total_orders": 1251,
+      "delayed_orders": 115,
+      "avg_delay_days": -11.106171118660626,
+      "avg_fulfillment_days": 9.906045857758238,
+      "avg_carrier_days": 10.202111301699382,
+      "delay_rate": 0.09192645883293366
+    },
+    {
+      "primary_category": "party_supplies",
+      "total_orders": 37,
+      "delayed_orders": 1,
+      "avg_delay_days": -14.105794231731732,
+      "avg_fulfillment_days": 1.7283980855855856,
+      "avg_carrier_days": 6.885573073073073,
+      "delay_rate": 0.02702702702702703
+    },
+    {
+      "primary_category": "perfumery",
+      "total_orders": 3070,
+      "delayed_orders": 228,
+      "avg_delay_days": -11.632462265502474,
+      "avg_fulfillment_days": 2.560068630112197,
+      "avg_carrier_days": 8.970310102243937,
+      "delay_rate": 0.0742671009771987
+    },
+    {
+      "primary_category": "pet_shop",
+      "total_orders": 1684,
+      "delayed_orders": 106,
+      "avg_delay_days": -11.652612751000703,
+      "avg_fulfillment_days": 2.828910277557843,
+      "avg_carrier_days": 8.196146939880794,
+      "delay_rate": 0.06294536817102138
+    },
+    {
+      "primary_category": "security_and_services",
+      "total_orders": 2,
+      "delayed_orders": 0,
+      "avg_delay_days": -16.27826388888889,
+      "avg_fulfillment_days": 0.9146701388888889,
+      "avg_carrier_days": 13.484791666666666,
+      "delay_rate": 0.0
+    },
+    {
+      "primary_category": "signaling_and_security",
+      "total_orders": 137,
+      "delayed_orders": 8,
+      "avg_delay_days": -10.954614845228441,
+      "avg_fulfillment_days": 2.588998884833739,
+      "avg_carrier_days": 7.674230873208975,
+      "delay_rate": 0.058394160583941604
+    },
+    {
+      "primary_category": "small_appliances",
+      "total_orders": 606,
+      "delayed_orders": 38,
+      "avg_delay_days": -13.15961603104755,
+      "avg_fulfillment_days": 2.3397185682583412,
+      "avg_carrier_days": 8.305737035509107,
+      "delay_rate": 0.0627062706270627
+    },
+    {
+      "primary_category": "small_appliances_home_oven_and_coffee",
+      "total_orders": 72,
+      "delayed_orders": 5,
+      "avg_delay_days": -10.817515110596709,
+      "avg_fulfillment_days": 2.260954057355967,
+      "avg_carrier_days": 7.225535622427984,
+      "delay_rate": 0.06944444444444445
+    },
+    {
+      "primary_category": "sports_leisure",
+      "total_orders": 7496,
+      "delayed_orders": 583,
+      "avg_delay_days": -11.137659638833297,
+      "avg_fulfillment_days": 2.350530561548804,
+      "avg_carrier_days": 9.502566159847307,
+      "delay_rate": 0.07777481323372465
+    },
+    {
+      "primary_category": "stationery",
+      "total_orders": 2245,
+      "delayed_orders": 176,
+      "avg_delay_days": -11.287148050193846,
+      "avg_fulfillment_days": 2.7106925369133053,
+      "avg_carrier_days": 9.72377015280871,
+      "delay_rate": 0.07839643652561247
+    },
+    {
+      "primary_category": "tablets_printing_image",
+      "total_orders": 78,
+      "delayed_orders": 5,
+      "avg_delay_days": -12.498200379867047,
+      "avg_fulfillment_days": 3.076940289648623,
+      "avg_carrier_days": 9.480958422364672,
+      "delay_rate": 0.0641025641025641
+    },
+    {
+      "primary_category": "telephony",
+      "total_orders": 4073,
+      "delayed_orders": 348,
+      "avg_delay_days": -10.535524408139418,
+      "avg_fulfillment_days": 2.9915435443271123,
+      "avg_carrier_days": 9.462725766906729,
+      "delay_rate": 0.085440707095507
+    },
+    {
+      "primary_category": "toys",
+      "total_orders": 3789,
+      "delayed_orders": 286,
+      "avg_delay_days": -11.35547506868669,
+      "avg_fulfillment_days": 2.4368511156808697,
+      "avg_carrier_days": 8.942987559398098,
+      "delay_rate": 0.0754816574294009
+    },
+    {
+      "primary_category": "watches_gifts",
+      "total_orders": 5478,
+      "delayed_orders": 468,
+      "avg_delay_days": -11.076059494883397,
+      "avg_fulfillment_days": 2.4720015225041583,
+      "avg_carrier_days": 9.935603921066336,
+      "delay_rate": 0.08543263964950712
+    }
+  ],
+  "delay_by_state": [
+    {
+      "customer_state": "AC",
+      "total_orders": 80,
+      "delayed_orders": 3,
+      "avg_delay_days": -20.077006944444445,
+      "delay_rate": 0.0375
+    },
+    {
+      "customer_state": "AL",
+      "total_orders": 397,
+      "delayed_orders": 95,
+      "avg_delay_days": -8.032058873262432,
+      "delay_rate": 0.23929471032745592
+    },
+    {
+      "customer_state": "AM",
+      "total_orders": 145,
+      "delayed_orders": 6,
+      "avg_delay_days": -18.85181696998723,
+      "delay_rate": 0.041379310344827586
+    },
+    {
+      "customer_state": "AP",
+      "total_orders": 67,
+      "delayed_orders": 3,
+      "avg_delay_days": -19.05942267827529,
+      "delay_rate": 0.04477611940298507
+    },
+    {
+      "customer_state": "BA",
+      "total_orders": 3256,
+      "delayed_orders": 457,
+      "avg_delay_days": -10.099072598877285,
+      "delay_rate": 0.14035626535626536
+    },
+    {
+      "customer_state": "CE",
+      "total_orders": 1279,
+      "delayed_orders": 196,
+      "avg_delay_days": -10.1100067507891,
+      "delay_rate": 0.1532447224394058
+    },
+    {
+      "customer_state": "DF",
+      "total_orders": 2080,
+      "delayed_orders": 147,
+      "avg_delay_days": -11.339524695067663,
+      "delay_rate": 0.07067307692307692
+    },
+    {
+      "customer_state": "ES",
+      "total_orders": 1995,
+      "delayed_orders": 244,
+      "avg_delay_days": -9.797108894922491,
+      "delay_rate": 0.12230576441102757
+    },
+    {
+      "customer_state": "GO",
+      "total_orders": 1957,
+      "delayed_orders": 160,
+      "avg_delay_days": -11.483576536743692,
+      "delay_rate": 0.08175779253960143
+    },
+    {
+      "customer_state": "MA",
+      "total_orders": 717,
+      "delayed_orders": 141,
+      "avg_delay_days": -8.88784447802056,
+      "delay_rate": 0.19665271966527198
+    },
+    {
+      "customer_state": "MG",
+      "total_orders": 11354,
+      "delayed_orders": 637,
+      "avg_delay_days": -12.539233555518042,
+      "delay_rate": 0.056103575832305796
+    },
+    {
+      "customer_state": "MS",
+      "total_orders": 701,
+      "delayed_orders": 81,
+      "avg_delay_days": -10.355557916600624,
+      "delay_rate": 0.11554921540656206
+    },
+    {
+      "customer_state": "MT",
+      "total_orders": 886,
+      "delayed_orders": 60,
+      "avg_delay_days": -13.685549742391942,
+      "delay_rate": 0.06772009029345373
+    },
+    {
+      "customer_state": "PA",
+      "total_orders": 946,
+      "delayed_orders": 117,
+      "avg_delay_days": -13.386288478290659,
+      "delay_rate": 0.12367864693446089
+    },
+    {
+      "customer_state": "PB",
+      "total_orders": 517,
+      "delayed_orders": 57,
+      "avg_delay_days": -12.599502337201805,
+      "delay_rate": 0.1102514506769826
+    },
+    {
+      "customer_state": "PE",
+      "total_orders": 1593,
+      "delayed_orders": 172,
+      "avg_delay_days": -12.60791818517356,
+      "delay_rate": 0.10797237915881984
+    },
+    {
+      "customer_state": "PI",
+      "total_orders": 476,
+      "delayed_orders": 76,
+      "avg_delay_days": -10.629538179855276,
+      "delay_rate": 0.15966386554621848
+    },
+    {
+      "customer_state": "PR",
+      "total_orders": 4923,
+      "delayed_orders": 246,
+      "avg_delay_days": -12.61967811472604,
+      "delay_rate": 0.049969530773918344
+    },
+    {
+      "customer_state": "RJ",
+      "total_orders": 12350,
+      "delayed_orders": 1664,
+      "avg_delay_days": -11.054734766269306,
+      "delay_rate": 0.13473684210526315
+    },
+    {
+      "customer_state": "RN",
+      "total_orders": 474,
+      "delayed_orders": 51,
+      "avg_delay_days": -12.962349073097359,
+      "delay_rate": 0.10759493670886076
+    },
+    {
+      "customer_state": "RO",
+      "total_orders": 243,
+      "delayed_orders": 7,
+      "avg_delay_days": -19.396826417466848,
+      "delay_rate": 0.02880658436213992
+    },
+    {
+      "customer_state": "RR",
+      "total_orders": 41,
+      "delayed_orders": 5,
+      "avg_delay_days": -16.594597730352305,
+      "delay_rate": 0.12195121951219512
+    },
+    {
+      "customer_state": "RS",
+      "total_orders": 5345,
+      "delayed_orders": 382,
+      "avg_delay_days": -13.208488747331726,
+      "delay_rate": 0.0714686623012161
+    },
+    {
+      "customer_state": "SC",
+      "total_orders": 3546,
+      "delayed_orders": 346,
+      "avg_delay_days": -10.801736195974598,
+      "delay_rate": 0.09757473209249859
+    },
+    {
+      "customer_state": "SE",
+      "total_orders": 335,
+      "delayed_orders": 51,
+      "avg_delay_days": -9.328641480099503,
+      "delay_rate": 0.15223880597014924
+    },
+    {
+      "customer_state": "SP",
+      "total_orders": 40501,
+      "delayed_orders": 2387,
+      "avg_delay_days": -10.380349671144696,
+      "delay_rate": 0.058936816374904326
+    },
+    {
+      "customer_state": "TO",
+      "total_orders": 274,
+      "delayed_orders": 35,
+      "avg_delay_days": -11.439737724722898,
+      "delay_rate": 0.12773722627737227
+    }
+  ],
+  "top_sellers": [
+    {
+      "seller_id": "4869f7a5dfa277a7dca6462dcf3b52b2",
+      "total_orders": 1124,
+      "avg_fulfillment_days": 2.340522892777119,
+      "avg_delivery_delay": -10.390534631606695,
+      "delay_rate": 0.11565836298932385,
+      "total_revenue": 227395.275
+    },
+    {
+      "seller_id": "53243585a1d6dc2643021fd1853d8905",
+      "total_orders": 348,
+      "avg_fulfillment_days": 3.0587662968284377,
+      "avg_delivery_delay": -10.743274365421456,
+      "delay_rate": 0.04310344827586207,
+      "total_revenue": 217940.44
+    },
+    {
+      "seller_id": "4a3ca9315b744ce9f8e9374361493884",
+      "total_orders": 1772,
+      "avg_fulfillment_days": 2.350877898743834,
+      "avg_delivery_delay": -8.831082489444862,
+      "delay_rate": 0.1100451467268623,
+      "total_revenue": 196617.13
+    },
+    {
+      "seller_id": "fa1c13f2614d7b5c4749cbc52fecda94",
+      "total_orders": 578,
+      "avg_fulfillment_days": 2.3387585303729335,
+      "avg_delivery_delay": -9.618409986543638,
+      "delay_rate": 0.10207612456747404,
+      "total_revenue": 190656.995
+    },
+    {
+      "seller_id": "7c67e1448b00f6e969d365cea6b010ab",
+      "total_orders": 973,
+      "avg_fulfillment_days": 11.378224670263789,
+      "avg_delivery_delay": -10.691665263027673,
+      "delay_rate": 0.10071942446043165,
+      "total_revenue": 186204.43
+    },
+    {
+      "seller_id": "7e93a43ef30c4f03f38b393420bc753a",
+      "total_orders": 319,
+      "avg_fulfillment_days": 2.388790672529897,
+      "avg_delivery_delay": -11.531376879426448,
+      "delay_rate": 0.05642633228840126,
+      "total_revenue": 165484.15
+    },
+    {
+      "seller_id": "da8622b14eb17ae2831f4ac5b9dab84a",
+      "total_orders": 1311,
+      "avg_fulfillment_days": 2.2406675795265136,
+      "avg_delivery_delay": -10.272546481693364,
+      "delay_rate": 0.07627765064836003,
+      "total_revenue": 159303.435
+    },
+    {
+      "seller_id": "7a67c85e85bb2ce8582c35f2203ad736",
+      "total_orders": 1145,
+      "avg_fulfillment_days": 1.5858685420315237,
+      "avg_delivery_delay": -11.146678432799611,
+      "delay_rate": 0.059388646288209605,
+      "total_revenue": 139791.6125
+    },
+    {
+      "seller_id": "1025f0e2d44d7041d6cf58b6550e0bfa",
+      "total_orders": 910,
+      "avg_fulfillment_days": 3.741332951770452,
+      "avg_delivery_delay": -10.18234918091168,
+      "delay_rate": 0.1010989010989011,
+      "total_revenue": 137486.46666666667
+    },
+    {
+      "seller_id": "955fee9216a65b617aa5c0531780ce60",
+      "total_orders": 1261,
+      "avg_fulfillment_days": 1.6724822671601023,
+      "avg_delivery_delay": -9.516987711839517,
+      "delay_rate": 0.07771609833465504,
+      "total_revenue": 132108.95
+    },
+    {
+      "seller_id": "46dc3b2cc0980fb8ec44634e21d2718e",
+      "total_orders": 503,
+      "avg_fulfillment_days": 2.8298854097636403,
+      "avg_delivery_delay": -11.406663100103085,
+      "delay_rate": 0.06560636182902585,
+      "total_revenue": 122481.145
+    },
+    {
+      "seller_id": "6560211a19b47992c3666cc44a7e94c0",
+      "total_orders": 1819,
+      "avg_fulfillment_days": 1.19481861345265,
+      "avg_delivery_delay": -10.791104003777004,
+      "delay_rate": 0.06432105552501374,
+      "total_revenue": 120884.20833333333
+    },
+    {
+      "seller_id": "7d13fca15225358621be4086e1eb0964",
+      "total_orders": 558,
+      "avg_fulfillment_days": 3.4287935790853576,
+      "avg_delivery_delay": -10.172527918823842,
+      "delay_rate": 0.12186379928315412,
+      "total_revenue": 112588.245
+    },
+    {
+      "seller_id": "620c87c171fb2a6dd6e8bb4dec959fc6",
+      "total_orders": 722,
+      "avg_fulfillment_days": 2.3704061185492975,
+      "avg_delivery_delay": -13.036449372242743,
+      "delay_rate": 0.0997229916897507,
+      "total_revenue": 112481.69499999999
+    },
+    {
+      "seller_id": "5dceca129747e92ff8ef7a997dc4f8ca",
+      "total_orders": 322,
+      "avg_fulfillment_days": 1.9891771264665288,
+      "avg_delivery_delay": -10.619046792328042,
+      "delay_rate": 0.062111801242236024,
+      "total_revenue": 109843.81999999999
+    },
+    {
+      "seller_id": "1f50f920176fa81dab994f9023523100",
+      "total_orders": 1399,
+      "avg_fulfillment_days": 3.4314144693299444,
+      "avg_delivery_delay": -9.634086235538613,
+      "delay_rate": 0.10578984989278056,
+      "total_revenue": 107247.29333333333
+    },
+    {
+      "seller_id": "cc419e0650a3c5ba77189a1882b7556a",
+      "total_orders": 1651,
+      "avg_fulfillment_days": 2.382356442223568,
+      "avg_delivery_delay": -12.288448485205375,
+      "delay_rate": 0.06117504542701393,
+      "total_revenue": 101671.83
+    },
+    {
+      "seller_id": "a1043bafd471dff536d0c462352beb48",
+      "total_orders": 702,
+      "avg_fulfillment_days": 1.5181916416059935,
+      "avg_delivery_delay": -11.747952889231824,
+      "delay_rate": 0.05698005698005698,
+      "total_revenue": 99307.32
+    },
+    {
+      "seller_id": "3d871de0142ce09b7081e2b9d1733cb1",
+      "total_orders": 1064,
+      "avg_fulfillment_days": 2.9297763070871623,
+      "avg_delivery_delay": -12.375561288203146,
+      "delay_rate": 0.05921052631578947,
+      "total_revenue": 93564.495
+    },
+    {
+      "seller_id": "edb1ef5e36e0c8cd84eb3c9b003e486d",
+      "total_orders": 165,
+      "avg_fulfillment_days": 1.3375664281705948,
+      "avg_delivery_delay": -12.80007519640853,
+      "delay_rate": 0.07878787878787878,
+      "total_revenue": 78809.15000000001
+    }
+  ],
+  "freight_stats": {
+    "avg_freight_to_product_ratio": 0.308370046031976,
+    "median_freight_to_product_ratio": 0.22437395659432388,
+    "avg_freight_value": 22.785253011049146,
+    "avg_product_value": 137.0415857501192
+  }
+}

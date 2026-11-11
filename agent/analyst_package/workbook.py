@@ -1,0 +1,730 @@
+"""Excel analysis workbook - the deliverable every stakeholder opens first.
+
+Built with openpyxl only (already a project dependency). Values are written as numbers (not
+formulas) so every viewer, including the in-app preview, shows them; the Reconciliation sheet
+proves the totals tie out. Charts are native Excel charts, heat-maps are conditional formats.
+"""
+from __future__ import annotations
+
+import math
+import re
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from openpyxl import Workbook
+from openpyxl.cell import Cell
+from openpyxl.chart import BarChart, LineChart, Reference
+from openpyxl.formatting.rule import ColorScaleRule, DataBarRule, CellIsRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+from .context import PackageContext
+from .engine import fmt_num, fmt_pct, label, MONTHS
+
+NAVY, SLATE, BLUE, LIGHT, ZEBRA, WHITE = "1B365D", "4A5568", "2A78D6", "EFF6FF", "F7FAFC", "FFFFFF"
+RAG_FILL = {"GREEN": "C6F6D5", "AMBER": "FEEBC8", "RED": "FED7D7", "High": "FED7D7", "Medium": "FEEBC8", "Low": "E6FFFA"}
+IMPACT_FILL = {"High": "C6F6D5", "Medium": "FEEBC8", "Low": "EDF2F7"}
+EFFORT_FILL = {"Low": "C6F6D5", "Medium": "FEEBC8", "High": "FED7D7"}
+THIN = Side(style="thin", color="D9DEE5")
+BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+FONT = "Calibri"
+MAX_SAMPLE_ROWS = 20_000
+
+
+def _clean(v: Any) -> Any:
+    """Convert to a type openpyxl accepts; neutralise formula-looking text."""
+    if v is None:
+        return None
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (np.floating, float)):
+        f = float(v)
+        return f if math.isfinite(f) else None
+    if isinstance(v, (np.bool_, bool)):
+        return bool(v)
+    if isinstance(v, Decimal):
+        return float(v)
+    if isinstance(v, pd.Timestamp):
+        return None if pd.isna(v) else v.to_pydatetime()
+    if isinstance(v, (pd.Period, pd.Interval)):
+        return str(v)
+    if v is pd.NaT or (not isinstance(v, (str, datetime, date)) and pd.isna(v)):
+        return None
+    if isinstance(v, str):
+        return v[:32000]
+    return v
+
+
+def _put(ws, row: int, col: int, value: Any, *, bold: bool = False, size: int = 10, color: str | None = None,
+         fill: str | None = None, fmt: str | None = None, wrap: bool = False, align: str | None = None,
+         border: bool = False, italic: bool = False) -> Any:
+    c = ws.cell(row=row, column=col)
+    value = _clean(value)
+    c.value = value
+    if isinstance(value, str) and value.startswith("="):
+        c.data_type = "s"          # untrusted text beginning with '=' must never become a formula
+    c.font = Font(name=FONT, size=size, bold=bold, italic=italic, color=color)
+    if fill:
+        c.fill = PatternFill("solid", fgColor=fill)
+    if fmt:
+        c.number_format = fmt
+    if wrap or align:
+        c.alignment = Alignment(wrap_text=wrap, vertical="top" if wrap else "center", horizontal=align)
+    if border:
+        c.border = BORDER
+    return c
+
+
+def _title(ws, text: str, subtitle: str = "", width_cols: int = 8) -> int:
+    ws.sheet_view.showGridLines = False
+    _put(ws, 1, 1, text, bold=True, size=16, color=NAVY)
+    if subtitle:
+        _put(ws, 2, 1, subtitle, size=10, color=SLATE, italic=True)
+    return 4
+
+
+_PCT_NAME = re.compile(r"(^|_)(share|pct|percent|rate|ratio|retention|completeness|validity|uniqueness|consistency)($|_)")
+
+
+def _fmt_for(name: str, series: pd.Series | None = None) -> str | None:
+    n = name.lower()
+    if _PCT_NAME.search(n) or n in ("mom_pct", "yoy_pct"):
+        return "0.0%"
+    if series is not None and pd.api.types.is_datetime64_any_dtype(series):
+        return "yyyy-mm-dd"
+    if series is not None and pd.api.types.is_integer_dtype(series):
+        return "#,##0"
+    if series is not None and pd.api.types.is_float_dtype(series):
+        return "#,##0.00"
+    return None
+
+
+def _write_df(ws, df: pd.DataFrame, row: int = 4, col: int = 1, *, index: bool = False, pct_cols: set[str] | None = None,
+              int_cols: set[str] | None = None, wrap_cols: set[str] | None = None, zebra: bool = True, header_fill: str = NAVY,
+              max_width: int = 48, plain: bool = False) -> tuple[int, int]:
+    """Write a DataFrame with a styled header. Returns (first_data_row, last_data_row)."""
+    if index:
+        df = df.reset_index()
+    pct_cols, int_cols, wrap_cols = pct_cols or set(), int_cols or set(), wrap_cols or set()
+    for j, name in enumerate(df.columns):
+        _put(ws, row, col + j, str(name).replace("_", " ").title() if str(name) == str(name).lower() else str(name),
+             bold=True, color=WHITE, fill=header_fill, align="center", wrap=True, border=True)
+    ws.row_dimensions[row].height = 30
+    fmts = [("0.0%" if str(df.columns[j]) in pct_cols else "#,##0" if str(df.columns[j]) in int_cols else _fmt_for(str(df.columns[j]), df.iloc[:, j]))
+            for j in range(df.shape[1])]
+    if plain:   # fast path for very large sheets: plain cells, number format only, no fonts/borders
+        for rec in df.itertuples(index=False):
+            cells: list[Any] = [None] * (col - 1)
+            for j, v in enumerate(rec):
+                c = Cell(ws, value=_clean(v))
+                if isinstance(c.value, str) and c.value.startswith("="):
+                    c.data_type = "s"          # untrusted text must never become a formula
+                if fmts[j] and fmts[j] != "yyyy-mm-dd":
+                    c.number_format = fmts[j]
+                cells.append(c)
+            ws.append(cells)
+    else:
+        for i, rec in enumerate(df.itertuples(index=False), start=1):
+            for j, v in enumerate(rec):
+                fmt = fmts[j]
+                name = str(df.columns[j])
+                if isinstance(v, (float, np.floating)) and fmt is None:
+                    fmt = "#,##0.00"
+                _put(ws, row + i, col + j, v, fmt=fmt, wrap=name in wrap_cols, border=True,
+                     fill=(ZEBRA if zebra and i % 2 == 0 else None))
+    last = row + len(df)
+    # widths: header and the first 200 values
+    for j, name in enumerate(df.columns):
+        sample = [len(str(name))] + [len(f"{x:,.2f}") if isinstance(x, float) else len(str(x)) for x in df.iloc[:200, j].tolist()]
+        letter = get_column_letter(col + j)
+        width = min(max_width, max(10, int(np.percentile(sample, 90)) + 3 if sample else 12))
+        if ws.column_dimensions[letter].width is None or ws.column_dimensions[letter].width < width:
+            ws.column_dimensions[letter].width = width
+    return row + 1, last
+
+
+def _freeze(ws, cell: str = "A5", filter_range: str | None = None) -> None:
+    ws.freeze_panes = cell
+    if filter_range:
+        ws.auto_filter.ref = filter_range
+
+
+def _print_setup(ws) -> None:
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_options.horizontalCentered = True
+    ws.oddFooter.center.text = "&A - Page &P of &N"
+
+
+def _tab(ws, color: str) -> None:
+    ws.sheet_properties.tabColor = color
+
+
+def _text_height(text: str, chars_per_line: int, line_pts: float = 13.5, minimum: float = 15) -> float:
+    lines = sum(max(1, math.ceil(len(part) / max(1, chars_per_line))) for part in str(text).split("\n"))
+    return max(minimum, lines * line_pts)
+
+
+def _safe_sheet(name: str, used: set[str]) -> str:
+    base = re.sub(r"[\[\]:*?/\\]", "_", name)[:28] or "Sheet"
+    cand, k = base, 2
+    while cand in used:
+        cand = f"{base[:26]}_{k}"
+        k += 1
+    used.add(cand)
+    return cand
+
+
+def _heat(ws, rng: str, diverging: bool = False) -> None:
+    if diverging:
+        ws.conditional_formatting.add(rng, ColorScaleRule(start_type="num", start_value=-1, start_color="E34948",
+                                                           mid_type="num", mid_value=0, mid_color="F0EFEC",
+                                                           end_type="num", end_value=1, end_color="2A78D6"))
+    else:
+        ws.conditional_formatting.add(rng, ColorScaleRule(start_type="min", start_color="EFF6FF", end_type="max", end_color="2A78D6"))
+
+
+# ------------------------------------------------------------------------------------------------
+# Sheets
+# ------------------------------------------------------------------------------------------------
+def _cover(wb: Workbook, ctx: PackageContext, index: list[tuple[str, str, str]]) -> None:
+    ws = wb.create_sheet("Cover", 0)
+    _tab(ws, NAVY)
+    ws.sheet_view.showGridLines = False
+    ws.column_dimensions["A"].width = 3
+    ws.column_dimensions["B"].width = 26
+    ws.column_dimensions["C"].width = 90
+    _put(ws, 2, 2, "DataPilot AI - Analysis Workbook", bold=True, size=22, color=NAVY)
+    _put(ws, 3, 2, "Analyst-grade deliverable generated from the raw upload", size=11, color=SLATE, italic=True)
+    a = ctx.analysis
+    info = [
+        ("Run ID", ctx.run_id), ("Generated", ctx.generated_at), ("Source files", ", ".join(Path(p).name for p in ctx.input_files)[:300] or "n/a"),
+        ("Fact table", ctx.fact_table or "n/a"), ("Rows analysed", f"{a.n_rows:,}" + (" (limited - see Assumptions)" if a.sampled else "")),
+        ("Primary measure", f"{label(a.fields.metric)} ({'sum' if a.fields.metric_agg == 'sum' else 'average'})" if a.fields.metric else "none detected"),
+        ("Time axis", a.fields.date or "none detected"), ("Pipeline gate", ctx.gate_status),
+        ("Data-quality score", (f"{ctx.overall_dq.get('after'):.1f} / 100 ({ctx.overall_dq.get('rag')}); {ctx.overall_dq.get('before'):.1f} before cleaning"
+                                if ctx.overall_dq.get("after") is not None else "n/a")),
+    ]
+    r = 5
+    for k, v in info:
+        _put(ws, r, 2, k, bold=True, color=SLATE, border=True, fill=LIGHT)
+        _put(ws, r, 3, v, border=True, wrap=True)
+        ws.row_dimensions[r].height = _text_height(v, 90)
+        r += 1
+    r += 1
+    _put(ws, r, 2, "Contents", bold=True, size=13, color=NAVY)
+    r += 1
+    for name, desc, group in index:
+        c = _put(ws, r, 2, name, color="0563C1", border=True)
+        c.hyperlink = f"#'{name}'!A1"
+        c.font = Font(name=FONT, size=10, color="0563C1", underline="single")
+        _put(ws, r, 3, desc, border=True, wrap=True)
+        r += 1
+    r += 1
+    _put(ws, r, 2, "How to read", bold=True, size=13, color=NAVY)
+    for line in ["Navy tabs = summary; blue = analysis; orange = data quality & governance; grey = reference.",
+                 "Every figure is computed from the cleaned data; the Reconciliation tab proves the totals tie out.",
+                 "Outliers and anomalies are flagged, never silently removed. Imputed values are disclosed in the DQ tabs.",
+                 "Personally identifiable columns are excluded from the data sample."]:
+        r += 1
+        _put(ws, r, 2, "-", align="right")
+        _put(ws, r, 3, line, wrap=True)
+    _print_setup(ws)
+
+
+def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
+    ws = wb.create_sheet("Executive_Summary")
+    _tab(ws, NAVY)
+    _title(ws, "Executive Summary", f"Run {ctx.run_id}")
+    for col, w in zip("ABCDEFGH", (18, 18, 18, 18, 18, 18, 18, 18)):
+        ws.column_dimensions[col].width = w
+    a = ctx.analysis
+    # KPI tiles
+    tiles = [k for k in a.kpis if k["key"] in ("records", "metric_total", "avg_per_record", "mom", "yoy", "t12m", "margin", "repeat_rate", "customers")][:8]
+    r = 4
+    for i, k in enumerate(tiles):
+        col = 1 + (i % 4) * 2
+        row = r + (i // 4) * 3
+        ws.merge_cells(start_row=row, start_column=col, end_row=row, end_column=col + 1)
+        ws.merge_cells(start_row=row + 1, start_column=col, end_row=row + 1, end_column=col + 1)
+        _put(ws, row, col, k["name"], size=9, color=SLATE, fill=LIGHT, align="center")
+        _put(ws, row + 1, col, k["display"], bold=True, size=18, color=NAVY, fill=LIGHT, align="center")
+        ws.cell(row=row, column=col + 1).fill = PatternFill("solid", fgColor=LIGHT)
+        ws.cell(row=row + 1, column=col + 1).fill = PatternFill("solid", fgColor=LIGHT)
+        ws.row_dimensions[row + 1].height = 30
+    r += 3 * math.ceil(len(tiles) / 4) + 1
+
+    def section(title: str) -> None:
+        nonlocal r
+        _put(ws, r, 1, title, bold=True, size=12, color=NAVY)
+        r += 1
+
+    def line(text: str, bullet: str = "•") -> None:
+        nonlocal r
+        _put(ws, r, 1, bullet, align="right")
+        ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=8)
+        _put(ws, r, 2, text, wrap=True)
+        ws.row_dimensions[r].height = _text_height(text, 105)
+        r += 1
+
+    section("Key findings")
+    top = [i for i in ctx.insights if i["category"] not in ("Data caveat",)][:6]
+    for ins in top:
+        line(f"{ins['finding']}  → {ins['so_what']}")
+    caveats = [i for i in ctx.insights if i["category"] == "Data caveat"][:3]
+    if caveats or ctx.overall_dq.get("after") is not None:
+        r += 1
+        section("Data quality & caveats")
+        if ctx.overall_dq.get("after") is not None:
+            line(f"Overall data-quality score {ctx.overall_dq['after']:.1f}/100 ({ctx.overall_dq['rag']}), up from {ctx.overall_dq['before']:.1f} before cleaning. "
+                 f"{int((ctx.issues['severity'] == 'High').sum()) if not ctx.issues.empty else 0} high-severity issue(s) in the register.")
+        for c in caveats:
+            line(c["finding"])
+    r += 1
+    section("Recommended actions (priority order)")
+    for rec in ctx.recommendations[:6]:
+        line(f"[{rec['impact']} impact / {rec['effort']} effort] {rec['title']} - {rec['action']}", bullet=str(rec["priority"]))
+    _print_setup(ws)
+
+
+def _kpis(wb: Workbook, ctx: PackageContext) -> None:
+    ws = wb.create_sheet("KPI_Summary")
+    _tab(ws, NAVY)
+    r = _title(ws, "KPI Summary & Definitions", "Every KPI with its definition, formula and source column - agree these with Finance before circulating.")
+    df = pd.DataFrame([{"KPI": k["name"], "Value": k["display"], "Definition": k["definition"], "Formula": k["formula"],
+                        "Source columns": k["source_columns"], "Grain": k["grain"]} for k in ctx.analysis.kpis])
+    _write_df(ws, df, r, wrap_cols={"Definition", "Formula", "Source columns", "Grain"}, max_width=55)
+    for i in range(len(df)):
+        ws.row_dimensions[r + 1 + i].height = 30
+        ws.cell(row=r + 1 + i, column=2).font = Font(name=FONT, size=10, bold=True, color=NAVY)
+        ws.cell(row=r + 1 + i, column=2).alignment = Alignment(horizontal="right", vertical="top")
+    _freeze(ws, f"A{r + 1}")
+    _print_setup(ws)
+
+
+def _trend(wb: Workbook, ctx: PackageContext) -> None:
+    ts = ctx.analysis.timeseries
+    if not ts.get("available"):
+        return
+    f = ctx.analysis.fields
+    ws = wb.create_sheet("Trend")
+    _tab(ws, BLUE)
+    r = _title(ws, f"{label(f.metric)} Trend by {ts['grain_name']}",
+               "Partial periods are shown but excluded from growth, trend and seasonality calculations (marked in the Partial column).")
+    s = ts["series"].copy()
+    s.index = [str(p) for p in s.index]
+    s.index.name = "period"
+    s = s.rename(columns={"value": f"{label(f.metric)}", "records": "records", "avg_per_record": "avg_per_record", "mom_pct": "change_vs_prior", "yoy_pct": "change_vs_year_ago", "ma3": "moving_avg_3"})
+    s["partial"] = s["partial"].map({True: "Partial", False: ""})
+    first, last = _write_df(ws, s, r, index=True, pct_cols={"change_vs_prior", "change_vs_year_ago"})
+    n = last - first + 1
+    ch = LineChart()
+    ch.title = f"{label(f.metric)} by {ts['grain_name'].lower()}"
+    ch.height, ch.width = 9, 22
+    ch.y_axis.title, ch.x_axis.title = label(f.metric), ts["grain_name"]
+    ch.y_axis.number_format = "#,##0"
+    ch.add_data(Reference(ws, min_col=2, min_row=r, max_row=last), titles_from_data=True)
+    ch.add_data(Reference(ws, min_col=7, min_row=r, max_row=last), titles_from_data=True)
+    ch.set_categories(Reference(ws, min_col=1, min_row=first, max_row=last))
+    ch.series[0].graphicalProperties.line.solidFill = BLUE
+    ch.series[0].graphicalProperties.line.width = 22000
+    ch.series[1].graphicalProperties.line.solidFill = "EB6834"
+    ch.series[1].graphicalProperties.line.dashStyle = "dash"
+    ch.x_axis.delete = False
+    ch.y_axis.delete = False
+    ch.legend.position = "b"
+    ws.add_chart(ch, f"J{r}")
+    notes = []
+    tr = ts.get("trend")
+    if tr:
+        notes.append(f"Linear trend: {tr['direction']} {fmt_num(abs(tr['slope_per_period']))}/{ts['grain_name'].lower()}, R²={tr['r2']:.2f}, p={tr['p_value']:.3g} ({'significant' if tr['significant'] else 'not significant'}).")
+    for an in ts.get("anomalies", []):
+        notes.append(f"Anomaly: {an['period']} {an['direction']} (robust z {an['robust_z']:+.1f}).")
+    se = ts.get("seasonality")
+    if se:
+        notes.append(f"Seasonality: peak {MONTHS[se['peak_month'] - 1]} ({se['peak_index']:.2f}x), trough {MONTHS[se['trough_month'] - 1]} ({se['trough_index']:.2f}x).")
+    rr = last + 2
+    for t in notes:
+        _put(ws, rr, 1, t, italic=True, color=SLATE)
+        rr += 1
+    if se:
+        rr += 1
+        _put(ws, rr, 1, "Seasonal index by calendar month (1.00 = average month)", bold=True, color=NAVY)
+        sdf = pd.DataFrame({"month": MONTHS, "index": [se["index"][m] for m in range(1, 13)]})
+        f0, l0 = _write_df(ws, sdf, rr + 1, 1)
+        ws.conditional_formatting.add(f"B{f0}:B{l0}", DataBarRule(start_type="num", start_value=0, end_type="max", color=BLUE))
+    _freeze(ws, f"B{r + 1}")
+    _print_setup(ws)
+
+
+def _segments(wb: Workbook, ctx: PackageContext, used: set[str]) -> list[str]:
+    names = []
+    f = ctx.analysis.fields
+    for s in ctx.analysis.segments:
+        name = _safe_sheet(f"Seg_{label(s['dim'])}", used)
+        names.append(name)
+        ws = wb.create_sheet(name)
+        _tab(ws, BLUE)
+        agg = "total" if f.metric_agg == "sum" else "average"
+        r = _title(ws, f"{label(f.metric)} by {label(s['dim'])}", f"Top segments with an 'Other' roll-up. Index vs average = this segment's {label(f.metric).lower()} per record divided by the overall figure ({fmt_num(s['overall_avg'])}).")
+        t = s["table"].copy()
+        t = t[["value", "records", "share", "cum_share", "avg_per_record", "index_vs_avg"]]
+        t.columns = [f"{label(f.metric)} ({agg})", "records", "share", "cumulative_share", "avg_per_record", "index_vs_avg"]
+        first, last = _write_df(ws, t, r, index=True, pct_cols={"share", "cumulative_share"}, int_cols={"records"})
+        ws.conditional_formatting.add(f"D{first}:D{last}", DataBarRule(start_type="num", start_value=0, end_type="num", end_value=1, color=BLUE))
+        ws.conditional_formatting.add(f"G{first}:G{last}", ColorScaleRule(start_type="num", start_value=0.5, start_color="FED7D7", mid_type="num", mid_value=1, mid_color="FFFFFF", end_type="num", end_value=1.5, end_color="C6F6D5"))
+        rows_plot = last - (1 if str(t.index[-1]).startswith("Other") else 0)
+        ch = BarChart()
+        ch.type = "bar"
+        ch.title = f"{label(f.metric)} by {label(s['dim'])}"
+        ch.height, ch.width = 9, 18
+        ch.add_data(Reference(ws, min_col=2, min_row=r, max_row=rows_plot), titles_from_data=True)
+        ch.set_categories(Reference(ws, min_col=1, min_row=first, max_row=rows_plot))
+        ch.series[0].graphicalProperties.solidFill = BLUE
+        ch.legend = None
+        ch.y_axis.number_format = "#,##0"
+        ch.x_axis.scaling.orientation = "maxMin"
+        ch.x_axis.delete = False
+        ch.y_axis.delete = False
+        ws.add_chart(ch, f"J{r}")
+        rr = last + 2
+        facts = []
+        if s.get("top1_share") is not None:
+            facts.append(f"Concentration: top segment {fmt_pct(s['top1_share'], 0)}, top 3 {fmt_pct(s['top3_share'], 0)}, HHI {s['hhi']:.3f}, {s['n_for_80pct']} segment(s) reach 80%.")
+        te = s.get("test")
+        if te:
+            facts.append(f"{te['name']}: H={te['statistic']:.1f}, p={te['p_value']:.3g}, ε²={te['effect_size_epsilon2']:.3f} -> {te['effect']} effect across {te['groups']} groups (n={te['n']:,}).")
+        for t_ in facts:
+            _put(ws, rr, 1, t_, italic=True, color=SLATE)
+            rr += 1
+        _freeze(ws, f"B{r + 1}")
+        _print_setup(ws)
+    return names
+
+
+def _crosstab(wb: Workbook, ctx: PackageContext) -> None:
+    c = ctx.analysis.cross
+    if not c:
+        return
+    ws = wb.create_sheet("Crosstab")
+    _tab(ws, BLUE)
+    f = ctx.analysis.fields
+    r = _title(ws, f"{label(f.metric)}: {label(c['d1'])} x {label(c['d2'])}", "Top 8 x 8 segments; darker = larger. Blank = no records.")
+    t = c["table"]
+    first, last = _write_df(ws, t, r, index=True, zebra=False)
+    _heat(ws, f"B{first}:{get_column_letter(1 + t.shape[1])}{last}")
+    _freeze(ws, f"B{r + 1}")
+    _print_setup(ws)
+
+
+def _correlation(wb: Workbook, ctx: PackageContext) -> None:
+    c = ctx.analysis.corr
+    if not c.get("available"):
+        return
+    ws = wb.create_sheet("Correlation")
+    _tab(ws, BLUE)
+    r = _title(ws, "Correlation of numeric measures", "Pearson (linear) and Spearman (rank) coefficients. Correlation is not causation; |r|>0.98 usually means a derived column.")
+    p = c["pearson"].copy()
+    p.index.name = "Pearson r"
+    first, last = _write_df(ws, p, r, index=True, zebra=False)
+    _heat(ws, f"B{first}:{get_column_letter(1 + p.shape[1])}{last}", diverging=True)
+    for row in ws.iter_rows(min_row=first, max_row=last, min_col=2, max_col=1 + p.shape[1]):
+        for cell in row:
+            cell.number_format = "0.00"
+    rr = last + 3
+    _put(ws, rr, 1, "Strongest pairs", bold=True, color=NAVY, size=12)
+    pairs = pd.DataFrame(c["pairs"][:15])
+    if not pairs.empty:
+        pairs = pairs[["x", "y", "pearson", "spearman", "n", "p_value", "strength", "possibly_derived"]]
+        pairs["possibly_derived"] = pairs["possibly_derived"].map({True: "Yes", False: ""})
+        _write_df(ws, pairs, rr + 1, 1, int_cols={"n"})
+    _print_setup(ws)
+
+
+def _distribution(wb: Workbook, ctx: PackageContext) -> None:
+    d = ctx.analysis.dist
+    if not d:
+        return
+    f = ctx.analysis.fields
+    ws = wb.create_sheet("Distribution")
+    _tab(ws, BLUE)
+    r = _title(ws, f"Distribution of {label(f.metric)}", "Row-level distribution. The histogram is clipped to the 1st-99th percentile for readability; outliers are retained in all totals.")
+    stats = [("Rows with a value", d["count"]), ("Mean", d["mean"]), ("Median", d["median"]), ("Std deviation", d["std"]), ("Min", d["min"]),
+             ("1st percentile", d["pct"]["0.01"]), ("5th percentile", d["pct"]["0.05"]), ("25th percentile", d["pct"]["0.25"]), ("75th percentile", d["pct"]["0.75"]),
+             ("90th percentile", d["pct"]["0.9"]), ("95th percentile", d["pct"]["0.95"]), ("99th percentile", d["pct"]["0.99"]), ("Max", d["max"]),
+             ("Skewness", d["skew"]), ("Excess kurtosis", d["kurtosis"]), ("IQR lower fence", d["iqr_bounds"][0]), ("IQR upper fence", d["iqr_bounds"][1]),
+             ("High IQR outliers", d["iqr_outliers_high"]), ("Low IQR outliers", d["iqr_outliers_low"]), ("Outlier share of rows", d["iqr_outlier_share"]),
+             ("Share of rows that are negative", d["negative_share"]), ("Share of rows that are zero", d["zero_share"]),
+             ("Top 1% of rows - share of total", d["top1pct_share_of_total"])]
+    sdf = pd.DataFrame(stats, columns=["Statistic", "Value"])
+    first, last = _write_df(ws, sdf, r, 1)
+    for i, (k, _) in enumerate(stats):
+        c = ws.cell(row=first + i, column=2)
+        if "share" in k.lower():
+            c.number_format = "0.0%"
+        elif k in ("Rows with a value", "High IQR outliers", "Low IQR outliers"):
+            c.number_format = "#,##0"
+        else:
+            c.number_format = "#,##0.00"
+    h = d["hist"]
+    hdf = pd.DataFrame({"bin_from": h["edges"][:-1], "bin_to": h["edges"][1:], "rows": h["counts"]})
+    hdf["bin"] = hdf.apply(lambda x: f"{fmt_num(x.bin_from)} - {fmt_num(x.bin_to)}", axis=1)
+    hdf = hdf[["bin", "rows"]]
+    hf, hl = _write_df(ws, hdf, r, 4, int_cols={"rows"})
+    ch = BarChart()
+    ch.title = f"Histogram of {label(f.metric)} ({h['clipped_to']})"
+    ch.height, ch.width = 9, 18
+    ch.add_data(Reference(ws, min_col=5, min_row=r, max_row=hl), titles_from_data=True)
+    ch.set_categories(Reference(ws, min_col=4, min_row=hf, max_row=hl))
+    ch.series[0].graphicalProperties.solidFill = BLUE
+    ch.legend = None
+    ch.gapWidth = 10
+    ch.x_axis.delete = False
+    ch.y_axis.delete = False
+    ws.add_chart(ch, f"G{r}")
+    _print_setup(ws)
+
+
+def _customers(wb: Workbook, ctx: PackageContext) -> None:
+    c = ctx.analysis.customers
+    if not c.get("available"):
+        return
+    ws = wb.create_sheet("Customers")
+    _tab(ws, BLUE)
+    r = _title(ws, "Customer analytics - RFM segments & cohort retention",
+               f"Snapshot date {c['snapshot']}. Frequency scoring: {c['frequency_scoring']}. R/F/M scored 1-5.")
+    kp = pd.DataFrame([("Customers", c["customers"]), ("Repeat customer rate", c["repeat_rate"]), ("Avg orders per customer", c["avg_orders_per_customer"]),
+                       ("Avg value per customer", c["avg_value_per_customer"]), ("Top 10% customers - share of value", c.get("top10pct_revenue_share"))], columns=["Metric", "Value"])
+    f0, l0 = _write_df(ws, kp, r, 1)
+    for i, (k, _) in enumerate(kp.itertuples(index=False)):
+        ws.cell(row=f0 + i, column=2).number_format = "0.0%" if ("rate" in k.lower() or "share" in k.lower()) else "#,##0.00" if "Avg" in k else "#,##0"
+    rr = l0 + 2
+    _put(ws, rr, 1, "RFM segments", bold=True, size=12, color=NAVY)
+    seg = c["segments"].copy()
+    seg = seg[["customers", "customer_share", "revenue", "revenue_share", "avg_recency_days", "avg_orders", "avg_value"]]
+    f1, l1 = _write_df(ws, seg, rr + 1, 1, index=True, pct_cols={"customer_share", "revenue_share"}, int_cols={"customers"})
+    ws.conditional_formatting.add(f"E{f1}:E{l1}", DataBarRule(start_type="num", start_value=0, end_type="num", end_value=1, color=BLUE))
+    ret = c.get("cohort_retention")
+    if ret is not None:
+        rr = l1 + 3
+        _put(ws, rr, 1, "Cohort retention (share of the cohort's customers active N months after their first purchase)", bold=True, size=12, color=NAVY)
+        rt = ret.copy()
+        rt.columns = [f"M+{int(x)}" for x in rt.columns]
+        rt.index.name = "First-purchase month"
+        rt.insert(0, "cohort_size", c["cohort_sizes"].reindex(ret.index).to_numpy())
+        f2, l2 = _write_df(ws, rt, rr + 1, 1, index=True, zebra=False, int_cols={"cohort_size"}, pct_cols={f"M+{int(x)}" for x in ret.columns})
+        _heat(ws, f"C{f2}:{get_column_letter(2 + ret.shape[1])}{l2}")
+        for row in ws.iter_rows(min_row=f2, max_row=l2, min_col=3, max_col=2 + ret.shape[1]):
+            for cell in row:
+                cell.number_format = "0%"
+    _print_setup(ws)
+
+
+def _insights_and_recs(wb: Workbook, ctx: PackageContext) -> None:
+    ws = wb.create_sheet("Insights")
+    _tab(ws, BLUE)
+    r = _title(ws, "Insights register", "Each insight states the finding, the so-what, where the evidence is, and our confidence.")
+    items = ctx.insights + ctx.extra_insights
+    df = pd.DataFrame([{"id": i.get("id", ""), "category": i["category"], "finding": i["finding"], "so_what": i["so_what"], "evidence_tab": i["evidence"],
+                        "confidence": i.get("confidence", "")} for i in items])
+    for col, w in (("A", 9), ("B", 14), ("C", 70), ("D", 55), ("E", 16), ("F", 12)):
+        ws.column_dimensions[col].width = w
+    first, last = _write_df(ws, df, r, 1, wrap_cols={"finding", "so_what"}, max_width=70)
+    for i, row in enumerate(df.itertuples(index=False)):
+        ws.row_dimensions[first + i].height = max(_text_height(row.finding, 70), _text_height(row.so_what, 55))
+    _freeze(ws, f"A{r + 1}", f"A{r}:F{last}")
+    _print_setup(ws)
+
+    ws = wb.create_sheet("Recommendations")
+    _tab(ws, BLUE)
+    r = _title(ws, "Recommendations - prioritised by impact vs effort", "Priority 1 = do first. Impact reflects the share of the measure affected; effort is a judgement to be validated with owners.")
+    df = pd.DataFrame([{"priority": x["priority"], "id": x["id"], "recommendation": x["title"], "action": x["action"], "why": x["rationale"],
+                        "impact": x["impact"], "effort": x["effort"], "suggested_owner": x["owner"], "kpi_to_track": x["kpi_to_track"], "evidence_tab": x["evidence"]}
+                       for x in ctx.recommendations])
+    for col, w in (("A", 9), ("B", 9), ("C", 34), ("D", 60), ("E", 40), ("F", 10), ("G", 10), ("H", 24), ("I", 24), ("J", 14)):
+        ws.column_dimensions[col].width = w
+    first, last = _write_df(ws, df, r, 1, wrap_cols={"recommendation", "action", "why", "suggested_owner", "kpi_to_track"}, max_width=60)
+    for i, row in enumerate(df.itertuples(index=False)):
+        ws.row_dimensions[first + i].height = max(_text_height(row.action, 60), _text_height(row.why, 40), _text_height(row.recommendation, 34))
+        for col, scheme in ((6, IMPACT_FILL), (7, EFFORT_FILL)):
+            cell = ws.cell(row=first + i, column=col)
+            cell.fill = PatternFill("solid", fgColor=scheme.get(cell.value, "FFFFFF"))
+    # impact/effort matrix
+    rr = last + 3
+    _put(ws, rr, 1, "Impact / effort matrix", bold=True, size=12, color=NAVY)
+    efforts = ["Low", "Medium", "High"]
+    _put(ws, rr + 1, 1, "", fill=NAVY)
+    for j, e in enumerate(efforts):
+        _put(ws, rr + 1, 3 + j * 2, f"{e} effort", bold=True, color=WHITE, fill=NAVY, align="center")
+    for i, imp in enumerate(["High", "Medium", "Low"]):
+        row = rr + 2 + i
+        ws.row_dimensions[row].height = 60
+        _put(ws, row, 1, f"{imp} impact", bold=True, color=WHITE, fill=NAVY)
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+        for j, e in enumerate(efforts):
+            names = "\n".join(f"{x['id']} {x['title']}" for x in ctx.recommendations if x["impact"] == imp and x["effort"] == e)
+            ws.merge_cells(start_row=row, start_column=3 + j * 2, end_row=row, end_column=4 + j * 2)
+            good = imp == "High" and e == "Low"
+            _put(ws, row, 3 + j * 2, names, wrap=True, border=True, fill="C6F6D5" if good else None)
+    _freeze(ws, f"A{r + 1}")
+    _print_setup(ws)
+
+
+def _quality_sheets(wb: Workbook, ctx: PackageContext) -> None:
+    ws = wb.create_sheet("DQ_Scorecard")
+    _tab(ws, "ED8936")
+    r = _title(ws, "Data-quality scorecard (before vs after cleaning)",
+               "Score = 35% completeness + 25% validity + 20% uniqueness + 20% consistency. GREEN >= 95, AMBER >= 85, RED below. 'After' completeness excludes imputed cells.")
+    sc = ctx.scorecard.copy()
+    if not sc.empty:
+        for c in [c for c in sc.columns if c.startswith(("completeness", "validity", "uniqueness", "consistency"))]:
+            pass
+        pct = {c for c in sc.columns if c.startswith(("completeness", "validity", "uniqueness", "consistency"))}
+        first, last = _write_df(ws, sc, r, 1, pct_cols=pct, int_cols={"rows_raw", "rows_clean", "columns", "imputed_cells"})
+        for i in range(len(sc)):
+            for j, name in enumerate(sc.columns, start=1):
+                if name in ("rag_before", "rag_after"):
+                    v = ws.cell(row=first + i, column=j).value
+                    ws.cell(row=first + i, column=j).fill = PatternFill("solid", fgColor=RAG_FILL.get(v, "FFFFFF"))
+                if name.startswith("dq_score") or name == "improvement_pts":
+                    ws.cell(row=first + i, column=j).number_format = "0.0"
+        rr = last + 2
+        o = ctx.overall_dq
+        if o.get("after") is not None:
+            _put(ws, rr, 1, f"Overall (row-weighted): {o['before']:.1f} -> {o['after']:.1f} / 100 ({o['rag']})", bold=True, size=12, color=NAVY)
+    ws.freeze_panes = f"B{r + 1}"
+    _print_setup(ws)
+
+    ws = wb.create_sheet("Column_Quality")
+    _tab(ws, "ED8936")
+    r = _title(ws, "Column-level quality", "Missingness, cardinality, imputation and automatic flags for every column.")
+    cq = ctx.column_quality.copy()
+    if not cq.empty:
+        first, last = _write_df(ws, cq, r, 1, pct_cols={"null_pct"}, int_cols={"rows", "null_count", "null_before", "distinct", "imputed", "values_standardised", "unparseable_values"})
+        ws.conditional_formatting.add(f"F{first}:F{last}", DataBarRule(start_type="num", start_value=0, end_type="num", end_value=1, color="ED8936"))
+        _freeze(ws, f"C{r + 1}", f"A{r}:{get_column_letter(cq.shape[1])}{last}")
+    _print_setup(ws)
+
+    ws = wb.create_sheet("Cleaning_Log")
+    _tab(ws, "ED8936")
+    r = _title(ws, "Cleaning log (audit trail)", "Every transformation applied between the raw upload and the cleaned tables. Source files are never modified.")
+    cl = ctx.cleaning_log.copy()
+    if not cl.empty:
+        first, last = _write_df(ws, cl, r, 1, pct_cols={"pct_of_table"}, wrap_cols={"detail", "rule"}, max_width=60)
+        _freeze(ws, f"A{r + 1}", f"A{r}:{get_column_letter(cl.shape[1])}{last}")
+    _print_setup(ws)
+
+    ws = wb.create_sheet("Issues_Register")
+    _tab(ws, "ED8936")
+    r = _title(ws, "Data issues register", "What is wrong or risky in the data, how severe it is, what was done, and who should fix it at source.")
+    iss = ctx.issues.copy()
+    if iss.empty:
+        _put(ws, r, 1, "No data-quality issues were detected by the configured checks.", bold=True, color=NAVY)
+    else:
+        first, last = _write_df(ws, iss, r, 1, pct_cols={"pct_affected"}, wrap_cols={"description", "action_taken", "residual_risk", "recommended_follow_up"}, max_width=50)
+        for i in range(len(iss)):
+            sev = ws.cell(row=first + i, column=2)
+            sev.fill = PatternFill("solid", fgColor=RAG_FILL.get(sev.value, "FFFFFF"))
+            ws.row_dimensions[first + i].height = 45
+        _freeze(ws, f"C{r + 1}", f"A{r}:{get_column_letter(iss.shape[1])}{last}")
+    _print_setup(ws)
+
+
+def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
+    ws = wb.create_sheet("Data_Dictionary")
+    _tab(ws, "718096")
+    r = _title(ws, "Data dictionary", "Column roles are inferred; business descriptions should be confirmed by the data owner. 'Sensitive' columns are excluded from samples and the dashboard.")
+    dd = ctx.dictionary.copy()
+    if not dd.empty:
+        first, last = _write_df(ws, dd, r, 1, pct_cols={"null_pct"}, int_cols={"distinct", "rows"}, wrap_cols={"description"}, max_width=60)
+        _freeze(ws, f"C{r + 1}", f"A{r}:{get_column_letter(dd.shape[1])}{last}")
+    _print_setup(ws)
+
+    ws = wb.create_sheet("Reconciliation")
+    _tab(ws, "718096")
+    r = _title(ws, "Reconciliation checks", "Independent re-computation of key totals. Any FAIL means two parts of this pack disagree and must be investigated before use.")
+    rc = pd.DataFrame(ctx.reconciliation)
+    if not rc.empty:
+        first, last = _write_df(ws, rc, r, 1, wrap_cols={"note"}, max_width=60)
+        for i in range(len(rc)):
+            c = ws.cell(row=first + i, column=6)
+            c.fill = PatternFill("solid", fgColor={"PASS": "C6F6D5", "FAIL": "FED7D7", "INFO": "EFF6FF"}.get(c.value, "FFFFFF"))
+            for j in (3, 4, 5):
+                ws.cell(row=first + i, column=j).number_format = "#,##0.00"
+    _print_setup(ws)
+
+    ws = wb.create_sheet("Assumptions")
+    _tab(ws, "718096")
+    r = _title(ws, "Assumptions, method & limitations")
+    ws.column_dimensions["A"].width = 6
+    ws.column_dimensions["B"].width = 120
+    for i, t in enumerate(ctx.assumptions, start=1):
+        _put(ws, r + i - 1, 1, i, align="right")
+        _put(ws, r + i - 1, 2, t, wrap=True)
+        ws.row_dimensions[r + i - 1].height = _text_height(t, 120)
+    _print_setup(ws)
+
+
+def _sample(wb: Workbook, ctx: PackageContext) -> None:
+    ws = wb.create_sheet("Clean_Data_Sample")
+    _tab(ws, "718096")
+    df = ctx.frame[ctx.safe_columns]
+    total = len(df)
+    shown = df.head(MAX_SAMPLE_ROWS)
+    _title(ws, "Cleaned analysis table (sample)", f"First {len(shown):,} of {total:,} rows, sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
+    first, last = _write_df(ws, shown, 4, 1, max_width=32, zebra=False, plain=True)
+    _freeze(ws, "A5", f"A4:{get_column_letter(shown.shape[1])}{last}")
+    _print_setup(ws)
+
+
+def build_workbook(path: Path, ctx: PackageContext) -> Path:
+    wb = Workbook()
+    wb.remove(wb.active)
+    used: set[str] = {"Cover", "Executive_Summary", "KPI_Summary", "Trend", "Crosstab", "Correlation", "Distribution", "Customers", "Insights",
+                      "Recommendations", "DQ_Scorecard", "Column_Quality", "Cleaning_Log", "Issues_Register", "Data_Dictionary",
+                      "Reconciliation", "Assumptions", "Clean_Data_Sample"}
+    _exec_summary(wb, ctx)
+    _kpis(wb, ctx)
+    _trend(wb, ctx)
+    seg_names = _segments(wb, ctx, used)
+    _crosstab(wb, ctx)
+    _correlation(wb, ctx)
+    _distribution(wb, ctx)
+    _customers(wb, ctx)
+    _insights_and_recs(wb, ctx)
+    _quality_sheets(wb, ctx)
+    _reference_sheets(wb, ctx)
+    _sample(wb, ctx)
+    desc = {
+        "Executive_Summary": "One-page summary: headline KPIs, key findings, data-quality status and prioritised actions.",
+        "KPI_Summary": "Every KPI with definition, formula and source column.",
+        "Trend": "Time series with growth rates, moving average, anomalies and seasonality.",
+        "Crosstab": "Two-way heat-map of the primary measure across the top two dimensions.",
+        "Correlation": "Pearson/Spearman correlation matrix and strongest pairs.",
+        "Distribution": "Percentiles, skew, outliers and histogram of the primary measure.",
+        "Customers": "RFM segments, repeat rate and cohort retention.",
+        "Insights": "Ranked findings with so-what, evidence and confidence.",
+        "Recommendations": "Actions prioritised on an impact/effort matrix with owners and KPIs.",
+        "DQ_Scorecard": "Data-quality scores before vs after cleaning (RAG).",
+        "Column_Quality": "Per-column completeness, cardinality, imputation and flags.",
+        "Cleaning_Log": "Audit trail of every cleaning step with rows affected.",
+        "Issues_Register": "Open data issues with severity, owner and follow-up.",
+        "Data_Dictionary": "Column definitions, roles and sensitivity flags.",
+        "Reconciliation": "Independent tie-out checks of key totals.",
+        "Assumptions": "Method, assumptions and limitations.",
+        "Clean_Data_Sample": "First rows of the cleaned analysis table (PII removed).",
+    }
+    for name in seg_names:
+        desc[name] = "Breakdown of the primary measure by this dimension (Pareto, index vs average, significance test)."
+    _cover(wb, ctx, [(sheet, desc.get(sheet, ""), "") for sheet in wb.sheetnames])
+    wb.properties.title = f"DataPilot AI analysis workbook - {ctx.run_id}"
+    wb.properties.creator = "DataPilot AI"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
+    return path
