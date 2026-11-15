@@ -908,11 +908,100 @@ def list_runs() -> dict[str, Any]:
 
     return {"runs": runs[:25]}
 
+@app.get("/api/dashboard-data")
+def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
+    """Return the latest (or selected run's) machine-readable analytics for the UI."""
+    if run_id:
+        run_dir = _run_directory(run_id)
+    else:
+        if not OUTPUT_ROOT.is_dir():
+            return {
+                "available": False, "run_id": None, "summary": None,
+                "missing_values_handled": 0,
+                "metrics": {"columns": [], "rows": [], "total_rows": 0, "truncated": False},
+            }
+        candidates = [
+            path for path in OUTPUT_ROOT.glob("run_*")
+            if path.is_dir() and re.fullmatch(r"run_\d{8}_\d{6}", path.name)
+        ]
+        if not candidates:
+            return {
+                "available": False, "run_id": None, "summary": None,
+                "missing_values_handled": 0,
+                "metrics": {"columns": [], "rows": [], "total_rows": 0, "truncated": False},
+            }
+        run_dir = max(candidates, key=lambda path: (path.name, path.stat().st_mtime_ns))
+
+    summary = _read_json(run_dir / "analysis_summary.json")
+    quality = _read_json(run_dir / "quality_report.json", {}) or {}
+    missing_values_handled = sum(
+        int(check.get("missing_filled", 0) or 0)
+        for table in (quality.get("tables", {}) or {}).values()
+        for check in (table.get("imputation_checks", []) or [])
+    )
+
+    metrics_path = run_dir / "advanced_metrics.csv"
+    metric_columns: list[str] = []
+    metric_rows: list[dict[str, Any]] = []
+    total_metrics = 0
+    truncated = False
+    if metrics_path.is_file():
+        numeric_fields = {"value", "n", "mean", "median", "q1", "q3", "iqr", "min", "max"}
+        try:
+            with metrics_path.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                metric_columns = list(reader.fieldnames or [])
+                for raw_row in reader:
+                    total_metrics += 1
+                    if len(metric_rows) >= 5000:
+                        truncated = True
+                        continue
+                    row: dict[str, Any] = {}
+                    for key, value in raw_row.items():
+                        if value is None or value == "":
+                            row[key] = None
+                        elif key in numeric_fields:
+                            try:
+                                number = float(value)
+                                row[key] = int(number) if number.is_integer() else number
+                            except (TypeError, ValueError, OverflowError):
+                                row[key] = value
+                        else:
+                            row[key] = value
+                    metric_rows.append(row)
+        except (OSError, UnicodeError, csv.Error) as exc:
+            raise HTTPException(status_code=422, detail=f"Could not read advanced metrics for this run: {exc}") from exc
+
+    return {
+        "available": bool(summary is not None or metric_rows),
+        "run_id": run_dir.name,
+        "summary": summary,
+        "missing_values_handled": missing_values_handled,
+        "metrics": {
+            "columns": metric_columns,
+            "rows": metric_rows,
+            "total_rows": total_metrics,
+            "truncated": truncated,
+        },
+    }
+
 @app.get("/api/runs/{run_id}")
 
 def get_run(run_id: str) -> dict[str, Any]:
 
     return _summary(_run_directory(run_id))
+
+
+@app.delete("/api/runs/{run_id}")
+
+def delete_run(run_id: str) -> dict[str, str]:
+    """Delete an analysis run and all its files from disk."""
+    run_dir = _run_directory(run_id)
+    try:
+        shutil.rmtree(run_dir, ignore_errors=False)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not delete run directory: {exc}")
+    return {"status": "deleted", "run_id": run_id}
 
 @app.get("/api/runs/{run_id}/model-schema")
 
@@ -1171,34 +1260,58 @@ def download_file(run_id: str, filename: str, inline: bool = False) -> FileRespo
         raise HTTPException(status_code=404, detail="Output file was not found.")
 
     if inline and target.suffix.lower() == ".pdf":
+        return FileResponse(target, filename=target.name, media_type="application/pdf", content_disposition_type="inline")
 
-        return FileResponse(target, media_type="application/pdf", content_disposition_type="inline")
+    if inline and target.suffix.lower() in {".html", ".htm"}:
+        return FileResponse(target, filename=target.name, media_type="text/html; charset=utf-8", content_disposition_type="inline")
 
-    return FileResponse(target, filename=target.name)
+    if target.suffix.lower() == ".zip":
+        return FileResponse(
+            target,
+            filename=target.name,
+            media_type="application/zip",
+            content_disposition_type="attachment",
+            headers={
+                "Content-Disposition": f'attachment; filename="{target.name}"',
+                "Content-Type": "application/zip",
+            },
+        )
+
+    return FileResponse(
+        target,
+        filename=target.name,
+        content_disposition_type="attachment",
+        headers={"Content-Disposition": f'attachment; filename="{target.name}"'},
+    )
 
 @app.get("/api/runs/{run_id}/archive")
-
 def download_archive(run_id: str) -> FileResponse:
-
     run_dir = _run_directory(run_id)
-
     zip_path = run_dir / f"{run_id}_deliverables.zip"
-
-    if not zip_path.is_file():
-
-        temp_zip = run_dir / f".{run_id}_{uuid.uuid4().hex[:8]}.zip"
-
+    temp_zip = run_dir / f".{run_id}_{uuid.uuid4().hex[:8]}.zip"
+    try:
         with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_DEFLATED) as archive:
-
-            for item in sorted(run_dir.iterdir(), key=lambda p: p.name.lower()):
-
-                if item.is_file() and not item.name.startswith(".") and item.suffix.lower() != ".zip":
-
-                    archive.write(item, arcname=item.name)
-
+            for item in sorted(run_dir.rglob("*"), key=lambda p: p.as_posix().casefold()):
+                if not item.is_file() or item.is_symlink() or item.suffix.lower() == ".zip":
+                    continue
+                relative = item.relative_to(run_dir)
+                if any(part.startswith(".") for part in relative.parts):
+                    continue
+                archive.write(item, arcname=relative.as_posix())
         temp_zip.replace(zip_path)
-
-    return FileResponse(zip_path, filename=f"{run_id}_deliverables.zip", media_type="application/zip")
+    except OSError as exc:
+        temp_zip.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Could not package run deliverables: {exc}") from exc
+    return FileResponse(
+        zip_path,
+        filename=f"{run_id}_deliverables.zip",
+        media_type="application/zip",
+        content_disposition_type="attachment",
+        headers={
+            "Content-Disposition": f'attachment; filename="{run_id}_deliverables.zip"',
+            "Content-Type": "application/zip",
+        },
+    )
 
 @app.get("/api/runs/{run_id}/images/{filename}")
 
