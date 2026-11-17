@@ -1,0 +1,590 @@
+"""Data-driven semantic profiling primitives for tabular datasets.
+
+The profiler does not transform source data or prescribe business formulas. It
+returns ranked evidence for downstream stages to use: column roles, likely
+domain, numeric units/signals, entity identifiers, and event-time candidates.
+Values are inspected locally but raw sample values are never included in the
+profile, which keeps the same interface usable for sensitive data.
+"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Any, Mapping
+
+import pandas as pd
+
+
+PROFILE_VERSION = "1.0"
+DEFAULT_SAMPLE_SIZE = 2_000
+MIN_METRIC_PARSE_RATE = 0.80
+MIN_TIMESTAMP_PARSE_RATE = 0.80
+
+_ID_TOKENS = {
+    "id", "key", "uuid", "guid", "identifier", "code", "reference", "ref",
+    "record", "number", "no", "index", "idx", "hash",
+}
+_GEO_ID_TOKENS = {"zip", "zipcode", "postal", "postcode", "phone", "telephone", "ssn", "mrn"}
+_ENTITY_TOKENS = {
+    "account", "asset", "campaign", "client", "customer", "device", "employee",
+    "invoice", "member", "order", "patient", "product", "session", "subscription",
+    "transaction", "user", "vendor", "visitor",
+}
+_EVENT_TOKENS = {
+    "activity", "admission", "closed", "effective", "encounter", "event", "occurred",
+    "opened", "order", "posted", "purchase", "renewal", "sale", "service", "start",
+    "transaction", "visit",
+}
+_METADATA_TIME_TOKENS = {"created", "ingested", "imported", "loaded", "modified", "synced", "updated"}
+_TEXT_TOKENS = {"comment", "description", "message", "note", "remark", "review", "text"}
+_SENSITIVE_TOKENS = {"address", "email", "name", "patient", "phone", "ssn", "token"}
+_METRIC_TOKENS = {
+    "amount", "arr", "balance", "cost", "count", "credit", "debit", "expense", "fee",
+    "income", "margin", "mrr", "price", "profit", "quantity", "qty", "rate", "revenue",
+    "sales", "score", "spend", "total", "value", "volume", "weight",
+}
+_CURRENCY_TOKENS = {
+    "amount", "arr", "balance", "cost", "credit", "debit", "expense", "fee", "income",
+    "mrr", "payment", "price", "profit", "revenue", "salary", "sales", "spend", "value",
+}
+_COUNT_TOKENS = {"count", "frequency", "quantity", "qty", "seats", "units", "volume"}
+_PERCENT_TOKENS = {"conversion", "ctr", "margin", "percent", "percentage", "pct", "rate", "ratio", "share"}
+_DATE_NAME_TOKENS = {"date", "datetime", "time", "timestamp"}
+
+# These are broad concept indicators, not required schemas or fixed column names.
+# Each hit is counted once per concept group so repeated aliases do not inflate a
+# domain score just because a header contains several similar words.
+_DOMAIN_CONCEPTS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "retail": (
+        ("basket", "cart", "merchandise", "product", "sku", "store", "retail"),
+        ("quantity", "qty", "unit", "units", "item"),
+        ("discount", "promotion", "return", "refund", "coupon"),
+        ("order", "purchase", "sales", "sale"),
+    ),
+    "saas": (
+        ("subscription", "recurring", "mrr", "arr", "saas"),
+        ("churn", "renewal", "retention", "trial"),
+        ("plan", "seat", "tenant", "usage"),
+        ("account", "workspace"),
+    ),
+    "finance": (
+        ("ledger", "journal", "debit", "credit", "portfolio"),
+        ("balance", "interest", "fiscal", "reconciliation"),
+        ("account", "currency", "transaction", "invoice"),
+        ("asset", "liability", "equity", "payment"),
+    ),
+    "healthcare": (
+        ("patient", "encounter", "clinical", "healthcare", "health"),
+        ("diagnosis", "procedure", "prescription", "medication"),
+        ("provider", "admission", "discharge", "claim"),
+        ("icd", "mrn", "visit"),
+    ),
+    "marketing": (
+        ("campaign", "impression", "click", "attribution"),
+        ("conversion", "funnel", "lead", "prospect"),
+        ("advertising", "channel", "creative", "promotion"),
+        ("ctr", "cpc", "cpa", "roas"),
+    ),
+    "operations": (
+        ("incident", "maintenance", "downtime", "uptime"),
+        ("asset", "equipment", "facility", "workorder"),
+        ("ticket", "shift", "throughput", "queue"),
+        ("sla", "capacity", "fulfillment", "shipment"),
+    ),
+}
+
+_CURRENCY_SYMBOLS = {
+    "$": "currency:USD-or-local-dollar",
+    "€": "currency:EUR",
+    "£": "currency:GBP",
+    "₹": "currency:INR",
+    "₩": "currency:KRW",
+    "₽": "currency:RUB",
+    "R$": "currency:BRL",
+    "¥": "currency:JPY-or-CNY",
+}
+
+
+@dataclass(frozen=True)
+class TimestampCandidate:
+    column: str
+    parse_rate: float
+    kind: str
+    rank: float
+    signals: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ColumnProfile:
+    name: str
+    dtype: str
+    role: str
+    confidence: float
+    non_null_count: int
+    null_count: int
+    coverage: float
+    distinct_count: int
+    numeric_parse_rate: float | None = None
+    timestamp_parse_rate: float | None = None
+    unit: str | None = None
+    sample_patterns: tuple[str, ...] = ()
+    evidence: tuple[str, ...] = ()
+    distribution: Mapping[str, float | int | None] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MetricCandidate:
+    column: str
+    kind: str
+    unit: str | None
+    confidence: float
+    aggregation: str
+    evidence: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SemanticProfile:
+    domain: str
+    domain_confidence: float
+    domain_scores: Mapping[str, float]
+    columns: tuple[ColumnProfile, ...]
+    metrics: tuple[MetricCandidate, ...]
+    dimensions: tuple[str, ...]
+    entity_ids: tuple[str, ...]
+    timestamps: tuple[TimestampCandidate, ...]
+    primary_metric: str | None
+    primary_event_timestamp: str | None
+    warnings: tuple[str, ...] = ()
+    version: str = PROFILE_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-compatible metadata without exposing source sample values."""
+        return _json_safe(asdict(self))
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_safe(item) for item in value]
+    if hasattr(value, "item"):
+        try:
+            return _json_safe(value.item())
+        except Exception:
+            pass
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _tokens(name: Any) -> tuple[str, ...]:
+    raw = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
+    return tuple(re.findall(r"[a-z0-9]+", raw.casefold()))
+
+
+def _compact(tokens: tuple[str, ...]) -> str:
+    return "".join(tokens)
+
+
+def _sample(series: pd.Series, limit: int) -> pd.Series:
+    values = series.dropna()
+    if len(values) <= limit:
+        return values
+    # Evenly spaced deterministic sampling covers files where defects cluster at
+    # the beginning or end without introducing random run-to-run differences.
+    indices = pd.Series(range(len(values)))
+    chosen = indices.iloc[__import__("numpy").linspace(0, len(values) - 1, limit).astype(int)]
+    return values.iloc[chosen.to_numpy()]
+
+
+def _parse_number(value: Any) -> float | None:
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, (bool,)):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    text = str(value).strip().replace("\u00a0", "").replace("\u202f", "")
+    if not text:
+        return None
+    negative = text.startswith("(") and text.endswith(")")
+    if negative:
+        text = text[1:-1].strip()
+    text = re.sub(r"[^0-9eE+.,-]", "", text)
+    if not text or not re.search(r"\d", text):
+        return None
+    # For mixed separators, the rightmost separator is treated as decimal mark.
+    comma, dot = text.rfind(","), text.rfind(".")
+    if comma >= 0 and dot >= 0:
+        decimal_mark = "," if comma > dot else "."
+        group_mark = "." if decimal_mark == "," else ","
+        text = text.replace(group_mark, "").replace(decimal_mark, ".")
+    elif comma >= 0:
+        tail = text[comma + 1 :]
+        if len(tail) in (1, 2) and tail.isdigit():
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    if negative:
+        number = -abs(number)
+    return number if math.isfinite(number) else None
+
+
+def _date_parse(sample: pd.Series) -> tuple[float, tuple[str, ...]]:
+    if sample.empty:
+        return 0.0, ()
+    if pd.api.types.is_datetime64_any_dtype(sample.dtype):
+        return 1.0, ("native_datetime",)
+    strings = sample.astype("string").str.strip()
+    strings = strings[strings.ne("") & strings.notna()]
+    if strings.empty:
+        return 0.0, ()
+    try:
+        parsed = pd.to_datetime(strings, format="mixed", errors="coerce", utc=True)
+    except (TypeError, ValueError):
+        parsed = pd.to_datetime(strings, errors="coerce", utc=True)
+    rate = float(parsed.notna().mean()) if len(parsed) else 0.0
+    patterns: set[str] = set()
+    for raw in strings.astype(str):
+        if re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", raw):
+            patterns.add("iso_date")
+        if re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", raw):
+            patterns.add("slash_date")
+        if re.search(r"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b", raw):
+            patterns.add("dot_date")
+        if re.search(r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b", raw, re.I):
+            patterns.add("text_month_date")
+        if re.search(r"\d\s*:\s*\d", raw):
+            patterns.add("time_component")
+    if len(patterns - {"time_component"}) > 1:
+        patterns.add("mixed_date_formats")
+    return rate, tuple(sorted(patterns))
+
+
+def _looks_like_identifier(name: str, tokens: tuple[str, ...], sample: pd.Series, distinct: int, non_null: int, *, temporal_candidate: bool = False) -> tuple[bool, float, list[str]]:
+    compact = _compact(tokens)
+    evidence: list[str] = []
+    token_id = bool(set(tokens) & _ID_TOKENS) or any(compact.endswith(token) for token in ("id", "key", "uuid", "guid", "code", "ref"))
+    geo_id = bool(set(tokens) & _GEO_ID_TOKENS) or any(token in compact for token in ("zipcode", "postalcode", "phonenumber"))
+    if token_id:
+        evidence.append("identifier_semantics_in_name")
+    if geo_id:
+        evidence.append("identifier_or_contact_semantics_in_name")
+    if sample.empty:
+        return token_id or geo_id, 0.96 if token_id or geo_id else 0.0, evidence
+    text = sample.astype("string").str.strip()
+    digit_only = text.str.fullmatch(r"\d+").fillna(False)
+    digit_ratio = float(digit_only.mean()) if len(text) else 0.0
+    widths = text[digit_only].str.len().value_counts(normalize=True)
+    fixed_width = bool(len(widths) and float(widths.iloc[0]) >= 0.90)
+    unique_ratio = distinct / max(non_null, 1)
+    if digit_ratio >= 0.95 and fixed_width and int(text[digit_only].str.len().median()) >= 5:
+        evidence.append("fixed_width_numeric_string")
+    if unique_ratio >= 0.98 and non_null >= 15 and digit_ratio >= 0.95:
+        evidence.append("high_uniqueness_numeric_string")
+    pattern_id = digit_ratio >= 0.95 and fixed_width and int(text[digit_only].str.len().median()) >= 5
+    if pattern_id:
+        return True, 0.88 if not token_id else 0.99, evidence
+    if token_id or geo_id:
+        return True, 0.96 if token_id else 0.94, evidence
+    if unique_ratio >= 0.995 and non_null >= 30 and not temporal_candidate and not set(tokens) & _METRIC_TOKENS:
+        evidence.append("near_unique_values")
+        return True, 0.78, evidence
+    return False, 0.0, evidence
+
+
+def _unit(tokens: tuple[str, ...], patterns: tuple[str, ...]) -> str | None:
+    if "percentage_suffix" in patterns or set(tokens) & _PERCENT_TOKENS:
+        return "percent"
+    compact = _compact(tokens)
+    if set(tokens) & _CURRENCY_TOKENS:
+        return "currency"
+    # Keep visible symbol evidence in sample_patterns; a symbol alone cannot
+    # reliably establish the currency in a global dataset.
+    if any(item.startswith("currency_symbol:") for item in patterns):
+        return "currency"
+    if set(tokens) & _COUNT_TOKENS:
+        return "count"
+    if compact.endswith(("days", "hours", "minutes", "seconds", "duration")):
+        return "duration"
+    return None
+
+
+def _value_patterns(sample: pd.Series) -> tuple[str, ...]:
+    patterns: set[str] = set()
+    for value in sample:
+        raw = str(value).strip()
+        if not raw:
+            continue
+        if raw.startswith("(") and raw.endswith(")") and re.search(r"\d", raw):
+            patterns.add("accounting_negative")
+        if "%" in raw:
+            patterns.add("percentage_suffix")
+        for symbol, label in _CURRENCY_SYMBOLS.items():
+            if symbol in raw:
+                patterns.add("currency_symbol:" + label.split(":", 1)[1])
+        if re.search(r"\d[,.]\d{3}(?:[,.]\d+)?", raw):
+            patterns.add("numeric_grouping_separator")
+        if re.fullmatch(r"0\d{3,}", raw):
+            patterns.add("leading_zero_numeric_string")
+    return tuple(sorted(patterns))
+
+
+def _distribution(values: list[float], *, sample_size: int, full_non_null: int) -> dict[str, float | int | None]:
+    if not values:
+        return {}
+    series = pd.Series(values, dtype="float64")
+    return {
+        "min": float(series.min()),
+        "median": float(series.median()),
+        "max": float(series.max()),
+        "mean": float(series.mean()),
+        "sample_size": int(sample_size),
+        "source_non_null_count": int(full_non_null),
+    }
+
+
+def _domain_profile(columns: list[str], source_name: str | None, value_tokens: set[str] | None = None) -> tuple[str, float, dict[str, float]]:
+    all_tokens: set[str] = set()
+    for name in columns:
+        all_tokens.update(_tokens(name))
+    if source_name:
+        all_tokens.update(_tokens(source_name))
+    all_tokens.update(value_tokens or set())
+    scores = {
+        domain: float(sum(1 for group in groups if all_tokens.intersection(group)))
+        for domain, groups in _DOMAIN_CONCEPTS.items()
+    }
+    ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+    top_name, top = ranked[0]
+    second = ranked[1][1]
+    total = sum(scores.values())
+    confidence = (top / total) * min(top / 3.0, 1.0) if total else 0.0
+    if top >= 2 and second >= 2 and second / top >= 0.80:
+        return "mixed", round(min(top, second) / max(total, 1.0), 4), scores
+    if top < 2:
+        return "unknown", round(confidence, 4), scores
+    return top_name, round(confidence, 4), scores
+
+
+def _timestamp_kind(tokens: tuple[str, ...]) -> tuple[str, list[str], float]:
+    token_set = set(tokens)
+    event = token_set & _EVENT_TOKENS
+    metadata = token_set & _METADATA_TIME_TOKENS
+    if event:
+        return "event", ["event_semantics_in_name", *sorted(event)], 2.0 + min(len(event), 2) * 0.25
+    if metadata:
+        return "metadata", ["metadata_semantics_in_name", *sorted(metadata)], 0.1
+    return "ambiguous", ["timestamp_parseable_name_or_values"], 0.7
+
+
+def profile_dataset(
+    frame: pd.DataFrame,
+    *,
+    source_name: str | None = None,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+) -> SemanticProfile:
+    """Profile one table using schema, full-column counts, distributions, and samples.
+
+    The returned profile preserves original column labels. `sample_size` limits
+    expensive parsing/signature work; null counts, distinct counts, and numeric
+    distributions use the full in-memory column where the values are numeric.
+    No source values are returned or logged.
+    """
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError("profile_dataset expects a pandas DataFrame")
+    if sample_size < 1:
+        raise ValueError("sample_size must be positive")
+    if frame.columns.has_duplicates:
+        warnings = ["Duplicate column labels are profiled independently; disambiguate them before SQL projection."]
+    else:
+        warnings = []
+
+    columns: list[ColumnProfile] = []
+    metrics: list[MetricCandidate] = []
+    dimensions: list[str] = []
+    entity_ids: list[str] = []
+    timestamps: list[TimestampCandidate] = []
+    metric_ranks: list[tuple[float, str]] = []
+    domain_value_tokens: set[str] = set()
+
+    for column_index, name_value in enumerate(frame.columns):
+        name = str(name_value)
+        # Positional access keeps duplicate/dirty spreadsheet headers from
+        # returning a DataFrame where a Series is expected.
+        series = frame.iloc[:, column_index]
+        tokens = _tokens(name)
+        non_null = int(series.notna().sum())
+        null_count = int(len(series) - non_null)
+        coverage = non_null / len(series) if len(series) else 0.0
+        distinct = int(series.nunique(dropna=True))
+        sample = _sample(series, sample_size)
+        patterns = set(_value_patterns(sample))
+        numeric_parse_rate: float | None = None
+        timestamp_parse_rate: float | None = None
+        parsed_numbers: list[float] = []
+        numeric_sampled_non_null = len(sample)
+        if pd.api.types.is_numeric_dtype(series.dtype) and not pd.api.types.is_bool_dtype(series.dtype):
+            numeric_sampled = pd.to_numeric(sample, errors="coerce")
+            parsed_numbers = [float(value) for value in numeric_sampled.dropna() if math.isfinite(float(value))]
+            numeric_parse_rate = len(parsed_numbers) / numeric_sampled_non_null if numeric_sampled_non_null else 0.0
+        elif not pd.api.types.is_bool_dtype(series.dtype):
+            parsed_numbers = [number for number in (_parse_number(value) for value in sample) if number is not None]
+            numeric_parse_rate = len(parsed_numbers) / numeric_sampled_non_null if numeric_sampled_non_null else 0.0
+
+        date_rate, date_patterns = _date_parse(sample)
+        patterns.update(date_patterns)
+        timestamp_parse_rate = date_rate if (pd.api.types.is_datetime64_any_dtype(series.dtype) or date_rate >= 0.25) else None
+        sample_date_shaped = bool(set(date_patterns) - {"time_component"})
+        name_is_temporal = bool(set(tokens) & _DATE_NAME_TOKENS)
+        is_temporal = (
+            pd.api.types.is_datetime64_any_dtype(series.dtype)
+            or (date_rate >= MIN_TIMESTAMP_PARSE_RATE and (name_is_temporal or sample_date_shaped))
+        )
+
+        is_identifier, id_confidence, id_evidence = _looks_like_identifier(
+            name, tokens, sample, distinct, non_null, temporal_candidate=is_temporal
+        )
+        unit = _unit(tokens, tuple(patterns))
+        evidence: list[str] = []
+        if coverage >= 0.95:
+            evidence.append("high_coverage")
+        if distinct > 1:
+            evidence.append("non_constant_distribution")
+        if unit:
+            evidence.append("unit_signal:" + unit)
+        if "accounting_negative" in patterns:
+            evidence.append("accounting_negative_values_observed")
+        evidence.extend(id_evidence)
+
+        if pd.api.types.is_bool_dtype(series.dtype):
+            role, confidence = "dimension", 0.99
+        elif is_identifier:
+            role, confidence = "identifier", id_confidence
+            entity_ids.append(name)
+        elif is_temporal:
+            role, confidence = "timestamp", min(0.99, 0.65 + 0.35 * date_rate)
+            kind, time_signals, name_rank = _timestamp_kind(tokens)
+            rank = name_rank + date_rate + coverage * 0.2
+            timestamps.append(TimestampCandidate(name, round(date_rate, 4), kind, round(rank, 4), tuple(time_signals)))
+        elif (numeric_parse_rate or 0.0) >= MIN_METRIC_PARSE_RATE and distinct > 1:
+            low_cardinality_numeric = distinct <= 5 and not (set(tokens) & _METRIC_TOKENS)
+            if low_cardinality_numeric:
+                role, confidence = "dimension", 0.76
+            else:
+                role = "metric"
+                token_signal = bool(set(tokens) & _METRIC_TOKENS)
+                confidence = min(0.99, 0.50 + 0.18 * token_signal + 0.17 * (numeric_parse_rate or 0.0) + 0.14 * coverage)
+                metric_kind = "currency" if unit == "currency" else "percentage" if unit == "percent" else "count" if unit == "count" else "numeric"
+                aggregation = "mean" if unit == "percent" or set(tokens) & {"rate", "ratio", "score"} else "sum"
+                metric_evidence = list(evidence)
+                metric_evidence.append("numeric_distribution")
+                if token_signal:
+                    metric_evidence.append("metric_semantics_in_name")
+                metrics.append(MetricCandidate(name, metric_kind, unit, round(confidence, 4), aggregation, tuple(metric_evidence)))
+                metric_ranks.append((confidence, name))
+        else:
+            if not pd.api.types.is_numeric_dtype(series.dtype) and distinct <= max(30, int(len(frame) * 0.2)):
+                role, confidence = "dimension", 0.70 if distinct > 1 else 0.40
+            elif set(tokens) & _TEXT_TOKENS:
+                role, confidence = "text", 0.88
+            else:
+                role, confidence = "unknown", 0.45
+
+        # Date parsing is attempted against non-numeric values only. An ID-like
+        # field remains an identifier even if some values happen to resemble dates.
+        if is_temporal and role == "timestamp":
+            kind, time_signals, name_rank = _timestamp_kind(tokens)
+            rank = name_rank + date_rate + coverage * 0.2
+            if not any(item.column == name for item in timestamps):
+                timestamps.append(TimestampCandidate(name, round(date_rate, 4), kind, round(rank, 4), tuple(time_signals)))
+
+        distribution: dict[str, float | int | None] = {}
+        if role == "metric":
+            # For native numerics use the complete source column; for dirty text,
+            # parsed values are bounded to the deterministic profile sample.
+            if pd.api.types.is_numeric_dtype(series.dtype):
+                full_numeric = pd.to_numeric(series, errors="coerce").dropna()
+                nums = [float(value) for value in full_numeric if math.isfinite(float(value))]
+                distribution = _distribution(nums, sample_size=len(nums), full_non_null=non_null)
+            else:
+                distribution = _distribution(parsed_numbers, sample_size=len(parsed_numbers), full_non_null=non_null)
+
+        columns.append(ColumnProfile(
+            name=name,
+            dtype=str(series.dtype),
+            role=role,
+            confidence=round(float(confidence), 4),
+            non_null_count=non_null,
+            null_count=null_count,
+            coverage=round(coverage, 6),
+            distinct_count=distinct,
+            numeric_parse_rate=round(float(numeric_parse_rate), 4) if numeric_parse_rate is not None else None,
+            timestamp_parse_rate=round(float(timestamp_parse_rate), 4) if timestamp_parse_rate is not None else None,
+            unit=unit,
+            sample_patterns=tuple(sorted(patterns)),
+            evidence=tuple(dict.fromkeys(evidence)),
+            distribution=distribution,
+        ))
+        if role == "dimension":
+            dimensions.append(name)
+            # Low-cardinality labels can disambiguate generic schemas (for
+            # example a status field whose values include "trial" or "returned").
+            # Skip sensitive and free-text columns so sample text/PII never drives
+            # domain inference or appears in output metadata.
+            if (
+                not set(tokens) & (_SENSITIVE_TOKENS | _TEXT_TOKENS)
+                and not pd.api.types.is_numeric_dtype(series.dtype)
+                and distinct <= 50
+            ):
+                for value in sample.astype("string"):
+                    domain_value_tokens.update(_tokens(value))
+
+    domain, domain_confidence, domain_scores = _domain_profile(
+        [str(column) for column in frame.columns], source_name, domain_value_tokens
+    )
+    primary_metric = max(metric_ranks, default=(0.0, ""), key=lambda item: item[0])[1] or None
+    event_candidates = [item for item in timestamps if item.kind == "event" and item.parse_rate >= MIN_TIMESTAMP_PARSE_RATE]
+    primary_event_timestamp = max(event_candidates, default=None, key=lambda item: item.rank)
+    if primary_event_timestamp is None and timestamps:
+        warnings.append("No high-confidence event timestamp was found; metadata or ambiguous timestamps were not promoted.")
+    if domain == "unknown":
+        warnings.append("Domain classification confidence was insufficient; no domain-specific interpretation is proposed.")
+
+    return SemanticProfile(
+        domain=domain,
+        domain_confidence=domain_confidence,
+        domain_scores={key: round(value, 4) for key, value in domain_scores.items()},
+        columns=tuple(columns),
+        metrics=tuple(sorted(metrics, key=lambda item: (-item.confidence, item.column.casefold()))),
+        dimensions=tuple(dimensions),
+        entity_ids=tuple(entity_ids),
+        timestamps=tuple(sorted(timestamps, key=lambda item: (-item.rank, item.column.casefold()))),
+        primary_metric=primary_metric,
+        primary_event_timestamp=primary_event_timestamp.column if primary_event_timestamp else None,
+        warnings=tuple(warnings),
+    )
+
+
+def profile_tables(
+    tables: Mapping[str, pd.DataFrame],
+    *,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+) -> dict[str, SemanticProfile]:
+    """Profile each input table independently while including its name as evidence."""
+    return {
+        str(table_name): profile_dataset(frame, source_name=str(table_name), sample_size=sample_size)
+        for table_name, frame in tables.items()
+    }
+
+
+__all__ = [
+    "ColumnProfile", "MetricCandidate", "SemanticProfile", "TimestampCandidate",
+    "profile_dataset", "profile_tables",
+]
