@@ -10,6 +10,7 @@ from typing import Any
 import pandas as pd
 
 from .config import Settings
+from .semantic_profile import profile_dataset
 from .validation import normalize_column_names, validate_frame
 
 # Codecs pandas knows natively; kept as an allow-list so charset_normalizer can
@@ -271,7 +272,8 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
         sample = conn.execute(f"SELECT * FROM source_data LIMIT {SAMPLE_ROWS}").fetchdf()
         validation = validate_frame(sample)
         metadata.update({"rows": row_count, "columns": len(normalized), "engine": "duckdb", "sample_rows": len(sample),
-                         "streaming": True, "validation": validation, "source_columns": original_columns})
+                         "streaming": True, "validation": validation, "source_columns": original_columns,
+                         "semantic_profile": profile_dataset(sample, source_name=path.name).to_dict()})
         return DataAsset(sample, metadata, True, path, conn, "source_data")
     extra: dict[str, Any] = {}
     if ext in {".csv", ".tsv", ".txt"}:
@@ -299,5 +301,6 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
         frame = pd.read_parquet(path)
     frame.columns = normalize_column_names(frame.columns.tolist())
     validation = validate_frame(frame)
-    metadata.update(extra, rows=len(frame), columns=len(frame.columns), engine="pandas", streaming=False, validation=validation)
+    metadata.update(extra, rows=len(frame), columns=len(frame.columns), engine="pandas", streaming=False, validation=validation,
+                    semantic_profile=profile_dataset(frame, source_name=path.name).to_dict())
     return DataAsset(frame, metadata, False, path)

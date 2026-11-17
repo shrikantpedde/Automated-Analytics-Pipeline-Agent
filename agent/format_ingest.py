@@ -56,7 +56,7 @@ def _staging_token(path: Path) -> str:
     identity = path.resolve().as_posix().casefold().encode("utf-8")
     return hashlib.sha1(identity).hexdigest()[:10]
 
-def _excel_xlsx_to_csv(path: Path, staging: Path) -> list[tuple[str, Path]]:
+def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = False) -> list[tuple[Any, ...]]:
     from openpyxl import load_workbook
 
     workbook = load_workbook(path, read_only=True, data_only=True)
@@ -76,13 +76,14 @@ def _excel_xlsx_to_csv(path: Path, staging: Path) -> list[tuple[str, Path]]:
                     values = list(row[: len(headers)])
                     values.extend([None] * (len(headers) - len(values)))
                     writer.writerow(values)
-            results.append((safe_name(f"{path.stem}_{sheet.title}"), target))
+            record = (safe_name(f"{path.stem}_{sheet.title}"), target)
+            results.append((*record, {"source_file": str(path), "sheet_name": sheet.title, "source_kind": "excel"}) if include_metadata else record)
     finally:
         workbook.close()
     return results
 
 
-def _excel_xls_to_csv(path: Path, staging: Path) -> list[tuple[str, Path]]:
+def _excel_xls_to_csv(path: Path, staging: Path, *, include_metadata: bool = False) -> list[tuple[Any, ...]]:
     import xlrd
 
     workbook = xlrd.open_workbook(str(path), on_demand=True)
@@ -110,7 +111,8 @@ def _excel_xls_to_csv(path: Path, staging: Path) -> list[tuple[str, Path]]:
                         row.append(value)
                     row.extend([None] * (len(headers) - len(row)))
                     writer.writerow(row)
-            results.append((safe_name(f"{path.stem}_{sheet.name}"), target))
+            record = (safe_name(f"{path.stem}_{sheet.name}"), target)
+            results.append((*record, {"source_file": str(path), "sheet_name": sheet.name, "source_kind": "excel"}) if include_metadata else record)
     finally:
         workbook.release_resources()
     return results
@@ -446,10 +448,24 @@ def expand_sources(
     files: list[Path],
     staging: Path,
     allow_pickle: bool = False,
-) -> list[tuple[str, Path, str]]:
-    """Return (table name, path, reader kind) tuples for the DuckDB loader."""
+    *,
+    include_metadata: bool = False,
+) -> list[tuple[Any, ...]]:
+    """Return source tuples for the DuckDB loader.
+
+    The default three-value tuple API is retained for callers that only need a
+    table name, path, and reader kind.  Ingestion orchestration can request a
+    fourth metadata value to preserve workbook and sheet provenance.
+    """
     staging.mkdir(parents=True, exist_ok=True)
-    sources: list[tuple[str, Path, str]] = []
+    sources: list[tuple[Any, ...]] = []
+
+    def append_converted(converted: list[tuple[Any, ...]], source_kind: str) -> None:
+        for item in converted:
+            name, target = item[:2]
+            metadata = item[2] if len(item) > 2 else {"source_file": str(path), "source_kind": source_kind}
+            entry = (name, target, "csv")
+            sources.append((*entry, metadata) if include_metadata else entry)
 
     for path in files:
         suffix = path.suffix.lower()
@@ -461,27 +477,29 @@ def expand_sources(
             )
 
         if suffix in {".xlsx", ".xlsm"}:
-            converted = _excel_xlsx_to_csv(path, staging)
-            sources.extend((name, target, "csv") for name, target in converted)
+            converted = _excel_xlsx_to_csv(path, staging, include_metadata=include_metadata)
+            append_converted(converted, "excel")
         elif suffix == ".xls":
-            converted = _excel_xls_to_csv(path, staging)
-            sources.extend((name, target, "csv") for name, target in converted)
+            converted = _excel_xls_to_csv(path, staging, include_metadata=include_metadata)
+            append_converted(converted, "excel")
         elif suffix in {".sqlite", ".db"}:
             converted = _sqlite_tables_to_csv(path, staging, path.stem)
-            sources.extend((name, target, "csv") for name, target in converted)
+            append_converted(converted, "database_table")
         elif suffix == ".sql":
             converted = _sql_dump_to_sqlite(path, staging)
-            sources.extend((name, target, "csv") for name, target in converted)
+            append_converted(converted, "sql_table")
         elif suffix in {
             ".feather", ".orc", ".h5", ".hdf5", ".sav", ".sas7bdat",
             ".dta", ".pkl", ".pickle", ".xml",
         }:
             converted = _convert_tabular_file(path, staging)
-            sources.extend((name, target, "csv") for name, target in converted)
+            append_converted(converted, suffix[1:])
         elif suffix in {".csv", ".tsv", ".txt"}:
-            sources.append((safe_name(path.stem), _ensure_utf8_text(path, staging), suffix[1:]))
+            item = (safe_name(path.stem), _ensure_utf8_text(path, staging), suffix[1:])
+            sources.append((*item, {"source_file": str(path), "source_kind": suffix[1:]}) if include_metadata else item)
         elif suffix in {".json", ".jsonl", ".parquet"}:
-            sources.append((safe_name(path.stem), path, suffix[1:]))
+            item = (safe_name(path.stem), path, suffix[1:])
+            sources.append((*item, {"source_file": str(path), "source_kind": suffix[1:]}) if include_metadata else item)
         else:
             raise ValueError(f"Unsupported input extension: {path.suffix}")
 

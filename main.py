@@ -194,7 +194,7 @@ def _build_analyst_package_from_legacy_run(input_dir: Path, out: Path, result: A
     return status
 
 
-def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str, Any]:
+def _run_olist_legacy(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str, Any]:
     from pathlib import Path
     # imported here so `--help` works even before heavy dependencies are installed
     from src.visualization import analytics_visualizer as viz
@@ -345,6 +345,36 @@ def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str,
     return summary
 
 
+def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str, Any]:
+    """Run the schema-driven generic pipeline used by the default CLI."""
+    from agent.multi_pipeline import run_pipeline
+
+    out = Path(output_dir).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    result = run_pipeline(input_dir=input_dir, output_dir=out, use_ai=False)
+    run_dir = Path(result["output_dir"])
+    summary: dict[str, Any] = {
+        "output_dir": str(run_dir),
+        "kpis": result.get("kpis", {}),
+        "quality": result.get("quality", {}),
+        "files": [str(path) for path in result.get("files", [])],
+        "domain_analysis": result.get("domain_analysis", {}),
+        "analyst_package": result.get("analyst_package", {}),
+    }
+    if do_package:
+        archive = run_dir / "deliverables.zip"
+        members: list[str] = []
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            for path in sorted(run_dir.rglob("*")):
+                if path.is_file() and path != archive:
+                    member = str(path.relative_to(run_dir))
+                    bundle.write(path, member)
+                    members.append(member)
+        summary["zip"] = str(archive)
+        summary["members"] = members
+    return summary
+
+
 # ================================================================== synthetic data + oracle (self-test)
 _CITIES = [("são paulo", "SP"), ("rio de janeiro", "RJ"), ("belo horizonte", "MG"), ("curitiba", "PR"),
            ("brasília", "DF"), ("salvador", "BA"), ("florianópolis", "SC")]
@@ -461,7 +491,7 @@ def self_test() -> int:
         tmp_path = Path(tmp)
         oracle = make_synthetic_olist(tmp_path / "in")
         out = tmp_path / "out"
-        summary = run(tmp_path / "in", out, do_package=True)
+        summary = _run_olist_legacy(tmp_path / "in", out, do_package=True)
         q = {row["table"]: row for row in summary["quality"]}
 
         print("\nrow reconciliation")
@@ -566,8 +596,8 @@ def self_test() -> int:
 
 # ================================================================== CLI
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="DataPilot deliverables pipeline (strict stage order).")
-    ap.add_argument("--input-dir", type=Path, help="folder containing the Olist CSV files")
+    ap = argparse.ArgumentParser(description="DataPilot schema-driven analytics pipeline.")
+    ap.add_argument("--input-dir", type=Path, help="folder containing supported tabular data files")
     ap.add_argument("--output-dir", type=Path, default=Path("outputs"))
     ap.add_argument("--no-package", action="store_true", help="stop before building deliverables.zip")
     ap.add_argument("--self-test", action="store_true", help="run on synthetic data with a pandas oracle and exit")
@@ -591,8 +621,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nFAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 
-    k = summary["kpis"]
-    print(f"\nOK  GMV R$ {k['total_gmv']:,.2f} | {k['orders']:,} orders | {k['unique_customers']:,} customers")
+    print(f"\nOK  Analysis complete: {summary['output_dir']}")
+    kpis = summary.get("kpis", {})
+    shown = [(key, value) for key, value in kpis.items() if isinstance(value, (int, float)) and not isinstance(value, bool)][:3]
+    if shown:
+        print("    KPIs: " + " | ".join(f"{key}={value:,.3g}" for key, value in shown))
     if "zip" in summary:
         print(f"    {summary['zip']}  ({len(summary['members'])} files)")
     return 0

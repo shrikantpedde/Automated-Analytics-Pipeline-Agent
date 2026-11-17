@@ -15,6 +15,8 @@ from .config import Settings, load_settings
 from .ingest import DataAsset, load_dataset
 from .quality import check_cleaning_invariants, quality_metrics
 from .analyst_package import build_analyst_package
+from .semantic_profile import profile_dataset
+from .verification import MetricEvidence, verify_metric
 from src.marts.rfm_analysis import RFMMart
 
 
@@ -142,6 +144,25 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
         profile = analytics.profile_frame(clean_sample)
         profile["input_metadata"] = asset.metadata
         profile["analysis_scope"] = "sample" if asset.large else "full_dataset"
+        semantic_profile = profile_dataset(clean_sample, source_name=src.name)
+        semantic_dict = semantic_profile.to_dict()
+        metric_verification: dict[str, Any] = {}
+        if semantic_profile.primary_metric:
+            metric_column = semantic_profile.primary_metric
+            column_profile = next((item for item in semantic_profile.columns if item.name == metric_column), None)
+            values = pd.to_numeric(clean_sample[metric_column], errors="coerce")
+            non_null = int(values.notna().sum())
+            total_value = float(values.sum()) if non_null else None
+            metric_verification[metric_column] = verify_metric(MetricEvidence(
+                metric_name=metric_column, value=total_value,
+                unit=column_profile.unit if column_profile else None,
+                expected_unit=column_profile.unit if column_profile else None,
+                units_compatible=True if column_profile and column_profile.unit else None,
+                expected_numeric=True,
+                numeric_parse_rate=column_profile.numeric_parse_rate if column_profile else None,
+                unexpected_null_rows=int(values.isna().sum()),
+                unexpected_null_rate=float(values.isna().mean()) if len(values) else 0.0,
+            )).to_dict()
         diagnostics_payload = diagnostics.run_diagnostics(
             clean_sample,
             analysis_scope="sample" if asset.large else "full_dataset",
@@ -163,6 +184,8 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
         quality = {"before": before, "after": after, "row_preservation_gate": gate,
                    "scope_note": scope_note, "analysis_scope": "sample" if asset.large else "full_dataset"}
         _json(run_dir / "profile.json", profile)
+        _json(run_dir / "semantic_profile.json", semantic_dict)
+        _json(run_dir / "metric_verification.json", metric_verification)
         _json(run_dir / "diagnostics.json", diagnostics_payload)
         _json(run_dir / "cohort_rfm.json", cohort_rfm_payload)
         _json(run_dir / "quality_report.json", quality)
