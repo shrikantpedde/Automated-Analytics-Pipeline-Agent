@@ -40,12 +40,13 @@ from .dashboard_html import build_dashboard_html
 from .docs import (analysis_sql, build_assumptions, build_dictionary, deliverables_index, kpi_definitions, lineage_md, make_charts,
                    reconcile)
 from .engine import (Analysis, analyze, as_jsonable, detect_fields, impact_effort_lines, is_sensitive)
-from .quality import cleaning_log, column_quality, issues_register, overall_score, table_scorecard
+from .quality import audit_issues, cleaning_log, column_quality, issues_register, overall_score, table_scorecard
 from .excel_dashboard import build_excel_dashboard
 from .notebook import build_notebook
 from .report import build_executive_report
 from .workbook import build_workbook
 from .status_schema import enforce_deterministic_sync, validate_and_write_status
+from agent.semantic_profile import profile_dataset
 from src.analytics_guardrails import classify_column_role
 
 log = logging.getLogger(__name__)
@@ -76,6 +77,137 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
 
 MAX_ANALYSIS_ROWS = 100_000
 MAX_ANALYSIS_CELLS = 5_000_000
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _build_audit_context(
+    run_dir: Path,
+    frame: pd.DataFrame,
+    quality: dict[str, Any],
+    fact_table: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve Phase 1/2 audit artifacts without guessing a monetary field."""
+    profile_doc = _read_json(run_dir / "profile.json")
+    semantic_doc = _read_json(run_dir / "semantic_profile.json")
+    metric_doc = _read_json(run_dir / "metric_verification.json")
+
+    source_profile = semantic_doc if semantic_doc.get("columns") else {}
+    semantic_profiles = profile_doc.get("semantic_profiles") or {}
+    if not source_profile and isinstance(semantic_profiles, dict):
+        source_profile = semantic_profiles.get(fact_table) or next(iter(semantic_profiles.values()), {})
+    # Profile the analysis grain itself to ensure a derived column added by a
+    # validated join/formula is visible to downstream selectors.
+    semantic = profile_dataset(frame).to_dict()
+    if source_profile:
+        semantic["domain"] = source_profile.get("domain", semantic.get("domain", "unknown"))
+        semantic["domain_confidence"] = source_profile.get("domain_confidence", semantic.get("domain_confidence", 0.0))
+        semantic["domain_scores"] = source_profile.get("domain_scores", semantic.get("domain_scores", {}))
+        semantic["entity_ids"] = list(dict.fromkeys([*source_profile.get("entity_ids", []), *semantic.get("entity_ids", [])]))
+        semantic["primary_event_timestamp"] = source_profile.get("primary_event_timestamp") or semantic.get("primary_event_timestamp")
+
+    table_audits = metric_doc.get("tables") or {}
+    domain_metric_audit = metric_doc.get("domain_metric_audit") or {}
+    table_audit = table_audits.get(fact_table, {}) if isinstance(table_audits, dict) else {}
+    if not table_audit and isinstance(table_audits, dict):
+        table_audit = next((item for item in table_audits.values() if isinstance(item, dict) and (item.get("definition") or item.get("verification"))), {})
+    definition = table_audit.get("definition") or quality.get(fact_table, {}).get("metric_definition") or {}
+
+    verification = metric_doc.get("master_metric") or table_audit.get("verification") or quality.get(fact_table, {}).get("metric_verification") or {}
+    if domain_metric_audit:
+        definition = domain_metric_audit
+        verification = domain_metric_audit.get("verification") or verification
+    # The single-file pipeline stores a mapping from metric name to result.
+    if not verification and metric_doc and not ("tables" in metric_doc or "master_metric" in metric_doc):
+        preferred = semantic.get("primary_metric")
+        verification = metric_doc.get(preferred, {}) if preferred else {}
+        if not verification and len(metric_doc) == 1:
+            verification = next(iter(metric_doc.values()))
+    if isinstance(verification, dict) and "verification" in verification and "reportable" not in verification:
+        verification = verification.get("verification") or {}
+
+    metric_name = verification.get("metric_name") or definition.get("metric_name") or semantic.get("primary_metric")
+    if metric_name not in frame.columns:
+        metric_name = semantic.get("primary_metric")
+    if metric_name:
+        semantic["primary_metric"] = metric_name
+
+    hard_blocks = [item for item in verification.get("findings", []) if isinstance(item, dict) and item.get("kind") == "hard_block"]
+    soft_caveats = [item for item in verification.get("findings", []) if isinstance(item, dict) and item.get("kind") == "soft_caveat"]
+    metric_reportable = bool(verification.get("reportable", definition.get("status") != "blocked"))
+    if definition.get("status") == "blocked" and not hard_blocks:
+        hard_blocks.append({"code": "derived_metric_blocked", "kind": "hard_block", "message": str(definition.get("reason") or "The derived metric failed its verification checks.")})
+        metric_reportable = False
+    for caveat in definition.get("modifier_caveats", []) or []:
+        soft_caveats.append({"code": "unadjusted_modifiers", "kind": "soft_caveat", "message": str(caveat)})
+    for caveat in definition.get("soft_caveats", []) or []:
+        soft_caveats.append({"code": "domain_metric_caveat", "kind": "soft_caveat", "message": str(caveat)})
+    if definition.get("hard_block_reason") and not hard_blocks:
+        hard_blocks.append({"code": "domain_metric_blocked", "kind": "hard_block", "message": str(definition["hard_block_reason"])})
+
+    tables: dict[str, Any] = {}
+    total_ingested = 0
+    total_quarantined = 0
+    quarantined_by_reason: dict[str, int] = {}
+    for name, item in quality.items():
+        if not isinstance(item, dict):
+            continue
+        raw = int(item.get("raw_rows", 0) or 0)
+        clean = int(item.get("cleaned_rows", raw) or 0)
+        quarantined = int(item.get("business_rule_quarantined", 0) or 0)
+        total_ingested += raw
+        total_quarantined += quarantined
+        rules = item.get("business_rule_quarantine_rules") or []
+        for rule in rules:
+            reason = str(rule.get("rule") or rule.get("reason") or "business rule")
+            rows = int(rule.get("rows", 0) or 0)
+            if rows:
+                quarantined_by_reason[reason] = quarantined_by_reason.get(reason, 0) + rows
+        if quarantined and not rules:
+            quarantined_by_reason["business-rule exclusions"] = quarantined_by_reason.get("business-rule exclusions", 0) + quarantined
+        tables[str(name)] = {
+            "raw_rows": raw,
+            "cleaned_rows": clean,
+            "eligible_rows": clean,
+            "quarantined_rows": quarantined,
+            "duplicate_rows_removed": int(item.get("duplicate_rows_removed", 0) or 0),
+            "empty_rows_removed": int(item.get("empty_rows_removed", 0) or 0),
+            "sparse_rows_removed": int(item.get("sparse_rows_removed", 0) or 0),
+        }
+    if not total_ingested:
+        total_ingested = int(len(frame))
+    eligibility = {
+        "total_ingested_rows": total_ingested,
+        "eligible_rows_analyzed": int(len(frame)),
+        "quarantined_rows": total_quarantined,
+        "quarantined_by_reason": quarantined_by_reason,
+        "tables": tables,
+    }
+    domain_eligibility = metric_doc.get("domain_eligibility") or {}
+    if domain_eligibility:
+        eligibility["domain_row_grain"] = domain_eligibility.get("row_grain")
+        eligibility["domain_eligible_rows"] = int(domain_eligibility.get("eligible_orders_analyzed", 0) or 0)
+        eligibility["domain_cancelled_rows"] = int(domain_eligibility.get("cancelled_or_unavailable_orders", 0) or 0)
+        eligibility["domain_quarantined_rows"] = int(domain_eligibility.get("business_rule_quarantined_source_rows", 0) or 0)
+        eligibility["domain_quarantined_by_reason"] = domain_eligibility.get("quarantined_by_reason") or {}
+    audit = {
+        "semantic_profile": semantic,
+        "metric_definition": definition,
+        "metric_verification": verification,
+        "metric_name": metric_name,
+        "metric_reportable": metric_reportable,
+        "has_verified_metric": bool(isinstance(verification, dict) and "reportable" in verification),
+        "hard_blocks": hard_blocks,
+        "soft_caveats": soft_caveats,
+        "eligibility": eligibility,
+    }
+    return semantic, audit
 
 
 def _csv_safe(df: pd.DataFrame) -> pd.DataFrame:
@@ -468,8 +600,49 @@ def build_analyst_package(
     try:
         df, sampled = _load_frame(src)
         source_row_count = int(df.attrs.get("source_row_count", len(df)))
-        analysis: Analysis = analyze(df, hints, sampled=sampled)
-        frame = detect_fields(df, hints)[1]        # same parsed frame the analysis used
+        semantic_profile, audit_context = _build_audit_context(run_dir, df, quality, fact_table)
+        semantic_for_engine = dict(semantic_profile)
+        if not audit_context.get("has_verified_metric"):
+            # Standalone package callers may provide no Phase 1/2 verification artifact.
+            # Preserve the legacy adaptive fallback only for that unverified compatibility path.
+            semantic_for_engine["primary_metric"] = None
+        analysis: Analysis = analyze(
+            df, hints, sampled=sampled, semantic_profile=semantic_for_engine,
+            metric_verification=audit_context.get("metric_verification"),
+        )
+        frame = detect_fields(
+            df, hints, semantic_profile=semantic_for_engine,
+            metric_verification=audit_context.get("metric_verification"),
+        )[1]  # same parsed frame the analysis used
+        if not audit_context.get("has_verified_metric") and analysis.fields.metric:
+            semantic_profile["primary_metric"] = analysis.fields.metric
+            audit_context["semantic_profile"] = semantic_profile
+            audit_context["metric_name"] = analysis.fields.metric
+        definition = audit_context.get("metric_definition") or {}
+        if definition.get("exact_expression") and definition.get("metric_name") == analysis.fields.metric:
+            for kpi in analysis.kpis:
+                if kpi.get("key") in {"metric_total", "total_gmv"}:
+                    kpi["formula"] = definition["exact_expression"]
+                    kpi["source_columns"] = ", ".join(definition.get("source_columns") or [])
+                    kpi["definition"] = f"Verified derived measure; formula: {definition['exact_expression']}."
+        cohort_payload = cohort_rfm or _read_json(run_dir / "cohort_rfm.json")
+        if analysis.customers.get("hard_block"):
+            audit_context["rfm_block"] = analysis.customers.get("block_reason")
+        elif not audit_context.get("metric_reportable", True) and analysis.fields.entity and analysis.fields.date:
+            reason = "; ".join(item.get("message", "Metric verification failed.") for item in audit_context.get("hard_blocks", []))
+            audit_context["rfm_block"] = "RFM monetary analysis was blocked because its primary metric is not reportable. " + (reason or "Resolve the primary metric verification block.")
+        elif isinstance(cohort_payload, dict) and cohort_payload.get("status") == "blocked":
+            audit_context["rfm_block"] = cohort_payload.get("reason") or cohort_payload.get("metric_block") or "RFM was blocked by verification."
+        rfm_caveats = []
+        if analysis.customers.get("missing_entity_rows"):
+            rfm_caveats.append(
+                f"{int(analysis.customers['missing_entity_rows']):,} rows lack the entity identifier "
+                f"({float(analysis.customers.get('missing_entity_rate', 0)):.1%}); they are excluded from customer-level results."
+            )
+        if isinstance(cohort_payload, dict):
+            rfm_caveats.extend(str(item) for item in cohort_payload.get("caveats", []) or [])
+        if rfm_caveats:
+            audit_context["rfm_caveats"] = list(dict.fromkeys(rfm_caveats))
     except Exception as exc:  # the analysis itself failed: nothing else can be built
         log.exception("analyst package: analysis failed")
         status.update(status="failed", warnings=[f"Analysis failed: {type(exc).__name__}: {exc}"])
@@ -487,7 +660,8 @@ def build_analyst_package(
         table_rows={t: (int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)) for t, q in quality.items()},
         strategic_insights=list(strategic_insights or []),
         chart_titles=dict(chart_titles or {}),
-        cohort_rfm=dict(cohort_rfm or {}),
+        cohort_rfm=dict(cohort_payload or {}),
+        audit=audit_context,
     )
     if extra_insights:
         ctx.extra_insights = [{"id": f"PIP-{i:02d}", "category": "Pipeline", "title": str(t)[:80], "finding": str(t), "so_what": "Domain finding from the pipeline analysis.",
@@ -523,7 +697,13 @@ def build_analyst_package(
         quality, profiles, min_retention=min_retention, outlier_summary=outlier_summary, date_validation=date_validation, schema_validation=schema_validation,
         applied_relationships=applied_relationships, drift=drift, business_warnings=business_warnings, colq=ctx.column_quality)) if quality else pd.DataFrame()
     ctx.issues = ctx.issues if ctx.issues is not None else pd.DataFrame()
-    ctx.dictionary = guard("Data dictionary", lambda: build_dictionary(profiles, quality, analysis)) if profiles else pd.DataFrame()
+    audit_issue_rows = audit_issues(ctx.audit, fact_table or "(analysis)")
+    if not audit_issue_rows.empty:
+        ctx.issues = pd.concat([ctx.issues, audit_issue_rows], ignore_index=True)
+        ctx.issues["issue_id"] = [f"DQ-{i:03d}" for i in range(1, len(ctx.issues) + 1)]
+    ctx.dictionary = guard("Data dictionary", lambda: build_dictionary(
+        profiles, quality, analysis, ctx.audit.get("semantic_profile"), ctx.audit.get("metric_definition")
+    )) if profiles else pd.DataFrame()
     ctx.dictionary = ctx.dictionary if ctx.dictionary is not None else pd.DataFrame()
     fact_rows = ctx.table_rows.get(fact_table, (None, None))[1] if fact_table else None
     ctx.reconciliation = guard("Reconciliation", lambda: reconcile(ctx, fact_rows)) or []
@@ -630,6 +810,8 @@ def build_analyst_package(
         "kpis": [{k: v for k, v in x.items()} for x in analysis.kpis], "insights": analysis.insights, "strategic_insights": ctx.strategic_insights,
         "chart_titles": ctx.chart_titles, "cohort_rfm": ctx.cohort_rfm, "recommendations": analysis.recommendations,
         "data_quality": ctx.overall_dq,
+        "audit": ctx.audit,
+        "audit_summary": ctx.audit_lines(),
         "data_health_score": ctx.overall_dq.get("after"),
         "advanced_metrics": {"rows": len(advanced_metrics),
                              "types": advanced_metrics["analysis_type"].value_counts().to_dict() if "analysis_type" in advanced_metrics else {},

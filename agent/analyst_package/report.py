@@ -173,6 +173,12 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     ]))
     story += [callout, Paragraph("Core Performance Metrics", H2)]
 
+    audit_lines = ctx.audit_lines()
+    if audit_lines:
+        story.append(Paragraph("Metric verification & row eligibility", H2))
+        for line in audit_lines:
+            story.append(Paragraph(esc(line), SM))
+
     krows = [["Measure", "Value", "Definition"]] + [[k["name"], k["display"], k["definition"]] for k in a.kpis[:8]]
     if o.get("after") is not None:
         krows.append(["Data Quality Score", f"{o['after']:.1f}/100 ({o['rag']})", f"Was {o['before']:.1f} prior to cleaning."])
@@ -234,6 +240,9 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         f"{_headline(ctx)}\n",
         "## 3. Core Performance Metrics",
     ]
+    audit_lines = ctx.audit_lines()
+    if audit_lines:
+        lines.extend(["", "## Metric verification & row eligibility", *[f"- {line}" for line in audit_lines], ""])
     for kpi in a.kpis[:8]:
         lines.append(f"- **{kpi['name']}**: {kpi['display']} — {kpi['definition']}")
     if ctx.overall_dq.get("after") is not None:

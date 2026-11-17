@@ -17,7 +17,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from agent.semantic_profile import profile_dataset
 from src.cleaning import is_date_like_column
+from src.analytics_guardrails import verified_primary_metric
 
 _NUMERIC_PREFIXES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UBIGINT", "UINTEGER",
                      "USMALLINT", "UTINYINT", "FLOAT", "DOUBLE", "REAL", "DECIMAL")
@@ -69,15 +71,30 @@ def build_dataset_kpi_cards(
     table_columns: list[dict[str, Any]],
     *,
     max_cards: int = 6,
+    semantic_profile: dict[str, Any] | None = None,
+    metric_verification: dict[str, Any] | None = None,
+    metric_definition: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Return up to ``max_cards`` cards ``{key, label, display, note}`` describing the dataset."""
-    columns = [
+    all_columns = [
         (str(c.get("name", "")), str(c.get("type", "")))
         for c in table_columns
         if str(c.get("name", "")) and str(c.get("name")) != "__agent_source_row__"
-    ][:MAX_PROFILED_COLUMNS]
-    if not columns:
+    ]
+    if not all_columns:
         return []
+
+    if semantic_profile is None:
+        sample_frame = con.execute(f"SELECT * FROM ({master_sql}) AS semantic_sample LIMIT 5000").fetchdf()
+        semantic_profile = profile_dataset(sample_frame).to_dict()
+    metric_selection = verified_primary_metric(semantic_profile, metric_verification, available_columns=[name for name, _ in all_columns])
+    selected_names = [name for name, _ in all_columns[:MAX_PROFILED_COLUMNS]]
+    if metric_selection.get("metric_name") and metric_selection["metric_name"] not in selected_names:
+        selected_names.append(metric_selection["metric_name"])
+    column_types = dict(all_columns)
+    columns = [(name, column_types[name]) for name in selected_names]
+    semantic_columns = {str(item.get("name")): item for item in semantic_profile.get("columns", []) if isinstance(item, dict)}
+    primary_metric = metric_selection.get("metric_name")
 
     select = ["COUNT(*)"]
     for name, dtype in columns:
@@ -100,17 +117,18 @@ def build_dataset_kpi_cards(
     dates: list[str] = []
     for name, dtype in columns:
         snake, info = _snake(name), stats[name]
+        semantic_role = semantic_columns.get(name, {}).get("role")
         compact = snake.replace("_", "")
         if coverage(name) < MIN_COVERAGE:
             continue
-        if _is_temporal(dtype):
+        if semantic_role == "timestamp" or _is_temporal(dtype) or name == semantic_profile.get("primary_event_timestamp"):
             dates.append(name)
             continue
         if dtype.upper().startswith("VARCHAR") and is_date_like_column(name):
             continue  # text that merely looks like a date is not a category
-        if _ID_LIKE.search(snake) or _AUTO_INDEX.match(snake) or compact.endswith(("id", "key")):
+        if semantic_role == "identifier" or _ID_LIKE.search(snake) or _AUTO_INDEX.match(snake) or compact.endswith(("id", "key")):
             continue
-        if _is_numeric(dtype):
+        if _is_numeric(dtype) or semantic_role == "metric":
             if _COORDINATE.search(snake) or _CALENDAR_PART.search(snake) or info["distinct"] < MIN_NUMERIC_DISTINCT:
                 continue
             measures.append(name)
@@ -124,6 +142,31 @@ def build_dataset_kpi_cards(
     categories.sort(key=lambda n: (stats[n]["distinct"] < 3,))
 
     cards: list[dict[str, str]] = []
+
+    if metric_selection.get("reportable") and primary_metric in stats and coverage(primary_metric) >= MIN_COVERAGE:
+        candidate = semantic_columns.get(primary_metric, {})
+        metric_info = next((item for item in semantic_profile.get("metrics", []) if item.get("column") == primary_metric), {})
+        aggregation = metric_info.get("aggregation", "sum")
+        operation = "SUM" if aggregation == "sum" else "AVG"
+        value = con.execute(
+            f"SELECT {operation}(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) FROM ({master_sql}) m "
+            f"WHERE TRY_CAST({_qi(primary_metric)} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST({_qi(primary_metric)} AS DOUBLE))"
+        ).fetchone()[0]
+        if value is not None:
+            definition = metric_definition or (metric_verification or {}).get("definition") or {}
+            exact = definition.get("exact_expression")
+            unit = candidate.get("unit")
+            label = _label(primary_metric)
+            note = f"Verified primary metric; {operation}({primary_metric})"
+            if unit:
+                note += f"; unit {unit}"
+            if exact:
+                note += f"; derived formula {exact}"
+            cards.append({"key": "verified_primary_metric", "label": f"{operation.title()} {label}" if operation == "AVG" else f"Total {label}",
+                          "display": _number(value, 2), "note": note})
+    elif primary_metric and not metric_selection.get("reportable"):
+        cards.append({"key": "metric_block", "label": "Primary metric blocked", "display": "Not reported",
+                      "note": metric_selection.get("block_reason") or "The verified primary metric failed a hard verification check."})
 
     def category_card(name: str) -> dict[str, str] | None:
         col = _qi(name)
@@ -157,7 +200,9 @@ def build_dataset_kpi_cards(
 
     def date_card(name: str) -> dict[str, str] | None:
         col = _qi(name)
-        first, last = con.execute(f"SELECT MIN({col}), MAX({col}) FROM ({master_sql}) m").fetchone()
+        first, last = con.execute(
+            f"SELECT MIN(TRY_CAST({col} AS TIMESTAMP)), MAX(TRY_CAST({col} AS TIMESTAMP)) FROM ({master_sql}) m"
+        ).fetchone()
         if first is None or last is None:
             return None
         days = (last - first).days + 1 if hasattr(last - first, "days") else 0

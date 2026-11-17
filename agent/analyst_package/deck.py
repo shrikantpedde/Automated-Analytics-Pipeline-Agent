@@ -106,6 +106,11 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         s.shapes[-1].text_frame.paragraphs[1].font.color.rgb = rgb(MUTED)
         y += 1.25
 
+    audit_lines = ctx.audit_lines()
+    if audit_lines:
+        s = slide("Metric & data eligibility audit", "Formula, verification findings and row-level scope")
+        tb(s, 0.8, 1.9, 11.8, 4.9, [f"• {line}" for line in audit_lines], size=12)
+
     # 3 KPI tiles
     s = slide("Headline numbers", "Definitions are in kpi_definitions.csv")
     tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "repeat_rate", "customers", "top_share")][:8]

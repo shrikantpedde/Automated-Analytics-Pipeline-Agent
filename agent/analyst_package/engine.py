@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair
+from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair, verified_primary_metric
 
 try:  # scipy is a declared dependency, but never let a stats failure kill the package
     from scipy import stats as sps
@@ -177,6 +177,7 @@ class Fields:
     date_cols: list[str] = field(default_factory=list)
     measures: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    metric_block_reason: str | None = None
 
 
 def _measure_agg(name: str) -> str:
@@ -188,9 +189,17 @@ def _measure_agg(name: str) -> str:
     return "mean" if _MEAN_NAME.search(n) else "sum"
 
 
-def detect_fields(df: pd.DataFrame, hints: dict[str, Any] | None = None) -> tuple[Fields, pd.DataFrame]:
+def detect_fields(
+    df: pd.DataFrame,
+    hints: dict[str, Any] | None = None,
+    *,
+    semantic_profile: dict[str, Any] | None = None,
+    metric_verification: dict[str, Any] | None = None,
+) -> tuple[Fields, pd.DataFrame]:
     """Infer roles for every column. Returns Fields and df with the chosen date column parsed."""
     hints = hints or {}
+    semantic_profile = semantic_profile or hints.get("_semantic_profile") or {}
+    metric_verification = metric_verification or hints.get("_metric_verification") or {}
     f = Fields()
     n = len(df)
     if n == 0:
@@ -226,8 +235,11 @@ def detect_fields(df: pd.DataFrame, hints: dict[str, Any] | None = None) -> tupl
         bad = sum(tok in c for tok in _PRIMARY_DATE_BAD)
         return (bad, good, -float(df[col].notna().mean()))
 
+    profile_date = semantic_profile.get("primary_event_timestamp")
     hinted_date = hints.get("order_date")
-    if hinted_date in date_cols:
+    if profile_date in date_cols:
+        f.date = profile_date
+    elif hinted_date in date_cols:
         f.date = hinted_date
     elif date_cols:
         f.date = sorted(date_cols, key=date_rank)[0]
@@ -259,20 +271,38 @@ def detect_fields(df: pd.DataFrame, hints: dict[str, Any] | None = None) -> tupl
         elif not _is_numeric(s) and s.nunique(dropna=True) >= 0.95 * nn and nn >= 15 and snake(col).endswith(("id", "key", "code")):
             f.id_cols.append(col)
 
-    f.entity = next((c for c in df.columns if _ENTITY_RE.search(snake(c))), None)
+    profile_entities = [c for c in semantic_profile.get("entity_ids", []) if c in df.columns]
+    semantic_entity = next((c for c in profile_entities if re.search(r"customer|client|account|member|patient|subscriber|user|employee|vendor", snake(c))), None)
+    f.entity = semantic_entity or next((c for c in df.columns if _ENTITY_RE.search(snake(c))), None)
     if f.entity:  # prefer the de-duplicated customer key when both exist
         unique_pref = next((c for c in df.columns if "unique" in snake(c) and _ENTITY_RE.search(snake(c))), None)
         f.entity = unique_pref or f.entity
-    f.order = next((c for c in df.columns if _ORDER_RE.search(snake(c))), None)
+    f.order = next((c for c in profile_entities if re.search(r"order|invoice|transaction|event|encounter|visit|subscription", snake(c))), None)
+    f.order = f.order or next((c for c in df.columns if _ORDER_RE.search(snake(c))), None)
 
     # ---- measures -------------------------------------------------------------------
+    metric_selection = verified_primary_metric(semantic_profile, metric_verification, available_columns=df.columns)
+    profiled_metric = metric_selection.get("metric_name")
+    profile_columns = {str(item.get("name")): item for item in semantic_profile.get("columns", []) if isinstance(item, dict)}
+    profile_metric = next((item for item in semantic_profile.get("metrics", []) if item.get("column") == profiled_metric), {})
+    verification = metric_verification.get("verification", metric_verification) if isinstance(metric_verification, dict) else {}
+    metric_reportable = metric_selection.get("reportable", True)
+    metric_block_reason = None
+    if metric_reportable is False:
+        blocks = verification.get("findings", []) if isinstance(verification, dict) else []
+        reasons = [str(item.get("message")) for item in blocks if isinstance(item, dict) and item.get("kind") == "hard_block" and item.get("message")]
+        metric_block_reason = metric_selection.get("block_reason") or "; ".join(reasons) or "The verified primary metric is hard-blocked by the verification audit."
+        f.metric_block_reason = metric_block_reason
+        f.notes.append(f"Primary metric analyses suppressed: {metric_block_reason}")
+
     measures: list[str] = []
     for col in df.columns:
         s = df[col]
         if col in f.id_cols or col in date_cols or not _is_numeric(s):
             continue
         nn = int(s.notna().sum())
-        if nn < max(5, 0.2 * n) or s.nunique(dropna=True) < 3:
+        is_profile_metric = col == profiled_metric and profile_columns.get(str(col), {}).get("role") == "metric"
+        if (nn < max(5, 0.2 * n) or s.nunique(dropna=True) < 3) and not is_profile_metric:
             continue
         if re.search(r"(^|_)(year|month|day|week|quarter|hour)$", snake(col)):
             continue
@@ -287,7 +317,13 @@ def detect_fields(df: pd.DataFrame, hints: dict[str, Any] | None = None) -> tupl
         return (len(_REVENUE_TOKENS) + 1, -float(df[col].notna().mean()))
 
     hinted_metric = hints.get("metric")
-    if hinted_metric in measures:
+    if metric_reportable is False:
+        f.metric = None
+    elif profiled_metric in measures:
+        f.metric = profiled_metric
+        if profile_metric.get("aggregation") in {"sum", "mean"}:
+            f.metric_agg = profile_metric["aggregation"]
+    elif hinted_metric in measures:
         f.metric = hinted_metric
     elif measures:
         ranked = sorted(measures, key=metric_rank)
@@ -296,7 +332,8 @@ def detect_fields(df: pd.DataFrame, hints: dict[str, Any] | None = None) -> tupl
             f.notes.append("No revenue-like measure found; the measure with the best coverage and variability was used.")
             f.metric = max(measures, key=lambda c: (float(df[c].notna().mean()), float(df[c].std() or 0)))
     if f.metric:
-        f.metric_agg = _measure_agg(f.metric)
+        if f.metric != profiled_metric or not profile_metric.get("aggregation"):
+            f.metric_agg = _measure_agg(f.metric)
 
     cost_hint, profit_hint = hints.get("cost"), hints.get("profit")
     f.cost = cost_hint if cost_hint in measures else next((c for c in measures if re.search(r"(^|_)(cogs|cost|expense)", snake(c))), None)
@@ -963,6 +1000,14 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     out: dict[str, Any] = {"available": False}
     if not (f.entity and f.date and f.metric and f.metric_agg == "sum"):
         return out
+    missing_entity_rows = int(df[f.entity].isna().sum())
+    missing_entity_rate = missing_entity_rows / max(1, len(df))
+    if missing_entity_rate > 0.05:
+        out.update(hard_block=True, block_reason=(
+            f"Customer analysis is blocked because {missing_entity_rows:,} of {len(df):,} rows "
+            f"({missing_entity_rate:.1%}) are missing {f.entity}; the 5% entity-coverage threshold was exceeded."
+        ), missing_entity_rows=missing_entity_rows, missing_entity_rate=missing_entity_rate)
+        return out
     cols = [f.entity, f.date, f.metric] + ([f.order] if f.order else [])
     d = df[cols].dropna(subset=[f.entity, f.date])
     if d[f.entity].nunique() < 30:
@@ -975,7 +1020,8 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
         "monetary": d.groupby(f.entity)[f.metric].sum(),
     }).dropna()
     n = len(c)
-    out.update(available=True, customers=int(n), snapshot=str(snap.date()))
+    out.update(available=True, customers=int(n), snapshot=str(snap.date()),
+               missing_entity_rows=missing_entity_rows, missing_entity_rate=missing_entity_rate)
     out["repeat_rate"] = float((c["frequency"] >= 2).mean())
     ms = c["monetary"].sort_values(ascending=False)
     pos_total = float(ms[ms > 0].sum())
@@ -1059,6 +1105,7 @@ class Analysis:
     recommendations: list[dict[str, Any]]
     notes: list[str]
     totals: dict[str, Any]
+    metric_block_reason: str | None = None
 
 
 def _kpi(key: str, name: str, value: Any, display: str, definition: str, formula: str, source: str, unit: str = "", grain: str = "") -> dict[str, Any]:
@@ -1066,8 +1113,15 @@ def _kpi(key: str, name: str, value: Any, display: str, definition: str, formula
             "definition": definition, "formula": formula, "source_columns": source, "grain": grain}
 
 
-def analyze(df: pd.DataFrame, hints: dict[str, Any] | None = None, *, sampled: bool = False) -> Analysis:
-    f, df = detect_fields(df, hints)
+def analyze(
+    df: pd.DataFrame,
+    hints: dict[str, Any] | None = None,
+    *,
+    sampled: bool = False,
+    semantic_profile: dict[str, Any] | None = None,
+    metric_verification: dict[str, Any] | None = None,
+) -> Analysis:
+    f, df = detect_fields(df, hints, semantic_profile=semantic_profile, metric_verification=metric_verification)
     n = len(df)
     notes = list(f.notes)
     if sampled:
@@ -1300,7 +1354,7 @@ def analyze(df: pd.DataFrame, hints: dict[str, Any] | None = None, *, sampled: b
     analysis = Analysis(
         fields=f, n_rows=n, n_cols=df.shape[1], sampled=sampled, kpis=kpis, timeseries=ts, segments=segs, cross=cross,
         dist=dist, corr=corr, customers=cust, missing=miss, insights=[], recommendations=[], notes=notes,
-        totals={"metric_total": total, "records": distinct_orders},
+        totals={"metric_total": total, "records": distinct_orders}, metric_block_reason=f.metric_block_reason,
     )
     analysis.insights = build_insights(analysis)
     analysis.recommendations = build_recommendations(analysis)

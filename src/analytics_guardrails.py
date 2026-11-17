@@ -17,6 +17,49 @@ def normalized_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).casefold())
 
 
+def verified_primary_metric(
+    semantic_profile: dict[str, Any] | None,
+    metric_verification: dict[str, Any] | None,
+    *,
+    available_columns: Iterable[Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve the primary metric and its reportability from shared audit metadata.
+
+    The result is metric-scoped: a hard block carries a reason for suppressing
+    dependent calculations while leaving unrelated row counts and dimensions usable.
+    """
+    profile = semantic_profile or {}
+    verification = metric_verification or {}
+    if hasattr(profile, "to_dict"):
+        profile = profile.to_dict()
+    if hasattr(verification, "to_dict"):
+        verification = verification.to_dict()
+    preferred = profile.get("primary_metric") if isinstance(profile, dict) else None
+    if isinstance(verification, dict) and "reportable" not in verification and "metric_name" not in verification:
+        candidate = verification.get(preferred) if preferred else None
+        if isinstance(candidate, dict) and "reportable" in candidate:
+            verification = candidate
+    if isinstance(verification, dict) and "verification" in verification and "reportable" not in verification:
+        verification = verification.get("verification") or {}
+    metric = (verification.get("metric_name") if isinstance(verification, dict) else None) or profile.get("primary_metric")
+    blocks = [item for item in (verification.get("findings", []) if isinstance(verification, dict) else [])
+              if isinstance(item, dict) and item.get("kind") == "hard_block"]
+    reportable = bool(verification.get("reportable", True)) if isinstance(verification, dict) else True
+    columns = None if available_columns is None else {str(column) for column in available_columns}
+    if metric and columns is not None and str(metric) not in columns:
+        reportable = False
+        blocks = [*blocks, {"code": "metric_column_missing", "kind": "hard_block",
+                            "message": f"The verified primary metric {metric!r} is not present in the analysis table."}]
+    reasons = [str(item.get("message")) for item in blocks if item.get("message")]
+    return {
+        "metric_name": str(metric) if metric else None,
+        "reportable": reportable,
+        "hard_blocks": blocks,
+        "block_reason": "; ".join(reasons) if reasons else None,
+        "verification": verification,
+    }
+
+
 def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: str | None = None) -> str:
     """Classify a column by meaning before applying numeric or segment statistics."""
     normalized = normalized_name(name)

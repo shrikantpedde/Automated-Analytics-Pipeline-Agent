@@ -300,6 +300,12 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
         ws.row_dimensions[r].height = _text_height(text, 105)
         r += 1
 
+    audit_lines = ctx.audit_lines()
+    if audit_lines:
+        section("Metric verification & row eligibility")
+        for audit_line in audit_lines:
+            line(audit_line)
+
     section("Key findings")
     top = [i for i in ctx.insights if i["category"] not in ("Data caveat",)][:6]
     for ins in top:

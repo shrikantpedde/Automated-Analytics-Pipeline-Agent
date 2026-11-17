@@ -12,6 +12,9 @@ import re
 from pathlib import Path
 from typing import Any
 
+from agent.verification import ExclusionImpact, MetricEvidence, verify_metric
+from agent.semantic_profile import profile_dataset
+
 from .protocol import DomainPlugin
 from . import register_plugin
 from agent.sql_utils import qi, ql
@@ -195,6 +198,8 @@ class OlistPlugin:
         run_dir: Path,
         quality: dict[str, Any] | None = None,
         outlier_summary: dict[str, Any] | None = None,
+        semantic_profiles: dict[str, Any] | None = None,
+        metric_verification: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run full Olist analysis - extracted from build_olist_analysis."""
         orders = find_table(clean_tables, profiles, {"order_id", "order_purchase_timestamp"}, ("order",))
@@ -243,6 +248,45 @@ class OlistPlugin:
         sid = field(sellers, "seller_id")
         sstate = field(sellers, "seller_state")
 
+        item_semantics = (semantic_profiles or {}).get(items[0], {}) if items else {}
+        if items and not item_semantics:
+            item_sample = con.execute(f"SELECT * FROM {qi(items[1])} LIMIT 5000").fetchdf()
+            item_semantics = profile_dataset(item_sample, source_name=items[0]).to_dict()
+        item_columns = {item.get("name"): item for item in item_semantics.get("columns", []) if isinstance(item, dict)}
+        item_metric_audit = (metric_verification or {}).get(items[0]) if items else None
+        item_metric_audit = item_metric_audit or ((quality or {}).get(items[0], {}) or {}).get("metric_verification")
+        if isinstance(item_metric_audit, dict) and "verification" in item_metric_audit and "reportable" not in item_metric_audit:
+            item_metric_audit = item_metric_audit.get("verification") or {}
+        price_profile = item_columns.get(price, {})
+        price_unit = price_profile.get("unit")
+        price_parse_rate = price_profile.get("numeric_parse_rate")
+        price_total = None
+        if items and price:
+            price_total = con.execute(
+                f"SELECT SUM(TRY_CAST({qi(price)} AS DOUBLE)) FROM {qi(items[1])}"
+            ).fetchone()[0]
+        price_is_currency = price_unit == "currency" or str(price_unit or "").startswith("currency:")
+        price_is_blocked_upstream = bool(
+            isinstance(item_metric_audit, dict)
+            and item_metric_audit.get("reportable") is False
+            and item_metric_audit.get("metric_name") == price
+        )
+        price_verification = verify_metric(MetricEvidence(
+            metric_name=str(price or "item monetary value"),
+            value=float(price_total) if price_total is not None else None,
+            unit=str(price_unit or "unknown"), expected_unit="currency",
+            units_compatible=price_is_currency and not price_is_blocked_upstream,
+            expected_numeric=True,
+            numeric_parse_rate=float(price_parse_rate) if price_parse_rate is not None else None,
+            numeric_parse_failure_rows=(max(0, round((1.0 - float(price_parse_rate)) * int((quality or {}).get(items[0], {}).get("raw_rows", 0) or 0))) if price_parse_rate is not None and items else 0),
+            formula=f"SUM({price})" if price else None,
+        )).to_dict()
+        price_block_reason = "; ".join(
+            item.get("message", "The item monetary source is blocked.") for item in price_verification.get("findings", [])
+            if item.get("kind") == "hard_block"
+        ) or None
+        item_price_expr = f"TRY_CAST(i.{qi(price)} AS DOUBLE)" if price and not price_block_reason else "NULL::DOUBLE"
+
         if items:
             joins = [f"JOIN orders_base ob ON CAST(i.{qi(iorder)} AS VARCHAR)=ob.order_id"]
             category = "NULL::VARCHAR"
@@ -259,7 +303,7 @@ class OlistPlugin:
                 seller = f"CAST(s.{qi(sstate)} AS VARCHAR)"
             stat_filter = "LOWER(COALESCE(ob.order_status,'')) NOT IN ('canceled','cancelled','unavailable')"
             ctes.append("items_by_order AS (SELECT ob.order_id, COUNT(*) AS item_count, "
-                        f"SUM(TRY_CAST(i.{qi(price)} AS DOUBLE)) AS gmv, SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE)) AS freight_value, "
+                        f"SUM({item_price_expr}) AS gmv, SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE)) AS freight_value, "
                         f"string_agg(DISTINCT {category}, ', ') AS product_categories, string_agg(DISTINCT {seller}, ', ') AS seller_states "
                         f"FROM {qi(items[1])} i {' '.join(joins)} WHERE {stat_filter} GROUP BY ob.order_id)")
         else:
@@ -330,9 +374,11 @@ class OlistPlugin:
         # Core KPIs
         row = con.execute("SELECT COUNT(*),COUNT(*) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(gmv),COUNT(*) FILTER(WHERE gmv>0),AVG(delivery_days) FILTER(WHERE delivery_days IS NOT NULL),COUNT(*) FILTER(WHERE sla_breach IS NOT NULL),SUM(sla_breach) FROM _olist_order_analytics").fetchone()
         total_gmv = float(row[2]) if row[2] is not None else None
+        cancelled_orders = max(0, int(row[0] or 0) - int(row[1] or 0))
         kpis = {
             "olist_total_orders": int(row[0] or 0),
             "olist_eligible_orders": int(row[1] or 0),
+            "olist_cancelled_orders": cancelled_orders,
             "olist_gross_merchandise_value": total_gmv,
             "olist_average_order_value": total_gmv / int(row[3]) if total_gmv is not None and int(row[3] or 0) else None,
             "olist_average_delivery_days": float(row[4]) if row[4] is not None else None,
@@ -345,32 +391,33 @@ class OlistPlugin:
         analysis_notes = []
         correlations = []
 
-        # Customer analysis (RFM, cohorts, repeat rate)
+        # Customer counts/cohorts remain available if only monetary verification fails.
         if cid:
             cx = "COALESCE(NULLIF(customer_unique_id,''),customer_id)"
-            rfm_base = con.execute(f"""WITH cr AS (
-                SELECT {cx} customer_key, MAX(CAST(order_purchase_timestamp AS DATE)) last_purchase_date,
-                       COUNT(DISTINCT order_id) frequency, SUM(COALESCE(gmv,0)) historical_clv_proxy
-                FROM _olist_order_analytics
-                WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')
-                  AND {cx} IS NOT NULL GROUP BY 1
-            ), with_recency AS (
-                SELECT customer_key, MAX(last_purchase_date) OVER() dataset_as_of,
-                       date_diff('day',last_purchase_date,MAX(last_purchase_date) OVER()) recency_days,
-                       frequency, historical_clv_proxy
-                FROM cr
-            ) SELECT customer_key,dataset_as_of,recency_days,frequency,historical_clv_proxy
-              FROM with_recency ORDER BY historical_clv_proxy DESC""").fetchdf()
-            frames["rfm"] = score_rfm_quantiles(rfm_base)
-            frames["rfm"].to_csv(run_dir / "customer_rfm.csv", index=False, encoding="utf-8-sig")
-            cr = con.execute(f"WITH c AS (SELECT {cx} customer_key,COUNT(DISTINCT order_id) n FROM _olist_order_analytics WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable') AND {cx} IS NOT NULL GROUP BY 1) SELECT COUNT(*),COUNT(*) FILTER(WHERE n>=2) FROM c").fetchone()
-            kpis["olist_unique_customers"] = int(cr[0] or 0)
-            kpis["olist_repeat_customers"] = int(cr[1] or 0)
-            kpis["olist_repeat_customer_rate"] = int(cr[1]) / int(cr[0]) if int(cr[0] or 0) else None
-            if not frames["rfm"].empty:
-                kpis["olist_historical_clv_proxy_mean"] = float(frames["rfm"].historical_clv_proxy.fillna(0).mean())
-
-            # Cohort retention
+            if not price_block_reason:
+                rfm_base = con.execute(f"""WITH cr AS (
+                    SELECT {cx} customer_key, MAX(CAST(order_purchase_timestamp AS DATE)) last_purchase_date,
+                           COUNT(DISTINCT order_id) frequency, SUM(COALESCE(gmv,0)) historical_clv_proxy
+                    FROM _olist_order_analytics
+                    WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')
+                      AND {cx} IS NOT NULL GROUP BY 1
+                ), with_recency AS (
+                    SELECT customer_key, MAX(last_purchase_date) OVER() dataset_as_of,
+                           date_diff('day',last_purchase_date,MAX(last_purchase_date) OVER()) recency_days,
+                           frequency, historical_clv_proxy
+                    FROM cr
+                ) SELECT customer_key,dataset_as_of,recency_days,frequency,historical_clv_proxy
+                  FROM with_recency ORDER BY historical_clv_proxy DESC""").fetchdf()
+                frames["rfm"] = score_rfm_quantiles(rfm_base)
+                frames["rfm"].to_csv(run_dir / "customer_rfm.csv", index=False, encoding="utf-8-sig")
+                if not frames["rfm"].empty:
+                    kpis["olist_historical_clv_proxy_mean"] = float(frames["rfm"].historical_clv_proxy.fillna(0).mean())
+            else:
+                warnings.append(f"Customer monetary/RFM analysis was suppressed: {price_block_reason}")
+            customer_counts = con.execute(f"WITH c AS (SELECT {cx} customer_key,COUNT(DISTINCT order_id) n FROM _olist_order_analytics WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable') AND {cx} IS NOT NULL GROUP BY 1) SELECT COUNT(*),COUNT(*) FILTER(WHERE n>=2) FROM c").fetchone()
+            kpis["olist_unique_customers"] = int(customer_counts[0] or 0)
+            kpis["olist_repeat_customers"] = int(customer_counts[1] or 0)
+            kpis["olist_repeat_customer_rate"] = int(customer_counts[1]) / int(customer_counts[0]) if int(customer_counts[0] or 0) else None
             cohort_long = con.execute(f"""WITH activity AS (
                 SELECT {cx} customer_key,date_trunc('month',order_purchase_timestamp)::DATE activity_month
                 FROM _olist_order_analytics
@@ -491,7 +538,7 @@ class OlistPlugin:
             joins.insert(0, f"JOIN {qi(orders[1])} o ON CAST(i.{qi(iorder)} AS VARCHAR)=CAST(o.{qi(oid)} AS VARCHAR)")
             status_where = f"LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR),'')) NOT IN ('canceled','cancelled','unavailable')" if status else "TRUE"
             freight_sum = f"SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE))" if freight else "NULL::DOUBLE"
-            frames["category"] = con.execute(f"SELECT COALESCE(NULLIF({cat},''),'Uncategorized') category,COUNT(*) order_items,COUNT(DISTINCT i.{qi(iorder)}) orders,SUM(TRY_CAST(i.{qi(price)} AS DOUBLE)) gmv,{freight_sum} freight_value FROM {qi(items[1])} i {' '.join(joins)} WHERE {status_where} GROUP BY 1 ORDER BY gmv DESC").fetchdf()
+            frames["category"] = con.execute(f"SELECT COALESCE(NULLIF({cat},''),'Uncategorized') category,COUNT(*) order_items,COUNT(DISTINCT i.{qi(iorder)}) orders,SUM({item_price_expr}) gmv,{freight_sum} freight_value FROM {qi(items[1])} i {' '.join(joins)} WHERE {status_where} GROUP BY 1 ORDER BY gmv DESC").fetchdf()
             frames["category"].to_csv(run_dir / "category_revenue.csv", index=False, encoding="utf-8-sig")
 
             # Category performance with review scores
@@ -506,7 +553,7 @@ class OlistPlugin:
             category_item_sql = (
                 f"WITH item_category AS (SELECT CAST(i.{qi(iorder)} AS VARCHAR) order_id, "
                 f"COALESCE(NULLIF({cat},''),'Uncategorized') category, COUNT(*) order_items, "
-                f"SUM(TRY_CAST(i.{qi(price)} AS DOUBLE)) product_revenue, "
+                f"SUM({item_price_expr}) product_revenue, "
                 f"{freight_sum} shipping_revenue, {review_value} average_review_score "
                 f"FROM {qi(items[1])} i {' '.join(joins)} "
                 f"{review_join} WHERE {status_where} GROUP BY 1,2) "
@@ -558,7 +605,7 @@ class OlistPlugin:
         if items and iproduct:
             product_rows = con.execute(
                 f"SELECT CAST(i.{qi(iproduct)} AS VARCHAR) product_id, "
-                f"SUM(TRY_CAST(i.{qi(price)} AS DOUBLE)) gmv "
+                f"SUM({item_price_expr}) gmv "
                 f"FROM {qi(items[1])} i JOIN {qi(orders[1])} o "
                 f"ON CAST(i.{qi(iorder)} AS VARCHAR)=CAST(o.{qi(oid)} AS VARCHAR) "
                 f"WHERE LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR),'')) NOT IN ('canceled','cancelled','unavailable') "
@@ -588,13 +635,13 @@ class OlistPlugin:
             warnings.append("Seller/customer state fields missing: geographic freight analysis was skipped.")
 
         # Freight economics
-        if items and customers and cstate and custkey and cid and price and freight:
+        if items and customers and cstate and custkey and cid and price and freight and not price_block_reason:
             status_where = f"LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR),'')) NOT IN ('canceled','cancelled','unavailable')" if status else "TRUE"
             frames["freight_state"] = con.execute(
                 f"SELECT CAST(c.{qi(cstate)} AS VARCHAR) customer_state,COUNT(DISTINCT i.{qi(iorder)}) orders,"
-                f"SUM(TRY_CAST(i.{qi(price)} AS DOUBLE)) product_revenue,"
+                f"SUM({item_price_expr}) product_revenue,"
                 f"SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE)) shipping_revenue,"
-                f"SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE))/NULLIF(SUM(TRY_CAST(i.{qi(price)} AS DOUBLE)),0) freight_to_price_ratio "
+                f"SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE))/NULLIF(SUM({item_price_expr}),0) freight_to_price_ratio "
                 f"FROM {qi(items[1])} i JOIN {qi(orders[1])} o ON CAST(i.{qi(iorder)} AS VARCHAR)=CAST(o.{qi(oid)} AS VARCHAR) "
                 f"JOIN {qi(customers[1])} c ON CAST(o.{qi(cid)} AS VARCHAR)=CAST(c.{qi(custkey)} AS VARCHAR) "
                 f"WHERE {status_where} AND c.{qi(cstate)} IS NOT NULL GROUP BY 1 ORDER BY freight_to_price_ratio DESC"
@@ -608,12 +655,12 @@ class OlistPlugin:
         else:
             warnings.append("Customer state, item price, or freight fields missing: state-level freight economics was skipped.")
 
-        if items and price and freight:
+        if items and price and freight and not price_block_reason:
             item_status_where = f"LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR),'')) NOT IN ('canceled','cancelled','unavailable')" if status else "TRUE"
             item_join = f"JOIN {qi(orders[1])} o ON CAST(i.{qi(iorder)} AS VARCHAR)=CAST(o.{qi(oid)} AS VARCHAR)"
             product_projection = f"CAST(i.{qi(iproduct)} AS VARCHAR)" if iproduct else "NULL::VARCHAR"
             freight_stats = con.execute(
-                f"WITH item_economics AS (SELECT TRY_CAST(i.{qi(price)} AS DOUBLE) item_price, "
+                f"WITH item_economics AS (SELECT {item_price_expr} item_price, "
                 f"TRY_CAST(i.{qi(freight)} AS DOUBLE) item_freight, {product_projection} product_id "
                 f"FROM {qi(items[1])} i {item_join} WHERE {item_status_where}) "
                 "SELECT COUNT(*) FILTER (WHERE item_freight > 0.30 * item_price)::BIGINT flagged_lines, "
@@ -628,7 +675,7 @@ class OlistPlugin:
             if iproduct:
                 frames["freight_anomalies"] = con.execute(
                     f"WITH item_economics AS (SELECT {product_projection} product_id, "
-                    f"TRY_CAST(i.{qi(price)} AS DOUBLE) item_price, TRY_CAST(i.{qi(freight)} AS DOUBLE) item_freight "
+                    f"{item_price_expr} item_price, TRY_CAST(i.{qi(freight)} AS DOUBLE) item_freight "
                     f"FROM {qi(items[1])} i {item_join} WHERE {item_status_where}) "
                     "SELECT product_id, COUNT(*)::BIGINT valid_item_lines, "
                     "COUNT(*) FILTER (WHERE item_freight > 0.30 * item_price)::BIGINT high_freight_lines, "
@@ -875,11 +922,79 @@ class OlistPlugin:
                 magnitude = "strong" if abs(corr) > 0.5 else "moderate" if abs(corr) > 0.3 else "weak" if abs(corr) > 0.1 else "very weak"
                 insights.append(f"Order-level review score and delivery delay show a {magnitude} {direction} association (Pearson r={corr:.3f}, n={paired_rows:,}); this is descriptive, not causal.")
 
+        item_quality = (quality or {}).get(items[0], {}) if items else {}
+        source_definition = item_quality.get("metric_definition") or {}
+        modifier_columns = list(source_definition.get("modifier_columns_detected") or [])
+        if items:
+            modifier_columns = list(dict.fromkeys([*modifier_columns, *[
+                str(column) for column in item_semantics.get("columns", [])
+                if any(token in norm(str(column.get("name", ""))) for token in ("discount", "tax", "refund", "adjustment", "credit", "rebate"))
+            ]]))
+        formula_assumptions = [
+            "One item-table row is treated as one purchased line; the source has no separately verified quantity operand for this plugin metric.",
+            "The item price unit is treated as currency only after semantic profiling and numeric verification.",
+            "Cancelled and unavailable orders are excluded from monetary order KPIs by the explicit status eligibility rule.",
+        ]
+        metric_caveats = []
+        if modifier_columns:
+            metric_caveats.append("Detected modifier fields were not applied to item-price GMV: " + ", ".join(modifier_columns) + ".")
+        if cancelled_orders:
+            metric_caveats.append(f"Excluded {cancelled_orders:,} cancelled/unavailable orders from eligible order totals.")
+        quarantined_rows = sum(int(item.get("business_rule_quarantined", 0) or 0) for item in (quality or {}).values() if isinstance(item, dict))
+        quarantine_reasons: dict[str, int] = {}
+        for table_name, table_quality in (quality or {}).items():
+            if not isinstance(table_quality, dict):
+                continue
+            for rule in table_quality.get("business_rule_quarantine_rules", []) or []:
+                reason, count = str(rule.get("rule") or "business rule"), int(rule.get("rows", 0) or 0)
+                if count:
+                    quarantine_reasons[reason] = quarantine_reasons.get(reason, 0) + count
+        if quarantined_rows:
+            metric_caveats.append(f"{quarantined_rows:,} source rows were quarantined by business eligibility rules; see the table-level quarantine audit.")
+        price_verification = verify_metric(MetricEvidence(
+            metric_name="gmv", value=total_gmv,
+            unit=str(price_unit or "unknown"), expected_unit="currency",
+            units_compatible=price_is_currency and not price_is_blocked_upstream,
+            expected_numeric=True, numeric_parse_rate=float(price_parse_rate) if price_parse_rate is not None else None,
+            formula=f"SUM({price})" if price else None,
+            formula_assumptions=tuple(formula_assumptions),
+            exclusions={"cancelled_or_unavailable_orders": ExclusionImpact(cancelled_orders, reason="Excluded by explicit order-status eligibility rule.")},
+        )).to_dict()
+        metric_audit_payload = {
+            "metric_name": "gmv",
+            "kpi_name": "olist_gross_merchandise_value",
+            "status": "blocked" if price_block_reason else price_verification.get("status", "passed"),
+            "reportable": not bool(price_block_reason),
+            "formula": f"SUM({price})" if price else None,
+            "exact_expression": f"SUM({price})" if price else None,
+            "source_columns": [price] if price else [],
+            "unit": price_unit,
+            "value": total_gmv,
+            "assumptions": formula_assumptions,
+            "modifier_columns_detected": modifier_columns,
+            "verification": price_verification,
+            "hard_block_reason": price_block_reason,
+            "soft_caveats": metric_caveats,
+        }
+        source_row_count = sum(int(item.get("raw_rows", 0) or 0) for item in (quality or {}).values() if isinstance(item, dict))
+        eligibility_payload = {
+            "source_rows_ingested": source_row_count,
+            "eligible_orders_analyzed": int(row[1] or 0),
+            "cancelled_or_unavailable_orders": cancelled_orders,
+            "business_rule_quarantined_source_rows": quarantined_rows,
+            "quarantined_by_reason": quarantine_reasons,
+            "row_grain": "one row per order in the joined Olist analytics output",
+        }
+        if price_block_reason:
+            warnings.append(f"GMV and price-dependent sections were suppressed: {price_block_reason}")
+
         return {
             "detected": True,
             "tables": {"orders": orders[0]},
             "master_file": master.name,
             "kpis": kpis,
+            "metric_audit": metric_audit_payload,
+            "eligibility": eligibility_payload,
             "insights": insights,
             "warnings": warnings,
             "charts": [str(p) for p in charts],
@@ -895,7 +1010,7 @@ class OlistPlugin:
                 "file": str(master.name),
                 "row_count": int(kpis.get("olist_total_orders") or 0),
                 "grain": "One row per order",
-                "kpi_cards": _domain_kpi_cards(kpis),
+                "kpi_cards": _domain_kpi_cards(kpis) + ([{"key": "metric_block", "label": "GMV blocked", "display": "Not reported", "note": price_block_reason}] if price_block_reason else []),
             },
         }
 

@@ -727,6 +727,10 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         f"<div class='sub'>Run {html.escape(ctx.run_id)} · {html.escape(period)} · {html.escape(scope)} · generated {html.escape(ctx.generated_at)}</div></div>",
         f"<div class='actions'>{dq_chip}{date_exclusion_chip}"
         f"<button type='button' onclick='window.print()'>Print</button></div></header>",
+        ("<section class='audit-callout' aria-labelledby='audit-title' style='background:#fffaf0;border:1px solid #f6ad55;border-radius:10px;padding:14px 18px;margin:14px 0'>"
+         "<h2 id='audit-title' style='margin:0 0 8px'>Metric verification &amp; row eligibility</h2><ul style='margin:0;padding-left:22px'>"
+         + "".join(f"<li>{html.escape(line)}</li>" for line in ctx.audit_lines()) + "</ul></section>"
+         if ctx.audit_lines() else ""),
         _bluf_html(ctx),
         _executive_decisions_html(ctx),
         "<div class='filters' id='filters' role='group' aria-label='Filters for KPIs and Core Trends'><div class='scope'><strong>Filters · KPIs &amp; Core Trends</strong><span class='muted'>Other sections use the full analyzed dataset, unfiltered.</span></div></div>",

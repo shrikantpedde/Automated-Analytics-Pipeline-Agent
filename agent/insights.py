@@ -45,7 +45,7 @@ def action_chart_titles(
         if direction in {"up", "down", "flat"} and magnitude is not None:
             sign = "+" if direction == "up" else ("-" if direction == "down" else "")
             titles["trend"] = (
-                f"Revenue trend {direction}s {sign}{abs(float(magnitude)):.2f}% "
+                f"{metric or 'Primary metric'} trend {direction}s {sign}{abs(float(magnitude)):.2f}% "
                 f"period-over-period on {metric or 'the primary metric'}."
             )
 
@@ -56,7 +56,7 @@ def action_chart_titles(
         if top_share is not None:
             titles["concentration"] = (
                 f"Concentration check: the leading segment captures "
-                f"{float(top_share) * 100:.1f}% of {metric or 'revenue'}."
+                f"{float(top_share) * 100:.1f}% of {metric or 'the primary metric'}."
             )
 
     # --- per-dimension titles, keyed by the actual dimension name
@@ -69,8 +69,8 @@ def action_chart_titles(
             share = payload.get("share")
             if share is not None:
                 per_dim[str(name)] = (
-                    f"{str(name).replace('_', ' ').title()} drives "
-                    f"{float(share) * 100:.1f}% of {metric or 'GMV'}."
+                    f"{str(name).replace('_', ' ').title()} has a leading-segment share of "
+                    f"{float(share) * 100:.1f}% of {metric or 'the primary metric'}."
                 )
         if per_dim:
             titles["dimensions"] = per_dim
@@ -272,6 +272,50 @@ def _build_deterministic_insights(facts: dict[str, Any], proofs: dict[str, Any])
     return results[:5]
 
 
+def _diagnostic_driver_insights(diagnostics: dict[str, Any], metric: str) -> list[dict[str, Any]]:
+    """Turn measured trend and Pareto contributors into grounded segment findings."""
+    if diagnostics.get("metric_block") or not metric:
+        return []
+    results: list[dict[str, Any]] = []
+    for item in diagnostics.get("pareto_concentration", []) or []:
+        if not isinstance(item, dict):
+            continue
+        leaders = item.get("top_contributors") or []
+        if not leaders:
+            continue
+        top = leaders[0]
+        group = str(top.get("group", "leading segment"))
+        share = top.get("share_of_positive_target_pct")
+        if share is None:
+            continue
+        dimension = str(item.get("dimension", "dimension"))
+        coverage = item.get("positive_target_coverage_pct")
+        findings = [f"{group} contributes {float(share):.2f}% of positive {metric} within {dimension}."]
+        if coverage is not None and item.get("groups_for_80_pct") is not None:
+            findings.append(f"{int(item['groups_for_80_pct']):,} of {int(item.get('group_count', 0)):,} groups cover {float(coverage):.2f}% of positive {metric}.")
+        results.append({
+            "executive_headline": findings[0],
+            "observation": "; ".join(findings),
+            "financial_impact": "This is a measured contribution share; no incremental impact has been assumed.",
+            "actionable_recommendation": f"Review the leading {dimension} group and compare its volume, pricing, and eligibility mix with the remaining groups.",
+            "statistical_proof": f"Deterministic Pareto totals from {metric} by {dimension}.",
+            "data_caveats": ["Contributions are calculated over eligible rows and are not causal effects."],
+        })
+        if len(results) >= 3:
+            break
+    trend = diagnostics.get("trend") or {}
+    if trend.get("direction") and trend.get("magnitude_pct") is not None:
+        results.append({
+            "executive_headline": f"{metric} moved {trend['direction']} {abs(float(trend['magnitude_pct'])):.2f}% in the latest observed period.",
+            "observation": f"Latest value: {trend.get('recent_value')}; previous value: {trend.get('previous_value')}; {int(trend.get('periods_observed', 0)):,} periods observed.",
+            "financial_impact": "Observed period change; the analysis does not attribute causation.",
+            "actionable_recommendation": "Inspect contributing segments and validate the movement against source-system events.",
+            "statistical_proof": "Deterministic time-series comparison of the two latest observed periods.",
+            "data_caveats": ["The most recent periods may be incomplete; check the time-series completeness notes."],
+        })
+    return results[:4]
+
+
 def build_insights(
     frame: pd.DataFrame,
     quality: dict[str, Any],
@@ -279,30 +323,69 @@ def build_insights(
     diagnostics: dict[str, Any] | None = None,
     cohort_rfm: dict[str, Any] | None = None,
     business_context: str = "",
+    semantic_profile: dict[str, Any] | None = None,
+    metric_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     proofs = calculate_statistical_proofs(frame)
+    semantic_profile = semantic_profile or {}
+    diagnostics = diagnostics or {}
+    verification = metric_verification or diagnostics.get("metric_verification") or {}
+    if isinstance(verification, dict) and "verification" in verification and "reportable" not in verification:
+        verification = verification.get("verification") or {}
+    primary_metric = semantic_profile.get("primary_metric")
+    metric_blocked = verification.get("reportable") is False or bool(diagnostics.get("metric_block"))
+    if metric_blocked:
+        primary_metric = None
     facts: dict[str, Any] = {
         "run_quality": {
             "rows": int(quality.get("rows", len(frame))),
             "columns": int(quality.get("columns", frame.shape[1])),
             "missing_pct": _round_val(quality.get("missing_pct")),
         },
-        "diagnostics": diagnostics or {},
+        "diagnostics": diagnostics,
         "cohort_rfm": cohort_rfm or {},
         "statistical_proofs": proofs,
+        "semantic_profile": semantic_profile,
+        "metric_verification": verification,
     }
     facts["strategic_impact_scenarios"] = _impact_scenarios(facts)
     fallback_insights = _build_deterministic_insights(facts, proofs)
 
-    result = summarize_facts(facts, settings, fallback_insights, business_context)
-    structured = result.structured_insights
+    if metric_blocked:
+        # Do not ask a narrative model to reinterpret a hard-blocked metric.
+        result = type("BlockedSummary", (), {"structured_insights": [], "provider": "rules", "status": "metric_blocked"})()
+        structured = []
+    else:
+        result = summarize_facts(facts, settings, fallback_insights, business_context)
+        structured = list(result.structured_insights)
+    target = (diagnostics.get("target_metric") or {}).get("column") or primary_metric
+    structured.extend(_diagnostic_driver_insights(diagnostics, str(target or "")))
+    if metric_blocked:
+        reasons = [item.get("message", "Metric verification failed.") for item in verification.get("findings", [])
+                   if isinstance(item, dict) and item.get("kind") == "hard_block"]
+        if diagnostics.get("metric_block", {}).get("reason"):
+            reasons.insert(0, diagnostics["metric_block"]["reason"])
+        structured.append({
+            "executive_headline": "Metric-dependent findings were withheld by verification.",
+            "observation": "; ".join(reasons) or "The selected primary metric is hard-blocked.",
+            "financial_impact": "No metric-dependent impact was calculated.",
+            "actionable_recommendation": "Resolve the listed verification finding before relying on this metric.",
+            "statistical_proof": "Phase 1/2 metric verification audit.",
+            "data_caveats": reasons,
+        })
 
     # Build chart_titles for downstream consumers
     chart_titles: dict[str, Any] = {}
     numeric_cols = [c for c in frame.columns if pd.api.types.is_numeric_dtype(frame[c])]
-    if numeric_cols:
-        chart_titles["target_metric"] = numeric_cols[0]
-        chart_titles["distribution"] = f"Review {numeric_cols[0].replace('_', ' ')} dispersion."
+    chart_metric = target if target in numeric_cols and not metric_blocked else None
+    if chart_metric:
+        chart_titles["target_metric"] = chart_metric
+        chart_titles["distribution"] = f"Review {str(chart_metric).replace('_', ' ')} dispersion."
+    elif metric_blocked:
+        chart_titles["metric_block"] = "; ".join(
+            item.get("message", "Metric verification failed.") for item in verification.get("findings", [])
+            if isinstance(item, dict) and item.get("kind") == "hard_block"
+        ) or "The primary metric was blocked by verification."
     text_cols = [c for c in frame.columns if frame[c].dtype == "object" or str(frame[c].dtype).startswith("string")]
     dim_titles = {}
     for col in text_cols[:3]:

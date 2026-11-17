@@ -332,3 +332,35 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
         df = df.sort_values(by=["severity", "category"], key=lambda s: s.map(order) if s.name == "severity" else s, kind="stable").reset_index(drop=True)
         df["issue_id"] = [f"DQ-{i:03d}" for i in range(1, len(df) + 1)]
     return df
+
+
+def audit_issues(audit: dict[str, Any], table: str = "(analysis)") -> pd.DataFrame:
+    """Represent metric-scoped hard blocks and soft caveats as governance issues."""
+    rows: list[dict[str, Any]] = []
+    metric = str(audit.get("metric_name") or "")
+    for finding in audit.get("hard_blocks", []) or []:
+        details = finding.get("details") or {}
+        rows.append({
+            "issue_id": "", "severity": "High", "category": "Metric verification", "table": table,
+            "column": metric, "description": finding.get("message", "Verified metric is blocked."),
+            "rows_affected": details.get("rows"), "pct_affected": details.get("rate"),
+            "action_taken": "Suppressed only analyses that depend on this blocked metric.",
+            "residual_risk": "Metric-dependent results are unavailable until the block is resolved.",
+            "recommended_follow_up": "Review metric_verification.json and resolve the listed verification finding.",
+            "owner": "Analytics", "status": "Blocked",
+        })
+    for finding in audit.get("soft_caveats", []) or []:
+        details = finding.get("details") or {}
+        rows.append({
+            "issue_id": "", "severity": "Medium", "category": "Metric caveat", "table": table,
+            "column": metric, "description": finding.get("message", "Metric has an audit caveat."),
+            "rows_affected": details.get("rows"), "pct_affected": details.get("rate"),
+            "action_taken": "Metric retained for eligible rows; limitation is surfaced with the result.",
+            "residual_risk": "Interpret the result with the documented coverage and assumptions.",
+            "recommended_follow_up": "Review the source records and metric assumptions.",
+            "owner": "Analytics", "status": "Reported as caveat",
+        })
+    return pd.DataFrame(rows, columns=[
+        "issue_id", "severity", "category", "table", "column", "description", "rows_affected", "pct_affected",
+        "action_taken", "residual_risk", "recommended_follow_up", "owner", "status",
+    ])

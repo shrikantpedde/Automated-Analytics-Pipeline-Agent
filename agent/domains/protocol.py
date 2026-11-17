@@ -41,6 +41,8 @@ class DomainPlugin(Protocol):
         run_dir: Path,
         quality: dict[str, Any] | None = None,
         outlier_summary: dict[str, Any] | None = None,
+        semantic_profiles: dict[str, Any] | None = None,
+        metric_verification: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run domain-specific analysis.
 
@@ -59,6 +61,8 @@ class DomainPlugin(Protocol):
         - domain_quality_flagged: int
         - domain_quality_removed: int
         - domain_quality_retained: int
+        - metric_audit: shared semantic/verification evidence for reported domain metrics
+        - eligibility: source, eligible, and quarantined row counts
         """
         ...
 

@@ -9,6 +9,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .semantic_profile import profile_dataset
+from .verification import MetricEvidence, verify_metric
+from src.analytics_guardrails import verified_primary_metric
+
 logger = logging.getLogger(__name__)
 
 ALPHA = 0.05
@@ -773,6 +777,8 @@ def run_diagnostics(
     *,
     analysis_scope: str = "full_dataset",
     alpha: float = ALPHA,
+    semantic_profile: dict[str, Any] | None = None,
+    metric_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return JSON-serializable anomaly, driver, margin, and concentration facts.
 
@@ -798,6 +804,8 @@ def run_diagnostics(
         },
         "schema": {},
         "target_metric": None,
+        "metric_verification": None,
+        "metric_block": None,
         "anomalies": {"method_thresholds": {"rolling_zscore_abs_gt": ROLLING_Z_THRESHOLD, "iqr_multiplier": 1.5}, "items": [], "truncated_count": 0},
         "numeric_drivers": [],
         "categorical_drivers": [],
@@ -814,48 +822,88 @@ def run_diagnostics(
         dimensions = [c for c in frame.columns if str(c) in schema["concentration_dimensions"]]
         identifiers = set(schema["identifier_columns"])
         continuous = [c for c in frame.columns if str(c) in schema["continuous_columns"]]
-        target, selection_reason = _target_metric(frame, numerical, continuous)
+        profile = semantic_profile or profile_dataset(frame).to_dict()
+        profile = profile.to_dict() if hasattr(profile, "to_dict") else profile
+        metric_selection = verified_primary_metric(profile, metric_verification, available_columns=frame.columns)
+        preferred_metric = metric_selection.get("metric_name")
+        if preferred_metric:
+            if preferred_metric in numerical and frame[preferred_metric].notna().sum() >= 3 and frame[preferred_metric].nunique(dropna=True) > 1:
+                target, selection_reason = preferred_metric, "semantic_profile_primary_metric"
+            else:
+                target, selection_reason = None, "verified_primary_metric_unavailable"
+        else:
+            target, selection_reason = _target_metric(frame, numerical, continuous)
+        verification = metric_selection.get("verification") or {}
+        if isinstance(verification, dict) and "verification" in verification and "reportable" not in verification:
+            verification = verification.get("verification") or {}
+        if target is not None and not verification:
+            profiled_column = next((item for item in profile.get("columns", []) if item.get("name") == target), {}) if isinstance(profile, dict) else {}
+            target_values_for_check = pd.to_numeric(frame[target], errors="coerce").replace([np.inf, -np.inf], np.nan)
+            verification = verify_metric(MetricEvidence(
+                metric_name=str(target), value=float(target_values_for_check.sum()) if target_values_for_check.notna().any() else None,
+                unit=profiled_column.get("unit"), expected_numeric=True,
+                numeric_parse_rate=profiled_column.get("numeric_parse_rate"),
+                unexpected_null_rows=int(target_values_for_check.isna().sum()),
+                unexpected_null_rate=float(target_values_for_check.isna().mean()) if len(target_values_for_check) else 0.0,
+            )).to_dict()
+        payload["metric_verification"] = verification or None
+        if preferred_metric and metric_selection.get("reportable") is False:
+            reason = metric_selection.get("block_reason") or f"The verified primary metric {preferred_metric!r} is unavailable in the analysis frame."
+            payload["metric_block"] = {"column": str(preferred_metric), "reason": reason}
+            target = None
+        elif target is not None and isinstance(verification, dict) and verification.get("reportable") is False:
+            blocks = [item.get("message", "Metric verification failed.") for item in verification.get("findings", [])
+                      if isinstance(item, dict) and item.get("kind") == "hard_block"]
+            reason = "; ".join(blocks) or "The selected metric is hard-blocked by verification."
+            payload["metric_block"] = {"column": str(target), "reason": reason}
+            payload["warnings"].append(f"Metric-dependent diagnostics were suppressed: {reason}")
+            target = None
         if target is None:
             payload["status"] = "partial"
-            payload["warnings"].append("No numeric target with at least three valid observations and nonzero variance was detected.")
-            return payload
+            if not payload["metric_block"]:
+                payload["warnings"].append("No numeric target with at least three valid observations and nonzero variance was detected.")
+        else:
+            target_values = pd.to_numeric(frame[target], errors="coerce").replace([np.inf, -np.inf], np.nan)
+            target_variance = target_values.var()
+            payload["target_metric"] = {
+                "column": str(target),
+                "selection_reason": selection_reason,
+                "non_null_rows": int(target_values.notna().sum()),
+                "missing_pct": _number(target_values.isna().mean() * 100, 2),
+                "variance": _number(target_variance),
+            }
 
-        target_values = pd.to_numeric(frame[target], errors="coerce").replace([np.inf, -np.inf], np.nan)
-        target_variance = target_values.var()
-        payload["target_metric"] = {
-            "column": str(target),
-            "selection_reason": selection_reason,
-            "non_null_rows": int(target_values.notna().sum()),
-            "missing_pct": _number(target_values.isna().mean() * 100, 2),
-            "variance": _number(target_variance),
-        }
-
-        for label, operation in (
-            ("anomalies", lambda: _time_series_anomalies(frame, date_values, numerical, target)),
-            ("numeric_drivers", lambda: _correlations(frame, target, numerical, alpha)),
-            ("categorical_drivers", lambda: _categorical_tests(frame, target, categorical_tests, alpha)),
-            ("pareto_concentration", lambda: _pareto(frame, target, dimensions, identifiers)),
-            ("negative_margin_traps", lambda: _negative_margin_traps(frame, numerical, categorical_tests, identifiers, alpha)),
-        ):
-            try:
-                result = operation()
-                if label == "anomalies":
-                    payload[label]["truncated_count"] = max(0, len(result) - MAX_ANOMALIES)
-                    payload[label]["items"] = result[:MAX_ANOMALIES]
-                else:
-                    payload[label] = result
-            except Exception as exc:
-                logger.exception("Diagnostics component %s failed", label)
-                payload["warnings"].append(f"{label} analysis failed: {type(exc).__name__}.")
-                payload["status"] = "partial"
+            for label, operation in (
+                ("anomalies", lambda: _time_series_anomalies(frame, date_values, numerical, target)),
+                ("numeric_drivers", lambda: _correlations(frame, target, numerical, alpha)),
+                ("categorical_drivers", lambda: _categorical_tests(frame, target, categorical_tests, alpha)),
+                ("pareto_concentration", lambda: _pareto(frame, target, dimensions, identifiers)),
+                ("negative_margin_traps", lambda: _negative_margin_traps(frame, numerical, categorical_tests, identifiers, alpha)),
+            ):
+                try:
+                    result = operation()
+                    if label == "anomalies":
+                        payload[label]["truncated_count"] = max(0, len(result) - MAX_ANOMALIES)
+                        payload[label]["items"] = result[:MAX_ANOMALIES]
+                    else:
+                        payload[label] = result
+                except Exception as exc:
+                    logger.exception("Diagnostics component %s failed", label)
+                    payload["warnings"].append(f"{label} analysis failed: {type(exc).__name__}.")
+                    payload["status"] = "partial"
 
         if not date_values:
             payload["warnings"].append("No datetime column was detected; time-series anomaly checks were skipped.")
 
         # --- trend + concentration: derived facts consumed by report_builder titles
-        payload["trend"] = _trend_summary(frame, date_values, target)
-        payload["concentration"] = _concentration_summary(frame, target, dimensions, identifiers)
-        payload["dimensions"] = _dimension_summaries(frame, target, dimensions, identifiers)
+        if target is not None:
+            payload["trend"] = _trend_summary(frame, date_values, target)
+            payload["concentration"] = _concentration_summary(frame, target, dimensions, identifiers)
+            payload["dimensions"] = _dimension_summaries(frame, target, dimensions, identifiers)
+        else:
+            payload["trend"] = {"available": False, "reason": payload.get("metric_block", {}).get("reason", "No verified metric was selected.")}
+            payload["concentration"] = {"available": False, "reason": "No verified metric was selected."}
+            payload["dimensions"] = {}
 
         # --- Schema-adaptive module gating ---
         # 1. RFM requirements check
@@ -881,9 +929,9 @@ def run_diagnostics(
         median_p90_stats = _compute_median_p90_for_kpis(frame, numerical, continuous)
         payload["median_p90_stats"] = median_p90_stats
 
-        if not payload["numeric_drivers"] and len(numerical) > 1:
+        if target is not None and not payload["numeric_drivers"] and len(numerical) > 1:
             payload["warnings"].append("Numerical driver tests were unavailable or had insufficient nonconstant pairs.")
-        if not payload["categorical_drivers"] and categorical_tests:
+        if target is not None and not payload["categorical_drivers"] and categorical_tests:
             payload["warnings"].append("Categorical driver tests had insufficient groups or sample sizes.")
         if payload["negative_margin_traps"].get("available") is False:
             payload["warnings"].append(payload["negative_margin_traps"].get("reason", "Negative-margin analysis was unavailable."))

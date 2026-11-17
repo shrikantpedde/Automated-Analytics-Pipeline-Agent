@@ -270,6 +270,7 @@ def _generic_joined_dataset(
 
     total = values.get("metric_total") if metric_name else None
     metric_verification = None
+    metric_semantics = None
     if metric_name:
         metric_semantics = profile_dataset(
             con.execute(f"SELECT * FROM ({master_sql}) AS metric_sample LIMIT 5000").fetchdf(),
@@ -341,7 +342,12 @@ def _generic_joined_dataset(
     # Cards derived from the columns this dataset actually has (categories, measures, time span),
     # so non-sales data is not stuck with "Total revenue: Not available".
     try:
-        cards.extend(build_dataset_kpi_cards(con, master_sql, table_columns))
+        cards.extend(build_dataset_kpi_cards(
+            con, master_sql, table_columns,
+            semantic_profile=metric_semantics.to_dict() if metric_semantics is not None else None,
+            metric_verification=metric_verification,
+            metric_definition=metric_definition,
+        ))
     except Exception:  # KPI cards are advisory; they must never fail the analysis run
         logging.getLogger(__name__).warning("Dataset KPI cards could not be built.", exc_info=True)
 
@@ -3137,7 +3143,9 @@ def run_pipeline(
             if domain_plugin:
                 # Run domain-specific analysis
                 domain_analysis = domain_plugin.analyze(
-                    con, clean_tables, profiles, run_dir, quality=quality, outlier_summary=outlier_summary
+                    con, clean_tables, profiles, run_dir, quality=quality, outlier_summary=outlier_summary,
+                    semantic_profiles=semantic_profiles,
+                    metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
                 )
                 if domain_analysis.get("detected"):
                     # Domain plugin created its own analysis table (e.g., _olist_order_analytics)
@@ -3468,6 +3476,8 @@ def run_pipeline(
             },
             "blocked_joins": [item for item in all_join_candidates if not item.get("join_allowed")],
             "master_metric": joined_dataset.get("metric_verification"),
+            "domain_metric_audit": domain_analysis.get("metric_audit"),
+            "domain_eligibility": domain_analysis.get("eligibility"),
         }
         eda_json = {
             "kpis": kpis,

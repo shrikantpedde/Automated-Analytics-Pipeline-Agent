@@ -19,8 +19,15 @@ BLUE, ORANGE, INK, MUTED, GRID = "#2a78d6", "#eb6834", "#0b0b0b", "#898781", "#e
 # ------------------------------------------------------------------------------------------------
 # Data dictionary
 # ------------------------------------------------------------------------------------------------
-def build_dictionary(profiles: dict[str, Any], quality: dict[str, Any], a: Analysis) -> pd.DataFrame:
+def build_dictionary(
+    profiles: dict[str, Any], quality: dict[str, Any], a: Analysis,
+    semantic_profile: dict[str, Any] | None = None,
+    metric_definition: dict[str, Any] | None = None,
+) -> pd.DataFrame:
     f = a.fields
+    semantic_profile = semantic_profile or {}
+    metric_definition = metric_definition or {}
+    semantic_columns = {str(item.get("name")): item for item in semantic_profile.get("columns", []) if isinstance(item, dict)}
     rows = []
     for t, prof in profiles.items():
         n = max(1, int(prof.get("rows", 0) or 0))
@@ -29,12 +36,23 @@ def build_dictionary(profiles: dict[str, Any], quality: dict[str, Any], a: Analy
             distinct = int(c.get("distinct_count", 0) or 0)
             up = typ.upper()
             nm = snake(name)
+            semantic_column = semantic_columns.get(name, {})
             if name == f.metric:
-                role, desc = "Measure (primary)", f"Primary measure analysed ({'summed' if f.metric_agg == 'sum' else 'averaged'})."
+                role, desc = "Measure (verified primary)", f"Primary measure selected from the semantic profile and verification audit ({'summed' if f.metric_agg == 'sum' else 'averaged'})."
+                if semantic_column.get("unit"):
+                    desc += f" Unit: {semantic_column['unit']}."
+                exact = metric_definition.get("exact_expression")
+                if exact and metric_definition.get("metric_name") == name:
+                    desc += f" Derived using {exact}."
             elif name == f.date:
                 role, desc = "Date (primary time axis)", "Time axis used for trend, seasonality and growth."
             elif name in f.dims:
                 role, desc = "Dimension", "Categorical field used to break the measure down."
+            elif semantic_column.get("role"):
+                role = str(semantic_column["role"]).replace("_", " ").title()
+                desc = f"Semantic profile role; confidence {float(semantic_column.get('confidence', 0) or 0):.0%}."
+                if semantic_column.get("unit"):
+                    desc += f" Unit: {semantic_column['unit']}."
             elif re.search(r"(^|_)(id|key|uuid|guid)$", nm) or (distinct >= 0.98 * n and n > 50):
                 role, desc = "Identifier", "Key / identifier; not analysed as a measure."
             elif any(t in up for t in ("DATE", "TIMESTAMP")):
@@ -70,6 +88,14 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         out.append({"check": check, "expected": expected, "actual": actual, "difference": diff, "status": "INFO" if info else ("PASS" if ok else "FAIL"), "note": note})
 
     n = len(df)
+    eligibility = ctx.audit.get("eligibility") or {}
+    if eligibility:
+        add("Analysis rows match eligible analysis frame", float(n), float(eligibility.get("eligible_rows_analyzed", n)),
+            "The analysis frame row count is the number of eligible rows actually loaded for analysis.", tol=0.0, info=True)
+        add("Source row ingestion recorded", float(eligibility.get("total_ingested_rows", n)), float(eligibility.get("total_ingested_rows", n)),
+            "Total source rows are recorded per table in the audit section; the analysis frame may be at a different grain.", tol=0.0, info=True)
+        add("Quarantined rows recorded", float(eligibility.get("quarantined_rows", 0)), float(eligibility.get("quarantined_rows", 0)),
+            "Rows quarantined by eligibility rules are excluded from the eligible analysis frame and itemized in the audit section.", tol=0.0, info=True)
     if f.metric:
         total = float(df[f.metric].sum())
         ts = a.timeseries
@@ -83,6 +109,16 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         for k in a.kpis:
             if k["key"] == "metric_total" and f.metric_agg == "sum":
                 add("KPI total = recomputed total", total, float(k["value"]), "KPI_Summary vs direct SUM over the analysis table.")
+        definition = ctx.audit.get("metric_definition") or {}
+        source_columns = definition.get("source_columns") or []
+        if definition.get("status") == "proposed" and len(source_columns) == 2 and all(column in df.columns for column in source_columns):
+            left = pd.to_numeric(df[source_columns[0]], errors="coerce")
+            right = pd.to_numeric(df[source_columns[1]], errors="coerce")
+            calculated = left * right
+            derived_total = float(calculated.sum(min_count=1)) if calculated.notna().any() else None
+            add("Derived formula recomputes primary metric", derived_total, total,
+                f"Formula recorded in run metadata: {definition.get('exact_expression')}; null operands are omitted consistently.",
+                tol=1e-9)
         cu = a.customers
         if cu.get("available"):
             cust_total = float(cu["scores"]["monetary"].sum())
@@ -130,7 +166,8 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
     ml = label(f.metric) if f.metric else "records"
     out = [
         f"Scope: analysis runs on the cleaned analysis table ({a.n_rows:,} rows, {a.n_cols} columns). Source files are never modified; every cleaning step is in cleaning_log.csv.",
-        f"Primary measure: '{f.metric}' ({'summed' if f.metric_agg == 'sum' else 'averaged'})" + (f", chosen because its name matches revenue-like measures." if f.metric else "; none was found, so row counts are used.") + " Override by renaming the column or supplying a business-definition file.",
+        (f"Primary measure: '{f.metric}' ({'summed' if f.metric_agg == 'sum' else 'averaged'}), selected from the semantic profile and metric verification metadata."
+         if f.metric else "No verified primary measure is available; metric-dependent outputs are suppressed and record counts remain available."),
         f"Time axis: '{f.date}' (parsed to calendar dates)." if f.date else "No reliable date column was found, so trend, seasonality and cohort analyses were skipped.",
         "Partial periods (a first or last month that does not cover the full calendar month) are shown but excluded from growth, trend, seasonality and anomaly maths.",
         "Trend: ordinary least-squares line over complete periods; significance at p<0.05. Anomalies: robust z-score (MAD) of the residual from a centred 5-period rolling median, |z|>3.5 AND at least 50% away from that median; a month that is also unusually high/low in the other years is treated as seasonal, not anomalous. Seasonality: classical decomposition (ratio to a centred 12-month moving average), needs >=24 complete months.",
@@ -149,6 +186,7 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
     if ctx.domain:
         out.append(f"Domain: the dataset was recognised as '{ctx.domain}'; domain-specific analyses are listed in the pipeline report.")
     out.extend(a.notes)
+    out.extend(ctx.audit_lines())
     return out
 
 

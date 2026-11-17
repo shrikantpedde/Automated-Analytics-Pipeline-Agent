@@ -228,6 +228,10 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     if cube["skipped_no_date"]:
         sub += f" ({cube['skipped_no_date']:,} rows without a valid date are excluded from this view)"
     ws.merge_range(1, 1, 1, 12, sub + ".", f_sub)
+    audit_lines = ctx.audit_lines()
+    if audit_lines:
+        ws.merge_range(2, 1, 2, 12, "\n".join(audit_lines), f_note)
+        ws.set_row(2, min(120, max(42, 14 * len(audit_lines))))
     ws.merge_range(3, 1, 3, 12, "FILTERS", f_sec)
     if has_time:
         ws.write_string(4, 1, "From period", f_lbl)

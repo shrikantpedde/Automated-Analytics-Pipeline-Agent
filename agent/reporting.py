@@ -3,6 +3,67 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+
+def _pipeline_audit_lines(out: Path, quality: dict[str, Any], actions: list[dict[str, Any]]) -> list[str]:
+    """Surface Phase 1/2 metric evidence and exact row eligibility in legacy reports."""
+    import json
+
+    root = out.parent
+    def read(name: str) -> dict[str, Any]:
+        try:
+            data = json.loads((root / name).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    semantic = read("semantic_profile.json")
+    metric_doc = read("metric_verification.json")
+    metric_name = semantic.get("primary_metric")
+    definition: dict[str, Any] = {}
+    verification: dict[str, Any] = {}
+    if "master_metric" in metric_doc or "tables" in metric_doc:
+        verification = metric_doc.get("master_metric") or {}
+        tables = metric_doc.get("tables") or {}
+        fact = next((item for item in tables.values() if isinstance(item, dict) and (item.get("definition") or item.get("verification"))), {}) if isinstance(tables, dict) else {}
+        definition = fact.get("definition") or {}
+        verification = verification or fact.get("verification") or {}
+    elif metric_doc:
+        verification = metric_doc.get(metric_name, {}) if metric_name else {}
+        if not verification and len(metric_doc) == 1:
+            verification = next(iter(metric_doc.values()))
+    if isinstance(verification, dict) and "verification" in verification and "reportable" not in verification:
+        verification = verification.get("verification") or {}
+    metric_name = verification.get("metric_name") or definition.get("metric_name") or metric_name
+
+    lines: list[str] = []
+    formula = definition.get("exact_expression") or definition.get("formula")
+    if formula:
+        lines.append(f"Derived metric formula: {metric_name or 'metric'} = {formula}.")
+        modifiers = definition.get("modifier_columns_detected") or []
+        if modifiers:
+            lines.append("Detected modifiers not applied: " + ", ".join(map(str, modifiers)) + ".")
+        lines.extend(f"Formula assumption: {item}" for item in definition.get("assumptions", []) or [])
+    elif metric_name:
+        lines.append(f"Primary metric: {metric_name}; selection was recorded in semantic_profile.json.")
+
+    before = quality.get("before", {}).get("rows")
+    after = quality.get("after", {}).get("rows")
+    if before is not None and after is not None:
+        removed = max(0, int(before) - int(after))
+        lines.append(f"Row eligibility: {int(before):,} source rows ingested; {int(after):,} rows eligible after cleaning; {removed:,} rows excluded during cleaning.")
+        for action in actions:
+            count = action.get("count")
+            if count:
+                lines.append(f"Excluded/changed rows — {action.get('operation', 'cleaning action')}: {int(count):,}; {action.get('reason', '')}".rstrip())
+    for item in verification.get("findings", []) if isinstance(verification, dict) else []:
+        if not isinstance(item, dict) or item.get("kind") not in {"hard_block", "soft_caveat"}:
+            continue
+        prefix = "HARD BLOCK" if item["kind"] == "hard_block" else "Caveat"
+        lines.append(f"{prefix} — {item.get('message', '')}")
+    if verification.get("reportable") is False and not any(line.startswith("HARD BLOCK") for line in lines):
+        lines.append("HARD BLOCK — The verified primary metric is not reportable; dependent analysis was suppressed.")
+    return list(dict.fromkeys(lines))
+
 from .insights import strategic_memo_fields
 from .methodology import formula_methodology_lines
 from .report_styling import docx_report, pdf_report
@@ -346,6 +407,7 @@ def build_reports(
     dax_lines = pbi_path.read_text(encoding="utf-8").splitlines() if pbi_path.is_file() else ["No DAX measure file was generated."]
 
     # Build core report sections
+    audit_lines = _pipeline_audit_lines(out, quality, actions)
     bluf_lines: list[str] = []
     for index, insight in enumerate(summary.get("strategic_insights") or [], 1):
         bluf_lines.extend([
@@ -362,6 +424,7 @@ def build_reports(
         "## 1. Executive Summary & Key KPIs",
         summary.get("executive_summary", "Automated analytics pipeline completed successfully."),
         *exec_kpis,
+        *( ["## Metric verification & row eligibility", *[f"- {line}" for line in audit_lines], ""] if audit_lines else [] ),
         f"AI summary status: {summary.get('summary_status', 'completed')} ({summary.get('summary_provider', 'rules')}).",
         "",
         *_build_vault_summary(vault_info),

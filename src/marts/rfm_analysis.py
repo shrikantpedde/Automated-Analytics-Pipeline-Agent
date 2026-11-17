@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+from agent.semantic_profile import profile_dataset, _parse_number
+from agent.verification import MetricEvidence, verify_metric
+from src.analytics_guardrails import verified_primary_metric
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -435,7 +439,14 @@ class RFMMart:
             "latest_observed_month": str(latest_month),
         }
 
-    def build_customer_cohort_payload(self, orders_df: pd.DataFrame) -> dict[str, Any]:
+    def build_customer_cohort_payload(
+        self,
+        orders_df: pd.DataFrame,
+        *,
+        semantic_profile: dict[str, Any] | None = None,
+        metric_verification: dict[str, Any] | None = None,
+        metric_definition: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Infer customer, date, amount, and optional order fields and return RFM/cohort JSON facts.
 
         RFM customer metrics are built through ``build_from_orders`` after
@@ -449,6 +460,7 @@ class RFMMart:
             "reason": None,
             "columns": {"customer_id": None, "date": None, "monetary": None, "transaction_id": None},
             "data_quality": {"input_rows": int(len(orders_df)) if isinstance(orders_df, pd.DataFrame) else 0},
+            "verification": None,
             "rfm": None,
             "retention": None,
         }
@@ -460,9 +472,70 @@ class RFMMart:
             return result
 
         try:
-            customer_column = self._infer_customer_column(orders_df)
-            date_column, date_values = self._infer_date_column(orders_df)
-            monetary_column, monetary_values = self._infer_monetary_column(orders_df, date_column, customer_column)
+            profile = semantic_profile or profile_dataset(orders_df).to_dict()
+            profile = profile.to_dict() if hasattr(profile, "to_dict") else profile
+            metric_definition = metric_definition or {}
+            metric_audit = metric_verification or {}
+            if isinstance(metric_audit, dict) and "reportable" not in metric_audit and "metric_name" not in metric_audit:
+                candidate_audit = metric_audit.get(profile.get("primary_metric"))
+                if isinstance(candidate_audit, dict) and "reportable" in candidate_audit:
+                    metric_audit = candidate_audit
+            selection = verified_primary_metric(profile, metric_audit, available_columns=orders_df.columns)
+            profile_columns = {item.get("name"): item for item in profile.get("columns", []) if isinstance(item, dict)}
+            profile_metrics = {item.get("column"): item for item in profile.get("metrics", []) if isinstance(item, dict)}
+
+            customer_candidates = [column for column in profile.get("entity_ids", []) if column in orders_df.columns]
+            entity_tokens = ("customer", "client", "account", "member", "patient", "subscriber", "user", "employee")
+            customer_column = next((column for column in customer_candidates if any(token in str(column).casefold() for token in entity_tokens)), None)
+            date_column = profile.get("primary_event_timestamp")
+            if date_column not in orders_df.columns:
+                event_candidates = [item for item in profile.get("timestamps", []) if item.get("kind") == "event" and item.get("column") in orders_df.columns]
+                date_column = max(event_candidates, key=lambda item: float(item.get("rank", 0)), default={}).get("column")
+            date_values = self._parse_dates(orders_df[date_column]) if date_column in orders_df.columns else None
+            monetary_column = selection.get("metric_name")
+            metric_metadata = profile_columns.get(monetary_column, {})
+            metric_candidate = profile_metrics.get(monetary_column, {})
+            monetary_values = (
+                orders_df[monetary_column].map(_parse_number).astype("float64")
+                if monetary_column in orders_df.columns else None
+            )
+            unit = metric_metadata.get("unit") or metric_candidate.get("unit")
+            currency_verified = bool(unit == "currency" or str(unit or "").startswith("currency:"))
+            if selection.get("reportable") is False:
+                result["status"] = "blocked"
+                result["reason"] = selection.get("block_reason") or "The verified primary metric is hard-blocked."
+                result["metric_block"] = result["reason"]
+                result["verification"] = metric_audit
+                return result
+            if not currency_verified:
+                result["status"] = "blocked"
+                result["reason"] = f"RFM monetary analysis is blocked: verified primary metric {monetary_column!r} has unverified currency units ({unit or 'unknown'})."
+                result["metric_block"] = result["reason"]
+                result["verification"] = verify_metric(MetricEvidence(
+                    metric_name=str(monetary_column or "RFM monetary metric"), value=None, unit=str(unit or "unknown"),
+                    expected_unit="currency", units_compatible=False,
+                )).to_dict()
+                return result
+
+            parse_rate = float(monetary_values.notna().sum() / max(1, orders_df[monetary_column].notna().sum())) if monetary_column and monetary_values is not None else 0.0
+            metric_total = float(monetary_values.sum()) if monetary_values is not None and monetary_values.notna().any() else None
+            if not metric_audit:
+                metric_audit = verify_metric(MetricEvidence(
+                    metric_name=str(monetary_column), value=metric_total, unit=str(unit), expected_unit="currency",
+                    units_compatible=True, formula=metric_definition.get("exact_expression"),
+                    formula_is_derived=bool(metric_definition.get("exact_expression")),
+                    formula_valid=True if metric_definition.get("exact_expression") else None,
+                    formula_assumptions=tuple(metric_definition.get("assumptions", []) or []),
+                    expected_numeric=True, numeric_parse_rate=parse_rate,
+                )).to_dict()
+            result["verification"] = metric_audit
+            if isinstance(metric_audit, dict) and metric_audit.get("reportable") is False:
+                reasons = [item.get("message") for item in metric_audit.get("findings", [])
+                           if isinstance(item, dict) and item.get("kind") == "hard_block" and item.get("message")]
+                result["status"] = "blocked"
+                result["reason"] = "; ".join(reasons) or "RFM is blocked by metric verification."
+                result["metric_block"] = result["reason"]
+                return result
             transaction_column = self._infer_transaction_column(orders_df, customer_column, date_column) if customer_column is not None and date_column is not None else None
             result["columns"] = {
                 "customer_id": str(customer_column) if customer_column is not None else None,
@@ -477,6 +550,19 @@ class RFMMart:
 
             assert date_values is not None and monetary_values is not None
             customer_values = orders_df[customer_column]
+            missing_customer_rows = int(customer_values.isna().sum())
+            missing_customer_rate = missing_customer_rows / max(1, len(orders_df))
+            result["data_quality"].update({
+                "rows_missing_customer_id": missing_customer_rows,
+                "missing_customer_id_rate": round(missing_customer_rate, 6),
+                "monetary_unit": unit,
+                "metric_formula": metric_definition.get("exact_expression"),
+            })
+            if missing_customer_rate > 0.05:
+                result["status"] = "blocked"
+                result["reason"] = f"RFM is blocked because {missing_customer_rows:,} of {len(orders_df):,} rows ({missing_customer_rate:.1%}) are missing the required entity ID; the 5% eligibility threshold was exceeded."
+                result["metric_block"] = result["reason"]
+                return result
             valid_customer_date = customer_values.notna() & date_values.notna()
             valid_rows = int(valid_customer_date.sum())
             monetary_valid = monetary_values.notna() & np.isfinite(monetary_values)
@@ -613,6 +699,11 @@ class RFMMart:
             })
             if valid_rows < len(orders_df) or valid_monetary_rows < valid_rows:
                 result["status"] = "partial"
+                result["caveats"] = [
+                    f"Excluded {missing_customer_rows:,} rows with missing customer IDs.",
+                    f"Excluded {int((customer_values.notna() & date_values.isna()).sum()):,} rows with invalid event dates for identified entities.",
+                    f"Excluded {int((valid_customer_date & ~monetary_valid).sum()):,} rows with missing or invalid primary metric values.",
+                ]
             logger.info(
                 "Customer/cohort analysis completed: %s RFM customers, %s cohorts, Month-1 retention %s",
                 rfm_total,

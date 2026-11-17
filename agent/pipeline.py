@@ -138,9 +138,6 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
 
         # 2. Automated Data Dictionary & Metadata
         perf_logger.start_step("metadata")
-        metadata.generate_data_dictionary(clean_sample, _dataset_name(src), run_dir)
-        perf_logger.end_step("metadata", rows_after)
-
         profile = analytics.profile_frame(clean_sample)
         profile["input_metadata"] = asset.metadata
         profile["analysis_scope"] = "sample" if asset.large else "full_dataset"
@@ -163,11 +160,22 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
                 unexpected_null_rows=int(values.isna().sum()),
                 unexpected_null_rate=float(values.isna().mean()) if len(values) else 0.0,
             )).to_dict()
+        selected_metric_audit = metric_verification.get(semantic_profile.primary_metric, {}) if semantic_profile.primary_metric else {}
+        metadata.generate_data_dictionary(
+            clean_sample, _dataset_name(src), run_dir,
+            semantic_profile=semantic_dict, metric_verification=selected_metric_audit,
+        )
+        perf_logger.end_step("metadata", rows_after)
         diagnostics_payload = diagnostics.run_diagnostics(
             clean_sample,
             analysis_scope="sample" if asset.large else "full_dataset",
+            semantic_profile=semantic_dict,
+            metric_verification=selected_metric_audit,
         )
-        cohort_rfm_payload = RFMMart(output_dir=run_dir).build_customer_cohort_payload(clean_sample)
+        cohort_rfm_payload = RFMMart(output_dir=run_dir).build_customer_cohort_payload(
+            clean_sample, semantic_profile=semantic_dict,
+            metric_verification=selected_metric_audit,
+        )
         summary = insights.build_insights(
             clean_sample,
             before,
@@ -175,6 +183,8 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
             diagnostics=diagnostics_payload,
             cohort_rfm=cohort_rfm_payload,
             business_context=asset.metadata.get("business_context", "") if hasattr(asset, "metadata") and asset.metadata else "",
+            semantic_profile=semantic_dict,
+            metric_verification=selected_metric_audit,
         )
         chart_paths = analytics.make_charts(
             clean_sample,

@@ -3,13 +3,29 @@ import csv
 from pathlib import Path
 from typing import Any
 import pandas as pd
+from .semantic_profile import profile_dataset
 
-def generate_data_dictionary(df: pd.DataFrame, table_name: str, run_dir: Path) -> dict[str, str]:
+
+def generate_data_dictionary(
+    df: pd.DataFrame,
+    table_name: str,
+    run_dir: Path,
+    *,
+    semantic_profile: dict[str, Any] | None = None,
+    metric_definition: dict[str, Any] | None = None,
+    metric_verification: dict[str, Any] | None = None,
+) -> dict[str, str]:
     out_dir = Path(run_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     columns_meta = []
     total_rows = len(df)
+    semantic_profile = semantic_profile or profile_dataset(df, source_name=table_name).to_dict()
+    semantic_columns = {item.get("name"): item for item in semantic_profile.get("columns", [])}
+    entity_ids = set(semantic_profile.get("entity_ids", []))
+    metric_name = semantic_profile.get("primary_metric")
+    metric_definition = metric_definition or {}
+    metric_verification = metric_verification or {}
 
     for col in df.columns:
         s = df[col]
@@ -18,8 +34,24 @@ def generate_data_dictionary(df: pd.DataFrame, table_name: str, run_dir: Path) -
         unique_count = int(s.nunique(dropna=True))
         dtype = str(s.dtype)
 
-        # Check primary key designation (heuristic: unique and non-null)
-        is_pk = (unique_count == total_rows and null_count == 0 and total_rows > 0) or ("id" in col.lower() and null_count == 0)
+        profiled = semantic_columns.get(col, {})
+        # A primary key must be both profiled as an identifier and unique/non-null.
+        is_pk = col in entity_ids and unique_count == total_rows and null_count == 0 and total_rows > 0
+        is_fk = col in entity_ids and not is_pk
+        role = str(profiled.get("role", "unknown"))
+        description = f"Semantic profile: {role}; confidence {float(profiled.get('confidence', 0) or 0):.0%}."
+        if profiled.get("unit"):
+            description += f" Inferred unit: {profiled['unit']}."
+        if col == metric_name:
+            if metric_verification.get("reportable") is False:
+                description += " Selected primary metric is blocked by verification."
+            else:
+                description += " Verified primary metric candidate."
+            exact = metric_definition.get("exact_expression")
+            if exact and metric_definition.get("metric_name") == col:
+                description += f" Derived formula: {exact}."
+        if col == semantic_profile.get("primary_event_timestamp"):
+            description += " Primary event timestamp selected for temporal analysis."
 
         columns_meta.append({
             "table_name": table_name,
@@ -29,8 +61,10 @@ def generate_data_dictionary(df: pd.DataFrame, table_name: str, run_dir: Path) -
             "null_percent": round(null_pct, 2),
             "unique_count": unique_count,
             "is_primary_key": is_pk,
-            "is_foreign_key": col.endswith("_id") and not is_pk,
-            "description": f"Automated profile for {col} ({dtype})"
+            "is_foreign_key": is_fk,
+            "semantic_role": role,
+            "unit": profiled.get("unit"),
+            "description": description,
         })
 
     # Export CSV
@@ -66,6 +100,9 @@ def generate_data_dictionary(df: pd.DataFrame, table_name: str, run_dir: Path) -
         "table_name": table_name,
         "total_rows": total_rows,
         "column_count": len(columns_meta),
+        "semantic_profile": semantic_profile,
+        "metric_definition": metric_definition,
+        "metric_verification": metric_verification,
         "columns": columns_meta,
     }
     json_path.write_text(json.dumps(schema_doc, indent=2), encoding="utf-8")
