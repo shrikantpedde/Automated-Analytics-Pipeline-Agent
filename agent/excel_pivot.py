@@ -14,6 +14,12 @@ from pathlib import Path
 from typing import Any
 import xlsxwriter
 
+
+def _get_revenue_col(df: pd.DataFrame) -> str:
+    """Return the revenue column name to use, preferring Total_Revenue."""
+    return "Total_Revenue" if "Total_Revenue" in df.columns else "revenue"
+
+
 def build_excel_dashboard(output_path: Path | str, df: pd.DataFrame, audit_log: pd.DataFrame) -> Path:
     """Generate a multi-tab Excel dashboard."""
     output_path = Path(output_path)
@@ -27,9 +33,10 @@ def build_excel_dashboard(output_path: Path | str, df: pd.DataFrame, audit_log: 
         audit_log.to_excel(writer, sheet_name='Quality_Audit', index=False)
 
         # Tab 3: KPI Summary
-        # Simple pivot for summary view
+        # Simple pivot for summary view - use Total_Revenue if available, otherwise revenue
+        rev_col = _get_revenue_col(df)
         kpi_summary = df.groupby('category').agg({
-            'revenue': ['sum', 'mean', 'count']
+            rev_col: ['sum', 'mean', 'count']
         })
         kpi_summary.columns = ['Total Revenue', 'Avg Revenue', 'Order Count']
         kpi_summary.to_excel(writer, sheet_name='KPI_Summary')
@@ -49,7 +56,9 @@ def build_excel_dashboard(output_path: Path | str, df: pd.DataFrame, audit_log: 
 
         dashboard_ws.write('B2', 'Executive Analytics Summary', header_format)
         dashboard_ws.write('B4', 'Total Revenue:', workbook.add_format({'bold': True}))
-        dashboard_ws.write('C4', df['revenue'].sum(), workbook.add_format({'num_format': '$#,##0.00'}))
+        # Use the correct revenue column name
+        actual_rev_col = rev_col if rev_col in df.columns else "revenue"
+        dashboard_ws.write('C4', df[actual_rev_col].sum(), workbook.add_format({'num_format': '$#,##0.00'}))
 
         # Adding a chart directly in Excel
         chart = workbook.add_chart({'type': 'column'})
@@ -61,13 +70,3 @@ def build_excel_dashboard(output_path: Path | str, df: pd.DataFrame, audit_log: 
         dashboard_ws.insert_chart('B6', chart)
 
     return output_path
-
-if __name__ == "__main__":
-    # Demo
-    df = pd.DataFrame({
-        'category': ['Electronics', 'Home', 'Electronics', 'Toys'],
-        'revenue': [100.0, 50.0, 150.0, 30.0]
-    })
-    audit = pd.DataFrame({'Issue': ['Nulls', 'Dups'], 'Count': [5, 2]})
-    build_excel_dashboard("executive_analytics_dashboard.xlsx", df, audit)
-    print("Generated executive_analytics_dashboard.xlsx")

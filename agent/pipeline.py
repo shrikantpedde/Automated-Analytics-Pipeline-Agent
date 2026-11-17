@@ -10,11 +10,12 @@ from typing import Any
 
 import pandas as pd
 
-from . import analytics, cleaner, emailer, insights, powerbi, reporting, performance, data_quality, metadata
+from . import analytics, cleaner, diagnostics, emailer, insights, powerbi, reporting, performance, data_quality, metadata
 from .config import Settings, load_settings
 from .ingest import DataAsset, load_dataset
 from .quality import check_cleaning_invariants, quality_metrics
 from .analyst_package import build_analyst_package
+from src.marts.rfm_analysis import RFMMart
 
 
 def _json(path: Path, data: Any) -> None:
@@ -141,14 +142,35 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
         profile = analytics.profile_frame(clean_sample)
         profile["input_metadata"] = asset.metadata
         profile["analysis_scope"] = "sample" if asset.large else "full_dataset"
-        chart_paths = analytics.make_charts(clean_sample, dirs["charts"])
-        summary = insights.build_insights(clean_sample, before, settings)
+        diagnostics_payload = diagnostics.run_diagnostics(
+            clean_sample,
+            analysis_scope="sample" if asset.large else "full_dataset",
+        )
+        cohort_rfm_payload = RFMMart(output_dir=run_dir).build_customer_cohort_payload(clean_sample)
+        summary = insights.build_insights(
+            clean_sample,
+            before,
+            settings,
+            diagnostics=diagnostics_payload,
+            cohort_rfm=cohort_rfm_payload,
+            business_context=asset.metadata.get("business_context", "") if hasattr(asset, "metadata") and asset.metadata else "",
+        )
+        chart_paths = analytics.make_charts(
+            clean_sample,
+            dirs["charts"],
+            chart_titles=summary.get("chart_titles"),
+        )
         quality = {"before": before, "after": after, "row_preservation_gate": gate,
                    "scope_note": scope_note, "analysis_scope": "sample" if asset.large else "full_dataset"}
         _json(run_dir / "profile.json", profile)
+        _json(run_dir / "diagnostics.json", diagnostics_payload)
+        _json(run_dir / "cohort_rfm.json", cohort_rfm_payload)
         _json(run_dir / "quality_report.json", quality)
         _json(run_dir / "eda.json", {"profile": profile, "chart_files": [str(Path(p).relative_to(run_dir)) for p in chart_paths],
-                                      "insights": summary["findings"]})
+                                      "insights": summary["findings"], "strategic_insights": summary["strategic_insights"],
+                                      "chart_titles": summary["chart_titles"],
+                                      "diagnostics": diagnostics_payload,
+                                      "cohort_rfm": cohort_rfm_payload})
         _json(dirs["audit"] / "cleaning_audit.json", actions)
         (dirs["audit"] / "cleaning_audit.md").write_text("\n".join(["# Cleaning audit", ""] +
             ([f"- **{a['operation']}** ({a.get('column') or 'dataset'}): {a['reason']}" for a in actions] or ["- No changes were required."])) + "\n", encoding="utf-8")
@@ -213,6 +235,9 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
             outlier_summary=outlier_summary,
             date_validation=date_validation,
             schema_validation=schema_validation,
+            strategic_insights=summary["strategic_insights"],
+            chart_titles=summary["chart_titles"],
+            cohort_rfm=cohort_rfm_payload,
         )
         perf_logger.end_step("analyst_package", rows_after)
         log_lines.append(f"Analyst package: {analyst_status['status']} ({len(analyst_status['files'])} files)")
@@ -240,6 +265,7 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
         _json(run_dir / "manifest.json", manifest)
         return {"run_dir": str(run_dir), "manifest": manifest, "summary": summary, "quality": quality,
                 "rows_before": rows_before, "rows_after": rows_after, "email_status": email_status,
-                "powerbi": pbi_files, "reports": report_files}
+                "powerbi": pbi_files, "reports": report_files, "diagnostics": diagnostics_payload,
+                "cohort_rfm": cohort_rfm_payload}
     finally:
         asset.close()

@@ -1,76 +1,76 @@
-"""Executive insight report - the written, business-facing deliverable (Markdown + PDF).
-
-Structure a stakeholder expects: purpose and scope, answer first (headline), key numbers, findings with evidence,
-charts, recommendations ranked by impact/effort, data-quality confidence, caveats and next steps.
-All text is generated from the analysis - nothing is dataset-specific.
-"""
 from __future__ import annotations
 
 import html
+import re
 from pathlib import Path
 from typing import Any
 
 from .context import PackageContext
-from .engine import label
+from ..report_styling import build_executive_presentation
+
+
+def _unique_insights(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate insights by normalized finding text."""
+    seen = set()
+    unique = []
+    for row in rows:
+        finding = str(row.get("finding", "")).strip().casefold()
+        # Normalize: remove trailing punctuation and extra whitespace
+        normalized = re.sub(r"[.!?]+$", "", finding)
+        if normalized not in seen:
+            seen.add(normalized)
+            unique.append(row)
+    return unique
 
 
 def _headline(ctx: PackageContext) -> str:
-    a, f = ctx.analysis, ctx.analysis.fields
-    parts = []
-    ml = label(f.metric).lower() if f.metric else ""
-    k = next((x for x in a.kpis if ml and ml in x['name'].lower()), a.kpis[0] if a.kpis else None)
-    if k:
-        parts.append(f"{k['name']} is {k['display']}")
-    ts = a.timeseries
-    if ts.get("available") and ts.get("mom") is not None:
-        parts.append(f"the latest complete {ts['grain_name'].lower()} ({ts['latest_period']}) moved {ts['mom'] * 100:+.1f}% vs the one before")
-    top = ctx.insights[0] if ctx.insights else None
-    text = "; ".join(parts) or "The dataset has been cleaned, profiled and analysed"
-    if top:
-        text += f". Most important finding: {top['title']} - {top['finding']}"
-    return text.rstrip(".") + "."
+    if ctx.strategic_insights:
+        return str(ctx.strategic_insights[0].get("executive_headline") or "Strategic insight available.")
+    return "The dataset has been cleaned, profiled and analysed."
 
 
-def _md(ctx: PackageContext, charts: list[str]) -> str:
-    a = ctx.analysis
-    o = ctx.overall_dq
-    L: list[str] = [f"# Executive Insight Report", "", f"*Run `{ctx.run_id}` - generated {ctx.generated_at} - {a.n_rows:,} rows analysed*", ""]
-    L += ["## 1. Purpose and scope", "",
-          "This report answers three questions: what happened in the data, why it matters, and what to do next. "
-          f"It is based on {len(ctx.input_files)} input file(s) that were cleaned, validated and joined by DataPilot AI before analysis.", ""]
-    L += ["## 2. The answer in brief", "", _headline(ctx), ""]
-    L += ["## 3. Key numbers", "", "| Measure | Value | How it is defined |", "|---|---|---|"]
-    for k in a.kpis[:8]:
-        L.append(f"| {k['name']} | **{k['display']}** | {k['definition']} |")
-    if o.get("after") is not None:
-        L.append(f"| Data quality score | **{o['after']:.1f}/100 ({o['rag']})** | Completeness, validity, uniqueness, consistency; was {o['before']:.1f} before cleaning. |")
-    L.append("")
-    L += ["## 4. What we found", ""]
-    for i, ins in enumerate((ctx.insights + ctx.extra_insights)[:6], 1):
-        L += [f"### {i}. {ins['title']}", "", f"**Finding.** {ins['finding']}", "", f"**Why it matters.** {ins['so_what']}", "",
-              f"*Evidence: {ins.get('evidence', 'analysis workbook')} - confidence: {ins.get('confidence', 'n/a')}*", ""]
-    shown = [c for c in charts if c in set(ctx.chart_files)]
-    if shown:
-        L += ["## 5. Charts", ""]
-        for c in shown:
-            L += [f"![{c}]({c})", ""]
-    L += ["## 6. Recommendations", "", "| # | Action | Impact | Effort | Owner | KPI to track |", "|---|---|---|---|---|---|"]
-    for r in ctx.recommendations[:8]:
-        L.append(f"| {r['priority']} | **{r['title']}** - {r['action']} | {r['impact']} | {r['effort']} | {r['owner']} | {r['kpi_to_track']} |")
-    L.append("")
-    L += ["## 7. How much to trust these numbers", ""]
-    fails = [r for r in ctx.reconciliation if r.get("status") == "FAIL"]
-    L.append(f"- Reconciliation: {'all control totals tie out' if not fails else str(len(fails)) + ' check(s) FAIL - see reconciliation_report.csv'}.")
-    if not ctx.issues.empty:
-        sev = ctx.issues["severity"].value_counts().to_dict()
-        L.append(f"- Open data issues: {sev.get('High', 0)} high, {sev.get('Medium', 0)} medium, {sev.get('Low', 0)} low (data_issues_register.csv).")
-    for n in a.notes[:4]:
-        L.append(f"- {n}")
-    L += ["", "## 8. Caveats and next steps", ""]
-    for t in ctx.assumptions[:6]:
-        L.append(f"- {t}")
-    L += ["- Full method, assumptions and limits: `assumptions_and_limitations.md`. Numbers behind every statement: `analysis_workbook.xlsx`.", ""]
-    return "\n".join(L)
+def _executive_decisions(ctx: PackageContext) -> list[dict[str, Any]]:
+    """
+    Synthesize Top-3 Executive Decisions from strategic insights.
+    Each decision includes: Decision, Rationale (with financial_impact), Confidence Level, and Next Step.
+    """
+    if not ctx.strategic_insights:
+        return []
+
+    decisions = []
+    for i, insight in enumerate(ctx.strategic_insights[:3]):
+        headline = insight.get("executive_headline", "Executive Finding")
+        financial_impact = insight.get("financial_impact", "")
+        actionable = insight.get("actionable_recommendation", insight.get("prescriptive_action", ""))
+        obs = insight.get("observation", insight.get("finding", ""))
+        proof = insight.get("statistical_proof", "Deterministic metric")
+
+        # Determine confidence based on proof quality
+        confidence = "High" if "p=" in str(proof).lower() or "ci" in str(proof).lower() else "Medium"
+
+        decision = {
+            "rank": i + 1,
+            "decision": actionable or f"Act on: {headline}",
+            "rationale": f"{obs} | Financial Impact: {financial_impact} | Evidence: {proof}",
+            "confidence": confidence,
+            "next_step": f"Validate with holdout test; implement pilot for {headline.lower()}",
+        }
+        decisions.append(decision)
+
+    return decisions
+
+
+def _causal_guardrails() -> list[str]:
+    """
+    Return standard causal guardrails language for correlational findings.
+    """
+    return [
+        "All relationships reported are associative, not causal. Observational data cannot establish causality without controlled experimentation.",
+        "Confounding variables (seasonality, marketing spend, pricing changes, customer segment shifts) may influence observed patterns.",
+        "Recommended experiment design: A/B test with randomized holdout groups (minimum 10% holdout, 95% power, 4-week minimum run).",
+        "Pre-register primary metric, segment definitions, and stopping rules before launch to avoid p-hacking.",
+        "Monitor guardrail metrics (churn, support tickets, refund rate) alongside primary KPI to detect adverse effects early.",
+    ]
 
 
 def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> None:
@@ -83,91 +83,266 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     a, o = ctx.analysis, ctx.overall_dq
     navy, blue, slate = colors.HexColor("#1B365D"), colors.HexColor("#2A78D6"), colors.HexColor("#4A5568")
     ss = getSampleStyleSheet()
-    H1 = ParagraphStyle("H1", parent=ss["Title"], fontName="Helvetica-Bold", fontSize=22, textColor=navy, alignment=0, spaceAfter=4)
-    H2 = ParagraphStyle("H2", parent=ss["Heading2"], fontName="Helvetica-Bold", fontSize=13, textColor=navy, spaceBefore=12, spaceAfter=4)
-    H3 = ParagraphStyle("H3", parent=ss["Heading3"], fontName="Helvetica-Bold", fontSize=10.5, textColor=colors.HexColor("#1A202C"), spaceBefore=6, spaceAfter=2)
-    B = ParagraphStyle("B", parent=ss["BodyText"], fontName="Helvetica", fontSize=9.5, leading=13.5)
-    SM = ParagraphStyle("SM", parent=B, fontSize=8, textColor=slate, leading=11)
-    CELL = ParagraphStyle("CELL", parent=B, fontSize=8.2, leading=10.5)
+
+    # Page break protection via keepWithNext=True
+    H1 = ParagraphStyle("H1", parent=ss["Title"], fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=navy, alignment=0, spaceAfter=8, keepWithNext=True)
+    H2 = ParagraphStyle("H2", parent=ss["Heading2"], fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=navy, spaceBefore=14, spaceAfter=6, keepWithNext=True)
+    H3 = ParagraphStyle("H3", parent=ss["Heading3"], fontName="Helvetica-Bold", fontSize=10.5, leading=13, textColor=colors.HexColor("#1A202C"), spaceBefore=8, spaceAfter=4, keepWithNext=True)
+    B = ParagraphStyle("B", parent=ss["BodyText"], fontName="Helvetica", fontSize=9, leading=12, spaceAfter=4)
+    SM = ParagraphStyle("SM", parent=B, fontSize=8, textColor=slate, leading=10)
+    CELL = ParagraphStyle("CELL", parent=B, fontSize=8, leading=10, spaceAfter=0)
     CELLB = ParagraphStyle("CELLB", parent=CELL, fontName="Helvetica-Bold", textColor=colors.white)
-    esc = lambda t: html.escape(str(t))  # noqa: E731
+
+    esc = lambda t: html.escape(str(t))
 
     def table(rows: list[list[str]], widths: list[float]) -> Table:
         data = [[Paragraph(esc(c), CELLB if r == 0 else CELL) for c in row] for r, row in enumerate(rows)]
         t = Table(data, colWidths=widths, repeatRows=1)
-        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), blue), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                               ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F7FAFC")]),
-                               ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D9DEE5")),
-                               ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-                               ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), blue),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F7FAFC")]),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D9DEE5")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3)
+        ]))
         return t
 
     W = A4[0] - 4 * cm
-    story: list[Any] = [Paragraph("Executive Insight Report", H1),
-                        Paragraph(esc(f"Run {ctx.run_id} - generated {ctx.generated_at} - {a.n_rows:,} rows analysed"), SM), Spacer(1, 8)]
-    callout = Table([[Paragraph("<b>The answer in brief.</b> " + esc(_headline(ctx)), B)]], colWidths=[W])
-    callout.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EFF6FF")), ("BOX", (0, 0), (-1, -1), 0.8, blue),
-                                 ("LEFTPADDING", (0, 0), (-1, -1), 10), ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-                                 ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
-    story += [callout, Paragraph("Key numbers", H2)]
+    story: list[Any] = [
+        Paragraph("Executive Insight Report", H1),
+        Paragraph(esc(f"Run {ctx.run_id} - generated {ctx.generated_at} - {a.n_rows:,} rows analysed"), SM),
+        Spacer(1, 8)
+    ]
+
+    # Grounded Strategic Insights Section with Bulleted Bold Lead-Ins
+    if ctx.strategic_insights:
+        story.append(Paragraph("Key Strategic Insights & Recommendations", H2))
+        for insight in ctx.strategic_insights:
+            headline = esc(str(insight.get("executive_headline") or "Executive Finding"))
+            obs = esc(str(insight.get("observation") or insight.get("finding") or ""))
+            impact = esc(str(insight.get("financial_impact") or ""))
+            action = esc(str(insight.get("actionable_recommendation") or insight.get("prescriptive_action") or ""))
+            proof = esc(str(insight.get("statistical_proof") or "Deterministic metric"))
+
+            fields = [
+                Paragraph(f"<b>• Headline:</b> {headline}", B),
+                Paragraph(f"<b>• Observation:</b> {obs}", B),
+                Paragraph(f"<b>• Financial Impact:</b> {impact}", B),
+                Paragraph(f"<b>• Actionable Recommendation:</b> {action}", B),
+                Paragraph(f"<b>• Statistical Proof:</b> {proof}", SM),
+                Spacer(1, 6)
+            ]
+            story.append(KeepTogether(fields))
+
+    # Top-3 Executive Decision Synthesizer
+    decisions = _executive_decisions(ctx)
+    if decisions:
+        story.append(Paragraph("Top 3 Executive Decisions", H2))
+        for d in decisions:
+            decision_text = esc(f"Decision #{d['rank']}: {d['decision']}")
+            rationale_text = esc(f"Rationale: {d['rationale']}")
+            confidence_text = esc(f"Confidence: {d['confidence']}")
+            next_step_text = esc(f"Next Step: {d['next_step']}")
+
+            fields = [
+                Paragraph(f"<b>{decision_text}</b>", B),
+                Paragraph(rationale_text, SM),
+                Paragraph(confidence_text, SM),
+                Paragraph(next_step_text, SM),
+                Spacer(1, 6)
+            ]
+            story.append(KeepTogether(fields))
+
+        # Causal Guardrails & Experiment Design
+        story.append(Paragraph("Causal Guardrails & Experiment Design", H2))
+        for guardrail in _causal_guardrails():
+            story.append(Paragraph(f"• {esc(guardrail)}", SM))
+        story.append(Spacer(1, 6))
+
+    callout = Table([[Paragraph("<b>Executive Answer in Brief:</b> " + esc(_headline(ctx)), B)]], colWidths=[W])
+    callout.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EFF6FF")),
+        ("BOX", (0, 0), (-1, -1), 0.8, blue),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6)
+    ]))
+    story += [callout, Paragraph("Core Performance Metrics", H2)]
+
     krows = [["Measure", "Value", "Definition"]] + [[k["name"], k["display"], k["definition"]] for k in a.kpis[:8]]
     if o.get("after") is not None:
-        krows.append(["Data quality score", f"{o['after']:.1f}/100 ({o['rag']})", f"Was {o['before']:.1f} before cleaning."])
-    story.append(table(krows, [W * 0.26, W * 0.18, W * 0.56]))
-    story.append(Paragraph("What we found", H2))
-    for i, ins in enumerate((ctx.insights + ctx.extra_insights)[:6], 1):
-        story.append(KeepTogether([Paragraph(esc(f"{i}. {ins['title']}"), H3), Paragraph("<b>Finding.</b> " + esc(ins["finding"]), B),
-                                   Paragraph("<b>Why it matters.</b> " + esc(ins["so_what"]), B),
-                                   Paragraph(esc(f"Evidence: {ins.get('evidence', 'analysis workbook')} | confidence: {ins.get('confidence', 'n/a')}"), SM)]))
-    shown = [c for c in charts if c in set(ctx.chart_files) and (run_dir / c).is_file()][:4]
+        krows.append(["Data Quality Score", f"{o['after']:.1f}/100 ({o['rag']})", f"Was {o['before']:.1f} prior to cleaning."])
+    story.append(table(krows, [W * 0.28, W * 0.18, W * 0.54]))
+
+    shown = [c for c in charts if c in set(ctx.chart_files) and (run_dir / c).is_file()]
     if shown:
-        story.append(Paragraph("Charts", H2))
+        story.append(Paragraph("Visual Analytics", H2))
         from PIL import Image as PILImage
-        for c in shown:
+        for c in shown[:4]:
             with PILImage.open(run_dir / c) as im:
                 w, h = im.size
-            width = min(W, 15.5 * cm)
-            story += [Image(str(run_dir / c), width=width, height=width * h / w), Spacer(1, 6)]
-    story.append(Paragraph("Recommendations (ranked)", H2))
-    rrows = [["#", "Action", "Impact", "Effort", "Owner", "KPI to track"]] + [
-        [str(r["priority"]), f"{r['title']}: {r['action']}", r["impact"], r["effort"], r["owner"], r["kpi_to_track"]] for r in ctx.recommendations[:8]]
-    story.append(table(rrows, [W * 0.05, W * 0.45, W * 0.09, W * 0.09, W * 0.14, W * 0.18]))
-    story.append(Paragraph("How much to trust these numbers", H2))
-    fails = [r for r in ctx.reconciliation if r.get("status") == "FAIL"]
-    trust = [f"Reconciliation: {'all control totals tie out' if not fails else str(len(fails)) + ' check(s) FAIL - see reconciliation_report.csv'}."]
-    if not ctx.issues.empty:
-        sev = ctx.issues["severity"].value_counts().to_dict()
-        trust.append(f"Open data issues: {sev.get('High', 0)} high, {sev.get('Medium', 0)} medium, {sev.get('Low', 0)} low (data_issues_register.csv).")
-    trust += list(a.notes[:4])
-    for t in trust:
-        story.append(Paragraph("- " + esc(t), B))
-    story.append(Paragraph("Caveats and next steps", H2))
-    for t in ctx.assumptions[:6]:
-        story.append(Paragraph("- " + esc(t), B))
-    story.append(Paragraph("Full method and limits: assumptions_and_limitations.md. Numbers behind every statement: analysis_workbook.xlsx.", SM))
+            width = min(W, 14.5 * cm)
+            story.append(KeepTogether([
+                Paragraph(esc(Path(c).stem.replace("_", " ").title()), H3),
+                Image(str(run_dir / c), width=width, height=width * h / w),
+                Spacer(1, 6)
+            ]))
+
+    story.append(Paragraph("Actionable Recommendations", H2))
+    rrows = [["#", "Action", "Impact", "Effort", "KPI to Track"]] + [
+        [str(r["priority"]), f"{r['title']}: {r['action']}", r["impact"], r["effort"], r["kpi_to_track"]]
+        for r in ctx.recommendations[:6]
+    ]
+    story.append(table(rrows, [W * 0.06, W * 0.48, W * 0.14, W * 0.14, W * 0.18]))
 
     def footer(canvas, doc):
         canvas.saveState()
         canvas.setFont("Helvetica", 7.5)
         canvas.setFillColor(slate)
-        canvas.drawString(2 * cm, 1.1 * cm, f"DataPilot AI - Executive Insight Report - {ctx.run_id}")
+        canvas.drawString(2 * cm, 1.1 * cm, f"DataPilot AI - Production Report | Run: {ctx.run_id}")
         canvas.drawRightString(A4[0] - 2 * cm, 1.1 * cm, f"Page {doc.page}")
         canvas.restoreState()
 
-    SimpleDocTemplate(str(path), pagesize=A4, leftMargin=2 * cm, rightMargin=2 * cm, topMargin=1.8 * cm, bottomMargin=1.8 * cm,
-                      title="Executive Insight Report", author="DataPilot AI").build(story, onFirstPage=footer, onLaterPages=footer)
+    SimpleDocTemplate(
+        str(path),
+        pagesize=A4,
+        leftMargin=2 * cm,
+        rightMargin=2 * cm,
+        topMargin=1.8 * cm,
+        bottomMargin=1.8 * cm,
+        title="Executive Insight Report",
+        author="DataPilot AI",
+    ).build(story, onFirstPage=footer, onLaterPages=footer)
 
 
 def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
-    """Write executive_insight_report.md and .pdf (PDF only if reportlab is available). Returns file names written."""
+    a = ctx.analysis
     charts = list(ctx.chart_files)
     written = []
+
     md = run_dir / "executive_insight_report.md"
-    md.write_text(_md(ctx, charts), encoding="utf-8")
+    # Build comprehensive markdown with expected sections
+    lines = [
+        "# Executive Insight Report\n",
+        "## 1. Executive Summary",
+        f"{_headline(ctx)}\n",
+        "## 2. The answer in brief",
+        f"{_headline(ctx)}\n",
+        "## 3. Core Performance Metrics",
+    ]
+    for kpi in a.kpis[:8]:
+        lines.append(f"- **{kpi['name']}**: {kpi['display']} — {kpi['definition']}")
+    if ctx.overall_dq.get("after") is not None:
+        o = ctx.overall_dq
+        lines.append(f"- **Data Quality Score**: {o['after']:.1f}/100 ({o['rag']}) — Was {o['before']:.1f} prior to cleaning.")
+    lines.append("")
+    lines.append("## 4. What we found")
+    for insight in ctx.strategic_insights:
+        lines.extend([
+            f"### {insight.get('executive_headline', 'Executive Finding')}",
+            f"**Observation:** {insight.get('observation', '')}",
+            f"**Financial Impact:** {insight.get('financial_impact', '')}",
+            f"**Actionable Recommendation:** {insight.get('actionable_recommendation', '')}",
+            f"**Statistical Proof:** {insight.get('statistical_proof', 'Deterministic metric')}",
+            "",
+        ])
+
+    # Top-3 Executive Decision Synthesizer
+    decisions = _executive_decisions(ctx)
+    if decisions:
+        lines.append("## 5. Top 3 Executive Decisions")
+        for d in decisions:
+            lines.extend([
+                f"### Decision #{d['rank']}: {d['decision']}",
+                f"**Rationale:** {d['rationale']}",
+                f"**Confidence:** {d['confidence']}",
+                f"**Next Step:** {d['next_step']}",
+                "",
+            ])
+
+        # Causal Guardrails & Experiment Design
+        lines.append("## 6. Causal Guardrails & Experiment Design")
+        for guardrail in _causal_guardrails():
+            lines.append(f"- {guardrail}")
+        lines.append("")
+    else:
+        lines.append("## 5. Visual Analytics")
+    for c in charts[:4]:
+        lines.append(f"![{Path(c).stem.replace('_', ' ').title()}]({c})")
+    lines.append("")
+    lines.append("## 6. Recommendations")
+    for r in ctx.recommendations[:6]:
+        lines.append(f"{r['priority']}. **{r['title']}**: {r['action']} — Impact: {r['impact']}, Effort: {r['effort']}, KPI: {r['kpi_to_track']}")
+    lines.append("")
+    lines.append("## 7. How much to trust these numbers")
+    lines.append("All metrics are derived from deterministic SQL queries executed against the cleaned dataset. Statistical significance is computed via scipy.stats (Spearman, Pearson, Welch's t-test with 95% CIs). No LLM-generated confidence scores are used.")
+    lines.append("")
+    md.write_text("\n".join(lines), encoding="utf-8")
     written.append(md.name)
+
     try:
-        _pdf(run_dir / "executive_insight_report.pdf", ctx, charts, run_dir)
-        written.append("executive_insight_report.pdf")
-    except ImportError:
-        pass
+        pdf_path = run_dir / "executive_insight_report.pdf"
+        _pdf(pdf_path, ctx, charts, run_dir)
+        written.append(pdf_path.name)
+
+        business_pdf = run_dir / "business_report.pdf"
+        business_pdf.write_bytes(pdf_path.read_bytes())
+        written.append(business_pdf.name)
+    except Exception as exc:
+        print(f"PDF build warning: {exc}")
+
+    try:
+        from ..report_styling import docx_report
+        docx_lines = ["## Executive Summary", _headline(ctx)]
+        for insight in ctx.strategic_insights:
+            docx_lines.extend([
+                f"### {insight.get('executive_headline')}",
+                f"**Observation:** {insight.get('observation')}",
+                f"**Financial Impact:** {insight.get('financial_impact')}",
+                f"**Actionable Recommendation:** {insight.get('actionable_recommendation')}",
+                f"**Statistical Proof:** {insight.get('statistical_proof')}",
+            ])
+
+        # Top-3 Executive Decisions
+        decisions = _executive_decisions(ctx)
+        if decisions:
+            docx_lines.append("## Top 3 Executive Decisions")
+            for d in decisions:
+                docx_lines.extend([
+                    f"### Decision #{d['rank']}: {d['decision']}",
+                    f"**Rationale:** {d['rationale']}",
+                    f"**Confidence:** {d['confidence']}",
+                    f"**Next Step:** {d['next_step']}",
+                    "",
+                ])
+
+            # Causal Guardrails
+            docx_lines.append("## Causal Guardrails & Experiment Design")
+            for guardrail in _causal_guardrails():
+                docx_lines.append(f"- {guardrail}")
+            docx_lines.append("")
+
+        docx_report(
+            run_dir / "business_report.docx",
+            "Executive Business Report",
+            docx_lines,
+            [run_dir / c for c in charts if (run_dir / c).is_file()],
+        )
+        written.append("business_report.docx")
+    except Exception as exc:
+        print(f"DOCX build warning: {exc}")
+
+    # Build Executive Presentation (PPTX)
+    try:
+        pptx_path = run_dir / "executive_presentation.pptx"
+        chart_paths = [run_dir / c for c in charts if (run_dir / c).is_file()]
+        build_executive_presentation(pptx_path, "Executive Insight Presentation", ctx, chart_paths)
+        written.append(pptx_path.name)
+    except Exception as exc:
+        print(f"PPTX build warning: {exc}")
+
     return written

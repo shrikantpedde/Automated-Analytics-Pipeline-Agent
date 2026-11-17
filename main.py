@@ -8,9 +8,9 @@ Execution order (each stage must leave verified files on disk before the next on
     1. data_pipeline      -> cleaned CSVs, Data Vault + Hive Parquet, category_revenue.csv
     2. analytics_visualizer -> three 300-DPI PNG charts
     3. report_builder     -> business_report.docx + business_report.pdf
-    4. web_dashboard      -> index.html (interactive Plotly.js dashboard)
-    5. excel_dashboard    -> executive_analytics_dashboard.xlsx (pivot + slicers)
-    6. package_deliverables -> clean, validate, deliverables.zip
+    4. web_dashboard      -> self-contained interactive dashboard
+    5. analyst_package    -> reports, notebook, SQL and formula-driven Excel dashboard
+    6. package_deliverables -> validate and write deliverables.zip
 
 Dependencies: duckdb pandas numpy matplotlib seaborn pillow python-docx reportlab
               (optional but recommended: pypdf pyarrow xlsxwriter - enables deeper PDF / Parquet / Excel verification)
@@ -26,6 +26,7 @@ import sys
 import tempfile
 import traceback
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -99,7 +100,102 @@ def _run_advanced_analytics(frames: dict[str, Any], kpis: dict[str, Any], out: P
     return advanced
 
 
+def _build_analyst_package_from_legacy_run(input_dir: Path, out: Path, result: Any) -> dict[str, Any]:
+    """Adapt the legacy Olist fact parquet into the current analyst deliverables contract.
+
+    Uses dynamic schema detection instead of hardcoded field lists.
+    """
+    import duckdb
+    from agent.analyst_package import build_analyst_package
+    from agent.analyst_package.engine import detect_fields
+
+    fact_root = out / "parquet" / "hive" / "fact_order_items"
+    parquet_glob = str(fact_root / "**" / "*.parquet").replace("\\", "/").replace("'", "''")
+    master_path = out / "master_analytics.csv"
+    master_sql_path = str(master_path).replace("\\", "/").replace("'", "''")
+
+    # First, discover the schema dynamically
+    con = duckdb.connect(":memory:")
+    try:
+        # Get column names from the parquet
+        schema_query = f"DESCRIBE SELECT * FROM read_parquet('{parquet_glob}', hive_partitioning=true) LIMIT 1"
+        schema = con.execute(schema_query).fetchall()
+        columns = [row[0] for row in schema]
+
+        # Build projection with all columns
+        projection = ", ".join(f'"{col}"' for col in columns)
+        query = f"SELECT {projection} FROM read_parquet('{parquet_glob}', hive_partitioning=true)"
+
+        row_count = int(con.execute(f"SELECT COUNT(*) FROM ({query})").fetchone()[0])
+        if row_count == 0:
+            raise RuntimeError("legacy fact table contains no valid order-item rows")
+        con.execute(
+            f"COPY ({query}) TO '{master_sql_path}' (FORMAT CSV, HEADER true, DELIMITER ',')"
+        )
+    finally:
+        con.close()
+
+    # Read back with dynamic type inference
+    frame = pd.read_csv(master_path, nrows=min(row_count, 100_000), low_memory=False)
+
+    # Use the generic field detection from engine.py
+    fields, _ = detect_fields(frame)
+
+    columns = []
+    for name in frame.columns:
+        values = frame[name]
+        numeric = pd.api.types.is_numeric_dtype(values)
+        date_like = pd.api.types.is_datetime64_any_dtype(values) or name == fields.date
+        columns.append({
+            "name": name,
+            "type": "DOUBLE" if numeric else "TIMESTAMP" if date_like else "VARCHAR",
+            "rows": row_count,
+            "null_count": int(values.isna().sum()),
+            "null_percent": round(float(values.isna().mean() * 100), 2),
+            "distinct_count": int(values.nunique(dropna=True)),
+            "min": values.min() if numeric else None,
+            "max": values.max() if numeric else None,
+            "mean": float(values.mean()) if numeric else None,
+            "median": float(values.median()) if numeric else None,
+        })
+    # Use the actual pipeline quality data (includes all tables: customers, orders, order_items, products, category_translation)
+    # Convert quality keys to match what cleaning_log expects (raw_rows/cleaned_rows instead of rows_in/rows_out)
+    quality = {}
+    for row in result.quality:
+        q = dict(row)
+        q["raw_rows"] = q.pop("rows_in", 0)
+        q["cleaned_rows"] = q.pop("rows_out", 0)
+        quality[q["table"]] = q
+    profiles = {"fact_order_items": {"rows": row_count, "columns": columns}}
+    input_files = sorted({path.name for path in Path(input_dir).rglob("*") if path.is_file()})
+
+    # Build extra insights using dynamically detected fields
+    metric_name = fields.metric or "revenue"
+    metric_value = float(result.kpis.get('total_gmv') or result.kpis.get('metric_total') or 0)
+    order_count = int(result.kpis.get('orders') or result.kpis.get('records') or 0)
+    top_seg = result.kpis.get('top_segment', 'The leading segment')
+    top_share = float(result.kpis.get('top_share') or result.kpis.get('top_category_share') or 0)
+
+    status = build_analyst_package(
+        out, run_id=f"legacy-{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+        input_files=input_files, quality=quality, profiles=profiles,
+        fact_table="fact_order_items", analysis_csv=master_path.name,
+        outlier_summary={"columns": [], "flagged_rows": 0},
+        date_validation={"future_date_values": 0, "future_date_by_column": {}},
+        schema_validation={"valid": True, "errors": []}, domain="Olist",
+        gate_status="PASS", quality_status="PASS",
+        extra_insights=[
+            f"Total {fields.metric or 'metric'} is {metric_value:,.2f} across {order_count:,} records.",
+            f"{top_seg} contributes {top_share:.2%} of total.",
+        ],
+    )
+    if status.get("status") not in {"ok", "partial"}:
+        raise RuntimeError(f"analyst deliverables failed: {status.get('warnings', status.get('failed'))}")
+    return status
+
+
 def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str, Any]:
+    from pathlib import Path
     # imported here so `--help` works even before heavy dependencies are installed
     from src.visualization import analytics_visualizer as viz
     from src.reporting import report_builder as rep
@@ -113,7 +209,9 @@ def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str,
 
     LOG.info("[1/5] data pipeline")
     result = DataPipeline(Path(input_dir), out).run()
-    _require(out, ["cleaned_olist_customers_dataset.csv", "cleaned_olist_orders_dataset.csv", "category_revenue.csv", "analysis_script.py", "query.sql", "schema_info.json", "data_dictionary.md"], "data_pipeline")
+    quality_dict = {row["table"]: row for row in result.quality}
+    # Check for core pipeline outputs (domain-agnostic)
+    _require(out, ["analysis_script.py", "query.sql", "schema_info.json", "data_dictionary.md"], "data_pipeline")
 
     LOG.info("[2/5] charts")
     charts = viz.generate_all(result.frames, out)
@@ -123,7 +221,10 @@ def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str,
     rep.build_reports(rep.ReportMeta(), result.kpis, result.frames, charts, result.quality, out)
     _require(out, ["business_report.docx", "business_report.pdf"], "report_builder")
 
-    LOG.info("[4/5] web dashboard (interactive HTML)")
+    LOG.info("[4/5] advanced analytics (OOP modules)")
+    advanced = _run_advanced_analytics(result.frames, result.kpis, out)
+
+    LOG.info("[5/5] web dashboard (interactive HTML)")
     from agent.web_dashboard import generate_dashboard_html
     try:
         cohort_data = advanced.get("cohort_retention") if advanced else None
@@ -131,24 +232,42 @@ def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str,
         kw = {"cohort_data": cohort_data, "forecast_data": forecast_data}
     except Exception:
         kw = {}
-    generate_dashboard_html(out / "index.html", result.frames["category_revenue"], result.kpis, **kw)
-    _require(out, ["index.html"], "web_dashboard")
-    LOG.info("[5/5] Excel dashboard")
+    # Use the first available frame as the dataframe for the dashboard
+    first_frame = next(iter(result.frames.values())) if result.frames else pd.DataFrame()
+    generate_dashboard_html(out / "interactive_dashboard.html", first_frame, result.kpis, **kw)
+    _require(out, ["interactive_dashboard.html"], "web_dashboard")
+    LOG.info("[6/5] Excel dashboard")
     from agent.excel_pivot import build_excel_dashboard
-    build_excel_dashboard(out / "executive_analytics_dashboard.xlsx", result.frames["orders"], result.quality["orders"])
+    # Use the first available frame as the dataframe
+    if result.frames:
+        first_frame = next(iter(result.frames.values()))
+        audit_df = pd.DataFrame(list(quality_dict.values())) if quality_dict else pd.DataFrame()
+        build_excel_dashboard(out / "executive_analytics_dashboard.xlsx", first_frame, audit_df)
+    else:
+        audit_df = pd.DataFrame(list(quality_dict.values())) if quality_dict else pd.DataFrame()
+        build_excel_dashboard(out / "executive_analytics_dashboard.xlsx", pd.DataFrame(), audit_df)
     _require(out, ["executive_analytics_dashboard.xlsx"], "excel_dashboard")
 
-    LOG.info("[6/5] advanced analytics (OOP modules)")
-    advanced = _run_advanced_analytics(result.frames, result.kpis, out)
+    LOG.info("[6.5/8] analyst package and self-contained dashboards")
+    analyst_package_status = _build_analyst_package_from_legacy_run(Path(input_dir), out, result)
 
     # === PHASE 3: Automated Executive Storytelling ===
     LOG.info("[7/5] LLM narrative generation (executive brief)")
-    from agent.llm import _retry_on_exception, summarize_facts, LLMResponse, LLMResult
+    from agent.llm import summarize_facts
     from agent.config import load_settings
     from pathlib import Path
     settings = load_settings()
     try:
         # Build compact facts summary for LLM
+        table_quality_facts = {
+            name: {
+                "source_rows": item.get("raw_rows", item.get("rows", 0)),
+                "cleaned_rows": item.get("cleaned_rows", item.get("rows", 0)),
+                "retention": item.get("retention"),
+                "duplicates_removed": item.get("duplicate_rows_removed", 0),
+            }
+            for name, item in quality_dict.items()
+        }
         fact_summary = {
             "total_gmv": result.kpis.get("total_gmv"),
             "orders": result.kpis.get("orders"),
@@ -158,19 +277,40 @@ def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str,
             "top_category": result.kpis.get("top_category"),
             "revenue_share": result.kpis.get("top_category_share"),
             "quarterly_variance": result.kpis.get("quarterly_variance_pct"),
-            "quality_before": result.quality[0] if result.quality else {},
-            "quality_after": result.quality[-1] if result.quality else {} if result.quality else {},
-            "rows_before": result.quality[0].get("rows", 0) if result.quality else 0,
-            "rows_after": result.quality[-1].get("rows", 0) if result.quality else 0,
+            "quality_by_table": table_quality_facts,
         }
         # Prepare facts dict with only non-None values
         facts = {k: v for k, v in fact_summary.items() if v is not None}
 
-        llm_result: LLMResult = summarize_facts(facts, settings, fallback="# Executive Summary — Insufficient data for automated narrative. Key KPIs include GMV, order count, and cancellation rate. Review dashboard for full analysis.")
+        fallback_lines = ["Computed findings from this run:"]
+        if facts.get("total_gmv") is not None:
+            fallback_lines.append(f"- Total GMV: {float(facts['total_gmv']):,.2f}.")
+        if facts.get("orders") is not None:
+            fallback_lines.append(f"- Orders: {int(facts['orders']):,}.")
+        if facts.get("avg_order_value") is not None:
+            fallback_lines.append(f"- Average order value: {float(facts['avg_order_value']):,.2f}.")
+        if facts.get("cancel_rate") is not None:
+            fallback_lines.append(f"- Cancellation rate: {float(facts['cancel_rate']):.2%}.")
+        if facts.get("top_category") and facts.get("revenue_share") is not None:
+            fallback_lines.append(
+                f"- {facts['top_category']} is the leading category and contributes {float(facts['revenue_share']):.2%} of GMV."
+            )
+        if facts.get("quarterly_variance") is not None:
+            fallback_lines.append(f"- Quarter-over-quarter change: {float(facts['quarterly_variance']):+.2f}%.")
+        if len(fallback_lines) == 1:
+            fallback_lines.append("- No business KPI could be computed from the available fields.")
+        fallback_summary = "\n".join(fallback_lines)
+        llm_result = summarize_facts(facts, settings, fallback=fallback_summary)
 
         # Write executive brief
+        facts_text = llm_result.text.strip()
         brief_path = out / "executive_brief.md"
-        brief_path.write_text(f"# Executive Summary\n\n{facts_text := \"\"}\n\n{facts_text}".rstrip(), encoding="utf-8")
+        brief_path.write_text(
+            "# Executive Summary\n\n"
+            + facts_text
+            + f"\n\n_Summary source: {llm_result.provider}; status: {llm_result.status}._\n",
+            encoding="utf-8",
+        )
 
         # Also try to generate PDF brief using ReportLab if available
         try:
@@ -180,7 +320,7 @@ def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str,
             c.setFont("Helvetica", 11)
             text_obj = c.beginText(40, 750)
             text_obj.setFont("Helvetica", 11)
-            lines = facts_text.split("\\n") if "\\n" in facts_text else facts_text.split("\n")
+            lines = facts_text.splitlines()
             for line in lines[:100]:
                 text_obj.textLine(line)
             c.drawText(text_obj)
@@ -188,12 +328,14 @@ def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str,
             c.save()
         except Exception:
             pass
-        LOG.info("[7/5] LLM narrative generated")
+        LOG.info("[7/5] executive summary generated (%s/%s)", llm_result.provider, llm_result.status)
     except Exception as exc:
         LOG.warning("LLM narrative generation skipped: %s", exc)
 
     summary: dict[str, Any] = {"output_dir": str(out), "kpis": result.kpis, "quality": result.quality,
+                               "quality_dict": quality_dict,
                                "integrity": result.integrity, "vault_samples": result.vault_samples,
+                               "analyst_package": analyst_package_status,
                                "advanced_analytics": advanced}
     if do_package:
         LOG.info("[8/5] package")

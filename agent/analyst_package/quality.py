@@ -239,6 +239,18 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
     for t, q in quality.items():
         raw = max(1, int(q.get("raw_rows", 0) or 0))
         ret = float(q.get("retention", 1.0) or 1.0)
+        quarantined = int(q.get("business_rule_quarantined", 0) or 0)
+        if quarantined:
+            rules = q.get("business_rule_quarantine_rules", []) or []
+            rule_summary = "; ".join(
+                f"{item.get('rule')}: {int(item.get('rows', 0)):,} row(s)"
+                for item in rules if int(item.get("rows", 0) or 0)
+            )
+            add("High", "Business rule", t, "(row)",
+                f"{quarantined:,} row(s) violated deterministic business checks and were excluded from analysis. {rule_summary}",
+                quarantined, quarantined / raw, "Preserved the source row number, reason, and row snapshot in quarantined_rows.csv.",
+                "Metric totals exclude the quarantined records.", "Review the quarantined rows and resolve defects at source.",
+                "Data owner", "Quarantined")
         if ret < min_retention and not q.get("retention_gate_exempt"):
             add("High", "Retention", t, "(table)", f"Only {ret:.1%} of rows survived cleaning (threshold {min_retention:.0%}).", raw - int(q.get("cleaned_rows", 0)), 1 - ret,
                 "Rows removed per documented rules.", "Results may not represent the source population.", "Review removed rows in cleaning_log.csv with the data owner.", "Data owner", "Open")

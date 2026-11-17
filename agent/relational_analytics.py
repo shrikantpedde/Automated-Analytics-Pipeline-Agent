@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+
+_NUMERIC_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL", "REAL")
+_PRIMARY_MEASURE_TERMS = ("revenue", "gmv", "sales", "amount", "payment", "price", "total")
+_MEASURE_TERMS = (*_PRIMARY_MEASURE_TERMS, "freight", "quantity", "qty", "profit", "cost", "review", "score", "delivery", "delay", "discount", "margin")
+_DIMENSION_TERMS = ("category", "segment", "region", "state", "province", "country", "market", "territory", "department", "product_type")
+_SENSITIVE_DIMENSION_TERMS = ("email", "phone", "address", "first_name", "last_name", "customer_name", "full_name", "comment", "review_text", "description", "password", "token")
+_CURRENCY_LOCALES = {"BRL": "pt-BR", "USD": "en-US", "EUR": "de-DE", "GBP": "en-GB", "CAD": "en-CA", "AUD": "en-AU", "JPY": "ja-JP", "INR": "en-IN", "MXN": "es-MX"}
+
+
+def _qi(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _ql(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _safe(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return {str(key): _safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_safe(item) for item in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if hasattr(value, "item"):
+        return _safe(value.item())
+    if isinstance(value, (str, int, bool)):
+        return value
+    return str(value)
+
+
+def _field(columns: list[dict[str, str]], candidates: tuple[str, ...]) -> str | None:
+    normalized = {re.sub(r"[^a-z0-9]", "", item["name"].casefold()): item["name"] for item in columns}
+    for candidate in candidates:
+        if candidate in normalized:
+            return normalized[candidate]
+    return None
+
+
+def _is_identifier(name: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
+    return bool(re.search(r"(^|_)(id|key|code|zip|postal|phone|index|rank|number)(_|$)", normalized))
+
+
+def _is_numeric_type(dtype: str) -> bool:
+    base_type = dtype.upper().split("(", maxsplit=1)[0].split(" ", maxsplit=1)[0]
+    return base_type in _NUMERIC_TYPES
+
+
+def _parquet_files(path: Path) -> list[Path]:
+    path = Path(path).absolute()
+    if path.is_symlink():
+        return []
+    root = path.resolve()
+    candidates = sorted(path.rglob("*.parquet")) if path.is_dir() else ([path] if path.is_file() else [])
+    files = []
+    for item in candidates:
+        if item.is_symlink() or not item.is_file():
+            continue
+        resolved = item.resolve()
+        if resolved == root or root in resolved.parents:
+            files.append(resolved)
+    return files
+
+
+def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) -> dict[str, str] | None:
+    """Infer a single currency only from an explicit domain, field name, or currency-code field."""
+    if domain_id and domain_id.casefold() == "olist":
+        return {"code": "BRL", "locale": _CURRENCY_LOCALES["BRL"], "source": "Olist domain"}
+
+    files = _parquet_files(parquet_path)
+    if not files:
+        return None
+    reader_sql = "read_parquet([" + ", ".join(_ql(path.as_posix()) for path in files) + "], hive_partitioning = true, union_by_name = true)"
+    connection = duckdb.connect(database=":memory:")
+    try:
+        connection.execute(f"CREATE VIEW _currency_source AS SELECT * FROM {reader_sql}")
+        columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in connection.execute("DESCRIBE SELECT * FROM _currency_source").fetchall()]
+        normalized_names = [re.sub(r"[^a-z0-9]", "", column["name"].casefold()) for column in columns]
+        for code in _CURRENCY_LOCALES:
+            if any(re.search(rf"(?:^|){code.casefold()}(?:$|)", name) for name in normalized_names):
+                return {"code": code, "locale": _CURRENCY_LOCALES[code], "source": "currency field name"}
+        currency_field = next((column["name"] for column in columns if re.sub(r"[^a-z0-9]", "", column["name"].casefold()) in {"currency", "currencycode", "transactioncurrency"}), None)
+        if currency_field:
+            values = connection.execute(
+                f"SELECT DISTINCT upper(trim(CAST({_qi(currency_field)} AS VARCHAR))) FROM _currency_source "
+                f"WHERE {_qi(currency_field)} IS NOT NULL LIMIT 20"
+            ).fetchall()
+            codes = {str(row[0]).strip() for row in values if row and row[0]}
+            if len(codes) == 1:
+                code = next(iter(codes))
+                if code in _CURRENCY_LOCALES:
+                    return {"code": code, "locale": _CURRENCY_LOCALES[code], "source": f"{currency_field} values"}
+        return None
+    finally:
+        connection.close()
+
+
+def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]:
+    """Run bounded aggregate-only DuckDB queries for a natural-language question."""
+    files = _parquet_files(parquet_path)
+    if not files:
+        raise FileNotFoundError(f"No generated Parquet data is available at {parquet_path}.")
+    reader_sql = "read_parquet([" + ", ".join(_ql(path.as_posix()) for path in files) + "], hive_partitioning = true, union_by_name = true)"
+    connection = duckdb.connect(database=":memory:")
+    evidence: list[dict[str, Any]] = []
+    try:
+        connection.execute(f"CREATE VIEW _qa_fact AS SELECT * FROM {reader_sql}")
+        schema_rows = connection.execute("DESCRIBE SELECT * FROM _qa_fact").fetchall()
+        columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in schema_rows]
+        row_count = int(connection.execute("SELECT COUNT(*) FROM _qa_fact").fetchone()[0])
+        size_facts: dict[str, Any] = {"row_count": row_count, "column_count": len(columns), "parquet_file_count": len(files)}
+        order_field = _field(columns, ("orderid", "orderkey", "orderidentifier"))
+        if order_field:
+            distinct_orders = connection.execute(
+                f"SELECT COUNT(DISTINCT CAST({_qi(order_field)} AS VARCHAR))::BIGINT FROM _qa_fact "
+                f"WHERE {_qi(order_field)} IS NOT NULL"
+            ).fetchone()
+            size_facts["distinct_orders"] = int(distinct_orders[0] or 0)
+            size_facts["order_key"] = order_field
+        customer_field = _field(columns, ("customeruniqueid", "customerid", "customerkey"))
+        if customer_field:
+            distinct_customers = connection.execute(
+                f"SELECT COUNT(DISTINCT CAST({_qi(customer_field)} AS VARCHAR))::BIGINT FROM _qa_fact "
+                f"WHERE {_qi(customer_field)} IS NOT NULL"
+            ).fetchone()
+            size_facts["distinct_customers"] = int(distinct_customers[0] or 0)
+            size_facts["customer_key"] = customer_field
+        evidence.append({"id": "E1", "label": "Dataset size and entity counts", "facts": size_facts})
+
+        question_folded = question.casefold()
+        question_terms = set(re.findall(r"[a-z0-9]+", question_folded))
+        numeric_columns = [column for column in columns if _is_numeric_type(column["type"]) and not _is_identifier(column["name"])]
+        priority_terms = ("revenue", "gmv", "sales", "amount", "payment", "price", "total", "profit", "cost", "freight", "quantity", "review", "score")
+
+        def score_field(column: dict[str, str]) -> tuple[int, int, str]:
+            normalized = re.sub(r"[^a-z0-9]+", " ", column["name"].casefold()).strip()
+            parts = set(normalized.split())
+            alias = set()
+            for term in priority_terms:
+                if term in normalized.replace(" ", ""):
+                    alias.add(term)
+            matched = len(parts & question_terms) + len(alias & question_terms)
+            priority = next((index for index, term in enumerate(priority_terms) if term in normalized.replace(" ", "")), len(priority_terms))
+            return (-matched, priority, column["name"].casefold())
+
+        numeric_columns.sort(key=score_field)
+        requested_measures = [column for column in numeric_columns if score_field(column)[0] < 0]
+        measures = (requested_measures or numeric_columns)[:3]
+        for index, column in enumerate(measures, start=2):
+            name = column["name"]
+            field = _qi(name)
+            row = connection.execute(
+                f"SELECT COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows, "
+                f"SUM(TRY_CAST({field} AS DOUBLE)) AS total, AVG(TRY_CAST({field} AS DOUBLE)) AS average, "
+                f"MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median, MIN(TRY_CAST({field} AS DOUBLE)) AS minimum, "
+                f"MAX(TRY_CAST({field} AS DOUBLE)) AS maximum FROM _qa_fact "
+                f"WHERE TRY_CAST({field} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST({field} AS DOUBLE))"
+            ).fetchone()
+            facts = {"field": name, **dict(zip(("observed_rows", "total", "average", "median", "minimum", "maximum"), row or []))}
+            evidence.append({"id": f"E{index}", "label": f"Aggregate summary for {name}", "facts": _safe(facts)})
+
+        categorical_columns = [
+            column for column in columns
+            if column["type"].startswith(("VARCHAR", "ENUM", "CHAR", "TEXT"))
+            and not _is_identifier(column["name"])
+            and not any(term in column["name"].casefold() for term in _SENSITIVE_DIMENSION_TERMS)
+        ]
+        dimension_terms = (*_DIMENSION_TERMS, "type", "status", "method", "channel", "brand", "product")
+
+        def dimension_score(column: dict[str, str]) -> tuple[int, int, str]:
+            normalized = re.sub(r"[^a-z0-9]+", " ", column["name"].casefold()).strip()
+            parts = set(normalized.split())
+            matched = len(parts & question_terms)
+            priority = next((index for index, term in enumerate(dimension_terms) if term in normalized.replace(" ", "")), len(dimension_terms))
+            return (-matched, priority, column["name"].casefold())
+
+        categorical_columns.sort(key=dimension_score)
+        asks_for_breakdown = bool(re.search(r"\b(?:by|per|group(?:ed)?|breakdown|across|within)\b", question_folded))
+        asks_for_leaders = bool(re.search(r"\b(?:top|highest|lowest|leading|most|least)\b", question_folded))
+        requested_dimensions = [column for column in categorical_columns if dimension_score(column)[0] < 0]
+        dimensions = (requested_dimensions or categorical_columns)[:2] if asks_for_breakdown else (
+            requested_dimensions[:2] if asks_for_leaders else []
+        )
+        for index, column in enumerate(dimensions, start=2 + len(measures)):
+            dimension = column["name"]
+            dim_sql = _qi(dimension)
+            measure = measures[0]["name"] if measures else None
+            aggregate_sql = f"SUM(TRY_CAST({_qi(measure)} AS DOUBLE))" if measure else "COUNT(*)::BIGINT"
+            results = connection.execute(
+                f"SELECT CAST({dim_sql} AS VARCHAR) AS segment, {aggregate_sql} AS aggregate_value, COUNT(*)::BIGINT AS records "
+                f"FROM _qa_fact WHERE {dim_sql} IS NOT NULL GROUP BY 1 "
+                "ORDER BY aggregate_value DESC NULLS LAST LIMIT 10"
+            ).fetchall()
+            facts = [{"segment": _safe(row[0]), "aggregate_value": _safe(row[1]), "records": int(row[2])} for row in results]
+            evidence.append({"id": f"E{index}", "label": f"Top aggregate groups by {dimension}", "facts": {"dimension": dimension, "measure": measure or "record count", "groups": facts}})
+
+        if re.search(r"\b(missing|null|blank|empty|quality)\b", question_folded):
+            requested = [column for column in columns if column["name"].casefold() in question_terms]
+            selected = requested or columns[:6]
+            null_fields = ", ".join(
+                f"COUNT(*) FILTER (WHERE {_qi(column['name'])} IS NULL)::BIGINT AS {_qi('nulls_' + str(index))}"
+                for index, column in enumerate(selected)
+            )
+            null_row = connection.execute(f"SELECT COUNT(*)::BIGINT AS rows_total, {null_fields} FROM _qa_fact").fetchone()
+            facts = {"row_count": int(null_row[0]), "columns": [{"name": column["name"], "null_rows": int(null_row[index + 1] or 0)} for index, column in enumerate(selected)]}
+            evidence.append({"id": f"E{len(evidence) + 1}", "label": "Missing-value counts", "facts": facts})
+
+        return {"row_count": row_count, "columns": columns, "evidence": evidence, "source": "DuckDB aggregates over this run's generated Parquet data"}
+    finally:
+        connection.close()
+
+
+def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
+    """Execute deterministic DuckDB analytics over an exported Hive Parquet relation."""
+    parquet_path = Path(parquet_path).resolve()
+    output_dir = Path(output_dir).resolve()
+    parquet_files = sorted(parquet_path.rglob("*.parquet")) if parquet_path.is_dir() else ([parquet_path] if parquet_path.is_file() else [])
+    if not parquet_files:
+        raise FileNotFoundError(f"No Parquet files were found at the generated master export: {parquet_path}")
+
+    file_list = ", ".join(_ql(file.as_posix()) for file in parquet_files)
+    reader_sql = f"read_parquet([{file_list}], hive_partitioning = true, union_by_name = true)"
+    connection = duckdb.connect(database=":memory:")
+    queries: list[dict[str, Any]] = []
+    query_sql: list[str] = []
+
+    def execute(query_id: str, title: str, sql: str, limit: int = 20) -> list[dict[str, Any]]:
+        cursor = connection.execute(sql)
+        names = [str(description[0]) for description in (cursor.description or [])]
+        raw_rows = cursor.fetchmany(limit)
+        rows = [{name: _safe(value) for name, value in zip(names, row)} for row in raw_rows]
+        queries.append({"id": query_id, "title": title, "sql": sql, "columns": names, "rows": rows})
+        query_sql.append(f"-- {title}\n{sql.rstrip(';')};")
+        return rows
+
+    try:
+        connection.execute(f"CREATE VIEW _hive_fact AS SELECT * FROM {reader_sql}")
+        schema_rows = connection.execute("DESCRIBE SELECT * FROM _hive_fact").fetchall()
+        columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in schema_rows]
+        numeric_columns = [column for column in columns if _is_numeric_type(column["type"]) and not _is_identifier(column["name"])]
+        numeric_columns.sort(key=lambda column: (
+            next((index for index, term in enumerate(_PRIMARY_MEASURE_TERMS) if term in column["name"].casefold()), len(_PRIMARY_MEASURE_TERMS))
+            if any(term in column["name"].casefold() for term in _PRIMARY_MEASURE_TERMS)
+            else len(_MEASURE_TERMS) + next((index for index, term in enumerate(_MEASURE_TERMS) if term in column["name"].casefold()), len(_MEASURE_TERMS)),
+            column["name"].casefold(),
+        ))
+
+        summary_rows = execute(
+            "fact_summary",
+            "Fact row count",
+            "SELECT COUNT(*)::BIGINT AS fact_rows FROM _hive_fact",
+            1,
+        )
+        fact_rows = int(summary_rows[0]["fact_rows"]) if summary_rows else 0
+
+        metric = numeric_columns[0] if numeric_columns else None
+        kpis: dict[str, Any] = {"fact_rows": fact_rows, "parquet_files": len(parquet_files)}
+        if metric:
+            field = _qi(metric["name"])
+            summary = execute(
+                "measure_summary",
+                f"{metric['name']} summary",
+                f"SELECT COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows, "
+                f"SUM(TRY_CAST({field} AS DOUBLE)) AS total, AVG(TRY_CAST({field} AS DOUBLE)) AS average, "
+                f"MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median, MIN(TRY_CAST({field} AS DOUBLE)) AS minimum, "
+                f"MAX(TRY_CAST({field} AS DOUBLE)) AS maximum FROM _hive_fact "
+                f"WHERE TRY_CAST({field} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST({field} AS DOUBLE))",
+                1,
+            )
+            kpis["primary_measure"] = metric["name"]
+            if summary:
+                kpis.update({f"measure_{key}": value for key, value in summary[0].items()})
+
+        date_column = _field(columns, (
+            "orderpurchasetimestamp", "orderpurchaseat", "transactiontimestamp",
+            "transactiondate", "purchasedate", "eventtimestamp", "eventdate",
+            "saledate", "createdat", "createddate",
+        ))
+        date_column = next((column for column in columns if column["name"] == date_column), None)
+        if date_column is None:
+            date_column = next((column for column in columns if "DATE" in column["type"] or "TIMESTAMP" in column["type"]), None)
+        if date_column is None:
+            date_column = next((column for column in columns if re.search(r"date|time|period|month", column["name"], re.I)), None)
+        if date_column and metric:
+            dt, measure = _qi(date_column["name"]), _qi(metric["name"])
+            execute(
+                "monthly_trend",
+                f"Monthly {metric['name']} trend",
+                f"SELECT strftime(date_trunc('month', TRY_CAST({dt} AS TIMESTAMP)), '%Y-%m') AS period, "
+                f"SUM(TRY_CAST({measure} AS DOUBLE)) AS total, COUNT(*)::BIGINT AS records "
+                f"FROM _hive_fact WHERE TRY_CAST({dt} AS TIMESTAMP) IS NOT NULL "
+                f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL "
+                f"GROUP BY 1 ORDER BY 1 DESC LIMIT 36",
+                36,
+            )
+            queries[-1]["rows"].reverse()
+
+        dimension = next((
+            column
+            for term in _DIMENSION_TERMS
+            for column in columns
+            if term in column["name"].casefold()
+            and not _is_identifier(column["name"])
+            and not re.search(r"categories|categorylist", column["name"].casefold())
+        ), None)
+        if dimension and metric:
+            dim, measure = _qi(dimension["name"]), _qi(metric["name"])
+            execute(
+                "segment_breakdown",
+                f"{metric['name']} by {dimension['name']}",
+                f"SELECT CAST({dim} AS VARCHAR) AS segment, SUM(TRY_CAST({measure} AS DOUBLE)) AS total, "
+                f"COUNT(*)::BIGINT AS records FROM _hive_fact WHERE {dim} IS NOT NULL "
+                f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL GROUP BY 1 ORDER BY total DESC LIMIT 20",
+                20,
+            )
+
+        actual = _field(columns, ("orderdeliveredcustomerdate", "actualdeliverydate", "delivereddate", "deliveredat"))
+        estimated = _field(columns, ("orderestimateddeliverydate", "estimateddeliverydate", "estimateddeliveryat"))
+        review = _field(columns, ("averagereviewscore", "reviewscore", "rating"))
+        if actual and estimated:
+            actual_sql, estimate_sql = _qi(actual), _qi(estimated)
+            review_sql = f"TRY_CAST({_qi(review)} AS DOUBLE)" if review else "NULL::DOUBLE"
+            delivery_rows = execute(
+                "delivery_performance",
+                "Late delivery rate and review impact",
+                f"WITH eligible AS (SELECT TRY_CAST({actual_sql} AS TIMESTAMP) > TRY_CAST({estimate_sql} AS TIMESTAMP) AS is_late, "
+                f"{review_sql} AS review_score FROM _hive_fact WHERE TRY_CAST({actual_sql} AS TIMESTAMP) IS NOT NULL "
+                f"AND TRY_CAST({estimate_sql} AS TIMESTAMP) IS NOT NULL) "
+                "SELECT COUNT(*)::BIGINT AS orders_with_dates, COUNT(*) FILTER (WHERE is_late)::BIGINT AS late_orders, "
+                "AVG(is_late::INT) AS late_rate, AVG(review_score) FILTER (WHERE is_late) AS late_review_average, "
+                "AVG(review_score) FILTER (WHERE NOT is_late) AS on_time_review_average, "
+                "AVG(review_score) FILTER (WHERE NOT is_late) - AVG(review_score) FILTER (WHERE is_late) AS review_score_gap "
+                "FROM eligible",
+                1,
+            )
+            if delivery_rows:
+                kpis.update({f"delivery_{key}": value for key, value in delivery_rows[0].items()})
+
+        correlation_columns = numeric_columns[:8]
+        correlations_sql_parts = []
+        for left_index, left in enumerate(correlation_columns):
+            for right in correlation_columns[left_index + 1:]:
+                left_sql, right_sql = _qi(left["name"]), _qi(right["name"])
+                correlations_sql_parts.append(
+                    "SELECT " + _ql(left["name"]) + " AS x, " + _ql(right["name"]) + " AS y, "
+                    + f"corr(TRY_CAST({left_sql} AS DOUBLE), TRY_CAST({right_sql} AS DOUBLE)) AS correlation, "
+                    + f"COUNT(*) FILTER (WHERE TRY_CAST({left_sql} AS DOUBLE) IS NOT NULL AND TRY_CAST({right_sql} AS DOUBLE) IS NOT NULL)::BIGINT AS paired_rows FROM _hive_fact"
+                )
+        if correlations_sql_parts:
+            correlations_sql = "SELECT * FROM (\n" + "\nUNION ALL\n".join(correlations_sql_parts) + "\n) AS correlation_results ORDER BY abs(correlation) DESC"
+            execute("measure_correlations", "Correlations at the validated fact grain", correlations_sql, 12)
+
+        insights = [f"DuckDB scanned {fact_rows:,} fact rows from {len(parquet_files):,} Hive Parquet file(s)."]
+        delivery = kpis.get("delivery_late_rate")
+        late_reviews = kpis.get("delivery_late_review_average")
+        on_time_reviews = kpis.get("delivery_on_time_review_average")
+        if delivery is not None:
+            message = f"Late deliveries were {float(delivery):.1%} of {int(kpis.get('delivery_orders_with_dates') or 0):,} orders with both delivery dates."
+            if late_reviews is not None and on_time_reviews is not None:
+                message += f" Mean review scores were {float(late_reviews):.2f} for late versus {float(on_time_reviews):.2f} for on-time/early orders; the observed gap was {float(kpis.get('delivery_review_score_gap') or 0):.2f} points."
+            insights.append(message)
+
+        result = {
+            "executed": True,
+            "engine": f"DuckDB {duckdb.__version__}",
+            "source": "Hive-partitioned master Parquet export",
+            "parquet_files": len(parquet_files),
+            "query_count": len(queries),
+            "kpis": _safe(kpis),
+            "insights": insights,
+            "queries": queries,
+        }
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "relational_analysis.json").write_text(
+            json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8"
+        )
+        (output_dir / "relational_analysis.sql").write_text(
+            "-- Queries executed automatically over the generated Hive-partitioned Parquet export.\n"
+            f"CREATE OR REPLACE VIEW _hive_fact AS SELECT * FROM {reader_sql};\n\n"
+            + "\n\n".join(query_sql) + "\n",
+            encoding="utf-8",
+        )
+        return result
+    finally:
+        connection.close()

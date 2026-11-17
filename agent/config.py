@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,13 +23,14 @@ class Settings(BaseSettings):
         "disabled",
         "openai",
         "openai-compatible",
+        "groq",
         "ollama",
         "lmstudio",
         "anthropic",
         "gemini",
     ] = "disabled"
 
-    llm_model: str = ""
+    llm_model: str = Field(default="", validate_default=True)
     llm_timeout_seconds: int = Field(default=30, ge=1)
     llm_max_retries: int = Field(default=2, ge=0)
     llm_base_url: str = "http://localhost:11434/v1"
@@ -39,11 +41,18 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
 
+    # Fast conversational routing (Groq first, local Ollama fallback).
+    groq_api_key: str = ""
+    groq_model: str = Field(default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), validate_default=True)
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    ollama_chat_base_url: str = "http://127.0.0.1:11434"
+    ollama_chat_model: str = "qwen2.5-coder"
+
     # File Processing
     large_file_threshold_mb: int = Field(default=64, ge=1)
 
     # DuckDB Configuration
-    duckdb_memory_limit: str = "2GB"
+    duckdb_memory_limit: str = "4GB"
     duckdb_temp_directory: str = "work/duckdb_tmp"
 
     # Email Configuration
@@ -57,6 +66,24 @@ class Settings(BaseSettings):
     google_drive_client_secrets: str = "credentials.json"
     google_drive_token: str = "token.json"
 
+    @field_validator("llm_model", mode="before")
+    @classmethod
+    def normalize_gemini_model(cls, value: str | None, info: ValidationInfo) -> str:
+        model = str(value or "").strip()
+        if info.data.get("llm_provider") == "gemini" and model in {
+            "", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.0-flash",
+        }:
+            return "gemini-3.8-flash"
+        return model
+
+    @field_validator("groq_model", mode="before")
+    @classmethod
+    def normalize_groq_model(cls, value: str | None) -> str:
+        model = str(value or "").strip()
+        if model in {"", "llama-3.3-70b-versatile"}:
+            return "openai/gpt-oss-20b"
+        return model
+
     @field_validator("llm_provider")
     @classmethod
     def validate_provider(cls, v: str) -> str:
@@ -64,6 +91,7 @@ class Settings(BaseSettings):
             "disabled",
             "openai",
             "openai-compatible",
+            "groq",
             "ollama",
             "lmstudio",
             "anthropic",

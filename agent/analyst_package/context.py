@@ -22,6 +22,7 @@ class PackageContext:
     gate_status: str = "UNKNOWN"
     quality_status: str = "UNKNOWN"
     fact_table: str = ""
+    source_row_count: int = 0
     table_rows: dict[str, tuple[int, int]] = field(default_factory=dict)   # table -> (raw, clean)
     scorecard: pd.DataFrame = field(default_factory=pd.DataFrame)
     overall_dq: dict[str, Any] = field(default_factory=dict)
@@ -33,8 +34,12 @@ class PackageContext:
     assumptions: list[str] = field(default_factory=list)
     relationships: list[dict[str, Any]] = field(default_factory=list)
     extra_insights: list[dict[str, Any]] = field(default_factory=list)   # pipeline/domain findings (e.g. Olist)
+    strategic_insights: list[dict[str, Any]] = field(default_factory=list)
+    chart_titles: dict[str, Any] = field(default_factory=dict)
+    cohort_rfm: dict[str, Any] = field(default_factory=dict)
     chart_files: list[str] = field(default_factory=list)
     domain: str = ""
+    business_context: str = ""               # Optional free-text business context for LLM synthesis
 
     @property
     def insights(self) -> list[dict[str, Any]]:

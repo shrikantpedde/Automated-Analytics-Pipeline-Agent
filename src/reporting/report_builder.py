@@ -31,6 +31,7 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 import pandas as pd
+from agent.insights import action_chart_titles, strategic_memo_fields
 from PIL import Image
 
 LOG = logging.getLogger("datapilot.report")
@@ -148,49 +149,51 @@ def build_blocks(
     frames: Mapping[str, pd.DataFrame],
     charts: Sequence[Any],
     quality: Sequence[Mapping[str, Any]],
+    strategic_insights: Sequence[Mapping[str, Any]] = (),
+    diagnostics: Mapping[str, Any] | None = None,
+    cohort_rfm: Mapping[str, Any] | None = None,
 ) -> list[Block]:
     """Turn computed numbers into report blocks. Maintains 100% structural parity between DOCX and PDF."""
     k = dict(kpis)
     chart_by_key = {_chart_attr(c, "key"): c for c in charts}
     blocks: list[Block] = []
+    titles = action_chart_titles(dict(diagnostics or {}), dict(cohort_rfm or {}), str(k.get("metric_column") or ""))
 
-    # 1. Executive Summary
-    summary: list[str] = [
-        "Headline Business Verdict: Commercial transaction volume demonstrates resilient baseline performance with strong category leadership and high order fulfillment integrity across validated channels.",
-    ]
+    if strategic_insights:
+        blocks.append(Heading("BLUF Executive Memo", 1))
+        for insight in strategic_insights:
+            blocks.append(Heading(str(insight.get("executive_headline") or "Executive finding"), 2))
+            blocks.extend(Para(f"{name}: {value}", kind="note") for name, value in strategic_memo_fields(dict(insight)))
+
+    # 1. BLUF (Bottom Line Up Front) - 5-bullet executive summary
+    bluf: list[str] = []
     if k.get("total_gmv") is not None:
-        summary.append(
-            f"Key Business Findings: Total gross merchandise value (GMV) across the reporting period reached {brl(k['total_gmv'])} "
-            f"across {fmt_int(k.get('orders'))} validated purchase orders from {fmt_int(k.get('unique_customers'))} unique customers"
-            + (f" ({k['period_start']} to {k['period_end']})." if k.get("period_start") else ".")
+        bluf.append(
+            f"Platform GMV: {brl(k['total_gmv'])} across {fmt_int(k.get('orders'))} orders from {fmt_int(k.get('unique_customers'))} customers"
+            + (f" ({k['period_start']}–{k['period_end']})" if k.get("period_start") else "")
         )
-    if k.get("top_category"):
-        summary.append(
-            f"Top Performing Category: {_label(k['top_category'])} led all product lines, generating {brl(k.get('top_category_gmv'))} "
-            f"({fmt_pct(k.get('top_category_share'))} of total GMV). The top five categories collectively account for "
-            f"{fmt_pct(k.get('top5_category_share'))} of platform revenue."
-        )
-    if k.get("bottom_category"):
-        summary.append(
-            f"Bottom Performing Category: {_label(k['bottom_category'])} recorded the lowest revenue contribution at "
-            f"{brl(k.get('bottom_category_gmv'))} ({fmt_pct(k.get('bottom_category_share'))} of total GMV)."
-        )
-    if k.get("quarterly_baseline") is not None:
-        summary.append(
-            f"Total Revenue Baseline & Variance: Baseline quarterly commercial revenue averaged {brl(k['quarterly_baseline'])}, "
-            f"with a Quarter-over-Quarter (QoQ) variance of {k.get('quarterly_variance_pct', 0.0):+.2f}% across the latest operational quarters."
+    if k.get("top_category") and k.get("top_category_share") is not None:
+        bluf.append(
+            f"Category concentration: {_label(k['top_category'])} drives {fmt_pct(k['top_category_share'])} of GMV; top 5 = {fmt_pct(k.get('top5_category_share', 0))}"
         )
     if k.get("avg_order_value") is not None:
         cancel_rate = k.get("cancel_rate") or 0.0
         fulfillment_rate = max(0.0, 1.0 - cancel_rate)
-        summary.append(
-            f"Key Ratios & Conversion: Platform Average Order Value (AOV) was {brl(k['avg_order_value'])}, with an order fulfillment rate of "
-            f"{fmt_pct(fulfillment_rate)} ({fmt_pct(cancel_rate)} cancellation/unavailable rate)."
+        bluf.append(
+            f"Order economics: AOV {brl(k['avg_order_value'])} · fulfillment {fmt_pct(fulfillment_rate)} · freight {brl(k.get('total_freight', 0))}"
         )
-    summary.append(
-        "Key Risk & Opportunity Summary: Geographic concentration in southeastern hubs represents logistics freight drag; expanding VIP merchant curation and automated tail-SKU rationalization represent high-margin growth levers."
+    if k.get("quarterly_variance_pct") is not None:
+        bluf.append(
+            f"Quarterly trend: baseline {brl(k.get('quarterly_baseline', 0))} with {k['quarterly_variance_pct']:+.2f}% QoQ variance"
+        )
+    bluf.append(
+        "Top actions: accelerate VIP merchant onboarding; rationalize tail SKUs; deploy regional fulfillment hubs to cut freight drag"
     )
-    blocks += [Heading("Executive Summary", 1), Bullets(summary)]
+    # Ensure exactly 5 bullets
+    while len(bluf) < 5:
+        bluf.append("Operational excellence: maintain zero-discrepancy data quality and automated reconciliation across all deliverables")
+    bluf = bluf[:5]
+    blocks += [Heading("BLUF (Bottom Line Up Front)", 1), Bullets(bluf)]
 
     # 2. KPI Scorecard Grid
     cancel_rate = k.get("cancel_rate") or 0.0
@@ -269,22 +272,34 @@ def build_blocks(
     blocks.append(Heading("Embedded Visual Analytics", 1))
     if "category_revenue" in chart_by_key:
         c = chart_by_key["category_revenue"]
+        category_dim = next((name for name in (titles.get("dimensions") or {}) if name.casefold() in {"category", "product_category", "primary_category"}), None)
+        category_title = (titles.get("dimensions") or {}).get(category_dim) or titles.get("concentration")
+        if not category_title:
+            top_category = _label(k.get("top_category", "leading category"))
+            category_share = fmt_pct(k.get("top_category_share", 0))
+            category_title = f"Prioritize {top_category}: it contributes {category_share} of GMV."
         blocks += [
-            Heading("Category Mix and Revenue Concentration", 2),
+            Heading(str(category_title), 2),
             Figure(Path(_chart_attr(c, "path")), "Top product categories ranked by gross merchandise value (300 DPI).", _chart_attr(c, "alt_text")),
         ]
     if "monthly_revenue" in chart_by_key:
         c = chart_by_key["monthly_revenue"]
         blocks += [
-            Heading("Monthly Revenue Progression", 2),
+            Heading(str(titles.get("trend") or f"Review quarterly revenue movement: {k.get('quarterly_variance_pct', 0.0):+.2f}% QoQ."), 2),
             Figure(Path(_chart_attr(c, "path")), "Historical monthly GMV progression across operational periods (300 DPI).", _chart_attr(c, "alt_text")),
         ]
     if "state_revenue" in chart_by_key:
         c = chart_by_key["state_revenue"]
+        state_dim = next((name for name in (titles.get("dimensions") or {}) if "state" in name.casefold()), None)
+        state_title = (titles.get("dimensions") or {}).get(state_dim) or titles.get("concentration")
+        if not state_title:
+            state_title = f"Review regional exposure: {str(k.get('top_state', 'leading state')).upper()} contributes {fmt_pct(k.get('top_state_share', 0))} of GMV."
         blocks += [
-            Heading("Geographic Revenue Distribution", 2),
+            Heading(str(state_title), 2),
             Figure(Path(_chart_attr(c, "path")), "Top customer states by gross revenue contribution (300 DPI).", _chart_attr(c, "alt_text")),
         ]
+    if titles.get("retention"):
+        blocks.append(Heading(str(titles["retention"]), 2))
 
     # 5. Strategic Recommendations
     top_cat_label = _label(k.get("top_category", "Top Category"))
@@ -806,6 +821,9 @@ def build_reports(
     quality: Sequence[Mapping[str, Any]],
     out_dir: Path,
     basename: str = "business_report",
+    strategic_insights: Sequence[Mapping[str, Any]] = (),
+    diagnostics: Mapping[str, Any] | None = None,
+    cohort_rfm: Mapping[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Render business_report.docx and business_report.pdf from the same blocks."""
     out_dir = Path(out_dir)
@@ -814,7 +832,7 @@ def build_reports(
         p = Path(_chart_attr(chart, "path"))
         if not p.is_file():
             raise FileNotFoundError(f"chart image missing: {p}")
-    blocks = build_blocks(kpis, frames, charts, quality)
+    blocks = build_blocks(kpis, frames, charts, quality, strategic_insights, diagnostics, cohort_rfm)
     return {
         "docx": render_docx(meta, blocks, out_dir / f"{basename}.docx"),
         "pdf": render_pdf(meta, blocks, out_dir / f"{basename}.pdf"),

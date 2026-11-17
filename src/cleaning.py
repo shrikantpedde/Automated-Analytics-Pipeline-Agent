@@ -6,6 +6,7 @@ from typing import Any
 import re
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from src.analytics_guardrails import classify_column_role
 
 
 class ColumnProfileContract(BaseModel):
@@ -21,6 +22,8 @@ class ColumnProfileContract(BaseModel):
     max: Any = None
     mean: Any = None
     median: Any = None
+    semantic_role: str | None = None
+    text_profile: dict[str, Any] | None = None
 
 
 class TableProfileContract(BaseModel):
@@ -93,7 +96,47 @@ def detect_iqr_outliers(
             normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
             dtype = str(column["type"]).upper()
             identifier_like = normalized.endswith(("id", "key", "code", "zipcode", "postalcode", "phonenumber"))
-            if not any(token in dtype for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")) or identifier_like or is_date_like_column(name):
+            role = str(column.get("semantic_role") or "")
+            sample_values = None
+            if not role and ("status" in normalized or "state" in normalized):
+                sample_values = [r[0] for r in con.execute(
+                    f"SELECT DISTINCT CAST({_sql_identifier(name)} AS VARCHAR) FROM {_sql_identifier(physical_table)} "
+                    f"WHERE {_sql_identifier(name)} IS NOT NULL LIMIT 100"
+                ).fetchall()]
+            role = role or classify_column_role(name, sample_values, dtype)
+            if role in {"free_text", "geographic_identifier", "lifecycle_status"} or identifier_like or is_date_like_column(name):
+                continue
+            if role in {"geolocation_coordinate", "bounded_ordinal"}:
+                tokens = set(re.findall(r"[a-z]+", name.casefold()))
+                if role == "geolocation_coordinate":
+                    lower, upper = (-90.0, 90.0) if tokens.intersection({"lat", "latitude"}) else (-180.0, 180.0)
+                    method = f"valid range [{lower:g}, {upper:g}]"
+                else:
+                    lower, upper, method = 1.0, 5.0, "bounded ordinal [1, 5]"
+                col, table = _sql_identifier(name), _sql_identifier(physical_table)
+                query = (
+                    "SELECT "
+                    f"{_sql_literal(source_name)} AS source_table, "
+                    f"CAST(t.{_sql_identifier('__agent_source_row__')} AS BIGINT) AS source_row, "
+                    f"{_sql_literal(name)} AS column_name, TRY_CAST(t.{col} AS DOUBLE) AS value, "
+                    f"NULL::DOUBLE AS q1, NULL::DOUBLE AS q3, NULL::DOUBLE AS iqr, "
+                    f"{lower}::DOUBLE AS lower_bound, {upper}::DOUBLE AS upper_bound "
+                    f"FROM {table} t WHERE t.{col} IS NOT NULL AND "
+                    f"(TRY_CAST(t.{col} AS DOUBLE) IS NULL OR TRY_CAST(t.{col} AS DOUBLE) < {lower} "
+                    f"OR TRY_CAST(t.{col} AS DOUBLE) > {upper})"
+                )
+                count, non_null = con.execute(
+                    f"SELECT (SELECT COUNT(*) FROM ({query}) flagged), "
+                    f"(SELECT COUNT(*) FROM {table} WHERE {col} IS NOT NULL)"
+                ).fetchone()
+                count, non_null = int(count or 0), int(non_null or 0)
+                summary.append({"table": source_name, "column": name, "method": method,
+                                "flagged_rows": count, "non_null_values": non_null,
+                                "flagged_percent": round(count * 100 / non_null, 3) if non_null else 0.0})
+                if count:
+                    queries.append(query)
+                continue
+            if not any(token in dtype for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")):
                 continue
             col = _sql_identifier(name)
             table = _sql_identifier(physical_table)

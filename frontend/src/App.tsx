@@ -1,24 +1,21 @@
 import {
-  ArrowDownToLine, ArrowLeftRight, ArrowRight, BarChart3, Check,
-  ChevronLeft, ChevronRight, CircleHelp, Database, FileSpreadsheet, FileText,
-  FolderOpen, Layers, LoaderCircle,
-  Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Table2, Trash2, Upload, X,
+  AlertCircle, ArrowDownToLine, ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, BarChart3, Check,
+  CheckCircle2, ChevronRight, Database, Eye, FileSpreadsheet, FileText,
+  FolderOpen, GitFork, Key, Layers, Layers3, LoaderCircle, Mail,
+  Moon, Network, Plus, Search, Send, ShieldCheck, Sparkles, Sun, Table2, Upload, X,
+  LayoutGrid
 } from "lucide-react";
 import {
   Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer,
-  Tooltip, XAxis, YAxis, Area, AreaChart
+  Tooltip, XAxis, YAxis, Area, AreaChart, Line, LineChart
 } from "recharts";
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { Badge, Button, Card, ProgressBar } from "./components/ui";
-import DashboardView from "./components/DashboardView";
-import DeliverablesView from "./components/DeliverablesView";
-import CodeSqlView from "./components/CodeSqlView";
-import { AppSidebar, WorkspaceTabs } from "./components/Navbar";
-import { DataModelBox, MasterTablePreview, ModelPanel, PreviewPanel } from "./components/SchemaViews";
-import { Empty, Notice, PanelTitle } from "./components/common";
-import { ExecutionLogsPanel, ExecutiveSummaryPanel, Welcome } from "./components/RunPanels";
-import type { AppView, DashboardData, EmailState, Preview, Run, Schema } from "./types";
+import { api, apiUrl } from "./services/api";
 
+type View = "overview" | "preview" | "model" | "dashboard" | "deliverables";
 type LocalFile = File & { webkitRelativePath?: string; relativePath?: string };
 type DirectoryEntry =
   | { kind: "directory"; name: string; entries: () => AsyncIterable<[string, DirectoryEntry]> }
@@ -43,131 +40,244 @@ async function readDirectory(handle: DirectoryEntry, prefix = ""): Promise<Local
   return files;
 }
 
-const supported = ".csv,.xlsx,.xls,.xlsm,.tsv,.json,.jsonl,.parquet,.sqlite,.db,.sql,.feather,.orc,.h5,.hdf5,.sav,.sas7bdat,.dta,.pkl,.pickle,.txt,.xml,.zip";
-const ext = (name: string) => "." + (name.split(".").pop() || "").toLowerCase();
-const n = (value: unknown) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? new Intl.NumberFormat("en-US").format(Number(value)) : "Not available";
-const pct = (value: number | undefined | null) => value !== null && value !== undefined && Number.isFinite(Number(value)) ? (Number(value) * 100).toFixed(1) + "%" : "Not available";
-const size = (value: number) => value < 1048576 ? Math.round(value / 1024) + " KB" : (value / 1048576).toFixed(1) + " MB";
-const prettify = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+type OutputFile = { name: string; size: number; extension: string; url: string };
+type QualityTable = {
+  raw_rows?: number;
+  cleaned_rows?: number;
+  retention?: number;
+  duplicate_rows_removed?: number;
+  empty_rows_removed?: number;
+  sparse_rows_removed?: number;
+  value_standardizations?: Array<{ column: string; from: string; to: string; rows: number; rule: string }>;
+  retention_gate_exempt?: boolean;
+  retention_gate_reason?: string;
+  columns?: Array<{ name: string; type?: string }>;
+};
+type JoinedKpi = { key: string; label: string; display: string; note?: string };
+type JoinedDataset = { file: string; row_count: number; grain: string; kpi_cards: JoinedKpi[] };
 
-const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
-  const response = await fetch(path, init);
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.detail || "The local agent request failed.");
-  return body as T;
+type Run = {
+  run_id: string;
+  created_at?: string;
+  gate_status: string;
+  quality_check_status?: string;
+  quality_warnings?: string[];
+  minimum_retention?: number;
+  table_count: number;
+  rows_in: number;
+  rows_kept: number;
+  retention: number;
+  kpis: Record<string, unknown>;
+  key_insights: string[];
+  currency?: { code: string; locale?: string; source?: string } | null;
+  joined_dataset?: JoinedDataset;
+  quality: {
+    tables?: Record<string, QualityTable>;
+    applied_relationships?: Array<Record<string, unknown>>;
+    schema_drift_warnings?: unknown[];
+    quality_warnings?: string[];
+    [key: string]: unknown;
+  };
+  files: OutputFile[];
+  llm_calls?: number | null;
+  domain_analysis?: { detected?: boolean; warnings?: string[] };
 };
 
-const fileUrl = (runId: string, fileName: string) => "/api/runs/" + encodeURIComponent(runId) + "/files/" + encodeURIComponent(fileName);
-const imageUrl = (runId: string, name: string) => "/api/runs/" + encodeURIComponent(runId) + "/images/" + encodeURIComponent(name);
+type SchemaTable = {
+  name: string;
+  role?: string;
+  rows?: number;
+  columns?: Array<{ name: string; type?: string; isPrimaryKey?: boolean; distinct_count?: number; semantic_role?: string }>;
+};
 
-const regionColors = ["#7964ef", "#38bdf8", "#34d399", "#f59e0b", "#ec4899", "#818cf8"];
+type Schema = {
+  modelName?: string;
+  factTable?: string;
+  suggested_questions?: string[];
+  tables?: SchemaTable[];
+  relationships?: Array<{ from?: string; to?: string; left?: string; right?: string; [key: string]: unknown }>;
+  [key: string]: unknown;
+};
 
-function DatasetHeader({ run, schema, preview, onViewDashboard }: {
-  run: Run;
-  schema: Schema | null;
-  preview: Preview | null;
-  onViewDashboard: () => void;
-}) {
-  const parquet = run.files.find((file) => file.extension.toLowerCase() === ".parquet" && /final|master|analytics/i.test(file.name))
-    || run.files.find((file) => file.extension.toLowerCase() === ".parquet");
-  const masterCsv = run.files.find((file) => file.name.toLowerCase().includes("final_analytics") && file.extension.toLowerCase() === ".csv")
-    || run.files.find((file) => file.extension.toLowerCase() === ".csv");
-  const tableName = (run.joined_dataset?.file || "final_analytics_dataset").replace(/\.[^.]+$/, "");
-  const schemaTable = schema?.tables?.find((table) => table.name.toLowerCase() === tableName.toLowerCase())
-    || schema?.tables?.find((table) => table.role === "fact")
-    || schema?.tables?.[0];
-  const columns = preview?.columns.length || schemaTable?.columns?.length || 0;
-  const sourceFile = parquet || masterCsv;
-  const rows = run.joined_dataset?.row_count ?? run.rows_kept;
+type Preview = {
+  filename: string;
+  columns: string[];
+  rows: Record<string, string>[];
+  page: number;
+  page_size: number;
+  page_count: number;
+  total_rows: number;
+  has_previous: boolean;
+  has_next: boolean;
+};
 
-  return <header className="dataset-header">
-    <div className="dataset-header-main">
-      <div className="dataset-title-wrap">
-        <span className="dataset-eyebrow"><Database size={13} /> ANALYTICS WORKSPACE</span>
-        <h1 className="dataset-title">final analytics dataset</h1>
-      </div>
-      <div className="dataset-meta" aria-label="Dataset metadata">
-        <span><strong>{n(rows)}</strong> rows</span>
-        <span><strong>{n(columns)}</strong> columns</span>
-        <span><strong>{sourceFile ? size(sourceFile.size) : "—"}</strong> file size</span>
-      </div>
-    </div>
-    <div className="dataset-actions">
-      {parquet ? <a href={fileUrl(run.run_id, parquet.name)} download className="workspace-action workspace-action-export">
-        <ArrowDownToLine size={14} />Export parquet
-      </a> : <button type="button" className="workspace-action workspace-action-export" disabled title="No Parquet export was generated for this run">
-        <ArrowDownToLine size={14} />Export parquet
-      </button>}
-      <button type="button" className="workspace-action" onClick={onViewDashboard}><BarChart3 size={14} />View dashboard</button>
-      <a href={`/api/runs/${encodeURIComponent(run.run_id)}/archive`} className="workspace-action workspace-action-primary" download={`${run.run_id}_deliverables.zip`}>
-        <ArrowDownToLine size={14} />Download all (.zip)
-      </a>
-    </div>
-  </header>;
+type OutputPreviewData = {
+  preview_type?: string;
+  filename: string;
+  columns?: string[];
+  rows?: Record<string, string>[];
+  page?: number;
+  page_count?: number;
+  total_rows?: number;
+  sheet_name?: string;
+  text?: string;
+  files?: Array<{ name: string; size: number }>;
+};
+
+type DashboardMetric = {
+  analysis_type?: unknown;
+  metric?: unknown;
+  period?: unknown;
+  dimension?: unknown;
+  segment?: unknown;
+  statistic?: unknown;
+  value?: unknown;
+  unit?: unknown;
+  n?: unknown;
+  [key: string]: unknown;
+};
+
+type DashboardData = {
+  available: boolean;
+  run_id: string | null;
+  summary: Record<string, unknown> | null;
+  currency?: { code: string; locale: string; source: string } | null;
+  metric_availability?: Record<string, { available: boolean; reason?: string }>;
+  charts?: Array<Record<string, unknown>>;
+  insights?: string[];
+  missing_values_handled: number;
+  metrics: { columns: string[]; rows: DashboardMetric[]; total_rows: number; truncated: boolean };
+  relational_analysis?: {
+    executed: boolean;
+    engine: string;
+    source: string;
+    query_count: number;
+    kpis: Record<string, unknown>;
+    insights: string[];
+    queries: Array<{ id: string; title: string; sql: string; columns: string[]; rows: Array<Record<string, unknown>> }>;
+  } | null;
+};
+
+type EmailState = {
+  state: "idle" | "sending" | "sent" | "error";
+  message: string;
+  progress?: number;
+  driveUrl?: string;
+};
+
+type AskResponse = {
+  answer: string;
+  provider: string;
+  citations: string[];
+  run_id: string;
+  evidence: Array<{ id: string; label: string; facts: Record<string, unknown> }>;
+  charts?: Array<Record<string, unknown>>;
+  insights?: string[];
+  error?: { message?: string } | string | null;
+};
+
+function normalizeDashboardData(value: unknown): DashboardData {
+  const source = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const sourceMetrics = source.metrics && typeof source.metrics === "object" ? source.metrics as Record<string, unknown> : {};
+  const sourceRelational = source.relational_analysis && typeof source.relational_analysis === "object"
+    ? source.relational_analysis as Record<string, unknown>
+    : null;
+  const sourceQueries = Array.isArray(sourceRelational?.queries) ? sourceRelational.queries : [];
+  const queries = sourceQueries.filter((query): query is Record<string, unknown> => Boolean(query) && typeof query === "object").map((query, index) => ({
+    id: String(query.id || `query-${index + 1}`),
+    title: String(query.title || "Relational query"),
+    sql: String(query.sql || ""),
+    columns: Array.isArray(query.columns) ? query.columns.filter((column): column is string => typeof column === "string") : [],
+    rows: Array.isArray(query.rows) ? query.rows.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === "object") : [],
+  }));
+  const sourceInsights = Array.isArray(source.insights) ? source.insights : [];
+  const rawMetricRows = Array.isArray(sourceMetrics.rows) ? sourceMetrics.rows : [];
+  return {
+    available: source.available === true,
+    run_id: typeof source.run_id === "string" ? source.run_id : null,
+    summary: source.summary && typeof source.summary === "object" ? source.summary as Record<string, unknown> : null,
+    currency: source.currency && typeof source.currency === "object" ? source.currency as DashboardData["currency"] : null,
+    metric_availability: source.metric_availability && typeof source.metric_availability === "object" ? source.metric_availability as DashboardData["metric_availability"] : {},
+    charts: Array.isArray(source.charts) ? source.charts.filter((chart): chart is Record<string, unknown> => Boolean(chart) && typeof chart === "object") : [],
+    insights: sourceInsights.filter((insight): insight is string => typeof insight === "string" && Boolean(insight.trim())),
+    missing_values_handled: Number.isFinite(Number(source.missing_values_handled)) ? Number(source.missing_values_handled) : 0,
+    metrics: {
+      columns: Array.isArray(sourceMetrics.columns) ? sourceMetrics.columns.filter((column): column is string => typeof column === "string") : [],
+      rows: rawMetricRows.filter((row): row is DashboardMetric => Boolean(row) && typeof row === "object"),
+      total_rows: Number.isFinite(Number(sourceMetrics.total_rows)) ? Number(sourceMetrics.total_rows) : rawMetricRows.length,
+      truncated: sourceMetrics.truncated === true,
+    },
+    relational_analysis: sourceRelational ? {
+      executed: sourceRelational.executed === true,
+      engine: typeof sourceRelational.engine === "string" ? sourceRelational.engine : "DuckDB",
+      source: typeof sourceRelational.source === "string" ? sourceRelational.source : "",
+      query_count: Number.isFinite(Number(sourceRelational.query_count)) ? Number(sourceRelational.query_count) : queries.length,
+      kpis: sourceRelational.kpis && typeof sourceRelational.kpis === "object" ? sourceRelational.kpis as Record<string, unknown> : {},
+      insights: Array.isArray(sourceRelational.insights) ? sourceRelational.insights.filter((insight): insight is string => typeof insight === "string" && Boolean(insight.trim())) : [],
+      queries,
+    } : null,
+  };
 }
 
-function KpiSummary({ run, schema, dashboardData, joinCount }: {
-  run: Run;
-  schema: Schema | null;
-  dashboardData: DashboardData | null;
-  joinCount: number;
-}) {
-  const kpis = run.joined_dataset?.kpi_cards || [];
-  const entityKpi = kpis.find((item) => /order|customer|product|entity|distinct|count/i.test(`${item.key} ${item.label}`));
-  const averageKpi = kpis.find((item) => /average|avg|mean/i.test(`${item.key} ${item.label}`));
-  const totalKpi = kpis.find((item) => /revenue|gmv|sales|amount|total/i.test(`${item.key} ${item.label}`) && !/avg|average|row|count|order/i.test(`${item.key} ${item.label}`));
-  const quality = dashboardData?.summary?.data_health_score ?? dashboardData?.summary?.data_quality?.after ?? run.retention * 100;
-  const score = Number.isFinite(Number(quality)) ? Math.max(0, Math.min(100, Number(quality))) : 0;
-  const tables = schema?.tables || [];
-  const count = run.joined_dataset?.row_count ?? run.rows_kept;
-  const cards: Array<{ label: string; value: string; note: string; accent: "teal" | "green" | "purple"; ring?: number }> = [
-    { label: "Total Rows", value: n(count), note: "Validated dataset records", accent: "teal" },
-    { label: "Data Quality Score", value: `${score.toFixed(1)}%`, note: "Quality and retention score", accent: "green", ring: score },
-    { label: "Join Status", value: joinCount ? "Validated" : run.table_count > 1 ? "No joins" : "Single table", note: joinCount ? `${joinCount} validated relationship${joinCount === 1 ? "" : "s"}` : "Dataset grain", accent: "purple" },
-    { label: "Primary Entity Count", value: entityKpi?.display || n(count), note: entityKpi?.label || "Primary dataset entities", accent: "teal" },
-    { label: "Total Primary Metric", value: totalKpi?.display || "Not available", note: totalKpi?.label || "No total measure detected", accent: "green" },
-    { label: "Average Metric Value", value: averageKpi?.display || "Not available", note: averageKpi?.label || `${tables.length} modeled table${tables.length === 1 ? "" : "s"}`, accent: "purple" },
-  ];
+const supported = ".csv,.xlsx,.xls,.xlsm,.tsv,.json,.jsonl,.parquet,.sqlite,.db,.sql,.feather,.orc,.h5,.hdf5,.sav,.sas7bdat,.dta,.pkl,.pickle,.txt,.xml,.zip";
+const ext = (name: string) => "." + (name.split(".").pop() || "").toLowerCase();
+const n = (value: unknown) => Number.isFinite(Number(value)) ? new Intl.NumberFormat("en-US").format(Number(value)) : "Not available";
+const pct = (value: number | undefined | null) => Number.isFinite(Number(value)) ? (Number(value) * 100).toFixed(1) + "%" : "Not available";
+const size = (value: number) => value < 1048576 ? Math.round(value / 1024) + " KB" : (value / 1048576).toFixed(1) + " MB";
+const prettify = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+const formatColumnHeader = (value: string) => value.split(/[\s_-]+/).filter(Boolean).map((part) => {
+  const token = part.toLowerCase();
+  if (["id", "gmv", "sku", "zip", "sql", "url", "api"].includes(token)) return token.toUpperCase();
+  return token.charAt(0).toUpperCase() + token.slice(1);
+}).join(" ");
 
-  return <section className="workspace-kpi-grid" aria-label="Dataset KPI summary">
-    {cards.map((card) => <article className={`workspace-kpi-card kpi-tone-${card.accent}`} key={card.label}>
-      <span className="workspace-kpi-label">{card.label}</span>
-      <div className="workspace-kpi-value-row">
-        {card.ring !== undefined && <svg className="quality-ring" viewBox="0 0 44 44" role="img" aria-label={`${card.value} data quality`}>
-          <circle className="quality-ring-track" cx="22" cy="22" r="18" />
-          <circle className="quality-ring-value" cx="22" cy="22" r="18" strokeDasharray={`${(card.ring / 100) * 113.1} 113.1`} />
-          <text x="22" y="25" textAnchor="middle">{Math.round(card.ring)}</text>
-        </svg>}
-        <strong>{card.value}</strong>
-      </div>
-      <small>{card.note}</small>
-    </article>)}
-  </section>;
+function renderInsightHighlights(value: string): ReactNode {
+  return value.split(/((?:R\$\s*|[$€£]\s*)?-?\d[\d,]*(?:\.\d+)?%?)/g).map((part, index) =>
+    /\d/.test(part) ? <strong key={index}>{part}</strong> : part,
+  );
+}
+
+const fileUrl = (runId: string, fileName: string) => apiUrl("/api/runs/" + encodeURIComponent(runId) + "/files/" + encodeURIComponent(fileName));
+const imageUrl = (runId: string, name: string) => apiUrl("/api/runs/" + encodeURIComponent(runId) + "/images/" + encodeURIComponent(name));
+
+const sidebarNavItems: Array<{ id: View; icon: typeof LayoutGrid; label: string }> = [
+  { id: "overview",     icon: LayoutGrid, label: "Overview" },
+  { id: "preview",      icon: Table2,     label: "Data Preview" },
+  { id: "model",        icon: GitFork,    label: "Data Model" },
+  { id: "dashboard",    icon: BarChart3,  label: "Insights & SQL" },
+  { id: "deliverables", icon: FileText,   label: "Deliverables & Audit" },
+];
+
+const regionColors = ["#7964ef", "#38bdf8", "#34d399", "#f59e0b", "#ec4899", "#818cf8"];
+type ChartGroup = "All" | "Revenue & Trends" | "Distributions" | "Correlations";
+const chartGroups: ChartGroup[] = ["All", "Revenue & Trends", "Distributions", "Correlations"];
+const primaryChartOrder = [
+  "chart_trend.png", "monthly_revenue.png", "category_revenue.png",
+  "category_pareto.png", "chart_distribution.png", "chart_correlation.png",
+];
+
+function chartGroupForFile(name: string): Exclude<ChartGroup, "All"> {
+  const normalized = name.toLowerCase();
+  if (/correlation|outlier|anomal|feature_importance|review_impact|delivery_delay/.test(normalized)) return "Correlations";
+  if (/trend|revenue|gmv|pareto|retention|cohort/.test(normalized)) return "Revenue & Trends";
+  return "Distributions";
 }
 
 export default function App() {
-  const [view, setView] = useState<AppView>("upload");
-  const [schemaSubTab, setSchemaSubTab] = useState<"preview" | "model">("preview");
-  const [copilotCollapsed, setCopilotCollapsed] = useState(() => window.matchMedia("(max-width: 1024px)").matches);
-  const [pipelineDepth, setPipelineDepth] = useState<"auto" | "full" | "eda" | "bi">("auto");
-  const [ingestionType, setIngestionType] = useState<"single" | "merge">("single");
+  const [view, setView] = useState<View>("overview");
   const [health, setHealth] = useState<{ llm_provider: string; llm_configured: boolean } | null>(null);
   const [offline, setOffline] = useState(false);
-  const [availableRuns, setAvailableRuns] = useState<Array<{ run_id: string; created_at: string }>>([]);
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [uploading, setUploading] = useState(false);
   const [readingFolder, setReadingFolder] = useState(false);
   const [activeFileIndex, setActiveFileIndex] = useState(0);
   const [drag, setDrag] = useState(false);
+  const [showUpload, setShowUpload] = useState(true);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [runMessage, setRunMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [run, setRun] = useState<Run | null>(null);
-  const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
-  const [dashboardLoading, setDashboardLoading] = useState(false);
-  const [dashboardError, setDashboardError] = useState("");
-  const [dashboardRefresh, setDashboardRefresh] = useState(0);
   const [recipient, setRecipient] = useState("");
   const [email, setEmail] = useState<EmailState>({ state: "idle", message: "" });
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -177,68 +287,59 @@ export default function App() {
   const [previewBusy, setPreviewBusy] = useState(false);
   const [schema, setSchema] = useState<Schema | null>(null);
   const [schemaBusy, setSchemaBusy] = useState(false);
-  const [copilotInput, setCopilotInput] = useState("");
-  const [copilotChat, setCopilotChat] = useState<Array<{ from: "user" | "copilot"; text: string }>>([]);
+  const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
+  const [dashboardBusy, setDashboardBusy] = useState(false);
+  const [dashboardError, setDashboardError] = useState("");
+  const [askOpen, setAskOpen] = useState(false);
+  const [chartGroup, setChartGroup] = useState<ChartGroup>("All");
+  const [showAllCharts, setShowAllCharts] = useState(false);
+  const [showAllInsights, setShowAllInsights] = useState(false);
+  const [lightboxChart, setLightboxChart] = useState<OutputFile | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [showSearchModal, setShowSearchModal] = useState(false);
+  const [themeMode, setThemeMode] = useState<"dark" | "light">(() =>
+    window.localStorage.getItem("datapilot-theme") === "light" ? "light" : "dark",
+  );
   const fileRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Initial load: check health and fetch available runs (do NOT auto-load latest run)
+  // Start with an empty workspace; only load a run after an explicit upload.
   useEffect(() => {
     api<{ llm_provider: string; llm_configured: boolean }>("/api/health")
       .then(setHealth)
       .catch(() => setOffline(true));
-
-    api<{ runs: Array<{ run_id: string; created_at: string }> }>("/api/runs")
-      .then((data) => {
-        if (data.runs && data.runs.length > 0) {
-          setAvailableRuns(data.runs);
-        }
-      })
-      .catch(() => {});
   }, []);
 
-  // Keep the last fetched dashboard payload available while moving between app views and across refreshes.
   useEffect(() => {
-    let current = true;
-    const runId = run?.run_id;
-    const cacheKey = runId ? `datapilot-dashboard:${runId}` : "datapilot-dashboard:latest";
-    let cachedDashboard = false;
-    try {
-      const cached = localStorage.getItem(cacheKey);
-      if (cached && current) {
-        setDashboardData(JSON.parse(cached) as DashboardData);
-        cachedDashboard = true;
-      }
-    } catch {
-      // Ignore malformed or unavailable browser storage and fetch fresh data below.
+    document.documentElement.dataset.theme = themeMode;
+    document.documentElement.style.colorScheme = themeMode;
+    window.localStorage.setItem("datapilot-theme", themeMode);
+  }, [themeMode]);
+
+  useEffect(() => {
+    if (!run) {
+      setDashboardData(null);
+      setDashboardError("");
+      return;
     }
-    if (!cachedDashboard) setDashboardData(null);
-    setDashboardLoading(true);
+    let cancelled = false;
+    setDashboardBusy(true);
     setDashboardError("");
-    const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
-    api<DashboardData>(`/api/dashboard-data${query}`)
-      .then((data) => {
-        if (!current) return;
-        setDashboardData(data);
-        const key = data.run_id ? `datapilot-dashboard:${data.run_id}` : cacheKey;
-        try {
-          // Keep cache size modest; the live response remains in React state for this session.
-          localStorage.setItem(key, JSON.stringify({
-            ...data,
-            metrics: { ...data.metrics, rows: data.metrics.rows.slice(0, 500), truncated: data.metrics.truncated || data.metrics.rows.length > 500 },
-          }));
-        } catch {
-          // Storage can be disabled or full; in-memory dashboard state still works.
-        }
-      })
+    api<unknown>("/api/dashboard-data?run_id=" + encodeURIComponent(run.run_id))
+      .then((value) => { if (!cancelled) setDashboardData(normalizeDashboardData(value)); })
       .catch((failure) => {
-        if (current) setDashboardError(failure instanceof Error ? failure.message : "Could not load dashboard data.");
+        if (!cancelled) setDashboardError(failure instanceof Error ? failure.message : "Dashboard metrics could not be loaded.");
       })
-      .finally(() => { if (current) setDashboardLoading(false); });
-    return () => { current = false; };
-  }, [run?.run_id, dashboardRefresh]);
+      .finally(() => { if (!cancelled) setDashboardBusy(false); });
+    return () => { cancelled = true; };
+  }, [run?.run_id]);
+
+  useEffect(() => {
+    setChartGroup("All");
+    setShowAllCharts(false);
+    setShowAllInsights(false);
+    setLightboxChart(null);
+  }, [run?.run_id]);
 
   // Keyboard shortcut: Ctrl+K for search
   useEffect(() => {
@@ -246,36 +347,20 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShowSearchModal((prev) => !prev);
-      } else if (e.key === "Escape" && showSearchModal) {
-        setShowSearchModal(false);
+      } else if (e.key === "Escape") {
+        if (showSearchModal) setShowSearchModal(false);
+        else if (lightboxChart) setLightboxChart(null);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [showSearchModal]);
+  }, [showSearchModal, lightboxChart]);
 
   useEffect(() => {
     if (showSearchModal) {
       setTimeout(() => searchInputRef.current?.focus(), 50);
     }
   }, [showSearchModal]);
-
-  const loadRunById = useCallback(async (runId: string) => {
-    try {
-      setBusy(true);
-      setError("");
-      const runData = await api<Run>("/api/runs/" + encodeURIComponent(runId));
-      setRun(runData);
-      setPreview(null);
-      setPreviewFile("");
-      setPreviewPage(1);
-      setView("dashboard");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load run details.");
-    } finally {
-      setBusy(false);
-    }
-  }, []);
 
   const addFiles = useCallback((incoming: File[]) => {
     if (busy || uploading) {
@@ -371,9 +456,23 @@ export default function App() {
     form.append("use_ai", "true");
     form.append("allow_pickle", "false");
 
+    const refreshCompletedRun = async (jobId: string, runId: string) => {
+      try {
+        const status = await api<{ exports_status?: string }>("/api/jobs/" + jobId);
+        if (status.exports_status === "ready") {
+          const refreshed = await api<Run>("/api/runs/" + encodeURIComponent(runId));
+          setRun((current) => current?.run_id === runId ? refreshed : current);
+        } else if (status.exports_status === "building") {
+          window.setTimeout(() => void refreshCompletedRun(jobId, runId), 1200);
+        }
+      } catch {
+        // Core analysis remains available; artifact refresh is best-effort after server restarts.
+      }
+    };
+
     const poll = async (jobId: string) => {
       try {
-        const job = await api<{ status: string; message: string; result?: Run }>("/api/jobs/" + jobId);
+        const job = await api<{ status: string; message: string; result?: Run; exports_status?: string }>("/api/jobs/" + jobId);
         setRunMessage(job.message);
         if (job.status === "completed" && job.result) {
           setRun(job.result);
@@ -382,12 +481,10 @@ export default function App() {
           setPreviewPage(1);
           setFiles([]);
           setActiveFileIndex(0);
-          setView("dashboard");
+          setShowUpload(false);
+          setView("overview");
           setBusy(false);
-          // Refresh available runs list
-          api<{ runs: Array<{ run_id: string; created_at: string }> }>("/api/runs")
-            .then((data) => setAvailableRuns(data.runs || []))
-            .catch(() => {});
+          if (job.exports_status === "building") void refreshCompletedRun(jobId, job.result.run_id);
           return;
         }
         if (job.status === "failed") {
@@ -409,8 +506,8 @@ export default function App() {
             setPreviewPage(1);
             setFiles([]);
             setActiveFileIndex(0);
-            setView("dashboard");
-            setAvailableRuns(data.runs);
+            setShowUpload(false);
+            setView("overview");
             setBusy(false);
             return;
           }
@@ -423,12 +520,12 @@ export default function App() {
     };
 
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/runs");
+    xhr.open("POST", apiUrl("/api/runs"));
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) setUploadPct(Math.round(event.loaded / event.total * 100));
     };
     xhr.onerror = () => {
-      setError("Could not reach the local analysis API. Make sure the server is running on port 8787.");
+      setError("Could not reach the analysis API. Verify VITE_API_URL and confirm the backend is available.");
       setBusy(false);
       setUploading(false);
       setUploadPct(null);
@@ -514,10 +611,7 @@ export default function App() {
   useEffect(() => {
     if (!run) return;
     const csvs = run.files.filter((file) => file.extension === ".csv");
-    const chosen = previewFile
-      || csvs.find((file) => file.name === run.joined_dataset?.file)?.name
-      || csvs.find((file) => file.name.includes("master") || file.name.includes("cleaned"))?.name
-      || csvs[0]?.name;
+    const chosen = previewFile || csvs.find((file) => file.name.includes("master") || file.name.includes("cleaned"))?.name || csvs[0]?.name;
     if (!chosen) return;
     if (!previewFile) { setPreviewFile(chosen); return; }
 
@@ -586,176 +680,47 @@ export default function App() {
     ];
   }, [run]);
 
-  // Dynamic activity log for Copilot panel
-  const activityLog = useMemo(() => {
-    if (!run) return [];
-    const tables = run.quality?.tables || {};
-    const tableNames = Object.keys(tables);
-    const dupsRemoved = Object.values(tables).reduce((s, t) => s + (t.duplicate_rows_removed || 0), 0);
-    const rels = Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : [];
-    const log: Array<{ title: string; sub: string }> = [];
-
-    log.push({
-      title: `Scanned ${tableNames.length || run.table_count} tables`,
-      sub: tableNames.length > 0 ? tableNames.map((t) => `${t}.csv`).join(" · ") : `${run.table_count} source dataset(s)`,
-    });
-
-    if (dupsRemoved > 0) {
-      const parts = Object.entries(tables)
-        .filter(([, t]) => (t.duplicate_rows_removed || 0) > 0)
-        .map(([name, t]) => `${name} ${t.duplicate_rows_removed}`);
-      log.push({
-        title: `Removed ${n(dupsRemoved)} duplicate rows`,
-        sub: parts.join(" · ") + " · every drop audited",
-      });
-    } else {
-      log.push({
-        title: `Validated row integrity`,
-        sub: `${n(run.rows_kept)} rows passed deduplication & schema invariants`,
-      });
-    }
-
-    const sparseRemoved = Object.values(tables).reduce((s, t) => s + (t.sparse_rows_removed || 0), 0);
-    if (sparseRemoved > 0) {
-      log.push({
-        title: `Removed ${n(sparseRemoved)} near-empty rows`,
-        sub: "rows with almost no data; keeping them would force invented values",
-      });
-    }
-    const standardized = Object.values(tables).flatMap((t) => t.value_standardizations || []);
-    if (standardized.length > 0) {
-      const columns = Array.from(new Set(standardized.map((item) => item.column)));
-      log.push({
-        title: `Standardized ${n(standardized.length)} inconsistent values`,
-        sub: `${columns.join(", ")} · listed in value_standardization_log.csv`,
-      });
-    }
-
-    if (rels.length > 0) {
-      const links = rels.map((r: Record<string, unknown>) => {
-        const from = String(r.from || r.left || "").split(".")[0];
-        const to = String(r.to || r.right || "").split(".")[0];
-        return `${from} → ${to}`;
-      });
-      log.push({
-        title: `Validated ${rels.length} join ${rels.length === 1 ? "key" : "keys"}`,
-        sub: links.join(", "),
-      });
-    }
-
-    if (run.joined_dataset) {
-      log.push({
-        title: `Built ${run.joined_dataset.file} via DuckDB`,
-        sub: `${n(run.joined_dataset.row_count)} rows · ${run.joined_dataset.grain || "master grain"}`,
-      });
-    }
-
-    if (run.files.some((f) => f.name.includes("measures.dax"))) {
-      log.push({
-        title: "Generated DAX measures + schema",
-        sub: "Power BI ready tabular metrics",
-      });
-    }
-
-    const reportFiles = run.files.filter((f) => [".pdf", ".docx"].includes(f.extension));
-    log.push({
-      title: "Wrote business reports",
-      sub: `${reportFiles.map((f) => f.extension.replace(".", "").toUpperCase()).join(" + ")} · ${run.files.length} deliverables total`,
-    });
-
-    return log;
-  }, [run]);
-
-  // Copilot answer generator
-  const handleCopilotAsk = (question: string) => {
-    if (!question.trim()) return;
-    const q = question.trim();
-    const userMsg = { from: "user" as const, text: q };
-    let reply = "";
-
-    const lower = q.toLowerCase();
-    if (lower.includes("why") && (lower.includes("lose") || lower.includes("removed") || lower.includes("drop") || lower.includes("row"))) {
-      const dups = Object.entries(run?.quality?.tables || {}).map(([name, t]) => `${name}: ${t.duplicate_rows_removed || 0} duplicates, ${(t.empty_rows_removed || 0) + (t.sparse_rows_removed || 0)} blank/near-empty rows, ${(t.value_standardizations || []).length} inconsistent values standardized`).join("; ");
-      reply = `DataPilot applied strict invariant cleaning: ${dups || "no rows were removed; 100% retention achieved."}`;
-    } else if (lower.includes("revenue") || lower.includes("top") || lower.includes("sales") || lower.includes("kpi")) {
-      const cards = datasetKpiCards.map((card) => `${card.label}: ${card.display}`);
-      reply = cards.length
-        ? `Key metrics for this dataset (${n(run?.joined_dataset?.row_count || run?.rows_kept)} records): ${cards.join("; ")}.`
-        : `Summary: ${n(run?.rows_kept)} rows kept across ${run?.table_count} table(s). Quality gate status is ${run?.gate_status}.`;
-    } else if (lower.includes("email") || lower.includes("finance") || lower.includes("share")) {
-      reply = `You can email all deliverables directly from the 'Deliverables & Email' tab or the 'Email report' button in the header. Enter one or more comma-separated addresses.`;
-      setView("deliverables");
-    } else if (lower.includes("deliverable") || lower.includes("file") || lower.includes("download")) {
-      reply = `This run generated ${run?.files.length || 0} deliverable files including reports (PDF/DOCX), cleaned tables (CSV), and Power BI assets (DAX/M). Click 'Download all (.zip)' in the header to download the full package.`;
-    } else {
-      reply = `Run ${run?.run_id}: ${run?.table_count} table(s) analyzed with ${pct(run?.retention)} row retention. Quality gate passed with status ${run?.gate_status}.`;
-    }
-
-    setCopilotChat((prev) => [...prev, userMsg, { from: "copilot", text: reply }]);
-    setCopilotInput("");
-  };
-
   // Deliverables category breakdown for search & download center
   const csvFiles = run?.files.filter((file) => file.extension === ".csv") || [];
   const chartFiles = run?.files.filter((file) => [".png", ".jpg", ".jpeg"].includes(file.extension) && !file.name.toLowerCase().includes("model_schema")) || [];
+  const prioritizedChartFiles = [...chartFiles].sort((left, right) => {
+    const leftPriority = primaryChartOrder.indexOf(left.name.toLowerCase());
+    const rightPriority = primaryChartOrder.indexOf(right.name.toLowerCase());
+    return (leftPriority < 0 ? 100 : leftPriority) - (rightPriority < 0 ? 100 : rightPriority)
+      || left.name.localeCompare(right.name);
+  });
+  const filteredChartFiles = chartGroup === "All"
+    ? prioritizedChartFiles
+    : prioritizedChartFiles.filter((file) => chartGroupForFile(file.name) === chartGroup);
+  const visibleChartFiles = showAllCharts ? filteredChartFiles : filteredChartFiles.slice(0, 6);
 
   // KPI cards come from the dataset itself: the backend profiles the final table and proposes
   // cards for the categories, measures and time span it actually contains (sales data still
   // gets revenue / order cards). "Joined rows" is skipped because TOTAL ROWS already shows it.
   const joinCount = Array.isArray(run?.quality?.applied_relationships) ? run!.quality.applied_relationships.length : 0;
   const datasetKpiCards = useMemo(() => {
-    const rawCards = run?.joined_dataset?.kpi_cards ?? [];
-    const filtered = rawCards.filter((card) => card.key !== "joined_rows" && card.display);
-
-    // Process and normalize KPI cards
-    const processed = filtered.map((card) => {
-      const isRowCount =
-        card.key === "olist_total_orders" ||
-        card.key === "distinct_orders" ||
-        card.display === "99,441" ||
-        card.display === "99441";
-
-      // Fix KPI Data Binding Bug: If a card was labeled Revenue/GMV but actually contains row/order count (99,441)
-      if (isRowCount && /revenue/i.test(card.label)) {
-        return {
-          ...card,
-          label: "ANALYZED ORDERS",
-          note: "Unique validated orders in master dataset",
-        };
-      }
-
-      // If it's Total orders, label clearly as ANALYZED ORDERS
-      if (/total orders/i.test(card.label)) {
-        return {
-          ...card,
-          label: "ANALYZED ORDERS",
-          note: "Unique validated orders in master dataset",
-        };
-      }
-
-      // If it's Gross merchandise value, label as TOTAL REVENUE (GMV)
-      if (/gross merchandise value/i.test(card.label)) {
-        return {
-          ...card,
-          label: "TOTAL REVENUE (GMV)",
-          note: card.note || "From master dataset",
-        };
-      }
-
-      return card;
+    const availability = run?.quality?.business_analysis as { metric_availability?: Record<string, { available?: boolean }> } | undefined;
+    const cards = (run?.joined_dataset?.kpi_cards ?? []).filter((card) => {
+      if (card.key === "joined_rows" || !card.display) return false;
+      const label = `${card.key} ${card.label}`.toLowerCase();
+      if (/profit margin|profit_margin/.test(label) && availability?.metric_availability?.profit_margin_pct?.available === false) return false;
+      if (/profit/.test(label) && !/margin/.test(label) && availability?.metric_availability?.profit?.available === false) return false;
+      return true;
     });
-
-    // Sort to prioritize Total Revenue first, then Analyzed Orders
-    processed.sort((a, b) => {
-      const aIsRev = /revenue|gmv/i.test(a.label);
-      const bIsRev = /revenue|gmv/i.test(b.label);
-      if (aIsRev && !bIsRev) return -1;
-      if (!aIsRev && bIsRev) return 1;
-      return 0;
-    });
-
-    return processed.slice(0, 4);
+    return cards.slice(0, joinCount > 0 ? 3 : 4);
   }, [run, joinCount]);
+
+  const topInsights = useMemo(() => {
+    const seen = new Set<string>();
+    return (run?.key_insights || []).map((item) => String(item || "").trim()).filter((item) => {
+      const normalized = item.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      if (!normalized || seen.has(normalized)) return false;
+      seen.add(normalized);
+      return true;
+    });
+  }, [run?.key_insights]);
+  const profileTables = Object.entries(run?.quality.tables || {});
+  const profiledColumnCount = profileTables.reduce((total, [, table]) => total + (table.columns?.length || 0), 0);
 
   const totalBytes = files.reduce((total, file) => total + file.size, 0);
   const tooLarge = files.some((file) => file.size > 200 * 1024 * 1024);
@@ -782,139 +747,31 @@ export default function App() {
       .slice(0, 6);
   }, [preview]);
 
-  const renderUploadCard = (isDrawer = false) => (
-    <Card className="upload-card" style={isDrawer ? { marginBottom: 20 } : undefined}>
-      <div className="upload-head">
-        <div className="upload-title">
-          <div className="title-icon"><Upload size={17} /></div>
-          <div>
-            <h2>{isDrawer ? "New Analysis / Ingestion" : "Start Analysis with Your Data"}</h2>
-            <p>
-              {isDrawer
-                ? "Choose a folder, ZIP archive, or multiple CSV/Excel/Parquet files to launch a new analysis session."
-                : "Choose a folder, ZIP archive, or multiple CSV/Excel/Parquet files. Single-action flow: click \"Run analysis\" to upload and execute."}
-            </p>
-          </div>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <Badge>{files.length} selected</Badge>
-        </div>
-      </div>
-
-      <div
-        className={"dropzone" + (drag ? " drag-active" : "")}
-        aria-busy={busy || uploading}
-        onDragEnter={(event) => { event.preventDefault(); setDrag(true); }}
-        onDragOver={(event) => event.preventDefault()}
-        onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDrag(false); }}
-        onDrop={onDrop}
-      >
-        <div className="drop-icon"><FileSpreadsheet size={23} /></div>
-        <div className="drop-copy">
-          <strong>{drag ? "Drop files to add them" : "Drag files here to add them"}</strong>
-          <small>CSV · Excel (.xlsx, .xls) · JSON · ZIP archives · Parquet · SQLite · TSV</small>
-        </div>
-        <div className="drop-actions">
-          <Button variant="secondary" onClick={() => void chooseFolder()} disabled={busy || uploading || readingFolder}>
-            <FolderOpen size={15} />{readingFolder ? "Reading folder…" : "Choose folder"}
-          </Button>
-          <Button variant="outline" onClick={() => fileRef.current?.click()} disabled={busy || uploading}>
-            <Upload size={15} />Browse files
-          </Button>
-        </div>
-      </div>
-      <input ref={fileRef} className="sr-only" type="file" multiple accept={supported} onChange={onInput} />
-
-      {/* Immediate File Feedback Badge */}
-      {files.length > 0 && (
-        <div className="file-summary-card">
-          <div className="file-badge-info">
-            <strong>{activeFile ? activeFile.name : `${files.length} Files Selected`}</strong>
-            <div className="file-badge-tags">
-              <span className="file-pill pill-ext">{activeFile ? ext(activeFile.name).toUpperCase().slice(1) : "MULTI"}</span>
-              <span className="file-pill pill-size">{size(activeFile ? activeFile.size : totalBytes)}</span>
-              <span className="file-pill pill-count">{files.length} {files.length === 1 ? "table" : "tables staged"}</span>
-              <span className="file-pill pill-status">Ready for Ingestion</span>
-            </div>
-          </div>
-          <button
-            className="text-button"
-            onClick={() => { setFiles([]); setActiveFileIndex(0); setRunMessage(""); }}
-            disabled={busy || uploading}
-          >
-            Remove all
-          </button>
-        </div>
-      )}
-
-      {/* Workspace Configuration Card */}
-      <div className="workspace-config-card">
-        <div className="config-header">
-          <SlidersHorizontal size={14} style={{ color: "var(--accent-primary, #6366f1)" }} />
-          <span>Workspace Configuration</span>
-        </div>
-        <div className="config-grid">
-          <div className="config-field">
-            <label htmlFor={isDrawer ? "drawer-pipeline-depth" : "landing-pipeline-depth"}>
-              <span>Pipeline Depth</span>
-              <small>Processing stages & deliverables</small>
-            </label>
-            <select
-              id={isDrawer ? "drawer-pipeline-depth" : "landing-pipeline-depth"}
-              className="config-select"
-              value={pipelineDepth}
-              onChange={(e) => setPipelineDepth(e.target.value as any)}
-            >
-              <option value="auto">Auto (Recommended)</option>
-              <option value="full">Full Pipeline (Ingest + Model + BI)</option>
-              <option value="eda">EDA Only (Profiling & Statistics)</option>
-              <option value="bi">BI Only (DAX & Dashboards)</option>
-            </select>
-          </div>
-
-          <div className="config-field">
-            <label>
-              <span>Ingestion Type</span>
-              <small>Relational schema strategy</small>
-            </label>
-            <div className="ingestion-toggle-group">
-              <button
-                type="button"
-                className={`ingestion-toggle-btn ${ingestionType === "single" ? "active" : ""}`}
-                onClick={() => setIngestionType("single")}
-              >
-                Single Dataset
-              </button>
-              <button
-                type="button"
-                className={`ingestion-toggle-btn ${ingestionType === "merge" ? "active" : ""}`}
-                onClick={() => setIngestionType("merge")}
-              >
-                Multi-File Merge
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="run-row" style={{ marginTop: 14 }}>
-        <span><ShieldCheck size={14} /> Local-first DuckDB processing <i /> Multi-table automated star-schema</span>
-        <Button variant="primary" onClick={startAnalysis} disabled={!files.length || busy || uploading || tooLarge}>
-          {uploading ? <><LoaderCircle className="spin" size={16} />Uploading {uploadPct ?? 0}%</> : busy ? <><LoaderCircle className="spin" size={16} />Analyzing...</> : <>Run analysis <ArrowRight size={15} /></>}
-        </Button>
-      </div>
-
-      {busy && (
-        <div className="run-progress">
-          <ProgressBar value={uploading ? uploadPct ?? 0 : 100} label={uploading ? "Uploading selected files to the local agent..." : runMessage} />
-        </div>
-      )}
-    </Card>
-  );
-
   return (
-    <div className={`app-shell${copilotCollapsed ? " copilot-collapsed" : ""}`}>
-      <AppSidebar view={view} onNavigate={setView} />
+    <div className="app-shell" data-theme={themeMode}>
+      {/* ── Left Icon Rail Sidebar ── */}
+      <aside className="sidebar icon-rail" aria-label="Main Navigation">
+        <div className="rail-brand">
+          <div className="brand-mark" title="DataPilot AI"><Sparkles size={18} /></div>
+        </div>
+        <nav className="rail-nav">
+          {sidebarNavItems.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                title={item.label}
+                aria-label={item.label}
+                aria-current={view === item.id ? "page" : undefined}
+                className={"rail-btn" + (view === item.id ? " active" : "")}
+                onClick={() => setView(item.id)}
+              >
+                <Icon size={18} />
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
 
       {/* ── Main Workspace Column ── */}
       <div className="main-column">
@@ -942,58 +799,25 @@ export default function App() {
           </div>
 
           <div className="topbar-right">
-            {availableRuns.length > 0 && (
-              <div className="run-select-wrapper" style={{ position: "relative", display: "flex", alignItems: "center", gap: 6 }}>
-                <select
-                  className="run-select-dropdown"
-                  value={run?.run_id || ""}
-                  onChange={(e) => { if (e.target.value) void loadRunById(e.target.value); }}
-                  title="Switch between past runs"
-                  aria-label="Select analysis run"
-                  style={{ paddingRight: "36px" }}
-                >
-                  {availableRuns.map((r) => (
-                    <option key={r.run_id} value={r.run_id}>
-                      {r.run_id} ({new Date(r.created_at).toLocaleDateString()})
-                    </option>
-                  ))}
-                </select>
-                {run && availableRuns.length > 1 && (
-                  <button
-                    type="button"
-                    className="run-delete-btn"
-                    onClick={async () => {
-                      if (!run || !window.confirm(`Delete run ${run.run_id}? This cannot be undone.`)) return;
-                      try {
-                        await api<{ status: string }>("/api/runs/" + encodeURIComponent(run.run_id), { method: "DELETE" });
-                        setAvailableRuns((prev) => prev.filter((r) => r.run_id !== run.run_id));
-                        if (run.run_id === run?.run_id) {
-                          setRun(null);
-                          setDashboardData(null);
-                          setPreview(null);
-                          setSchema(null);
-                          setView("upload");
-                        }
-                      } catch (err) {
-                        setError(err instanceof Error ? err.message : "Failed to delete run.");
-                      }
-                    }}
-                    title="Delete this run"
-                    aria-label="Delete run"
-                    style={{ position: "absolute", right: "6px", top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", padding: 4, color: "#ef4444", lineHeight: 1 }}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                )}
-              </div>
-            )}
-
+            <button className="ask-ai-trigger" type="button" onClick={() => setAskOpen(true)}>
+              <Sparkles size={14} /><span>Ask AI</span>
+            </button>
+            <button
+              className="theme-toggle"
+              type="button"
+              onClick={() => setThemeMode(themeMode === "dark" ? "light" : "dark")}
+              aria-label={themeMode === "dark" ? "Switch to light day mode" : "Switch to dark mode"}
+              title={themeMode === "dark" ? "Light day mode" : "Dark mode"}
+            >
+              {themeMode === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+              <span>{themeMode === "dark" ? "Light mode" : "Dark mode"}</span>
+            </button>
             <span className={"connection pill-engine" + (offline ? " offline" : "")}>
-              <i style={{ background: offline ? "#f2b854" : "#50d4a1" }} />
+              <i style={{ background: offline ? "var(--accent-warning)" : "var(--accent-primary)" }} />
               {offline ? "Engine Offline" : "DuckDB Engine Ready"}
             </span>
             <span className={"connection pill-llm" + (!health?.llm_configured ? " offline" : "")}>
-              <i style={{ background: health?.llm_configured ? "#50d4a1" : "#f2b854" }} />
+              <i style={{ background: health?.llm_configured ? "var(--accent-primary)" : "var(--accent-warning)" }} />
               {health?.llm_configured ? `LLM Connected (${health.llm_provider})` : "Deterministic Mode"}
             </span>
             <div className="avatar avatar-top" title="DataPilot AI User">DP</div>
@@ -1001,13 +825,170 @@ export default function App() {
         </header>
 
         <main className="page-content">
-          {offline && <Notice tone="error" message="Local API is not responding. Start the DataPilot API at http://127.0.0.1:8787, then refresh this page." />}
+          {offline && <Notice tone="error" message="The DataPilot API is not responding at the configured API endpoint. Check the VITE_API_URL setting and restart the app." />}
           {error && <Notice tone="error" message={error} onClose={() => setError("")} />}
 
-          {run && view !== "upload" ? (
+          {/* ── Upload Card / Drawer ── */}
+          {showUpload && (
+            <Card className="upload-card">
+              <div className="upload-head">
+                <div className="upload-title">
+                  <div className="title-icon"><Upload size={17} /></div>
+                  <div>
+                    <h2>Start Analysis with Your Data</h2>
+                    <p>Choose a folder, ZIP archive, or multiple CSV/Excel/Parquet files. Single-action flow: click "Run analysis" to upload and execute.</p>
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Badge>{files.length} selected</Badge>
+                  {run && (
+                    <button className="icon-button" onClick={() => setShowUpload(false)} title="Close upload drawer">
+                      <X size={15} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div
+                className={"dropzone" + (drag ? " drag-active" : "")}
+                aria-busy={busy || uploading}
+                onDragEnter={(event) => { event.preventDefault(); setDrag(true); }}
+                onDragOver={(event) => event.preventDefault()}
+                onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDrag(false); }}
+                onDrop={onDrop}
+              >
+                <div className="drop-icon"><FileSpreadsheet size={23} /></div>
+                <div className="drop-copy">
+                  <strong>{drag ? "Drop files to add them" : "Drag files here to add them"}</strong>
+                  <small>CSV · Excel (.xlsx, .xls) · JSON · ZIP archives · Parquet · SQLite · TSV</small>
+                </div>
+                <div className="drop-actions">
+                  <Button variant="secondary" onClick={() => void chooseFolder()} disabled={busy || uploading || readingFolder}>
+                    <FolderOpen size={15} />{readingFolder ? "Reading folder…" : "Choose folder"}
+                  </Button>
+                  <Button variant="outline" onClick={() => fileRef.current?.click()} disabled={busy || uploading}>
+                    <Upload size={15} />Browse files
+                  </Button>
+                </div>
+              </div>
+              <input ref={fileRef} className="sr-only" type="file" multiple accept={supported} onChange={onInput} />
+
+              {files.length > 0 && (
+                <div className="file-queue">
+                  <div className="queue-header">
+                    <strong>{files.length} selected tables and files</strong>
+                    <button className="text-button" onClick={() => { setFiles([]); setActiveFileIndex(0); setRunMessage(""); }} disabled={busy || uploading}>Remove all</button>
+                  </div>
+                  <nav className="file-navigation" role="tablist" aria-label="Selected input files">
+                    {files.map((file, index) => (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeFileIndex === index}
+                        className={activeFileIndex === index ? "file-nav-item active" : "file-nav-item"}
+                        key={localPath(file) + file.size + file.lastModified}
+                        title={localPath(file)}
+                        onClick={() => setActiveFileIndex(index)}
+                      >
+                        <i>{String(index + 1).padStart(2, "0")}</i><span>{file.name}</span>
+                      </button>
+                    ))}
+                  </nav>
+                  {activeFile && (
+                    <div className="queue-row queue-selected-file">
+                      <span className="file-ext">{ext(activeFile.name).slice(1, 5).toUpperCase()}</span>
+                      <span className="queue-name">
+                        <strong>{activeFile.name}</strong>
+                        <small>{localPath(activeFile)}</small>
+                      </span>
+                      <small>{size(activeFile.size)}</small>
+                      <button
+                        className="icon-button"
+                        onClick={() => {
+                          const index = files.indexOf(activeFile);
+                          setFiles((current) => current.filter((item) => item !== activeFile));
+                          setActiveFileIndex(Math.max(0, Math.min(index, files.length - 2)));
+                        }}
+                        disabled={busy || uploading}
+                        aria-label={"Remove " + activeFile.name}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  )}
+                  <div className="queue-foot">{files.length} files · {size(totalBytes)} total <span>200 MB per file · 1 GB per run</span></div>
+                </div>
+              )}
+
+              <div className="run-row">
+                <span><ShieldCheck size={14} /> Local-first DuckDB processing <i /> Multi-table automated star-schema</span>
+                <Button variant="primary" onClick={startAnalysis} disabled={!files.length || busy || uploading || tooLarge}>
+                  {uploading ? <><LoaderCircle className="spin" size={16} />Uploading {uploadPct ?? 0}%</> : busy ? <><LoaderCircle className="spin" size={16} />Analyzing...</> : <>Run analysis <ArrowRight size={15} /></>}
+                </Button>
+              </div>
+
+              {busy && (
+                <div className="run-progress">
+                  <ProgressBar value={uploading ? uploadPct ?? 0 : 100} label={uploading ? "Uploading selected files to the local agent..." : runMessage} />
+                </div>
+              )}
+            </Card>
+          )}
+
+          {run ? (
             <>
               {/* ── Hero Header ── */}
-              <DatasetHeader run={run} schema={schema} preview={preview} onViewDashboard={() => setView("dashboard")} />
+              <div className="hero-header">
+                <div className="hero-header-top">
+                  <span className="hero-label">ANALYSIS COMPLETE</span>
+                  <div className="hero-actions">
+                    <button className="hero-btn hero-btn-new" onClick={() => { setShowUpload(!showUpload); setView("overview"); }}>
+                      <Plus size={14} />New analysis
+                    </button>
+                  </div>
+                </div>
+
+                <div className="hero-main-row">
+                  <div className="hero-left">
+                    <h1 className="hero-title">
+                      {run.joined_dataset?.file?.replace(".csv", "").replace(/_/g, " ") || run.run_id.replace("run_", "Run ")}
+                    </h1>
+                    <div className="hero-stats">
+                      <span className="hero-stat-pill">{run.table_count} {run.table_count === 1 ? "table" : "tables"}</span>
+                      <span className="hero-stat-pill">{n(run.rows_in)} rows received</span>
+                      <span className="hero-stat-pill">{n(run.rows_kept)} kept</span>
+                      <span className="hero-stat-pill">{run.files.length} deliverables</span>
+                    </div>
+                  </div>
+
+                  <div className="hero-btns">
+                    <button
+                      className={`hero-action-btn ${run.gate_status === "PASS" ? "hero-action-green" : "hero-action-amber"}`}
+                      onClick={() => setView("overview")}
+                    >
+                      {run.gate_status === "PASS" ? <Check size={14} /> : <AlertCircle size={14} />}
+                      {run.gate_status === "PASS" ? "Quality gate passed" : `Quality: ${run.gate_status}`}
+                    </button>
+
+                    <button className="hero-action-btn hero-action-outline" onClick={() => setView("dashboard")} title="View Interactive Dynamic Dashboard">
+                      <BarChart3 size={14} />View Dashboard
+                    </button>
+
+                    <button className="hero-action-btn hero-action-outline" onClick={() => setView("deliverables")}>
+                      <Mail size={14} />Email report
+                    </button>
+
+                    <a
+                      href={apiUrl(`/api/runs/${encodeURIComponent(run.run_id)}/archive`)}
+                      className="hero-action-btn hero-action-purple"
+                      download={`${run.run_id}_deliverables.zip`}
+                      style={{ textDecoration: "none" }}
+                    >
+                      <ArrowDownToLine size={14} />Download all (.zip)
+                    </a>
+                  </div>
+                </div>
+              </div>
 
               {/* ── Agent Pipeline Stage Tracker ── */}
               <div className="pipeline-tracker">
@@ -1026,12 +1007,7 @@ export default function App() {
                           </div>
                           <span className="pipeline-step-label">{stage.label}</span>
                           <span className="pipeline-step-sub">{stage.sub}</span>
-                          <span className="pipeline-badge"><Check size={11} /> completed</span>
-                          <time className="pipeline-timestamp" dateTime={run.created_at || undefined} title="Run execution timestamp">
-                            {run.created_at && Number.isFinite(new Date(run.created_at).getTime())
-                              ? new Date(run.created_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" })
-                              : "timestamp unavailable"}
-                          </time>
+                          <span className="pipeline-badge">✓ done</span>
                         </div>
                         {index < dynamicPipelineStages.length - 1 && <div className="pipeline-connector" />}
                       </div>
@@ -1040,25 +1016,85 @@ export default function App() {
                 </div>
               </div>
 
-              <KpiSummary run={run} schema={schema} dashboardData={dashboardData} joinCount={joinCount} />
+              {/* ── KPI cards: two run-health cards + cards derived from this dataset ── */}
+              <div className="kpi-grid">
+                <KpiCard
+                  label="TOTAL ROWS"
+                  value={n(run.rows_kept)}
+                  note={`of ${n(run.rows_in)} received`}
+                  accent="purple"
+                />
+                <KpiCard
+                  label="RETENTION"
+                  value={pct(run.retention)}
+                  note={`gate ≥ ${pct(run.minimum_retention ?? 0.8)}`}
+                  accent="green"
+                  donut={run.retention}
+                />
+                {joinCount > 0 && (
+                  <KpiCard
+                    label="JOIN STATUS"
+                    value={`${joinCount} joined`}
+                    note={`${joinCount} keys validated`}
+                    accent="cyan"
+                  />
+                )}
+                {datasetKpiCards.map((card, index) => (
+                  <KpiCard
+                    key={card.key}
+                    label={card.label.toUpperCase()}
+                    value={formatJoinedKpiDisplay(card, run.currency)}
+                    note={card.note || "from the final dataset"}
+                    accent={["amber", "blue", "cyan", "purple"][index % 4]}
+                  />
+                ))}
+              </div>
 
-              <WorkspaceTabs
-                view={view}
-                schemaSubTab={schemaSubTab}
-                onNavigate={(nextView, nextSubTab) => {
-                  if (nextSubTab) setSchemaSubTab(nextSubTab);
-                  setView(nextView);
-                }}
-              />
+              {/* ── Navigation Tabs ── */}
+              <div className="tabs" role="tablist">
+                {sidebarNavItems.map((item) => (
+                  <button
+                    key={item.id}
+                    role="tab"
+                    aria-selected={view === item.id}
+                    className={"tab" + (view === item.id ? " selected" : "")}
+                    onClick={() => setView(item.id)}
+                  >
+                    <item.icon size={14} />
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
 
-              {/* ── VIEW: Executive Dashboard (Consolidated: BLUF + KPIs + Dynamic Option B Dashboard + Core Trends) ── */}
-              {view === "dashboard" && (
+              {/* ── VIEW: Overview ── */}
+              {view === "overview" && (
                 <>
-                  <DashboardView data={dashboardData} loading={dashboardLoading} error={dashboardError} onUpload={() => setView("upload")} onRetry={() => setDashboardRefresh((value) => value + 1)} />
-
-                  {/* Executive Summary & Strategic BLUF Banner */}
-                  <ExecutiveSummaryPanel run={run} />
-
+                  <div className="overview-profile-grid">
+                    <Card className="overview-profile-card">
+                      <PanelTitle title="Dataset Profile" subtitle="What was analyzed" icon={<Database size={15} />} />
+                      <div className="overview-fact-pills">
+                        <span><strong>{n(run.table_count)}</strong> tables</span>
+                        <span><strong>{n(profiledColumnCount)}</strong> columns</span>
+                        <span><strong>{n(run.rows_in)}</strong> source rows</span>
+                        <span><strong>{n(run.rows_kept)}</strong> retained rows</span>
+                      </div>
+                    </Card>
+                    <Card className="overview-profile-card">
+                      <PanelTitle title="Analysis Scope" subtitle="Grain and validated model scope" icon={<Network size={15} />} />
+                      <div className="overview-fact-pills">
+                        <span><strong>{schema?.factTable ? prettify(schema.factTable) : "Dataset"}</strong> primary table</span>
+                        <span><strong>{n(joinCount)}</strong> validated joins</span>
+                        <span><strong>{run.currency?.code || "Unspecified"}</strong> currency</span>
+                        {run.joined_dataset?.grain && <span><strong>{run.joined_dataset.grain}</strong> grain</span>}
+                      </div>
+                    </Card>
+                  </div>
+                  <Card className="top-insights-card">
+                    <div className="top-insights-heading"><div><span className="eyebrow">EXECUTIVE READOUT</span><h2>Executive Summary &amp; Key Findings</h2></div><span>{topInsights.length} findings</span></div>
+                    <p className="executive-summary-lead">Analysis covers <strong>{n(run.rows_kept)}</strong> retained rows across <strong>{n(run.table_count)}</strong> tables, with <strong>{n(joinCount)}</strong> validated relationships.</p>
+                    {topInsights.length ? <ul>{(showAllInsights ? topInsights : topInsights.slice(0, 4)).map((insight) => <li key={insight}>{renderInsightHighlights(insight)}</li>)}</ul> : <p>No validated insights were generated for this run.</p>}
+                    {topInsights.length > 4 && <button className="insights-expand" type="button" aria-expanded={showAllInsights} onClick={() => setShowAllInsights((value) => !value)}>{showAllInsights ? "Show fewer findings" : `Show all ${topInsights.length} findings`}</button>}
+                  </Card>
                   {/* Charts Grid */}
                   <div className="charts-grid">
                     {/* Left Chart: Table Retention / Kept Rows */}
@@ -1073,21 +1109,21 @@ export default function App() {
                           <AreaChart data={tableRetentionChartData} margin={{ top: 10, right: 15, left: -10, bottom: 0 }}>
                             <defs>
                               <linearGradient id="retentionGrad" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="#9b8bff" stopOpacity={0.35} />
-                                <stop offset="95%" stopColor="#9b8bff" stopOpacity={0} />
+                                <stop offset="5%" stopColor="var(--accent-purple)" stopOpacity={0.35} />
+                                <stop offset="95%" stopColor="var(--accent-purple)" stopOpacity={0} />
                               </linearGradient>
                             </defs>
-                            <CartesianGrid stroke="#263346" vertical={false} />
-                            <XAxis dataKey="table" tick={{ fill: "#9aa8bc", fontSize: 9 }} axisLine={false} tickLine={false} />
-                            <YAxis tick={{ fill: "#9aa8bc", fontSize: 9 }} axisLine={false} tickLine={false} tickFormatter={(v) => `${v}%`} domain={[0, 100]} />
+                            <CartesianGrid stroke="var(--border-subtle)" vertical={false} />
+                            <XAxis dataKey="table" tick={{ fill: "var(--text-secondary)", fontSize: 9 }} angle={-25} textAnchor="end" height={48} interval="preserveStartEnd" axisLine={false} tickLine={false} />
+                            <YAxis tick={{ fill: "var(--text-secondary)", fontSize: 9 }} axisLine={false} tickLine={false} tickFormatter={(v) => `${v}%`} domain={[0, 100]} />
                             <Tooltip
-                              contentStyle={{ background: "#121a27", border: "1px solid #263346", borderRadius: 8, color: "#e8edf6", fontSize: 10 }}
+                              contentStyle={{ background: "var(--bg-card)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 10 }}
                               formatter={(val: number | string | Array<number | string> | undefined) => [`${val}%`, "Retention rate"]}
                             />
                             <Area
                               type="monotone"
                               dataKey="retainedPct"
-                              stroke="#9b8bff"
+                              stroke="var(--accent-purple)"
                               strokeWidth={2.5}
                               fillOpacity={1}
                               fill="url(#retentionGrad)"
@@ -1107,20 +1143,12 @@ export default function App() {
                       <div className="chart" style={{ height: 230 }}>
                         {categoryChartData.length > 0 ? (
                           <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={categoryChartData} layout="vertical" margin={{ top: 8, right: 40, left: 15, bottom: 0 }}>
-                              <CartesianGrid stroke="#334155" horizontal={false} />
-                              <XAxis type="number" tick={{ fill: "#94A3B8", fontSize: 9 }} axisLine={false} tickLine={false} />
-                              <YAxis
-                                type="category"
-                                dataKey="name"
-                                tick={{ fill: "#F8FAFC", fontSize: 9.5 }}
-                                axisLine={false}
-                                tickLine={false}
-                                width={150}
-                                tickFormatter={(v: string) => v.length > 20 ? v.slice(0, 19) + '…' : v}
-                              />
+                            <BarChart data={categoryChartData} layout="vertical" margin={{ top: 8, right: 18, left: 12, bottom: 4 }}>
+                              <CartesianGrid stroke="var(--border-subtle)" horizontal={false} />
+                              <XAxis type="number" tick={{ fill: "var(--text-secondary)", fontSize: 9 }} axisLine={false} tickLine={false} />
+                              <YAxis type="category" dataKey="name" tick={{ fill: "var(--text-primary)", fontSize: 9 }} axisLine={false} tickLine={false} width={112} />
                               <Tooltip
-                                contentStyle={{ background: "#1E293B", border: "1px solid #475569", borderRadius: 8, color: "#F8FAFC", fontSize: 10 }}
+                                contentStyle={{ background: "var(--bg-card)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 10 }}
                                 formatter={(v: number | string | Array<number | string> | undefined) => [n(v), "Volume"]}
                               />
                               <Bar dataKey="value" radius={[0, 5, 5, 0]} maxBarSize={16}>
@@ -1132,20 +1160,12 @@ export default function App() {
                           </ResponsiveContainer>
                         ) : (
                           <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={tableRetentionChartData} layout="vertical" margin={{ top: 8, right: 40, left: 20, bottom: 0 }}>
-                              <CartesianGrid stroke="#334155" horizontal={false} />
-                              <XAxis type="number" tick={{ fill: "#94A3B8", fontSize: 9 }} axisLine={false} tickLine={false} />
-                              <YAxis
-                                type="category"
-                                dataKey="table"
-                                tick={{ fill: "#F8FAFC", fontSize: 9.5, fontFamily: "var(--font-mono, monospace)" }}
-                                axisLine={false}
-                                tickLine={false}
-                                width={190}
-                                tickFormatter={(v: string) => v.length > 26 ? v.slice(0, 25) + '…' : v}
-                              />
+                            <BarChart data={tableRetentionChartData} layout="vertical" margin={{ top: 8, right: 18, left: 12, bottom: 4 }}>
+                              <CartesianGrid stroke="var(--border-subtle)" horizontal={false} />
+                              <XAxis type="number" tick={{ fill: "var(--text-secondary)", fontSize: 9 }} axisLine={false} tickLine={false} />
+                              <YAxis type="category" dataKey="table" tick={{ fill: "var(--text-primary)", fontSize: 9 }} axisLine={false} tickLine={false} width={112} />
                               <Tooltip
-                                contentStyle={{ background: "#1E293B", border: "1px solid #475569", borderRadius: 8, color: "#F8FAFC", fontSize: 10 }}
+                                contentStyle={{ background: "var(--bg-card)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 10 }}
                                 formatter={(v: number | string | Array<number | string> | undefined) => [n(v), "Cleaned rows"]}
                               />
                               <Bar dataKey="keptRows" radius={[0, 5, 5, 0]} maxBarSize={16}>
@@ -1168,14 +1188,33 @@ export default function App() {
                         subtitle={`${chartFiles.length} analytical visualization(s) generated`}
                         icon={<BarChart3 size={16} />}
                       />
+                      <div className="chart-gallery-controls">
+                        <div className="chart-filter-pills" role="group" aria-label="Filter generated charts">
+                          {chartGroups.map((group) => (
+                            <button
+                              key={group}
+                              type="button"
+                              className={"chart-filter-pill" + (chartGroup === group ? " selected" : "")}
+                              aria-pressed={chartGroup === group}
+                              onClick={() => { setChartGroup(group); setShowAllCharts(false); }}
+                            >{group}</button>
+                          ))}
+                        </div>
+                        <span>{"Showing " + visibleChartFiles.length + " of " + filteredChartFiles.length}</span>
+                      </div>
                       <div className="chart-gallery">
-                        {chartFiles.map((file) => (
-                          <a key={file.name} href={imageUrl(run.run_id, file.name)} target="_blank" rel="noreferrer">
+                        {visibleChartFiles.map((file) => (
+                          <button key={file.name} type="button" className="chart-gallery-button" onClick={() => setLightboxChart(file)} aria-label={"Zoom chart " + prettify(file.name)}>
                             <img src={imageUrl(run.run_id, file.name)} alt={prettify(file.name)} />
                             <span>{prettify(file.name.replace(/\.[^.]+$/, ""))}</span>
-                          </a>
+                          </button>
                         ))}
                       </div>
+                      {filteredChartFiles.length > 6 && (
+                        <button type="button" className="chart-gallery-toggle" onClick={() => setShowAllCharts((value) => !value)}>
+                          {showAllCharts ? "Show fewer charts" : "Show all charts (" + filteredChartFiles.length + ")"}
+                        </button>
+                      )}
                     </Card>
                   )}
 
@@ -1189,7 +1228,7 @@ export default function App() {
                         </div>
                         <span className="badge badge-accent">auto-detected</span>
                       </div>
-                      <DataModelBox run={run} schema={schema} goModel={() => { setView("data_schema"); setSchemaSubTab("model"); }} />
+                      <DataModelBox run={run} schema={schema} goModel={() => setView("model")} />
                     </Card>
 
                     <Card className="panel">
@@ -1209,38 +1248,40 @@ export default function App() {
                         onSelectFile={(f) => { setPreviewFile(f); setPreviewPage(1); }}
                         preview={preview}
                         busy={previewBusy}
-                        goPreview={() => { setView("data_schema"); setSchemaSubTab("preview"); }}
+                        goPreview={() => setView("preview")}
                       />
                     </Card>
                   </div>
                 </>
               )}
 
-              {/* ── VIEW: Data & Schema Explorer ── */}
-              {view === "data_schema" && (
-                <>
-                  {schemaSubTab === "preview" ? (
-                    <PreviewPanel
-                      run={run}
-                      files={csvFiles}
-                      selected={previewFile}
-                      setSelected={(value) => { setPreviewFile(value); setPreviewPage(1); setPreview(null); }}
-                      preview={preview}
-                      busy={previewBusy}
-                      page={previewPage}
-                      setPage={(value) => { setPreviewPage(value); setPreview(null); }}
-                      pageSize={previewPageSize}
-                      setPageSize={(value) => { setPreviewPageSize(value); setPreviewPage(1); setPreview(null); }}
-                    />
-                  ) : (
-                    <ModelPanel run={run} schema={schema} busy={schemaBusy} />
-                  )}
-                </>
+              {/* ── VIEW: Preview ── */}
+              {view === "preview" && (
+                <PreviewPanel
+                  run={run}
+                  files={csvFiles}
+                  selected={previewFile}
+                  setSelected={(value) => { setPreviewFile(value); setPreviewPage(1); setPreview(null); }}
+                  preview={preview}
+                  busy={previewBusy}
+                  page={previewPage}
+                  setPage={(value) => { setPreviewPage(value); setPreview(null); }}
+                  pageSize={previewPageSize}
+                  setPageSize={(value) => { setPreviewPageSize(value); setPreviewPage(1); setPreview(null); }}
+                />
+              )}
+
+              {/* ── VIEW: Model ── */}
+              {view === "model" && <ModelPanel run={run} schema={schema} busy={schemaBusy} />}
+
+              {/* ── VIEW: Dashboard ── */}
+              {view === "dashboard" && (
+                <DashboardPanel run={run} data={dashboardData} busy={dashboardBusy} error={dashboardError} />
               )}
 
               {/* ── VIEW: Deliverables & Email ── */}
               {view === "deliverables" && (
-                <DeliverablesView
+                <Deliverables
                   run={run}
                   recipient={recipient}
                   setRecipient={(value) => {
@@ -1251,44 +1292,9 @@ export default function App() {
                   send={sendEmail}
                 />
               )}
-
-              {/* ── VIEW: Execution Logs ── */}
-              {view === "logs" && <ExecutionLogsPanel run={run} />}
-
-              {view === "insights_sql" && <CodeSqlView run={run} schema={schema} />}
-
-              {view === "deliverables_audit" && <DeliverablesView
-                  run={run}
-                  recipient={recipient}
-                  setRecipient={(value) => {
-                    setRecipient(value);
-                    if (email.state !== "sending") setEmail({ state: "idle", message: "" });
-                  }}
-                  email={email}
-                  send={sendEmail}
-                />}
             </>
-          ) : view === "upload" ? (
-            <div className="workspace-two-panel">
-              <div className="workspace-left-panel">
-                {renderUploadCard(false)}
-              </div>
-              <div className="workspace-right-panel">
-                <Welcome health={health} onStartUpload={() => fileRef.current?.click()} />
-              </div>
-            </div>
-          ) : view === "dashboard" ? (
-            <DashboardView data={dashboardData} loading={dashboardLoading} error={dashboardError} onUpload={() => setView("upload")} onRetry={() => setDashboardRefresh((value) => value + 1)} />
-          ) : view === "deliverables" ? (
-            <Card className="panel">
-              <Empty title="No deliverables yet" detail="Run an analysis first. Its ZIP bundle, workbook, SQL queries, notebook, and reports will appear here." icon={<FileText size={20} />} />
-              <div style={{ display: "flex", justifyContent: "center", marginTop: 12 }}><Button variant="primary" onClick={() => setView("upload")}><Upload size={14} /> Upload & Process</Button></div>
-            </Card>
           ) : (
-            <Card className="panel">
-              <Empty title="No active analysis" detail="Upload a dataset and run the pipeline to explore its schema and execution logs." icon={<Database size={20} />} />
-              <div style={{ display: "flex", justifyContent: "center", marginTop: 12 }}><Button variant="primary" onClick={() => setView("upload")}><Upload size={14} /> Upload & Process</Button></div>
-            </Card>
+            <Welcome health={health} onStartUpload={() => setShowUpload(true)} />
           )}
 
           <footer className="footer">
@@ -1298,138 +1304,6 @@ export default function App() {
           </footer>
         </main>
       </div>
-
-      {/* ── Right Activity & Insights Panel (Agent Copilot) ── */}
-      <aside className={`copilot-sidebar${copilotCollapsed ? " is-collapsed" : ""}`} aria-label="Agent Copilot">
-        <div className="copilot-header">
-          {!copilotCollapsed && <span className="copilot-title"><Sparkles size={14} /> Agent Copilot</span>}
-          {!copilotCollapsed && (run ? (
-            <Badge tone={run.gate_status === "PASS" ? "good" : "warn"}>
-              {run.gate_status === "PASS" ? "Run complete" : "Quality check"}
-            </Badge>
-          ) : (
-            <Badge tone="neutral">Ready</Badge>
-          ))}
-          <button
-            type="button"
-            className="copilot-toggle"
-            onClick={() => setCopilotCollapsed((collapsed) => !collapsed)}
-            aria-label={copilotCollapsed ? "Expand Agent Copilot" : "Collapse Agent Copilot"}
-            title={copilotCollapsed ? "Expand Agent Copilot" : "Collapse Agent Copilot"}
-          >{copilotCollapsed ? <ChevronLeft size={15} /> : <ChevronRight size={15} />}</button>
-        </div>
-
-        <div className="copilot-body">
-        {!copilotCollapsed && (run ? (
-          <>
-            {/* Timeline Activity Log */}
-            <div className="copilot-section">
-              <div className="copilot-section-header">
-                <span className="copilot-section-label">Execution log</span>
-                <span className="copilot-deliverables-count">{activityLog.length} steps</span>
-              </div>
-              <div className="copilot-activity-list">
-                {activityLog.map((item, index) => (
-                  <div key={index} className="copilot-activity-row">
-                    <div className="copilot-status-dot" />
-                    <div className="copilot-activity-content">
-                      <strong className="copilot-activity-title">{item.title}</strong>
-                      <span className="copilot-activity-sub">{item.sub}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* AI Insight Card */}
-            {run.key_insights && run.key_insights.length > 0 && (
-              <div className="copilot-insight-card insight-cyan">
-                <div className="copilot-card-label insight-label-cyan">✦ AI INSIGHT</div>
-                <p>{run.key_insights[0]}</p>
-              </div>
-            )}
-
-            {/* Worth a Look / Quality Warning Card */}
-            <div className="copilot-insight-card insight-amber">
-              <div className="copilot-card-label insight-label-amber">▲ WORTH A LOOK</div>
-              <p>
-                {run.quality_warnings && run.quality_warnings.length > 0
-                  ? run.quality_warnings[0]
-                  : run.quality?.schema_drift_warnings && Array.isArray(run.quality.schema_drift_warnings) && run.quality.schema_drift_warnings.length > 0
-                  ? `Schema check note: ${String(run.quality.schema_drift_warnings[0])}`
-                  : `Row retention at ${pct(run.retention)}: ${n(Math.max(0, run.rows_in - run.rows_kept))} of ${n(run.rows_in)} rows were removed as duplicates or blank/near-empty rows.`}
-              </p>
-            </div>
-
-            {/* Deliverables quick list */}
-            <div className="copilot-section">
-              <div className="copilot-section-header">
-                <span className="copilot-section-label">Downloadable Files</span>
-                <span className="copilot-deliverables-count">{run.files.length} files</span>
-              </div>
-              <div className="copilot-deliverables">
-                {[".docx", ".pdf", ".xlsx", ".sql", ".ipynb", ".parquet"].map((extension) => {
-                  const file = run.files.find((item) => item.extension.toLowerCase() === extension);
-                  const format = extension.slice(1).toUpperCase();
-                  return file ? <a key={extension} href={fileUrl(run.run_id, file.name)} download className="copilot-file-row" title={`Download ${file.name}`}>
-                    <span className={`copilot-file-badge badge-${format.toLowerCase()}`}>{format}</span>
-                    <div className="copilot-file-info"><strong className="copilot-file-name">{file.name}</strong><span className="copilot-file-sub">{size(file.size)}</span></div>
-                    <ArrowDownToLine size={13} className="copilot-file-dl" />
-                  </a> : <div key={extension} className="copilot-file-row copilot-file-unavailable" aria-label={`${format} not generated`}>
-                    <span className={`copilot-file-badge badge-${format.toLowerCase()}`}>{format}</span>
-                    <div className="copilot-file-info"><strong className="copilot-file-name">{format} export</strong><span className="copilot-file-sub">Not generated</span></div>
-                    <ArrowDownToLine size={13} className="copilot-file-dl" />
-                  </div>;
-                })}
-              </div>
-            </div>
-
-            {/* Quick Actions */}
-            <div className="copilot-section">
-              <div className="copilot-section-label"><Sparkles size={11} />Quick actions</div>
-              <div className="copilot-chips">
-                {["Why were rows cleaned?", "Top metrics summary", "Draft email to finance"].map((prompt) => (
-                  <button key={prompt} className="copilot-chip" onClick={() => handleCopilotAsk(prompt)}>
-                    {prompt}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Conversation history */}
-            {copilotChat.length > 0 && (
-              <div className="copilot-chat-history" style={{ maxHeight: 120, overflow: "auto", fontSize: 9, marginBottom: 8 }}>
-                {copilotChat.map((msg, i) => (
-                  <div key={i} style={{ marginBottom: 4, color: msg.from === "user" ? "#c4b8ff" : "#9aa8bc" }}>
-                    <strong>{msg.from === "user" ? "You: " : "Copilot: "}</strong>
-                    {msg.text}
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="copilot-empty">
-            <CircleHelp size={28} />
-            <p>Run an analysis or select an existing dataset to inspect AI insights, activity log, and deliverables here.</p>
-          </div>
-        ))}
-        </div>
-
-        {/* Bottom Copilot Input */}
-        {!copilotCollapsed && <div className="copilot-chat">
-          <input
-            className="copilot-input"
-            placeholder="Ask about this dataset…"
-            value={copilotInput}
-            onChange={(e) => setCopilotInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") handleCopilotAsk(copilotInput); }}
-          />
-          <button className="copilot-send" onClick={() => handleCopilotAsk(copilotInput)} aria-label="Send">
-            <Send size={14} />
-          </button>
-        </div>}
-      </aside>
 
       {/* ── Search Modal (Ctrl+K) ── */}
       {showSearchModal && (
@@ -1460,8 +1334,7 @@ export default function App() {
                         className="search-result-item"
                         onClick={() => {
                           setPreviewFile(`cleaned_${t.name}.csv`);
-                          setView("data_schema");
-                          setSchemaSubTab("preview");
+                          setView("preview");
                           setShowSearchModal(false);
                         }}
                       >
@@ -1495,6 +1368,1254 @@ export default function App() {
           </div>
         </div>
       )}
+      {lightboxChart && run && (
+        <div className="chart-lightbox" role="dialog" aria-modal="true" aria-label={prettify(lightboxChart.name)} onClick={() => setLightboxChart(null)}>
+          <button className="chart-lightbox-close" type="button" onClick={() => setLightboxChart(null)} aria-label="Close chart preview"><X size={18} /></button>
+          <figure onClick={(event) => event.stopPropagation()}>
+            <img src={imageUrl(run.run_id, lightboxChart.name)} alt={prettify(lightboxChart.name)} />
+            <figcaption>{prettify(lightboxChart.name.replace(/\.[^.]+$/, ""))}</figcaption>
+          </figure>
+        </div>
+      )}
+      <AskAiDrawer open={askOpen} onClose={() => setAskOpen(false)} runId={run?.run_id || null} schema={schema} />
+    </div>
+  );
+}
+
+function AskAiDrawer({ open, onClose, runId, schema }: {
+  open: boolean;
+  onClose: () => void;
+  runId: string | null;
+  schema: Schema | null;
+}) {
+  const [question, setQuestion] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [response, setResponse] = useState<AskResponse | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const busyRef = useRef(false);
+  const currentRunIdRef = useRef(runId);
+  currentRunIdRef.current = runId;
+  const answerCache = useRef(new Map<string, AskResponse>());
+  const cacheKey = (value: string) => `${runId || ""}\u0000${value.trim().replace(/\s+/g, " ").toLowerCase()}`;
+  const columns = useMemo(() => {
+    const collected = new Map<string, { name: string; type: string }>();
+    (schema?.tables || []).forEach((table) => (table.columns || []).forEach((column) => {
+      if (column.name) collected.set(column.name, { name: column.name, type: String(column.type || "") });
+    }));
+    return [...collected.values()];
+  }, [schema]);
+  const safeAskColumns = useMemo(() => columns.filter((column) => {
+    const normalized = column.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    const tokens = new Set(normalized.split("_"));
+    return !["id", "key", "zip", "postal", "prefix", "lat", "latitude", "lng", "lon", "longitude"].some((token) => tokens.has(token))
+      && !/(?:id|key)$/.test(normalized);
+  }), [columns]);
+  const starters = useMemo(() => {
+    const serverPrompts = (schema?.suggested_questions || []).map((prompt) => prompt.trim()).filter(Boolean);
+    if (serverPrompts.length) return [...new Set(serverPrompts)].slice(0, 3);
+    const measures = safeAskColumns
+      .filter((column) => /int|float|double|decimal|numeric|real|number/i.test(column.type))
+      .sort((left, right) => {
+        const priority = (name: string) => /gmv|revenue|sales/i.test(name) ? 0 : /payment_value/i.test(name) ? 1 : /freight_value/i.test(name) ? 2 : 3;
+        return priority(left.name) - priority(right.name);
+      });
+    const dimensions = safeAskColumns
+      .filter((column) => /char|text|string|enum|varchar/i.test(column.type))
+      .sort((left, right) => {
+        const priority = (name: string) => /payment_(?:method|type)/i.test(name) ? 0 : /categor/i.test(name) ? 1 : /state/i.test(name) ? 2 : 3;
+        return priority(left.name) - priority(right.name);
+      });
+    const prompts: string[] = [];
+    const hasOrders = columns.some((column) => /(?:^|_)orders?(?:_|$)/i.test(column.name));
+    const revenue = measures.find((column) => /gmv|revenue|sales/i.test(column.name));
+    const paymentValue = measures.find((column) => /payment_value/i.test(column.name));
+    const paymentMethod = dimensions.find((column) => /payment_(?:method|type)/i.test(column.name));
+    const category = dimensions.find((column) => /categor/i.test(column.name));
+    if (revenue && hasOrders) prompts.push("What are the total GMV or revenue and total orders?");
+    else if (hasOrders) prompts.push("How many distinct orders are in this dataset?");
+    if (paymentValue && paymentMethod) prompts.push("Which payment method contributes the most payment value?");
+    else if (measures[0] && dimensions[0]) prompts.push(`How does ${measures[0].name.replaceAll("_", " ")} vary by ${dimensions[0].name.replaceAll("_", " ")}?`);
+    if (category && revenue) prompts.push(`Which product categories generate the most ${/gmv/i.test(revenue.name) ? "GMV" : "revenue"}?`);
+    if (!prompts.length && measures[0]) prompts.push(`What are the total and average values for ${measures[0].name.replaceAll("_", " ")}?`);
+    return [...new Set(prompts)].slice(0, 3);
+  }, [columns, safeAskColumns, schema?.suggested_questions]);
+
+  useEffect(() => {
+    if (!open) return;
+    window.setTimeout(() => inputRef.current?.focus(), 60);
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    setQuestion("");
+    setResponse(null);
+    setError("");
+    answerCache.current.clear();
+  }, [runId]);
+
+  const selectStarter = (prompt: string) => {
+    setQuestion(prompt);
+    setError("");
+    const cached = answerCache.current.get(cacheKey(prompt));
+    setResponse(cached || null);
+  };
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!runId) {
+      setError("Upload and analyze a dataset before asking a question.");
+      return;
+    }
+    if (question.trim().length < 3 || busyRef.current || busy) return;
+    const submittedRunId = runId;
+    const key = cacheKey(question);
+    const cached = answerCache.current.get(key);
+    if (cached) {
+      setError("");
+      setResponse(cached);
+      return;
+    }
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    setResponse(null);
+    try {
+      const datasetContext = safeAskColumns.length ? `Available business metrics and dimensions: ${safeAskColumns.map((column) => column.name).join(", ")}` : "";
+      const answer = await api<AskResponse>("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: runId, question: question.trim(), dataset_context: datasetContext }),
+      });
+      if (currentRunIdRef.current !== submittedRunId) return;
+      const safeAnswer: AskResponse = {
+        ...answer,
+        citations: Array.isArray(answer?.citations) ? answer.citations.filter((citation): citation is string => typeof citation === "string") : [],
+        evidence: Array.isArray(answer?.evidence) ? answer.evidence.filter((item) => Boolean(item) && typeof item.id === "string" && typeof item.facts === "object") : [],
+        charts: Array.isArray(answer?.charts) ? answer.charts : [],
+        insights: Array.isArray(answer?.insights) ? answer.insights.filter((item): item is string => typeof item === "string") : [],
+      };
+      answerCache.current.set(key, safeAnswer);
+      if (answerCache.current.size > 50) {
+        const oldest = answerCache.current.keys().next().value;
+        if (oldest !== undefined) answerCache.current.delete(oldest);
+      }
+      setResponse(safeAnswer);
+    } catch (failure) {
+      if (currentRunIdRef.current !== submittedRunId) return;
+      const message = failure instanceof Error ? failure.message : String(failure);
+      setError(message || "The Ask AI request failed without an error message.");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  if (!open) return null;
+  const citedEvidence = response?.evidence.filter((item) => response.citations.includes(item.id)) || [];
+
+  return (
+    <div className="ask-ai-layer">
+      <button className="ask-ai-backdrop" type="button" aria-label="Close Ask AI" onClick={onClose} />
+      <section className="ask-ai-drawer" role="dialog" aria-modal="true" aria-labelledby="ask-ai-title">
+        <header className="ask-ai-header">
+          <div><span className="eyebrow">DATASET Q&amp;A</span><h2 id="ask-ai-title"><Sparkles size={17} />Ask AI</h2><p>Answers use verified aggregates from the active run.</p></div>
+          <div className="ask-ai-header-actions">
+            {(response || error) && <button className="ask-ai-back" type="button" onClick={() => { setResponse(null); setError(""); }}><ArrowLeft size={14} />Back</button>}
+            <button className="icon-button" type="button" onClick={onClose} aria-label="Close Ask AI"><X size={16} /></button>
+          </div>
+        </header>
+        {!runId ? <div className="ask-ai-empty">Run an analysis to ask questions about its data.</div> : (
+          <>
+            <div className="ask-ai-content">
+              {!response && !busy && <div className="ask-ai-starters"><h3>Start with a dataset question</h3>{starters.length ? starters.map((prompt) => <button key={prompt} type="button" onClick={() => selectStarter(prompt)}>{prompt}<ArrowRight size={13} /></button>) : <p>Dataset columns are still loading. You can enter a question below.</p>}</div>}
+              {busy && <div className="ask-ai-loading" role="status"><LoaderCircle size={18} className="spin" /><div><strong>Analyzing the active dataset</strong><span>Computing DuckDB evidence and preparing a cited answer…</span></div><i /><i /><i /></div>}
+              {error && <div className="ask-ai-error" role="alert"><AlertCircle size={15} /><span>{error}</span></div>}
+              {response && <article className="ask-ai-answer"><div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}</small></div><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{response.answer}</ReactMarkdown></div>{citedEvidence.length > 0 && <details className="ask-ai-sources"><summary>Dataset evidence ({citedEvidence.length})</summary>{citedEvidence.map((item) => <div key={item.id}><strong>[{item.id}] {item.label}</strong><pre>{JSON.stringify(item.facts, null, 2)}</pre></div>)}</details>}</article>}
+            </div>
+            <form className="ask-ai-form" onSubmit={submit}>
+              <label htmlFor="ask-ai-question">Ask about this dataset</label>
+              <textarea id="ask-ai-question" ref={inputRef} value={question} onChange={(event) => setQuestion(event.target.value)} onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  if (!busy && question.trim().length >= 3) event.currentTarget.form?.requestSubmit();
+                }
+              }} placeholder="Ask a question about the active dataset…" maxLength={2000} rows={3} disabled={busy} />
+              <div><small>{question.length}/2000</small><button type="submit" disabled={busy || question.trim().length < 3}><Send size={14} />{busy ? "Working…" : "Ask question"}</button></div>
+            </form>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function finiteNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatPreviewValue(value: string | null | undefined): string {
+  if (value == null || value === "") return "";
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return value;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return value;
+  const hasFractionalPrecision = /[.e]/i.test(value.trim());
+  if (!hasFractionalPrecision) return value;
+  return new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(parsed);
+}
+
+function formatAnalyticValue(value: number, unit = "", currency?: { code: string; locale?: string } | null) {
+  if (!Number.isFinite(value)) return "Not available";
+  const normalizedUnit = unit.toLowerCase();
+  if (normalizedUnit.includes("currency") || /^[a-z]{3}$/.test(normalizedUnit) || normalizedUnit === "dollar") {
+    const explicitCode = normalizedUnit === "dollar" ? "USD" : normalizedUnit.toUpperCase();
+    const currencyCode = currency?.code || (normalizedUnit === "currency" ? "" : explicitCode);
+    if (currencyCode) {
+      try {
+        return new Intl.NumberFormat(currency?.locale || "en-US", {
+          style: "currency", currency: currencyCode, notation: "compact", maximumFractionDigits: 1,
+        }).format(value);
+      } catch {
+        return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+      }
+    }
+    return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+  }
+  if (normalizedUnit.includes("percent") || normalizedUnit === "%") return `${value.toFixed(1)}%`;
+  if (normalizedUnit === "ratio") return `${(value * 100).toFixed(1)}%`;
+  return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+}
+
+function formatJoinedKpiDisplay(item: JoinedKpi, currency?: { code: string; locale?: string } | null): string {
+  const display = String(item.display || "").trim();
+  const financial = /revenue|gmv|sales|amount|payment|price|freight|profit|cost|metric_total|average.*order/i.test(`${item.key} ${item.label} ${item.note || ""}`);
+  if (!currency?.code || !financial || /[^\d,.+\-\s]/.test(display)) return display;
+  const value = Number(display.replaceAll(",", ""));
+  if (!Number.isFinite(value)) return display;
+  return new Intl.NumberFormat(currency.locale || "en-US", {
+    style: "currency", currency: currency.code, maximumFractionDigits: 2,
+  }).format(value);
+}
+
+function DashboardChartFrame({ title, subtitle, children, hide }: { title: string; subtitle: string; children: ReactNode; hide?: boolean }) {
+  if (hide) return null;
+  return (
+    <Card className="panel dashboard-chart-card">
+      <div className="dashboard-chart-heading">
+        <div><h2>{title}</h2><p>{subtitle}</p></div>
+      </div>
+      {children}
+    </Card>
+  );
+}
+
+function DashboardChartImage({ src, alt }: { src: string; alt: string }) {
+  return (
+    <div className="dashboard-chart-image-wrap">
+      <img src={src} alt={alt} className="dashboard-chart-image" />
+    </div>
+  );
+}
+
+function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardData | null; busy: boolean; error: string }) {
+  const summary = data?.summary || {};
+  const metricRows = data?.metrics.rows || [];
+  const relationalAnalysis = data?.relational_analysis;
+  const relationalQueries = Array.isArray(relationalAnalysis?.queries) ? relationalAnalysis.queries : [];
+  const relationalInsights = Array.isArray(relationalAnalysis?.insights) ? relationalAnalysis.insights : [];
+  const summaryKpis = Array.isArray(summary.kpis) ? summary.kpis as Array<Record<string, unknown>> : [];
+  const healthScore = finiteNumber(summary.data_health_score ?? summary.data_quality_score ?? summary.quality_score);
+  const retention = finiteNumber(run.retention);
+  const healthPercent = healthScore === null
+    ? retention === null ? null : Math.max(0, Math.min(100, retention * 100))
+    : Math.max(0, Math.min(100, healthScore <= 1 ? healthScore * 100 : healthScore));
+  const healthLabel = healthPercent === null ? "Not available" : `${healthPercent.toFixed(1)}%`;
+
+  const kpis: Array<{ label: string; value: string; subtitle: string; trend?: string }> = [
+    { label: "Rows analyzed", value: new Intl.NumberFormat("en-US").format(run.rows_kept), subtitle: `${new Intl.NumberFormat("en-US").format(run.rows_in)} source rows`, trend: healthPercent === null ? undefined : `${healthLabel} retained` },
+    { label: "Data quality", value: healthLabel, subtitle: run.gate_status === "PASS" ? "Quality gate passed" : `Quality gate ${run.gate_status.toLowerCase()}`, trend: run.gate_status === "PASS" ? "On target" : "Review" },
+    { label: "Tables analyzed", value: new Intl.NumberFormat("en-US").format(run.table_count), subtitle: "Source tables processed" },
+    { label: "Missing values handled", value: data ? new Intl.NumberFormat("en-US").format(data.missing_values_handled) : "Loading", subtitle: "Imputation checks recorded" },
+  ];
+  const metricAvailability = data?.metric_availability || (run.quality?.business_analysis as { metric_availability?: Record<string, { available?: boolean }> } | undefined)?.metric_availability || {};
+  const isUnavailableProfitMetric = (label: string) => {
+    const normalized = label.toLowerCase();
+    if (/profit.?margin/.test(normalized)) return metricAvailability.profit_margin_pct?.available === false;
+    if (/profit/.test(normalized)) return metricAvailability.profit?.available === false;
+    return false;
+  };
+  const joinedKpis = (run.joined_dataset?.kpi_cards || []).filter((item) => item.key !== "joined_rows" && item.display && !isUnavailableProfitMetric(item.label) && !kpis.some((kpi) => kpi.label.toLowerCase() === item.label.toLowerCase())).slice(0, 2);
+  joinedKpis.forEach((item) => kpis.push({ label: item.label, value: formatJoinedKpiDisplay(item, data?.currency), subtitle: item.note || "Dataset metric" }));
+  summaryKpis.forEach((item) => {
+    if (kpis.length >= 6) return;
+    const label = String(item.name || item.label || item.metric || "").trim();
+    const value = finiteNumber(item.value);
+    if (!label || value === null || kpis.some((kpi) => kpi.label.toLowerCase() === label.toLowerCase())) return;
+    const delta = String(item.delta || item.change || "").trim();
+    if (isUnavailableProfitMetric(label)) return;
+    kpis.push({ label, value: formatAnalyticValue(value, String(item.unit || ""), data?.currency), subtitle: String(item.subtitle || item.note || "Executive metric"), trend: /\bnan\b/i.test(delta) || /(?<![\d.])0(?:\.0+)?(?![\d])/.test(delta) ? undefined : delta || undefined });
+  });
+
+  const trendGroups = new Map<string, DashboardMetric[]>();
+  metricRows.filter((row) => row.period && finiteNumber(row.value) !== null).forEach((row) => {
+    const key = String(row.metric || row.analysis_type || "Metric");
+    trendGroups.set(key, [...(trendGroups.get(key) || []), row]);
+  });
+  const trendMetric = [...trendGroups.entries()].sort((a, b) => b[1].length - a[1].length)[0];
+  const trendUnit = String(trendMetric?.[1][0]?.unit || "");
+  const trendBuckets = new Map<string, number[]>();
+  (trendMetric?.[1] || []).forEach((row) => {
+    const period = String(row.period);
+    const value = finiteNumber(row.value);
+    if (value !== null) trendBuckets.set(period, [...(trendBuckets.get(period) || []), value]);
+  });
+  const trendData = [...trendBuckets.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([period, values]) => ({
+    period,
+    value: values.reduce((sum, value) => sum + value, 0) / values.length,
+  }));
+
+  const dimensionMetric = metricRows.find((row) => (row.segment || row.dimension) && finiteNumber(row.value) !== null);
+  const dimensionName = dimensionMetric ? String(dimensionMetric.metric || "") : "";
+  const dimensionRows = dimensionName
+    ? metricRows.filter((row) => String(row.metric || "") === dimensionName && (row.segment || row.dimension) && finiteNumber(row.value) !== null)
+    : [];
+  const groupedSegments = new Map<string, number[]>();
+  dimensionRows.forEach((row) => {
+    const label = String(row.segment || row.dimension);
+    const value = finiteNumber(row.value);
+    if (value !== null) groupedSegments.set(label, [...(groupedSegments.get(label) || []), value]);
+  });
+  const breakdownData = [...groupedSegments.entries()].map(([name, values]) => ({ name, value: values.reduce((sum, item) => sum + item, 0) / values.length }))
+    .sort((a, b) => b.value - a.value).slice(0, 8);
+  const tableBreakdown = Object.entries(run.quality?.tables || {}).map(([name, table]) => ({
+    name: prettify(name), value: finiteNumber(table.retention) === null ? 0 : Number((Number(table.retention) * 100).toFixed(1)),
+  })).filter((item) => item.value > 0).sort((a, b) => b.value - a.value).slice(0, 8);
+  const distributionMetric = metricRows.filter((row) => /^(min|q1|median|mean|q3|max|p\d+)$/i.test(String(row.statistic || "")) && finiteNumber(row.value) !== null);
+  const distributionUnit = String(distributionMetric[0]?.unit || "");
+  const distributionData = distributionMetric.slice(0, 8).map((row) => ({ name: prettify(String(row.statistic)), value: Number(row.value) }));
+  const exceptionRows = metricRows.filter((row) => /correlat|outlier|anomal/i.test(`${row.analysis_type || ""} ${row.metric || ""} ${row.statistic || ""}`) && finiteNumber(row.value) !== null && finiteNumber(row.value) !== 0);
+  const exceptionData = exceptionRows.slice(0, 8).map((row) => ({ name: prettify(String(row.metric || row.statistic || row.analysis_type)), value: Number(row.value) }));
+  const topPerformers = breakdownData.length ? breakdownData.slice(0, 5) : tableBreakdown.slice(0, 5);
+
+  const objectTexts = (value: unknown): Array<{ finding: string; recommendation?: string }> => {
+    if (!Array.isArray(value)) return [];
+    return value.map((item) => {
+      if (typeof item === "string") return { finding: item };
+      if (!item || typeof item !== "object") return { finding: "" };
+      const record = item as Record<string, unknown>;
+      return {
+        finding: String(record.executive_headline || record.finding || record.insight || record.headline || record.title || record.text || ""),
+        recommendation: String(record.prescriptive_action || record.recommendation || record.action || "").trim() || undefined,
+      };
+    }).filter((item) => item.finding);
+  };
+  const rawInsights: Array<{ finding: string; recommendation?: string }> = [
+    ...(run.key_insights || []).map((finding) => ({ finding })),
+    ...objectTexts(summary.insights),
+    ...objectTexts(summary.strategic_insights),
+    ...objectTexts(summary.recommendations),
+    ...objectTexts(run.quality?.recommendations),
+    ...objectTexts(relationalInsights),
+    ...(run.quality_warnings || []).map((finding) => ({ finding })),
+    ...(run.quality?.quality_warnings || []).map((finding) => ({ finding })),
+  ];
+  const seenInsights = new Set<string>();
+  const insights = rawInsights.filter(({ finding }) => {
+    const key = finding.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    if (!key || /\bnan\b/i.test(finding) || /(?<![\d.])0(?:\.0+)?(?![\d])/.test(finding) || seenInsights.has(key)) return false;
+    seenInsights.add(key);
+    return true;
+  }).slice(0, 6).map(({ finding, recommendation }) => {
+    const lower = finding.toLowerCase();
+    const tag = /outlier|anomal|spike|unexpected/i.test(lower) ? "ANOMALY"
+      : /risk|warning|retention|duplicate|missing|quality|drift|failed|negative/i.test(lower) ? "RISK"
+      : /growth|increase|opportun|potential|upward/i.test(lower) ? "OPP" : "PERF";
+    return { tag, finding, recommendation };
+  });
+
+  const chartTick = { fill: "var(--text-secondary)", fontSize: 11 };
+  const chartGrid = <CartesianGrid stroke="var(--border-subtle)" strokeDasharray="3 5" vertical={false} />;
+  const chartTooltip = { contentStyle: { background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 10, color: "var(--text-primary)" } };
+
+  // Generated chart PNGs available in the run directory (chart_trend.png, chart_distribution.png, etc.)
+  const availableCharts = new Set(run.files.filter((file) => file.extension === ".png").map((file) => file.name));
+  const chartImage = (name: string) => imageUrl(run.run_id, name);
+
+  // A card is "backed by a generated chart" when the PNG exists. Those cards render the
+  // real matplotlib chart instead of the Recharts approximation when Recharts has no data.
+  const hasTrendChart = availableCharts.has("chart_trend.png");
+  const hasDistributionChart = availableCharts.has("chart_distribution.png");
+  const hasCorrelationChart = availableCharts.has("chart_correlation.png");
+  const segmentChart = [...availableCharts].find((name) => /^chart_segment_\d+_.+\.png$/.test(name));
+  const hasParetoChart = availableCharts.has("category_pareto.png");
+
+  return (
+    <section className="executive-dashboard" aria-label="Executive analytics dashboard">
+      <div className="dashboard-heading">
+        <div><span className="eyebrow">EXECUTIVE OVERVIEW</span><h1>Analytics dashboard</h1><p>Validated findings for {run.joined_dataset?.file?.replace(/\.csv$/i, "") || "the active dataset"}.</p></div>
+        <div className="dashboard-live-status"><span className="live-status-dot" />{busy ? "Refreshing metrics" : "Analysis complete"}</div>
+      </div>
+      {error && <Notice tone="error" message={error} />}
+      <div className="executive-kpi-strip">
+        {kpis.map((kpi) => <Card className="executive-kpi-card" key={kpi.label}>
+          <span className="executive-kpi-label">{kpi.label}</span><strong title={kpi.value}>{kpi.value}</strong>
+          <span className="executive-kpi-subtitle">{kpi.subtitle}</span>
+          {kpi.trend && <span className="executive-kpi-trend"><ArrowUpRight size={13} />{kpi.trend}</span>}
+        </Card>)}
+      </div>
+      {relationalAnalysis?.executed && relationalQueries.length > 0 && (
+        <section className="relational-query-section" aria-label="DuckDB query results">
+          <div className="dashboard-section-title">
+            <div><span className="eyebrow">AUTOMATED SQL</span><h2>Relational analysis results</h2></div>
+            <span>{relationalAnalysis.engine} · {relationalAnalysis.query_count} queries</span>
+          </div>
+          {relationalInsights.length > 0 && <ul className="relational-query-insights">{relationalInsights.map((insight) => <li key={insight}>{insight}</li>)}</ul>}
+          <div className="relational-query-grid">
+            {relationalQueries.map((query) => (
+              <Card className="relational-query-card" key={query.id}>
+                <h3>{query.title}</h3>
+                {query.rows.length > 0 ? (
+                  <div className="relational-query-table-wrap"><table><thead><tr>{query.columns.map((column) => <th key={column}>{prettify(column)}</th>)}</tr></thead><tbody>
+                    {query.rows.map((row, index) => <tr key={`${query.id}-${index}`}>{query.columns.map((column) => {
+                      const value = row[column];
+                      const numeric = finiteNumber(value);
+                      const display = numeric === null ? String(value ?? "—") : new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(numeric);
+                      return <td key={column} title={display}>{display}</td>;
+                    })}</tr>)}
+                  </tbody></table></div>
+                ) : <p className="dashboard-chart-empty">This query returned no rows.</p>}
+                <details className="relational-query-sql"><summary>View executed SQL</summary><pre>{query.sql}</pre></details>
+              </Card>
+            ))}
+          </div>
+        </section>
+      )}
+      <div className="dashboard-charts-top">
+        <DashboardChartFrame title="Trend over time" subtitle={trendMetric?.[0] || "Time-based measures"}>
+          {trendData.length > 1 ? <ResponsiveContainer width="100%" height={280}><LineChart data={trendData} margin={{ top: 12, right: 18, bottom: 4, left: 4 }}>
+            {chartGrid}<XAxis dataKey="period" tick={chartTick} angle={-25} textAnchor="end" height={58} interval="preserveStartEnd" axisLine={{ stroke: "var(--border-subtle)" }} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), trendUnit, data?.currency)} />
+            <Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), trendUnit, data?.currency), trendMetric?.[0] || "Value"]} /><Line type="monotone" dataKey="value" stroke="var(--accent-primary)" strokeWidth={3} dot={{ r: 3, fill: "var(--accent-primary)" }} activeDot={{ r: 6 }} />
+          </LineChart></ResponsiveContainer> : hasTrendChart ? <DashboardChartImage src={chartImage("chart_trend.png")} alt="Trend over time" /> : <DashboardEmptyChart busy={busy} text="Time series measures will appear here when available." />}
+        </DashboardChartFrame>
+        <DashboardChartFrame title="Category & segment breakdown" subtitle={dimensionName ? `By ${prettify(dimensionName)}` : "Quality retention by source table"}>
+          {(breakdownData.length ? breakdownData : tableBreakdown).length ? <ResponsiveContainer width="100%" height={280}><BarChart data={breakdownData.length ? breakdownData : tableBreakdown} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>
+            {chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || ""), data?.currency) : `${value}%`} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} />
+            <Tooltip {...chartTooltip} formatter={(value) => [dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || ""), data?.currency) : `${Number(value).toFixed(1)}%`, "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} />
+          </BarChart></ResponsiveContainer> : segmentChart || hasParetoChart ? <DashboardChartImage src={chartImage(segmentChart || "category_pareto.png")} alt="Category breakdown" /> : <DashboardEmptyChart busy={busy} text="No category breakdown is available for this run." />}
+        </DashboardChartFrame>
+      </div>
+      <div className="dashboard-charts-bottom">
+        <DashboardChartFrame title="Distribution" subtitle="Observed summary statistics">
+          {distributionData.length ? <ResponsiveContainer width="100%" height={250}><BarChart data={distributionData} margin={{ top: 10, right: 18, bottom: 52, left: 8 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} angle={-25} textAnchor="end" height={64} interval="preserveStartEnd" axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), distributionUnit, data?.currency)} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), distributionUnit, data?.currency), "Value"]} /><Bar dataKey="value" fill="var(--accent-purple)" radius={[6, 6, 0, 0]}>{distributionData.map((item) => <Cell key={item.name} fill="var(--accent-purple)" />)}</Bar></BarChart></ResponsiveContainer> : hasDistributionChart ? <DashboardChartImage src={chartImage("chart_distribution.png")} alt="Distribution" /> : <DashboardEmptyChart busy={busy} text="Distribution statistics were not emitted for this run." />}
+        </DashboardChartFrame>
+        <DashboardChartFrame title="Correlation & outliers" subtitle="Exceptions flagged in the analysis">
+          {exceptionData.length ? <ResponsiveContainer width="100%" height={230}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer> : hasCorrelationChart ? <DashboardChartImage src={chartImage("chart_correlation.png")} alt="Correlation & outliers" /> : <DashboardEmptyChart busy={busy} text="No correlation or outlier measures were flagged." />}
+        </DashboardChartFrame>
+        <DashboardChartFrame title="Top performers" subtitle="Leading measured segments or retained tables" hide={topPerformers.length === 0 && !segmentChart && !hasParetoChart}>
+          {topPerformers.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={topPerformers} layout="vertical" margin={{ top: 10, right: 18, bottom: 8, left: 18 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), breakdownData.length ? String(dimensionMetric?.unit || "") : "%", data?.currency), "Value"]} /><Bar dataKey="value" fill="var(--accent-primary)" radius={[0, 6, 6, 0]} /></BarChart></ResponsiveContainer> : segmentChart || hasParetoChart ? <DashboardChartImage src={chartImage(segmentChart || "category_pareto.png")} alt="Top performers" /> : <DashboardEmptyChart busy={busy} text="No comparable segments are available yet." />}
+        </DashboardChartFrame>
+      </div>
+      <section className="dashboard-insights-section">
+        <div className="dashboard-section-title"><div><span className="eyebrow">DECISION SUPPORT</span><h2>Actionable insights</h2></div><span>{insights.length} validated findings</span></div>
+        {insights.length ? <div className="dashboard-insight-grid">{insights.map((item) => <article className={`dashboard-insight-card insight-${item.tag.toLowerCase()}`} key={`${item.tag}-${item.finding}`}>
+          <span className="dashboard-insight-tag">[{item.tag}]</span><p className="dashboard-insight-finding">{item.finding}</p>{item.recommendation && <p className="dashboard-insight-action"><strong>Measured follow-up</strong>{item.recommendation}</p>}
+        </article>)}</div> : <div className="dashboard-insights-empty">No validated risk, opportunity, performance, or anomaly findings are available for this run.</div>}
+      </section>
+    </section>
+  );
+}
+
+function DashboardEmptyChart({ busy, text }: { busy: boolean; text: string }) {
+  return <div className="dashboard-chart-empty">{busy && <LoaderCircle size={16} className="spin" />}{text}</div>;
+}
+
+// ── KPI Card Component ────────────────────────────────────────────────────────
+function KpiCard({
+  label, value, note, accent, donut
+}: {
+  label: string;
+  value: string;
+  note: string;
+  accent: string;
+  donut?: number;
+}) {
+  const safeDonut = donut !== undefined && Number.isFinite(donut) ? Math.max(0, Math.min(1, donut)) : null;
+
+  return (
+    <Card className={"kpi-card kpi-accent-" + accent}>
+      <div className="kpi-top">
+        <span className="kpi-label">{label}</span>
+        {safeDonut !== null && (
+          <svg width="34" height="34" viewBox="0 0 34 34" className="kpi-donut" aria-hidden="true">
+            <circle cx="17" cy="17" r="13" fill="none" stroke="var(--border-subtle)" strokeWidth="4" />
+            <circle
+              cx="17"
+              cy="17"
+              r="13"
+              fill="none"
+              stroke="var(--accent-primary)"
+              strokeWidth="4"
+              strokeDasharray={`${safeDonut * 81.7} 81.7`}
+              strokeLinecap="round"
+              transform="rotate(-90 17 17)"
+            />
+          </svg>
+        )}
+      </div>
+      <strong className="kpi-value" title={value}>{value}</strong>
+      <small className="kpi-note">{note}</small>
+    </Card>
+  );
+}
+
+// ── Data Model Diagram Component ──────────────────────────────────────────────
+function DataModelBox({
+  run, schema, goModel
+}: {
+  run: Run;
+  schema: Schema | null;
+  goModel: () => void;
+}) {
+  const hasCustomSchema = run.files.some((file) => file.name === "model_schema.png");
+  const diagram = apiUrl("/api/runs/" + encodeURIComponent(run.run_id) + "/model-diagram");
+  const tables = (schema?.tables || []).filter((table) => table.name !== "final_analytics_dataset");
+  const rels = schema?.relationships || (Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : []);
+
+  if (tables.length > 0) {
+    const factTable = tables.find((t) => t.role === "fact") || tables[0];
+    const dimTables = tables.filter((t) => t.name !== factTable?.name);
+
+    return (
+      <div className="data-model-canvas">
+        {/* Dimension Tables Column */}
+        {dimTables.length > 0 ? (
+          <div className="model-dim-col">
+            {dimTables.slice(0, 3).map((table) => (
+              <div key={table.name} className="model-table-box dim-box">
+                <strong className="table-box-title">{table.name}</strong>
+                <span className="table-box-sub">DIM · {n(table.rows || 0)} rows</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="model-dim-col">
+            <div className="model-table-box dim-box">
+              <strong className="table-box-title">Source Data</strong>
+              <span className="table-box-sub">DIM · {n(run.rows_kept)} rows</span>
+            </div>
+          </div>
+        )}
+
+        {/* Connectors */}
+        <div className="model-connectors-col">
+          <div className="connector-branch top">
+            <span className="match-tag">100% match</span>
+          </div>
+          {dimTables.length > 1 && (
+            <div className="connector-branch bottom">
+              <span className="match-tag">100% match</span>
+            </div>
+          )}
+        </div>
+
+        {/* Fact Table Card */}
+        {factTable && (
+          <div className="model-fact-box">
+            <div className="fact-header">
+              <span className="fact-title">{factTable.name}</span>
+              <span className="fact-pill">FACT · {n(factTable.rows || run.rows_kept)}</span>
+            </div>
+            <div className="fact-body">
+              {factTable.columns && factTable.columns.length > 0 ? (
+                factTable.columns.slice(0, 4).map((col, idx) => (
+                  <div key={col.name} className={"fact-field " + (idx === 0 ? "fact-pk" : "fact-fk")}>
+                    {idx === 0 ? <Key size={10} className="key-icon" /> : <ArrowUpRight size={10} />}
+                    <span>{col.name}</span>
+                  </div>
+                ))
+              ) : (
+                <div className="fact-field fact-pk">
+                  <Key size={10} className="key-icon" />
+                  <span>record_id</span>
+                </div>
+              )}
+              <div className="fact-footer-cols">
+                {factTable.columns ? factTable.columns.slice(4, 7).map((c) => c.name).join(" · ") : "measures · analytics"}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="model-meta-col">
+          <span>{rels.length > 0 ? "many-to-one" : "single-table"}</span>
+          <span>star schema</span>
+          <button className="text-button" style={{ marginTop: 6 }} onClick={goModel}>
+            Schema details <ArrowRight size={10} />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Fallback to diagram image if available
+  if (hasCustomSchema) {
+    return (
+      <div className="data-model-box">
+        <a href={diagram} target="_blank" rel="noreferrer" className="data-model-img-link">
+          <img src={diagram} alt="Data model diagram" className="data-model-thumb" />
+        </a>
+        <button className="text-button" style={{ marginTop: 8 }} onClick={goModel}>
+          View full schema details <ArrowRight size={11} />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="data-model-canvas" style={{ justifyContent: "center" }}>
+      <Empty title="Model schema" detail="Schema data is being processed for this run." icon={<Network size={20} />} />
+    </div>
+  );
+}
+
+// ── Master Table Preview Component ───────────────────────────────────────────
+function MasterTablePreview({
+  run, csvFiles, selectedFile, onSelectFile, preview, busy, goPreview
+}: {
+  run: Run;
+  csvFiles: OutputFile[];
+  selectedFile: string;
+  onSelectFile: (name: string) => void;
+  preview: Preview | null;
+  busy: boolean;
+  goPreview: () => void;
+}) {
+  return (
+    <div>
+      {csvFiles.length > 1 && (
+        <div style={{ display: "flex", gap: 6, marginBottom: 8, overflowX: "auto" }}>
+          {csvFiles.map((file) => (
+            <button
+              key={file.name}
+              type="button"
+              className={"hero-stat-pill" + (selectedFile === file.name ? " active-pill" : "")}
+              style={{
+                cursor: "pointer",
+                background: selectedFile === file.name ? "rgba(155,139,255,.2)" : "var(--surface-tint)",
+                borderColor: selectedFile === file.name ? "rgba(155,139,255,.4)" : "var(--surface-border)",
+                color: selectedFile === file.name ? "#c4b8ff" : "#aebbd0",
+              }}
+              onClick={() => onSelectFile(file.name)}
+            >
+              {file.name}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {busy ? (
+        <div style={{ padding: 24, textAlign: "center", color: "#8492a7" }}>
+          <LoaderCircle className="spin" size={16} /> Loading table rows...
+        </div>
+      ) : preview && preview.rows.length > 0 ? (
+        <div className="table-wrap master-preview-table">
+          <table>
+            <thead>
+              <tr>
+                {preview.columns.slice(0, 7).map((col) => (
+                  <th key={col}>{formatColumnHeader(col)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {preview.rows.slice(0, 5).map((row, idx) => (
+                <tr key={idx}>
+                  {preview.columns.slice(0, 7).map((col, cIdx) => {
+                    const val = row[col];
+                    const isId = cIdx === 0 || col.toLowerCase().includes("id");
+                    return (
+                      <td key={col}>
+                        {isId ? <span className="order-badge">{val || "—"}</span> : (val == null || val === "" ? "—" : formatPreviewValue(val))}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div style={{ padding: 24, textAlign: "center", color: "#8492a7" }}>
+          No data preview rows available.
+        </div>
+      )}
+
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
+        <button className="text-button" onClick={goPreview}>
+          Open full data browser ({preview ? n(preview.total_rows) : 0} rows) <ArrowRight size={11} />
+        </button>
+        {selectedFile && (
+          <a
+            href={fileUrl(run.run_id, selectedFile)}
+            download
+            className="text-button"
+            style={{ color: "var(--accent-primary)" }}
+          >
+            <ArrowDownToLine size={11} /> Download full CSV
+          </a>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Preview Panel (Full Data Browser) ─────────────────────────────────────────
+function PreviewPanel({
+  run, files, selected, setSelected, preview, busy, page, setPage, pageSize, setPageSize
+}: {
+  run: Run;
+  files: OutputFile[];
+  selected: string;
+  setSelected: (value: string) => void;
+  preview: Preview | null;
+  busy: boolean;
+  page: number;
+  setPage: (value: number) => void;
+  pageSize: number;
+  setPageSize: (value: number) => void;
+}) {
+  if (!files.length) {
+    return (
+      <Card className="panel">
+        <Empty title="No cleaned CSV outputs" detail="This run did not create a CSV table to preview." icon={<Table2 size={20} />} />
+      </Card>
+    );
+  }
+
+  const pageCount = preview?.page_count || 1;
+  const shownPage = preview?.page || page;
+  const [pageInput, setPageInput] = useState(String(page));
+  useEffect(() => setPageInput(String(page)), [page]);
+
+  const goToPage = () => {
+    const requested = Number(pageInput);
+    if (Number.isFinite(requested)) setPage(Math.max(1, Math.min(pageCount, Math.trunc(requested))));
+  };
+
+  return (
+    <Card className="panel">
+      <PanelTitle
+        title="Cleaned data preview"
+        subtitle="Browse all cleaned tables, column by column with pagination."
+        icon={<Table2 size={16} />}
+      />
+
+      <div className="preview-tools">
+        <label>
+          Choose table
+          <select value={selected} onChange={(event) => setSelected(event.target.value)}>
+            {files.map((file) => <option key={file.name} value={file.name}>{file.name}</option>)}
+          </select>
+        </label>
+        <label className="preview-page-size">
+          Rows per page
+          <select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value))}>
+            <option value={50}>50</option>
+            <option value={100}>100</option>
+            <option value={250}>250</option>
+          </select>
+        </label>
+        {preview && <span className="preview-count">{n(preview.total_rows)} rows · {preview.columns.length} columns</span>}
+        {preview && (
+          <a href={fileUrl(run.run_id, preview.filename)} download>
+            <ArrowDownToLine size={13} />Download full file
+          </a>
+        )}
+      </div>
+
+      {busy ? (
+        <p className="loading" role="status">
+          <LoaderCircle className="spin" size={16} />Loading rows...
+        </p>
+      ) : preview && (
+        <>
+          <div className="table-wrap preview-table" aria-label={preview.filename + " data rows"}>
+            <table aria-label={preview.filename}>
+              <thead>
+                <tr>
+                  {preview.columns.map((column) => <th key={column}>{formatColumnHeader(column)}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {preview.rows.map((row, index) => (
+                  <tr key={(shownPage - 1) * pageSize + index}>
+                    {preview.columns.map((column) => {
+                      const value = row[column];
+                      return (
+                        <td key={column} title={value ?? ""}>
+                          {value == null || value === "" ? <i>null</i> : formatPreviewValue(value)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!preview.rows.length && <p className="preview-empty">This table has no data rows.</p>}
+          </div>
+
+          <nav className="preview-pagination" aria-label="Table pagination">
+            <span aria-live="polite">Page <strong>{shownPage}</strong> of <strong>{pageCount}</strong></span>
+            <label className="page-jump">
+              Go to page
+              <input
+                type="number"
+                min={1}
+                max={pageCount}
+                value={pageInput}
+                disabled={busy}
+                aria-label="Go to page number"
+                onChange={(event) => setPageInput(event.target.value)}
+                onKeyDown={(event) => { if (event.key === "Enter") goToPage(); }}
+              />
+              <button type="button" className="page-button" onClick={goToPage} disabled={busy}>Go</button>
+            </label>
+            <div>
+              <button type="button" className="page-button" onClick={() => setPage(1)} disabled={busy || shownPage <= 1}>First</button>
+              <button type="button" className="page-button" onClick={() => setPage(shownPage - 1)} disabled={busy || !preview.has_previous}>Previous</button>
+              <button type="button" className="page-button" onClick={() => setPage(shownPage + 1)} disabled={busy || !preview.has_next}>Next</button>
+              <button type="button" className="page-button" onClick={() => setPage(pageCount)} disabled={busy || shownPage >= pageCount}>Last</button>
+            </div>
+          </nav>
+        </>
+      )}
+    </Card>
+  );
+}
+
+// ── Model Panel ───────────────────────────────────────────────────────────────
+function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; busy: boolean }) {
+  const tables = (schema?.tables || []).filter((table) => table.name !== "final_analytics_dataset");
+  const [activeTableName, setActiveTableName] = useState("");
+  const activeTable = tables.find((table) => table.name === activeTableName) || tables[0];
+  const diagram = apiUrl("/api/runs/" + encodeURIComponent(run.run_id) + "/model-diagram");
+  const hasDiagram = run.files.some((file) => file.name === "model_schema.png");
+
+  return (
+    <div className="stack">
+      <Card className="panel">
+        <PanelTitle
+          title="Data model schema"
+          subtitle="Star schema diagram and columnar relationship map."
+          icon={<Network size={16} />}
+        />
+
+        <div className="schema-image">
+          {busy ? (
+            <p className="loading"><LoaderCircle size={16} className="spin" />Loading schema...</p>
+          ) : hasDiagram ? (
+            <a href={diagram} target="_blank" rel="noreferrer" title="Open full resolution diagram">
+              <img src={diagram} alt="Data model diagram" />
+            </a>
+          ) : (
+            <Empty title="Diagram not rendered as image" detail="View columnar details below." icon={<Network size={20} />} />
+          )}
+        </div>
+
+        {tables.length > 0 && (
+          <section className="schema-browser" aria-label="Browse model columns">
+            <div className="schema-browser-heading">
+              <h3>Table schema details</h3>
+              <span>{tables.length} tables</span>
+            </div>
+            <div className="schema-nav" role="tablist" aria-label="Tables">
+              {tables.map((table) => (
+                <button
+                  key={table.name}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTable?.name === table.name}
+                  onClick={() => setActiveTableName(table.name)}
+                >
+                  {table.name} ({table.role || "table"})
+                </button>
+              ))}
+            </div>
+            {activeTable && (
+              <section className="schema-columns" role="tabpanel" aria-label={activeTable.name + " columns"}>
+                <h4>{activeTable.name} ({n(activeTable.rows || 0)} rows)</h4>
+                <div className="schema-columns-list">
+                  {(activeTable.columns || []).map((column) => (
+                    <div className="schema-column" key={column.name}>
+                      <span style={{ color: "#c4b8ff" }}>{column.name}</span>
+                      <small style={{ color: "var(--text-muted)", marginLeft: 6 }}>{column.type || "VARCHAR"}</small>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+          </section>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+// ── Deliverables & Email Component ───────────────────────────────────────────
+function Deliverables({
+  run, recipient, setRecipient, email, send
+}: {
+  run: Run;
+  recipient: string;
+  setRecipient: (value: string) => void;
+  email: EmailState;
+  send: () => void;
+}) {
+  const [previewFile, setPreviewFile] = useState<OutputFile | null>(null);
+
+  // Files produced by the senior-analyst package are grouped by name so they never get buried among cleaned data.
+  const analystNames = new Set([
+    "analysis_workbook.xlsx", "excel_interactive_dashboard.xlsx", "executive_insight_report.pdf", "executive_insight_report.md",
+    "00_README_deliverables_index.md", "recommendations.csv", "insights.csv", "kpi_definitions.csv", "data_quality_scorecard.csv",
+    "column_quality.csv", "cleaning_log.csv", "data_issues_register.csv", "data_dictionary.csv", "reconciliation_report.csv",
+    "analysis_queries.sql", "assumptions_and_limitations.md", "analysis_summary.json", "data_lineage.md", "analyst_package_status.json",
+  ]);
+  const categories = [
+    ["Analyst Package (dashboards, report, deck, notebook)", [".html", ".pptx", ".ipynb"]],
+    ["Reports & Summaries", [".pdf", ".docx", ".md"]],
+    ["Cleaned Data", [".csv", ".xlsx"]],
+    ["Visualizations", [".png", ".jpg", ".jpeg"]],
+    ["Power BI & DAX", [".dax", ".sql", ".py", ".m"]],
+    ["Audit & Metadata", [".json", ".log", ".zip"]],
+  ] as Array<[string, string[]]>;
+
+  const total = run.files.reduce((sum, file) => sum + file.size, 0);
+
+  return (
+    <div className="stack">
+      {/* Email Card */}
+      <Card className="panel email-card">
+        <div className="email-title">
+          <div className="title-icon"><Mail size={17} /></div>
+          <div>
+            <h2>Email Deliverables</h2>
+            <p>Send generated reports and clean datasets to stakeholders. Supports multiple recipients.</p>
+          </div>
+        </div>
+
+        <div className="email-meta">
+          {run.files.length} output files <i /> {size(total)} total <i /> Comma, semicolon, or new line separated
+        </div>
+
+        <label className="email-label" htmlFor="email-recipients">Recipient email addresses</label>
+        <textarea
+          id="email-recipients"
+          rows={2}
+          value={recipient}
+          disabled={email.state === "sending"}
+          onChange={(event) => setRecipient(event.target.value)}
+          placeholder="user@example.com, user@example.com"
+        />
+        <small className="email-help">
+          <ShieldCheck size={13} /> Addresses are sent as BCC. Large runs use a Drive link that anyone holding it can open.
+        </small>
+
+        <Button
+          variant="primary"
+          className={"wide send-button" + (email.state === "sent" ? " sent" : email.state === "sending" ? " sending" : "")}
+          disabled={!recipient.trim() || email.state === "sending" || email.state === "sent"}
+          onClick={send}
+          aria-live="polite"
+        >
+          {email.state === "sending" ? (
+            <><LoaderCircle className="spin" size={15} />Sending ({email.progress ?? 0}%)…</>
+          ) : email.state === "sent" ? (
+            <><CheckCircle2 size={15} />Delivered</>
+          ) : (
+            <><Send size={15} />Send deliverables</>
+          )}
+        </Button>
+
+        {email.state === "sending" && <ProgressBar value={email.progress ?? 0} label={email.message} />}
+
+        {email.state === "sent" && (
+          <div style={{ marginTop: 10 }}>
+            <Notice tone="success" message={email.message} />
+            {email.driveUrl && (
+              <a className="drive-open-link" href={email.driveUrl} target="_blank" rel="noreferrer">
+                <ArrowDownToLine size={14} /> Open Drive folder link
+              </a>
+            )}
+          </div>
+        )}
+
+        {email.state === "error" && (
+          <div style={{ marginTop: 10 }}>
+            <Notice tone="error" message={email.message} />
+            {email.driveUrl && (
+              <a className="drive-open-link" href={email.driveUrl} target="_blank" rel="noreferrer">
+                <ArrowDownToLine size={14} /> Open partial Drive upload
+              </a>
+            )}
+          </div>
+        )}
+      </Card>
+
+      {/* Download Center Card */}
+      <Card className="panel">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <PanelTitle
+            title="Download center"
+            subtitle="Preview any file in-app or download original deliverables."
+            icon={<ArrowDownToLine size={16} />}
+          />
+          <a
+            href={apiUrl(`/api/runs/${encodeURIComponent(run.run_id)}/archive`)}
+            download={`${run.run_id}_deliverables.zip`}
+            className="hero-action-btn hero-action-purple"
+            style={{ textDecoration: "none" }}
+          >
+            <ArrowDownToLine size={13} /> Download all as .zip
+          </a>
+        </div>
+
+        {categories.map(([name, extensions]) => {
+          const isAnalystGroup = name.startsWith("Analyst Package");
+          const matches = run.files.filter((file) =>
+            isAnalystGroup
+              ? extensions.includes(file.extension) || analystNames.has(file.name)
+              : extensions.includes(file.extension) && !analystNames.has(file.name),
+          );
+          return matches.length ? (
+            <section className="export-group" key={name}>
+              <div className="export-heading">
+                <strong>{name}</strong>
+                <small>{matches.length} files</small>
+              </div>
+              <div className="deliverables-grid">
+                {matches.map((file) => {
+                  const fileType = ({ ".xlsx": "XLSX", ".xlsm": "XLSX", ".pdf": "PDF", ".docx": "DOCX", ".sql": "SQL", ".ipynb": "IPYNB", ".csv": "CSV", ".parquet": "PARQUET" } as Record<string, string>)[file.extension] || file.extension.replace(".", "").toUpperCase();
+                  return (
+                    <article className="download-tile" key={file.name}>
+                      <div className="download-tile-top"><span className={`download-tile-type type-${fileType.toLowerCase()}`}>{fileType}</span><span className="download-tile-size">{size(file.size)}</span></div>
+                      <h3 title={file.name}>{prettify(file.name.replace(/\.[^.]+$/, ""))}</h3>
+                      <p className="download-tile-filename">{file.name}</p>
+                      <div className="download-tile-actions">
+                        <button
+                          type="button"
+                          className="preview-file-button"
+                          onClick={() => setPreviewFile(file)}
+                          aria-expanded={previewFile?.name === file.name}
+                        >
+                          <Eye size={13} /><span>Preview</span>
+                        </button>
+                        <a href={fileUrl(run.run_id, file.name)} download className="download-tile-button" aria-label={"Download " + file.name}>
+                          <ArrowDownToLine size={14} /><span>Download</span>
+                        </a>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null;
+        })}
+
+        {previewFile && (
+          <OutputPreview key={previewFile.name} run={run} file={previewFile} onClose={() => setPreviewFile(null)} />
+        )}
+      </Card>
+    </div>
+  );
+}
+
+// ── In-App Output File Preview ────────────────────────────────────────────────
+type OutputPreviewProps = { run: Run; file: OutputFile; onClose: () => void };
+function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
+  const [data, setData] = useState<OutputPreviewData | null>(null);
+  const [text, setText] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const isImage = [".png", ".jpg", ".jpeg"].includes(file.extension);
+  const isPdf = file.extension === ".pdf";
+  const isHtml = file.extension === ".html";
+  const isBinaryOffice = file.extension === ".pptx";
+
+  useEffect(() => {
+    if (isImage || isPdf || isHtml || isBinaryOffice) return;
+    let cancelled = false;
+    setLoading(true);
+    setData(null);
+    setText("");
+    setError("");
+
+    const previewable = [".csv", ".xlsx", ".xlsm", ".docx", ".zip"].includes(file.extension);
+    if (previewable) {
+      const query = new URLSearchParams({ page: "1", page_size: "60" });
+      api<OutputPreviewData>("/api/runs/" + encodeURIComponent(run.run_id) + "/preview/" + encodeURIComponent(file.name) + "?" + query.toString())
+        .then((value) => { if (!cancelled) setData(value); })
+        .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "Preview could not be loaded."); })
+        .finally(() => { if (!cancelled) setLoading(false); });
+    } else {
+      fetch(fileUrl(run.run_id, file.name))
+        .then(async (response) => {
+          if (!response.ok) throw new Error("This output could not be loaded for preview.");
+          return response.text();
+        })
+        .then((value) => { if (!cancelled) setText(value); })
+        .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "Preview could not be loaded."); })
+        .finally(() => { if (!cancelled) setLoading(false); });
+    }
+    return () => { cancelled = true; };
+  }, [run.run_id, file.name, file.extension, isImage, isPdf, isHtml, isBinaryOffice]);
+
+  return (
+    <section className="output-preview" aria-label={"Preview of " + file.name}>
+      <div className="output-preview-head">
+        <div>
+          <strong>{file.name}</strong>
+          <small>{file.extension.toUpperCase()} · {size(file.size)} · in-app preview</small>
+        </div>
+        <button type="button" className="preview-close" onClick={onClose} aria-label="Close file preview">
+          <X size={15} />
+        </button>
+      </div>
+      {isHtml ? (
+        <iframe
+          className="pdf-preview"
+          sandbox="allow-scripts"
+          src={fileUrl(run.run_id, file.name) + "?inline=true"}
+          title={"Dashboard preview: " + file.name}
+          style={{ minHeight: 720 }}
+        />
+      ) : isBinaryOffice ? (
+        <p className="loading" role="status">PowerPoint files cannot be previewed in the browser. Use the download button to open the deck.</p>
+      ) : isPdf ? (
+        <iframe className="pdf-preview" src={fileUrl(run.run_id, file.name) + "?inline=true"} title={"PDF preview: " + file.name} />
+      ) : isImage ? (
+        <div className="image-preview">
+          <img src={imageUrl(run.run_id, file.name)} alt={file.name} />
+        </div>
+      ) : loading ? (
+        <p className="loading" role="status"><LoaderCircle className="spin" size={16} />Loading preview…</p>
+      ) : error ? (
+        <Notice tone="error" message={error} />
+      ) : data?.preview_type === "table" || data?.columns ? (
+        <div className="output-table-wrap">
+          <p>{data.sheet_name ? "Sheet: " + data.sheet_name + " · " : ""}{n(data.total_rows || 0)} rows · {(data.columns || []).length} columns</p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>{(data.columns || []).map((column) => <th key={column}>{column}</th>)}</tr>
+              </thead>
+              <tbody>
+                {(data.rows || []).map((row, index) => (
+                  <tr key={index}>
+                    {(data.columns || []).map((column) => {
+                      const value = row[column];
+                      return <td key={column} title={value || ""}>{value ? formatPreviewValue(value) : <i>null</i>}</td>;
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : data?.preview_type === "archive" ? (
+        <div className="archive-preview">
+          <p>{(data.files || []).length} files inside archive</p>
+          {(data.files || []).map((item) => (
+            <div key={item.name}>
+              <span>{item.name}</span>
+              <small>{size(item.size)}</small>
+            </div>
+          ))}
+        </div>
+      ) : (
+        /\.(md|markdown)$/i.test(file.name)
+          ? <div className="markdown-preview"><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{data?.text || text || "This file is empty."}</ReactMarkdown></div></div>
+          : <pre className="text-preview">{data?.text || text || "This file is empty."}</pre>
+      )}
+    </section>
+  );
+}
+
+// ── Generic Supporting Components ─────────────────────────────────────────────
+function PanelTitle({ title, subtitle, icon }: { title: string; subtitle: string; icon: React.ReactNode }) {
+  return (
+    <div className="panel-title">
+      <div><h2>{title}</h2><p>{subtitle}</p></div>
+      <span>{icon}</span>
+    </div>
+  );
+}
+
+function Notice({ tone, message, onClose }: { tone: "error" | "success"; message: string; onClose?: () => void }) {
+  return (
+    <div className={"notice notice-" + tone} role={tone === "error" ? "alert" : "status"}>
+      {tone === "error" ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
+      <span>{message}</span>
+      {onClose && <button onClick={onClose} aria-label="Dismiss"><X size={15} /></button>}
+    </div>
+  );
+}
+
+function Empty({ title, detail, icon }: { title: string; detail: string; icon: React.ReactNode }) {
+  return (
+    <div className="empty-state">
+      <span>{icon}</span>
+      <strong>{title}</strong>
+      <p>{detail}</p>
+    </div>
+  );
+}
+
+function Welcome({ health, onStartUpload }: { health: { llm_configured: boolean } | null; onStartUpload: () => void }) {
+  return (
+    <div className="welcome-grid">
+      <Card className="panel workflow">
+        <PanelTitle title="How DataPilot Works" subtitle="From raw business data to decision-ready artifacts." icon={<Layers3 size={16} />} />
+        {[
+          ["Upload Data", "Select CSVs, Excel files, Parquet, or a ZIP archive containing tables."],
+          ["DuckDB Engine Cleans & Models", "Automated duplicate removal, invariant validation, and relational key detection."],
+          ["Explore Insights & Deliverables", "Interactive schema diagram, paginated data browser, and downloadable reports."],
+        ].map(([title, detail], index) => (
+          <div className="workflow-step" key={title}>
+            <i>0{index + 1}</i>
+            <span><strong>{title}</strong><small>{detail}</small></span>
+            <ChevronRight size={14} />
+          </div>
+        ))}
+        <div style={{ marginTop: 14, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <Button variant="primary" onClick={onStartUpload}>
+            <Upload size={14} /> Start New Analysis
+          </Button>
+          <small style={{ color: "var(--text-muted)" }}>
+            {health?.llm_configured ? "AI Provider: Enabled" : "Deterministic Mode"}
+          </small>
+        </div>
+      </Card>
+      <Card className="about-card">
+        <div className="about-heading">
+          <div className="title-icon"><Layers3 size={17} /></div>
+          <div>
+            <h2>DataPilot AI Analytics</h2>
+            <p>A local-first analytics studio that turns multi-table datasets into validated models, DAX measures, and executive reports.</p>
+          </div>
+        </div>
+        <div className="about-list">
+          <div className="about-item"><Database size={16} /><span><strong>Embedded DuckDB</strong><small>High performance SQL engine running completely on your machine.</small></span></div>
+          <div className="about-item"><BarChart3 size={16} /><span><strong>Audit & KPI Cards</strong><small>Evidence-backed metrics with row retention guarantees.</small></span></div>
+          <div className="about-item"><FileSpreadsheet size={16} /><span><strong>Full Deliverables Suite</strong><small>PDF reports, Word executive summaries, DAX measures, and Power BI models.</small></span></div>
+        </div>
+      </Card>
     </div>
   );
 }

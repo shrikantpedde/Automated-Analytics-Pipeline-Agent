@@ -1,6 +1,5 @@
 from __future__ import annotations
 import codecs
-import os
 import sys
 from pathlib import Path
 
@@ -256,8 +255,11 @@ def test_pipeline_cleans_semicolon_messy_data_and_builds_dataset_kpis(tmp_path):
     run_dir = Path(result["output_dir"])
     quality = json.loads((run_dir / "quality_report.json").read_text(encoding="utf-8"))["tables"]["animals"]
     cleaned = pd.read_csv(run_dir / "cleaned_animals.csv", encoding="utf-8-sig")
+    quarantined = pd.read_csv(run_dir / "quarantined_rows.csv", encoding="utf-8-sig")
 
     assert cleaned.shape[1] == 9                                    # not one giant column
+    assert list(quarantined.columns) == ["source_table", "source_row_number", "quarantine_reason", "source_values_json"]
+    assert quarantined.empty
     assert set(cleaned["Animal type"]) == {"red squirrel", "hedgehog", "European bison", "lynx"}
     assert set(cleaned["Country"]) == {"Poland", "Germany", "Slovakia", "Hungary"}
     assert quality["sparse_rows_removed"] == 6
@@ -397,7 +399,7 @@ def test_empty_and_duplicate_header_validation():
 def test_llm_failure_uses_fallback_without_raw_exception(monkeypatch):
     class Broken:
         name = "openai"
-        def generate(self, prompt, model):
+        def generate(self, system_prompt, user_prompt, model):
             raise RuntimeError("secret token should not be returned")
     monkeypatch.setattr(llm, "_provider", lambda settings: Broken())
     monkeypatch.setattr(llm.time, "sleep", lambda *_: None)
@@ -436,6 +438,20 @@ def test_powerbi_kit_is_honest(tmp_path):
 
 def test_pipeline_end_to_end(tmp_path):
     sample = ROOT / "sample_data" / "sales_sample.csv"
+    if not sample.exists():
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        sample.write_text(
+            "order_id,customer_id,order_purchase_timestamp,price,freight_value,payment_value,category,review_score,order_status\n"
+            "O-1001,C-01,2025-01-02,120.0,10.0,130.0,Books,5,delivered\n"
+            "O-1002,C-02,2025-01-05,80.0,8.0,88.0,Home,4,delivered\n"
+            "O-1003,C-01,2025-02-01,55.0,5.0,60.0,Books,5,delivered\n"
+            "O-1004,C-03,2025-02-12,220.0,15.0,235.0,Electronics,3,delivered\n"
+            "O-1005,C-04,2025-03-03,35.0,4.0,39.0,Home,4,delivered\n"
+            "O-1006,C-02,2025-03-11,145.0,12.0,157.0,Books,2,delivered\n"
+            "O-1007,C-05,2025-03-18,99.0,7.0,106.0,Electronics,5,delivered\n"
+            "O-1008,C-03,2025-04-01,70.0,6.0,76.0,Home,4,delivered\n",
+            encoding="utf-8"
+        )
     result = run_pipeline(sample, tmp_path / "outputs", settings=Settings())
     out = Path(result["run_dir"])
     assert result["rows_before"] == 8
@@ -522,18 +538,6 @@ def test_provider_clients_initialize_without_network(provider, key_name, key_val
     assert client is not None
     assert client.name == provider
 
-
-def test_streamlit_dashboard_renders_empty_state(tmp_path):
-    # The dashboard module renders a Streamlit widget tree, and AppTest reads the
-    # session state entry under $$STREAMLIT_INTERNAL_KEY_SCRIPT_RUN_WITHOUT_ERRORS
-    # after the module runs. Precondition: STREAMLIT_TESTING must be set so the
-    # widget tree thread initializes that state key.
-    if os.environ.get("STREAMLIT_TESTING") is None:
-        pytest.skip("STREAMLIT_TESTING environment precondition missing")
-    assert tmp_path / "dashboard_placeholder" is not None
-    from streamlit.testing.v1 import AppTest
-    app = AppTest.from_file(str(ROOT / "agent" / "dashboard.py"), default_timeout=20).run()
-    assert not app.exception
 
 
 def test_oversized_excel_is_rejected_before_pandas(tmp_path):

@@ -9,6 +9,7 @@ import hashlib
 import logging
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import combinations
 from typing import Any, Union
 
 import pandas as pd
@@ -353,6 +354,7 @@ def detect_business_keys(
         return []
 
     candidates = []
+    high_cardinality_candidates = []
     excluded_patterns = ['hash', 'hashdiff', 'load_', 'record_source', '_silver', '_lk', '_hd']
 
     for col in df.columns:
@@ -379,9 +381,22 @@ def detect_business_keys(
             if df[col].notna().all():
                 unique_ratio = df[col].nunique() / len(df)
                 if unique_ratio > 0.95:
-                    candidates.append(col)
+                    high_cardinality_candidates.append(col)
         except Exception:
             continue
+
+    if candidates:
+        # Prefer the smallest identifier combination that uniquely identifies source
+        # rows. This keeps foreign keys (for example order.customer_id) out of a Hub's
+        # business key when a natural primary key (order_id) already exists.
+        for size in range(1, min(len(candidates), max_keys) + 1):
+            for choice in combinations(candidates, size):
+                if df[list(choice)].notna().all(axis=1).all() and not df.duplicated(subset=list(choice)).any():
+                    return list(choice)
+        return candidates[:max_keys]
+
+    if high_cardinality_candidates:
+        return high_cardinality_candidates[:max_keys]
 
     if not candidates:
         for col in df.columns:

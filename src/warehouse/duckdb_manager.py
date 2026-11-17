@@ -1,6 +1,7 @@
 """Production-grade DuckDB Manager with schema validation, logging, and error handling."""
 from __future__ import annotations
 
+import gc
 import logging
 import time
 from dataclasses import dataclass, field
@@ -12,6 +13,27 @@ import duckdb
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_duckdb_pragmas(conn: duckdb.DuckDBPyConnection, temp_dir: Path, memory_limit: str) -> None:
+    """Configure DuckDB connection with SET settings for memory management."""
+    try:
+        import psutil
+        # Calculate 60% of available RAM
+        total_ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+        dynamic_limit = f"{int(total_ram_gb * 0.6)}GB"
+        # Use the smaller of configured limit and 60% RAM
+        configured_gb = int(memory_limit.rstrip('GB').rstrip('gb').rstrip('G').rstrip('g'))
+        effective_limit = min(configured_gb, int(total_ram_gb * 0.6))
+        memory_limit = f"{effective_limit}GB"
+    except Exception:
+        # Fall back to configured memory_limit if psutil unavailable
+        pass
+
+    conn.execute(f"SET memory_limit='{memory_limit}'")
+    conn.execute("SET threads=2")
+    conn.execute("SET preserve_insertion_order=false")
+    conn.execute(f"SET temp_directory='{temp_dir}'")
 
 
 @dataclass
@@ -47,16 +69,21 @@ class DuckDBManager:
         self,
         db_path: str | Path,
         enable_logging: bool = True,
-        log_path: Optional[str | Path] = None
+        log_path: Optional[str | Path] = None,
+        memory_limit: str = "4GB",
+        temp_directory: Optional[str | Path] = None
     ):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.enable_logging = enable_logging
         self.log_path = Path(log_path) if log_path else Path("logs/duckdb_transforms.log")
+        self.memory_limit = memory_limit
+        self.temp_directory = Path(temp_directory) if temp_directory else self.db_path.parent / "duckdb_tmp"
 
         if enable_logging:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.temp_directory.mkdir(parents=True, exist_ok=True)
 
         self._connection: Optional[duckdb.DuckDBPyConnection] = None
         self._transformation_history: list[TransformationLog] = []
@@ -65,6 +92,8 @@ class DuckDBManager:
         """Get or create DuckDB connection with proper lifecycle management."""
         if self._connection is None:
             self._connection = duckdb.connect(str(self.db_path))
+            # Configure PRAGMA settings for memory management
+            _configure_duckdb_pragmas(self._connection, self.temp_directory, self.memory_limit)
             logger.info(f"DuckDB connection established: {self.db_path}")
         return self._connection
 
@@ -78,6 +107,7 @@ class DuckDBManager:
                 logger.warning(f"Error closing connection: {e}")
             finally:
                 self._connection = None
+                gc.collect()
 
     def __enter__(self) -> DuckDBManager:
         return self

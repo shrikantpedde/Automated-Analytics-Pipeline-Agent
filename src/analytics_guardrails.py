@@ -1,0 +1,142 @@
+"""Shared semantic and time-series guardrails for DataPilot analytics."""
+from __future__ import annotations
+
+import re
+from typing import Any, Iterable
+
+
+_FREE_TEXT = ("message", "comment", "description", "title", "reviewtext", "freeform", "remark", "notes")
+_LIFECYCLE = {
+    "delivered", "canceled", "cancelled", "pending", "processing", "shipped", "invoiced",
+    "approved", "unavailable", "created", "returned", "refunded", "active", "inactive",
+    "completed", "failed", "rejected", "open", "closed", "fulfilled",
+}
+
+
+def normalized_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).casefold())
+
+
+def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: str | None = None) -> str:
+    """Classify a column by meaning before applying numeric or segment statistics."""
+    normalized = normalized_name(name)
+    if any(token in normalized for token in _FREE_TEXT):
+        return "free_text"
+    name_tokens = set(re.findall(r"[a-z]+", str(name).casefold()))
+    if name_tokens.intersection({"lat", "latitude", "lng", "lon", "longitude"}):
+        return "geolocation_coordinate"
+    if any(token in normalized for token in ("zip", "postalcode", "postcode")):
+        return "geographic_identifier"
+    if "rating" in normalized or "score" in normalized or normalized.endswith("stars"):
+        return "bounded_ordinal"
+    if (
+        any(token in normalized for token in ("uuid", "guid", "hash", "code", "index", "idx", "rownum", "surrogate"))
+        or normalized.endswith("id")
+        or (normalized.startswith("id") and len(normalized) <= 4)
+        or normalized in {"id", "key", "index", "code", "hash"}
+    ):
+        return "identifier"
+
+    # Dynamic uniqueness ratio & integer sequence detection (no hardcoded domain names)
+    if values is not None:
+        raw_vals = [v for v in values if v is not None and str(v).strip() != ""]
+        if len(raw_vals) >= 15:
+            uniqueness_ratio = len(set(raw_vals)) / len(raw_vals)
+            if uniqueness_ratio >= 0.95:
+                try:
+                    int_vals = [int(float(v)) for v in raw_vals]
+                    if len(int_vals) == len(raw_vals):
+                        min_v, max_v = min(int_vals), max(int_vals)
+                        span = max_v - min_v + 1
+                        # Near-consecutive integers or strictly monotonic sequence = identifier
+                        if span > 0 and span <= len(int_vals) * 1.25:
+                            return "identifier"
+                        if all(int_vals[i] < int_vals[i + 1] for i in range(min(len(int_vals) - 1, 100))):
+                            return "identifier"
+                except (ValueError, TypeError, OverflowError):
+                    pass
+
+                # High uniqueness non-numeric string identifier
+                metric_tokens = ("revenue", "amount", "price", "cost", "total", "spend", "sales", "gmv", "val", "count", "qty", "margin")
+                if not any(t in normalized for t in metric_tokens) and uniqueness_ratio >= 0.98:
+                    return "identifier"
+
+    sample = [] if values is None else [str(v).strip().casefold() for v in values if v is not None]
+    lifecycle_share = sum(v in _LIFECYCLE for v in sample) / len(sample) if sample else 0.0
+    if "status" in normalized or "state" in normalized:
+        if lifecycle_share >= 0.2 or ("status" in normalized and not sample):
+            return "lifecycle_status"
+        if "state" in normalized:
+            return "geography"
+        return "business_segment"
+    if sample and len(set(sample)) <= 5 and all(re.fullmatch(r"[1-5](?:\.0)?", v) for v in sample):
+        return "bounded_ordinal"
+    if any(token in normalized for token in ("category", "payment", "seller", "product", "freight", "shipping", "delivery", "sla")):
+        return "business_lever"
+    if dtype and any(token in dtype.upper() for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")):
+        return "numeric_measure"
+    return "categorical"
+
+
+def is_free_text_column(name: str) -> bool:
+    return classify_column_role(name) == "free_text"
+
+
+def is_geography_or_lifecycle(name: str, values: Iterable[Any] | None = None) -> bool:
+    return classify_column_role(name, values) in {"geography", "geographic_identifier", "geolocation_coordinate", "lifecycle_status"}
+
+
+def is_derived_pair(left: str, right: str, correlation: float | None = None) -> tuple[bool, str | None]:
+    """Flag common deterministic derivations and near-identical numeric measures."""
+    a, b = normalized_name(left), normalized_name(right)
+    pair = {a, b}
+    known = (
+        {"deliverydelaydays", "deliverydays"},
+        {"deliverydelaydays", "estimateddeliverydays"},
+        {"deliverydelaydays", "deliverydaysestimated"},
+        {"deliverydelaydays", "estimateddays"},
+        {"shippinglagdays", "shippingdays"},
+        {"averageordervalue", "gmv"},
+        {"averageordervalue", "orders"},
+        {"freighttopriceratio", "freightvalue"},
+        {"freighttopriceratio", "price"},
+    )
+    if pair in known:
+        return True, "known direct or ratio derivation"
+    if correlation is not None and abs(float(correlation)) >= 0.98:
+        return True, "near-perfect collinearity (|r| >= 0.98)"
+    return False, None
+
+
+def detect_boundary_cutoffs(periods: Iterable[Any], volumes: Iterable[Any], *, threshold: float = 0.20, baseline_periods: int = 3) -> tuple[list[bool], list[str]]:
+    """Mark low-volume leading/trailing periods against adjacent three-period baselines.
+
+    If a cutoff starts several periods before the final partial period, walk inward from
+    the edge until the count recovers. Interior seasonality is not used to label periods.
+    """
+    labels, counts = list(periods), []
+    for value in volumes:
+        try:
+            counts.append(max(0.0, float(value)))
+        except (TypeError, ValueError):
+            counts.append(0.0)
+    n = min(len(labels), len(counts))
+    flags, reasons = [False] * n, [""] * n
+    if n < baseline_periods + 1:
+        return flags, reasons
+
+    def walk(indices: Iterable[int], baseline_indices) -> None:
+        for index in indices:
+            base_ids = list(baseline_indices(index))
+            if len(base_ids) != baseline_periods:
+                break
+            baseline = sum(counts[j] for j in base_ids) / baseline_periods
+            if baseline <= 0 or counts[index] >= threshold * baseline:
+                break
+            flags[index] = True
+            reasons[index] = f"Volume {counts[index]:.0f} is below {threshold:.0%} of adjacent {baseline_periods}-period average ({baseline:.1f})."
+
+    walk(range(n), lambda i: range(i + 1, i + 1 + baseline_periods))
+    walk(range(n - 1, -1, -1), lambda i: range(i - baseline_periods, i))
+    return flags, reasons
+

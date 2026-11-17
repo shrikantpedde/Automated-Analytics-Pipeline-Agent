@@ -88,8 +88,37 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             cust_total = float(cu["scores"]["monetary"].sum())
             nocust = float(df.loc[df[f.entity].isna() | df[f.date].isna(), f.metric].sum())
             add("Customer value + unattributed = grand total", total, cust_total + nocust, f"Unattributed (no customer or date): {fmt_num(nocust)}.")
-    add("Rows in analysis table = rows reported by pipeline", float(fact_clean_rows) if fact_clean_rows is not None else None, float(n),
-        "The analysis table is a LEFT JOIN of the fact to its dimensions; it must not add or drop fact rows.", tol=0.0)
+    if fact_clean_rows is not None and fact_clean_rows != n:
+        if a.sampled:
+            add(
+                "Rows in analysis sample vs pipeline source",
+                fact_clean_rows,
+                n,
+                f"Visual analysis uses a deterministic bounded sample ({n:,} of {fact_clean_rows:,} cleaned source rows); upstream pipeline totals and cohort metrics use the full cleaned dataset.",
+                tol=0.0,
+                info=True,
+            )
+        else:
+            # The analysis table may be at a different grain than the fact table (e.g. an
+        # order-level rollup of an item-level fact). It ties out if it matches a source
+        # table at that table's own grain; only an unexplained count is a failure.
+            grain_tables = sorted(t for t, (_, cleaned) in ctx.table_rows.items() if cleaned == n and t != ctx.fact_table)
+            if grain_tables:
+                # Prefer the table whose own key column is present in the analysis frame: that is
+                # the table whose grain the rollup actually follows (e.g. orders for an order rollup).
+                frame_cols = {str(c).lower() for c in df.columns}
+                keyed = [t for t in grain_tables
+                         if any(col in frame_cols for col in (f"{t.removesuffix('_dataset').removesuffix('s')}_id", f"{t.removesuffix('_dataset')}_id"))]
+                grain_table = keyed[0] if keyed else grain_tables[0]
+                grain_kind = "order" if "order" in grain_table else grain_table.removesuffix("_dataset")
+                out.append({"check": "Rows in analysis table = rows reported by pipeline", "expected": float(fact_clean_rows), "actual": float(n),
+                            "difference": float(n - fact_clean_rows), "status": "INFO",
+                            "note": f"Analysis table is at {grain_kind} grain ({n:,} rows; one row per {grain_kind}), not {ctx.fact_table} grain ({fact_clean_rows:,} rows); counts are consistent per grain."})
+            else:
+                note = f"Analysis table has {int(abs(fact_clean_rows - n)):,} rows fewer/more than the fact table and no source table matches its grain. Check join keys and grain."
+                add("Rows in analysis table = rows reported by pipeline", fact_clean_rows, n, note, tol=0.0)
+    elif fact_clean_rows is not None:
+        add("Rows in analysis table = rows reported by pipeline", fact_clean_rows, n, "The analysis table is a LEFT JOIN of the fact to its dimensions; it must not add or drop fact rows.", tol=0.0)
     return out
 
 
@@ -152,12 +181,54 @@ def analysis_sql(ctx: PackageContext, csv_name: str = "master_analytics.csv") ->
     rec = f"COUNT(DISTINCT {_q(f.order)})" if f.order else "COUNT(*)"
     L += ["-- 1. Headline KPIs", f"SELECT {rec} AS records, {agg}({m}) AS total_measure,", f"       MEDIAN({m}) AS median_value, quantile_cont({m}, 0.9) AS p90_value,",
           f"       COUNT(*) FILTER (WHERE {m} IS NULL) * 1.0 / COUNT(*) AS missing_share", "FROM analysis;", ""]
+    monthly_ctes = ""
     if f.date:
         d = _q(f.date)
-        L += [f"-- 2. {a.timeseries.get('grain_name', 'Month')}ly trend (partial last period is flagged in the workbook)",
-              f"SELECT date_trunc('month', TRY_CAST({d} AS TIMESTAMP)) AS period, {agg}({m}) AS value, {rec} AS records,",
-              f"       {agg}({m}) / NULLIF(LAG({agg}({m})) OVER (ORDER BY date_trunc('month', TRY_CAST({d} AS TIMESTAMP))), 0) - 1 AS change_vs_prior",
-              f"FROM analysis WHERE TRY_CAST({d} AS TIMESTAMP) IS NOT NULL", "GROUP BY 1 ORDER BY 1;", ""]
+        monthly_ctes = f"""WITH raw_monthly AS (
+    SELECT date_trunc('month', TRY_CAST({d} AS TIMESTAMP)) AS period,
+           {agg}({m}) AS value, {rec} AS records,
+           MIN(TRY_CAST({d} AS TIMESTAMP)) AS first_observed,
+           MAX(TRY_CAST({d} AS TIMESTAMP)) AS last_observed
+    FROM analysis WHERE TRY_CAST({d} AS TIMESTAMP) IS NOT NULL
+    GROUP BY 1
+), calendar AS (
+    SELECT unnest(generate_series((SELECT MIN(period) FROM raw_monthly),
+                                  (SELECT MAX(period) FROM raw_monthly), INTERVAL '1 month')) AS period
+), dense_monthly AS (
+    SELECT c.period, COALESCE(m.value, 0) AS value, COALESCE(m.records, 0) AS records,
+           m.first_observed, m.last_observed
+    FROM calendar c LEFT JOIN raw_monthly m USING (period)
+), windowed AS (
+    SELECT *, MIN(period) OVER () AS first_period, MAX(period) OVER () AS last_period,
+           AVG(records) OVER (ORDER BY period ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) AS next3_avg,
+           AVG(records) OVER (ORDER BY period ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS prior3_avg
+    FROM dense_monthly
+), marked AS (
+    SELECT *, CASE
+        WHEN records = 0 THEN 'No observations'
+        WHEN period = first_period AND (
+             EXTRACT(DAY FROM first_observed) > 3 OR (next3_avg > 0 AND records < 0.20 * next3_avg))
+            THEN 'Incomplete / Cutoff Period'
+        WHEN period = last_period AND (
+             last_observed < date_trunc('month', period) + INTERVAL '1 month' - INTERVAL '3 days'
+             OR (prior3_avg > 0 AND records < 0.20 * prior3_avg))
+            THEN 'Incomplete / Cutoff Period'
+        ELSE 'Complete' END AS period_status
+    FROM windowed
+)"""
+        L += ["-- 2. Monthly trend with observed coverage and 20% boundary-volume cutoff detection.",
+              "-- First/last cutoff periods are shown but excluded from MoM, YoY, and anomaly outputs.",
+              monthly_ctes + ", history AS (",
+              "    SELECT *, period_status = 'Complete' AS eligible,",
+              "           LAG(value) OVER (ORDER BY period) AS prior_value,",
+              "           LAG(period_status = 'Complete') OVER (ORDER BY period) AS prior_eligible,",
+              "           LAG(value, 12) OVER (ORDER BY period) AS year_ago_value,",
+              "           LAG(period_status = 'Complete', 12) OVER (ORDER BY period) AS year_ago_eligible",
+              "    FROM marked", ")",
+              "SELECT period, value, records, period_status,",
+              "       CASE WHEN eligible AND prior_eligible THEN value / NULLIF(prior_value, 0) - 1 END AS mom_growth,",
+              "       CASE WHEN eligible AND year_ago_eligible THEN value / NULLIF(year_ago_value, 0) - 1 END AS yoy_growth",
+              "FROM history ORDER BY period;", ""]
     for i, s in enumerate(a.segments, start=3):
         dim = _q(s["dim"])
         L += [f"-- {i}. {label(s['dim'])} breakdown with share and cumulative share (Pareto)",
@@ -165,10 +236,35 @@ def analysis_sql(ctx: PackageContext, csv_name: str = "master_analytics.csv") ->
               "SELECT segment, value, records, value / SUM(value) OVER () AS share,", "       SUM(value) OVER (ORDER BY value DESC) / SUM(value) OVER () AS cumulative_share",
               "FROM t ORDER BY value DESC;", ""]
     if a.customers.get("available"):
-        e, d, o = _q(f.entity), _q(f.date), (_q(f.order) if f.order else "*")
+        e, d = _q(f.entity), _q(f.date)
+        frequency = f"COUNT(DISTINCT {_q(f.order)})" if f.order else "COUNT(*)"
         L += ["-- RFM base table (scores are assigned in Python; quintiles of these three columns)",
               f"SELECT {e} AS customer, date_diff('day', MAX(TRY_CAST({d} AS TIMESTAMP)), (SELECT MAX(TRY_CAST({d} AS TIMESTAMP)) FROM analysis) + INTERVAL 1 DAY) AS recency_days,",
-              f"       COUNT(DISTINCT {o}) AS frequency, SUM({m}) AS monetary", f"FROM analysis WHERE {e} IS NOT NULL GROUP BY 1;", ""]
+              f"       {frequency} AS frequency, SUM({m}) AS monetary", f"FROM analysis WHERE {e} IS NOT NULL GROUP BY 1;", ""]
+        L += ["-- Monthly cohort retention: first activity month versus each active month.",
+              "WITH activity AS (",
+              f"    SELECT {e} AS customer, date_trunc('month', TRY_CAST({d} AS TIMESTAMP)) AS activity_month",
+              f"    FROM analysis WHERE {e} IS NOT NULL AND TRY_CAST({d} AS TIMESTAMP) IS NOT NULL GROUP BY 1, 2",
+              "), first_purchase AS (SELECT customer, MIN(activity_month) AS cohort_month FROM activity GROUP BY 1),",
+              "cohort_activity AS (",
+              "    SELECT f.cohort_month, date_diff('month', f.cohort_month, a.activity_month) AS month_index,",
+              "           COUNT(DISTINCT a.customer) AS active_customers",
+              "    FROM activity a JOIN first_purchase f USING (customer)",
+              "    WHERE date_diff('month', f.cohort_month, a.activity_month) BETWEEN 0 AND 11",
+              "    GROUP BY 1, 2",
+              "), cohort_sizes AS (SELECT cohort_month, COUNT(*) AS cohort_size FROM first_purchase GROUP BY 1)",
+              "SELECT c.cohort_month, c.month_index, c.active_customers, s.cohort_size,",
+              "       c.active_customers::DOUBLE / NULLIF(s.cohort_size, 0) AS retention_rate",
+              "FROM cohort_activity c JOIN cohort_sizes s USING (cohort_month) ORDER BY 1, 2;", ""]
+    if f.date and monthly_ctes:
+        L += ["-- Robust anomaly checks use only Complete periods; cutoff and empty periods cannot trigger alerts.",
+              monthly_ctes + ", complete AS (SELECT period, value FROM marked WHERE period_status = 'Complete'),",
+              "center AS (SELECT MEDIAN(value) AS med FROM complete),",
+              "deviation AS (SELECT c.period, c.value, ABS(c.value - x.med) AS abs_dev, x.med FROM complete c CROSS JOIN center x),",
+              "spread AS (SELECT MEDIAN(abs_dev) AS mad FROM deviation)",
+              "SELECT d.period, d.value, 0.6745 * (d.value - d.med) / NULLIF(s.mad, 0) AS robust_z",
+              "FROM deviation d CROSS JOIN spread s",
+              "WHERE ABS(0.6745 * (d.value - d.med) / NULLIF(s.mad, 0)) > 3.5;", ""]
     return "\n".join(L)
 
 
@@ -206,8 +302,8 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
     fm = FuncFormatter(lambda v, _: fmt_num(v))
     files: list[Path] = []
 
-    # Use 300 DPI and larger figure sizes for publication-quality charts
-    CHART_DPI = 300
+    # 130 DPI keeps exports crisp while reducing chart render and package time.
+    CHART_DPI = 130
     MIN_WIDTH_PX = 1200
 
     def save(fig, name: str) -> None:
@@ -219,24 +315,50 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
     ts = a.timeseries
     if ts.get("available"):
         s = ts["series"]
-        # Calculate figsize to ensure minimum width at 300 DPI
+        # Calculate figsize to ensure the same minimum chart width at export DPI.
         width_in = max(9, MIN_WIDTH_PX / CHART_DPI)
         fig, ax = plt.subplots(figsize=(width_in, 3.8))
         x = np.arange(len(s))
         comp = ~s["partial"].to_numpy()
         ax.plot(x[comp], s["value"].to_numpy()[comp], color=BLUE, lw=2, marker="o", ms=3, label=ml)
         if (~comp).any():
-            lastc = np.where(comp)[0][-1]
-            for i in np.where(~comp)[0]:
-                ax.plot([lastc, i], [s["value"].iloc[lastc], s["value"].iloc[i]], color=BLUE, lw=2, ls="--")
-                ax.scatter([i], [s["value"].iloc[i]], facecolor="white", edgecolor=BLUE, zorder=5, label="Partial period")
+            comp_idx = np.where(comp)[0]
+            part_idx = np.where(~comp)[0]
+            first_partial = True
+            for i in part_idx:
+                # Connect each partial period to its nearest complete neighbor
+                if i < comp_idx[0]:
+                    # Partial before first complete - connect to first complete
+                    adj = comp_idx[0]
+                elif i > comp_idx[-1]:
+                    # Partial after last complete - connect to last complete
+                    adj = comp_idx[-1]
+                else:
+                    # Partial in between - connect to previous complete
+                    adj = comp_idx[comp_idx < i][-1]
+                ax.plot([adj, i], [s["value"].iloc[adj], s["value"].iloc[i]], color=BLUE, lw=2, ls="--")
+                ax.scatter([i], [s["value"].iloc[i]], facecolor="white", edgecolor=BLUE, zorder=5,
+                           label="Partial period" if first_partial else "_nolegend_")
+                first_partial = False
         ma = s["ma3"].to_numpy(dtype=float)
         ax.plot(x, ma, color=ORANGE, lw=1.6, ls=":", label="3-period average")
         step = max(1, len(s) // 10)
         ax.set_xticks(x[::step])
         ax.set_xticklabels([str(p) for p in s.index][::step], rotation=0, fontsize=8)
         ax.yaxis.set_major_formatter(fm)
-        ax.set_title(f"{ml} by {ts['grain_name'].lower()}", loc="left", fontweight="bold", color=INK)
+
+        def title_case_metric(text: str) -> str:
+            """Title-case metric names properly, keeping acronyms uppercase."""
+            words = text.split()
+            result = []
+            for w in words:
+                if w.isupper() and len(w) > 1:
+                    result.append(w)
+                else:
+                    result.append(w.capitalize())
+            return " ".join(result)
+
+        ax.set_title(f"{title_case_metric(ml)} by {title_case_metric(ts['grain_name'].lower())}", loc="left", fontweight="bold", color=INK)
         ax.legend(frameon=False, loc="upper left", fontsize=8)
         save(fig, "chart_trend.png")
     for k, seg in enumerate(a.segments[:2], start=1):
@@ -302,6 +424,96 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.set_title("Data-quality score by table", loc="left", fontweight="bold", color=INK)
         ax.legend(frameon=False, fontsize=8, loc="lower left")
         save(fig, "chart_data_quality.png")
+
+    # Keep a stable chart contract for downstream reports. When a dataset does not
+    # support a business view, these charts explain the limitation using observed
+    # dataset structure instead of fabricated values.
+    present = {path.name for path in files} | {path.name for path in out_dir.glob("*.png")}
+
+    def create_note_chart(filename: str, title: str, message: str) -> None:
+        if filename in present:
+            return
+        fig, ax = plt.subplots(figsize=(9, 3.4))
+        ax.axis("off")
+        ax.set_title(title, loc="left", fontweight="bold", color=INK, pad=16)
+        ax.text(0.02, 0.55, message, transform=ax.transAxes, va="center", wrap=True,
+                fontsize=11, color=INK)
+        save(fig, filename)
+        present.add(filename)
+
+    if "chart_trend.png" not in present:
+        create_note_chart(
+            "chart_trend.png", "Trend analysis availability",
+            f"A time trend cannot be calculated from {a.n_rows:,} analysed rows because no valid date field was detected.",
+        )
+    if "chart_distribution.png" not in present:
+        if len(a.missing):
+            values = np.maximum(0, len(ctx.frame.columns) - a.missing["missing"].to_numpy(dtype=float))
+            fig, ax = plt.subplots(figsize=(9, 3.4))
+            ax.hist(values, bins=min(20, max(5, int(np.sqrt(len(values))))), color=BLUE, edgecolor="white")
+            ax.set_title("Distribution of populated fields per row", loc="left", fontweight="bold", color=INK)
+            ax.set_xlabel("Non-missing fields")
+            ax.set_ylabel("Rows")
+            save(fig, "chart_distribution.png")
+            present.add("chart_distribution.png")
+        else:
+            create_note_chart("chart_distribution.png", "Measure distribution availability",
+                              "No numeric measure with sufficient observations was detected for a distribution chart.")
+    if "chart_correlation.png" not in present:
+        create_note_chart("chart_correlation.png", "Correlation analysis availability",
+                          f"Correlation could not be calculated from the {len(a.fields.measures)} eligible numeric measure(s) in this dataset.")
+    if "chart_data_quality.png" not in present:
+        missing = a.missing.sort_values("missing_pct", ascending=True).tail(15)
+        fig, ax = plt.subplots(figsize=(9, max(3.4, 0.34 * len(missing) + 1.2)))
+        ax.barh([label(str(name)) for name in missing["column"]],
+                missing["missing_pct"].to_numpy(dtype=float) * 100, color=BLUE)
+        ax.set_xlim(0, 100)
+        ax.set_xlabel("Missing values (%)")
+        ax.set_title("Column completeness from analysed rows", loc="left", fontweight="bold", color=INK)
+        save(fig, "chart_data_quality.png")
+        present.add("chart_data_quality.png")
+
+    # Category revenue and Pareto outputs use the selected real dimension and
+    # measure, or row counts when no business measure was available.
+    dimension = next((name for name in f.dims if name in ctx.frame.columns), None)
+    if dimension and "category_pareto.png" not in present:
+        source = ctx.frame[[dimension] + ([f.metric] if f.metric and f.metric != dimension else [])].copy()
+        source[dimension] = source[dimension].astype("string").fillna("(Missing)")
+        if f.metric and f.metric in source:
+            source["_value"] = pd.to_numeric(source[f.metric], errors="coerce")
+            grouped = source.groupby(dimension, dropna=False)["_value"].sum(min_count=1).dropna().sort_values(ascending=False).head(20)
+            metric_title = label(f.metric)
+        else:
+            grouped = source.groupby(dimension, dropna=False).size().sort_values(ascending=False).head(20).astype(float)
+            metric_title = "Records"
+        if not grouped.empty:
+            shares = grouped / grouped.sum() if grouped.sum() else grouped * 0
+            cumulative = shares.cumsum()
+            fig, ax = plt.subplots(figsize=(9, max(3.8, 0.32 * len(grouped) + 1.2)))
+            positions = np.arange(len(grouped))
+            ax.barh(positions, grouped.to_numpy()[::-1], color=BLUE)
+            ax.set_yticks(positions, [str(value) for value in grouped.index[::-1]])
+            ax.set_xlabel(metric_title)
+            ax.set_title(f"{metric_title} concentration by {label(dimension)}", loc="left", fontweight="bold", color=INK)
+            save(fig, "category_pareto.png")
+            present.add("category_pareto.png")
+    if "category_pareto.png" not in present:
+        create_note_chart("category_pareto.png", "Category concentration availability",
+                          "No eligible categorical dimension was detected for category concentration analysis.")
+
+    segment_charts = list(out_dir.glob("chart_segment_*.png"))
+    if not segment_charts:
+        segment_dimension = next((name for name in f.dims if name in ctx.frame.columns), None)
+        if segment_dimension:
+            counts = ctx.frame[segment_dimension].astype("string").fillna("(Missing)").value_counts().head(10)
+            fig, ax = plt.subplots(figsize=(9, max(3.4, 0.34 * len(counts) + 1.2)))
+            ax.barh([str(value) for value in counts.index[::-1]], counts.to_numpy()[::-1], color=BLUE)
+            ax.set_xlabel("Records")
+            ax.set_title(f"Record count by {label(segment_dimension)}", loc="left", fontweight="bold", color=INK)
+            save(fig, f"chart_segment_1_{re.sub(r'[^a-z0-9]+', '_', snake(segment_dimension))[:24]}.png")
+        else:
+            create_note_chart("chart_segment_1_records.png", "Segment analysis availability",
+                              "No eligible categorical dimension was detected for a segment breakdown.")
     return files
 
 
@@ -309,13 +521,19 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
 # Deliverables index
 # ------------------------------------------------------------------------------------------------
 DESCRIPTIONS = [
+    ("analyst_package_status.json", "Audit", "Final package completion state, file-size checks, and deliverable validation results."),
     ("analysis_workbook.xlsx", "START HERE", "Multi-tab Excel workbook: executive summary, KPIs, trend, segments, correlations, customer analytics, insights, recommendations, data-quality tabs, reconciliation."),
     ("interactive_dashboard.html", "START HERE", "Self-contained interactive dashboard (open in any browser; filters, hover tooltips, table views, light/dark, print)."),
     ("executive_presentation.pptx", "START HERE", "Stakeholder deck: headline, KPIs, trend, segments, data quality, prioritised recommendations, next steps."),
-    ("excel_interactive_dashboard.xlsx", "START HERE", "Interactive Excel dashboard: pick period and segments from drop-downs; KPI cards, trend and segment charts recalculate."),
+    ("excel_interactive_dashboard.xlsx", "START HERE", "Interactive Excel dashboard: period plus up to four segment dropdown filters, KPI/trend/segment charts, and category, freight, delivery and cohort analysis tabs."),
     ("executive_insight_report.pdf", "START HERE", "Written executive report: answer first, key numbers, findings with evidence, charts, ranked recommendations, caveats."),
     ("executive_insight_report.md", "Decisions", "Same executive report as Markdown (editable / paste into email or wiki)."),
     ("analysis_notebook.ipynb", "Technical", "Commented Jupyter notebook that reproduces the analysis; edit and re-run on master_analytics.csv."),
+    ("advanced_metrics.csv", "Machine readable", "Computed dataset-wide metrics, trends, distributions, and relationship analysis."),
+    ("category_performance.csv", "Decisions", "Aggregated performance by the dataset's detected business category."),
+    ("category_revenue.csv", "Decisions", "Revenue or primary-measure aggregation by detected category."),
+    ("business_report.docx", "START HERE", "Editable business report with evidence-backed executive findings and generated charts."),
+    ("business_report.pdf", "START HERE", "Shareable business report with evidence-backed executive findings and generated charts."),
     ("recommendations.csv", "Decisions", "Prioritised action list with impact, effort, owner and KPI to track."),
     ("insights.csv", "Decisions", "Every insight with finding, so-what, evidence tab and confidence."),
     ("kpi_definitions.csv", "Decisions", "KPI dictionary: definition, formula, source columns."),
@@ -348,6 +566,12 @@ def deliverables_index(ctx: PackageContext, present: set[str]) -> str:
         L.append(f"- **Data quality:** {o['after']:.1f}/100 ({o['rag']}), from {o['before']:.1f} before cleaning")
     if not ctx.issues.empty:
         L.append(f"- **Open issues:** {int((ctx.issues['severity'] == 'High').sum())} high, {int((ctx.issues['severity'] == 'Medium').sum())} medium, {int((ctx.issues['severity'] == 'Low').sum())} low")
+    L += ["", "## Source and cleaned row counts", "", "| Table | Input rows | Cleaned rows |", "|---|---:|---:|"]
+    if ctx.table_rows:
+        for table, (raw_rows, cleaned_rows) in sorted(ctx.table_rows.items()):
+            L.append(f"| `{table}` | {int(raw_rows or 0):,} | {int(cleaned_rows or 0):,} |")
+    else:
+        L.append(f"| `analysis` | {ctx.source_row_count:,} | {ctx.analysis.n_rows:,} analysed |")
     fails = [r for r in ctx.reconciliation if r["status"] == "FAIL"]
     L.append(f"- **Reconciliation:** {'ALL CHECKS PASS' if not fails else str(len(fails)) + ' CHECK(S) FAIL - see reconciliation_report.csv'}")
     L += ["", "## Top recommendations", ""]
@@ -359,5 +583,9 @@ def deliverables_index(ctx: PackageContext, present: set[str]) -> str:
     seg_charts = sorted(n for n in present if n.startswith("chart_segment_"))
     for n in seg_charts:
         L.append(f"| `{n}` | Charts | Segment breakdown chart. |")
+    chart_files = sorted(name for name in present if name.endswith(".png"))
+    if chart_files:
+        L += ["", "## Generated chart files", ""]
+        L.extend(f"- `{name}`" for name in chart_files)
     L += ["", "The pipeline's own outputs (cleaned tables, profile, EDA, methodology, Power BI assets, business report) are listed in the run manifest.", ""]
     return "\n".join(L)

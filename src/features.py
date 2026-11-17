@@ -167,8 +167,14 @@ def analyze_delivery_drivers(frame: Any, max_rows: int = 15000) -> dict[str, Any
         y = sample["sla_breach"].astype(int)
         if y.value_counts().min() < 2:
             raise ValueError("too few examples in the minority SLA class")
-        categorical = [name for name in features if x[name].dtype == "object" or str(x[name].dtype).startswith("string")]
-        numeric = [name for name in features if name not in categorical]
+        # Classify by actual values/dtype, including pandas CategoricalDtype. Otherwise
+        # strings such as state codes ("MG") can fall into the numeric median imputer.
+        numeric = [name for name in features if pd.api.types.is_numeric_dtype(x[name])]
+        categorical = [name for name in features if name not in numeric]
+        for name in numeric:
+            x[name] = pd.to_numeric(x[name], errors="coerce")
+        for name in categorical:
+            x[name] = x[name].astype(object).where(x[name].notna(), float("nan"))
         transformers = []
         if numeric:
             transformers.append(("numeric", Pipeline([("imputer", SimpleImputer(strategy="median"))]), numeric))

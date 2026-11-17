@@ -1,7 +1,7 @@
 """Tests for the Excel Dashboard Generator module.
 
 This test module validates the excel_reporter.py functionality,
-ensuring proper generation of the 3-tab Executive Excel Dashboard.
+ensuring proper generation of the 4-tab Executive Excel Dashboard.
 """
 
 from __future__ import annotations
@@ -127,6 +127,7 @@ class TestExcelDashboardGenerator:
         wb = load_workbook(output)
         sheet_names = wb.sheetnames
 
+        assert "Executive Summary" in sheet_names
         assert "KPI Overview" in sheet_names
         assert "Pivot & Aggregations" in sheet_names
         assert "Raw & Cleaned Data" in sheet_names

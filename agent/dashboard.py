@@ -212,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     os.chdir(ROOT)
+
     say("========================================================")
     say("  DataPilot AI - Data Analytics & BI Agent")
     say("========================================================")
@@ -245,11 +246,6 @@ def main(argv: list[str] | None = None) -> int:
 
     say()
     say(f"Starting DataPilot at {URL}   (press Ctrl+C to stop)")
-    # Streamlit's AppTest framework exercises this module directly; spawning a real
-    # HTTP server inside that script thread would hang the runner, so return early.
-    if os.environ.get("STREAMLIT_TESTING"):
-        return 0
-
     command = [str(py), "-m", "uvicorn", "agent.api:app", "--host", HOST, "--port", str(PORT)]
     if args.reload:
         command += ["--reload", "--reload-dir", "agent"]

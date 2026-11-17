@@ -445,7 +445,7 @@ def submit_email(
             body = [
                 "Your DataPilot AI analysis is complete.",
                 f"All {len(paths)} output files are bundled in {drive_result['archive_name']}.",
-                "The package is in a private Google Drive folder shared with the requested recipient(s) as viewers.",
+                "The package is in a Google Drive folder with 'Anyone with the link can view' access.",
                 "Open the output folder:",
                 drive_result["folder_url"],
             ]

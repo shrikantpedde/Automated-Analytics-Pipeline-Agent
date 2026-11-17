@@ -172,7 +172,7 @@ def formula_methodology_lines(
         lines.append("- Text standardization: collapse internal whitespace, consistent casing where applicable")
         lines.append("- Numeric parsing: remove currency symbols, commas; convert when ≥95% parseable")
         lines.append("- Date parsing: try multiple formats; convert when ≥80% parseable")
-        lines.append("- No missing value imputation; NULLs remain NULL")
+        lines.append("- Numeric missing measures may use mean/median imputation selected by observed skewness; compact categorical dimensions may use mode. Free-text comments, identifiers, dates, coordinates, and sensitive fields are not imputed. The exact imputation count and value are recorded in the cleaning log.")
         lines.append("")
 
     # 2. Schema Validation & Relationship Detection

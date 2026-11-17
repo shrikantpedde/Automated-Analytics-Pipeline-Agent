@@ -6,6 +6,7 @@ generation, and structured logging for all Data Vault operations.
 from __future__ import annotations
 
 import logging
+from itertools import combinations
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -263,6 +264,21 @@ class DataVaultTransformer:
         """
         links = {}
         table_names = list(silver_tables.keys())
+        business_keys = {
+            name: detect_business_keys(frame, name)
+            for name, frame in silver_tables.items()
+            if frame is not None and not frame.empty
+        }
+
+        def unique_grain_keys(frame: pd.DataFrame, candidates: list[str], foreign_key: str) -> list[str]:
+            """Find the smallest detected key that uniquely identifies the fact rows."""
+            usable = [column for column in candidates if column != foreign_key and column in frame.columns]
+            for size in range(1, min(len(usable), 3) + 1):
+                for choice in combinations(usable, size):
+                    key_frame = frame[list(choice)]
+                    if key_frame.notna().all(axis=1).all() and not key_frame.duplicated().any():
+                        return list(choice)
+            return []
 
         for i, table_a in enumerate(table_names):
             for table_b in table_names[i+1:]:
@@ -274,11 +290,11 @@ class DataVaultTransformer:
 
                 common_cols = set(df_a.columns) & set(df_b.columns)
 
-                fk_candidates = [
+                fk_candidates = sorted(
                     c for c in common_cols
                     if c.lower().endswith(('_id', '_key', '_code', '_num'))
                     or ('id' in c.lower() and not any(x in c.lower() for x in ['hash', 'hashdiff', 'load']))
-                ]
+                )
 
                 if not fk_candidates:
                     continue
@@ -291,41 +307,59 @@ class DataVaultTransformer:
                 if hk_a not in hubs[table_a].columns or hk_b not in hubs[table_b].columns:
                     continue
 
-                fk_col = fk_candidates[0]
-
                 try:
-                    hub_a_keys = hubs[table_a][[hk_a] + [c for c in hubs[table_a].columns if c in df_a.columns]]
-                    hub_b_keys = hubs[table_b][[hk_b] + [c for c in hubs[table_b].columns if c in df_b.columns]]
+                    link_df = pd.DataFrame()
+                    chosen_fk = None
+                    for fk_col in fk_candidates:
+                        a_is_referenced_hub = (
+                            fk_col in business_keys.get(table_a, []) and fk_col in hubs[table_a].columns
+                            and not df_a[fk_col].isna().any() and not df_a[fk_col].duplicated().any()
+                        )
+                        b_is_referenced_hub = (
+                            fk_col in business_keys.get(table_b, []) and fk_col in hubs[table_b].columns
+                            and not df_b[fk_col].isna().any() and not df_b[fk_col].duplicated().any()
+                        )
+                        if not (a_is_referenced_hub or b_is_referenced_hub):
+                            continue
 
-                    link_pairs = df_a[[fk_col]].merge(
-                        df_b[[fk_col]],
-                        on=fk_col,
-                        how="inner"
-                    )
+                        if a_is_referenced_hub and b_is_referenced_hub:
+                            # A shared business key is a relationship only if both key maps are unique.
+                            map_a = hubs[table_a][[fk_col, hk_a]].dropna().drop_duplicates()
+                            map_b = hubs[table_b][[fk_col, hk_b]].dropna().drop_duplicates()
+                            if map_a[fk_col].duplicated().any() or map_b[fk_col].duplicated().any():
+                                continue
+                            pairs = map_a.merge(map_b, on=fk_col, how="inner", validate="one_to_one")[[hk_a, hk_b]]
+                        else:
+                            ref_table, fact_table = (table_a, table_b) if a_is_referenced_hub else (table_b, table_a)
+                            ref_hk, fact_hk = (hk_a, hk_b) if ref_table == table_a else (hk_b, hk_a)
+                            fact_frame = silver_tables[fact_table]
+                            fact_keys = unique_grain_keys(fact_frame, business_keys.get(fact_table, []), fk_col)
+                            if not fact_keys:
+                                continue
 
-                    if link_pairs.empty:
+                            ref_map = hubs[ref_table][[fk_col, ref_hk]].dropna().drop_duplicates()
+                            if ref_map[fk_col].duplicated().any():
+                                # A duplicated referenced key would multiply fact rows.
+                                continue
+                            fact_hub = hubs[fact_table][fact_keys + [fact_hk]].dropna(subset=fact_keys).drop_duplicates()
+                            if fact_hub.duplicated(subset=fact_keys).any():
+                                continue
+                            fact_rows = fact_frame[fact_keys + [fk_col]].dropna(subset=fact_keys + [fk_col]).drop_duplicates()
+                            pairs = fact_rows.merge(fact_hub, on=fact_keys, how="inner", validate="many_to_one")
+                            pairs = pairs.merge(ref_map, on=fk_col, how="inner", validate="many_to_one")[[hk_a, hk_b]]
+
+                        pairs = pairs.dropna(subset=[hk_a, hk_b]).drop_duplicates()
+                        if not pairs.empty:
+                            link_df, chosen_fk = pairs, fk_col
+                            break
+
+                    if link_df.empty:
                         continue
-
-                    link_pairs = link_pairs.merge(
-                        hub_a_keys.drop_duplicates(subset=[fk_col]),
-                        on=fk_col,
-                        how="left"
-                    ).merge(
-                        hub_b_keys.drop_duplicates(subset=[fk_col]),
-                        on=fk_col,
-                        how="left"
-                    )
-
-                    link_pairs = link_pairs.dropna(subset=[hk_a, hk_b])
-
-                    if link_pairs.empty:
-                        continue
-
-                    link_df = link_pairs[[hk_a, hk_b]].drop_duplicates()
                     link_df = safe_add_link_hash_key(
                         link_df, [hk_a, hk_b], f"{table_a}_{table_b}",
                         handle_missing=self.handle_missing_keys
                     )
+                    link_df = add_load_metadata(link_df, self.record_source)
 
                     if f"HK_LINK_{table_a.upper()}_{table_b.upper()}" not in link_df.columns:
                         continue
@@ -334,7 +368,7 @@ class DataVaultTransformer:
                     link_cols = [c for c in link_cols if c in link_df.columns]
                     links[f"{table_a}_{table_b}"] = link_df[link_cols]
 
-                    logger.info(f"Built Link: {table_a}_{table_b} ({len(link_df)} rows, FK={fk_col})")
+                    logger.info(f"Built Link: {table_a}_{table_b} ({len(link_df)} rows, FK={chosen_fk})")
 
                 except Exception as e:
                     logger.error(f"Failed to build link {table_a}_{table_b}: {e}")

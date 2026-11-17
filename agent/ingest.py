@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import codecs
 import csv
+import gc
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,31 @@ PANDAS_ENCODINGS = {
     "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be",
     "cp1252", "latin-1", "gbk", "shift_jis", "euc-kr", "iso-8859-1", "windows-1252",
 }
+
+# Default DuckDB SET settings for memory management and performance
+# memory_limit: 4GB or 60% of system RAM via psutil
+# threads: 2 (limit parallelism to prevent OOM)
+# preserve_insertion_order: false (disable for performance)
+# temp_directory: per-run temp directory for spill-to-disk
+def _configure_duckdb_pragmas(conn: Any, temp_dir: Path, memory_limit: str) -> None:
+    """Configure DuckDB connection with SET settings for memory management."""
+    try:
+        import psutil
+        # Calculate 60% of available RAM
+        total_ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+        dynamic_limit = f"{int(total_ram_gb * 0.6)}GB"
+        # Use the smaller of configured limit and 60% RAM
+        configured_gb = int(memory_limit.rstrip('GB').rstrip('gb').rstrip('G').rstrip('g'))
+        effective_limit = min(configured_gb, int(total_ram_gb * 0.6))
+        memory_limit = f"{effective_limit}GB"
+    except Exception:
+        # Fall back to configured memory_limit if psutil unavailable
+        pass
+
+    conn.execute(f"SET memory_limit='{memory_limit}'")
+    conn.execute("SET threads=2")
+    conn.execute("SET preserve_insertion_order=false")
+    conn.execute(f"SET temp_directory='{temp_dir}'")
 
 
 def _canonical_codec(name: str) -> str | None:
@@ -145,8 +171,13 @@ class DataAsset:
     relation_name: str | None = None
     def close(self) -> None:
         if self.connection is not None:
-            self.connection.close()
-            self.connection = None
+            try:
+                self.connection.close()
+            except Exception:
+                pass
+            finally:
+                self.connection = None
+                gc.collect()
 
 def _read_csv(path: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
     error: Exception | None = None
@@ -210,7 +241,7 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
     if not path.is_file():
         raise FileNotFoundError(f"Input file not found: {path}")
     ext = path.suffix.lower()
-    supported = {".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".json", ".parquet"}
+    supported = {".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".xls", ".json", ".parquet"}
     if ext not in supported:
         raise ValueError(f"Unsupported input format {ext!r}. Supported: {', '.join(sorted(supported))}.")
     size_mb = path.stat().st_size / (1024 * 1024)
@@ -227,6 +258,8 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
         temp_dir = Path(settings.duckdb_temp_directory).resolve()
         temp_dir.mkdir(parents=True, exist_ok=True)
         conn = duckdb.connect(database=":memory:", config={"memory_limit": settings.duckdb_memory_limit, "temp_directory": str(temp_dir)})
+        # Configure PRAGMA settings for memory management
+        _configure_duckdb_pragmas(conn, temp_dir, settings.duckdb_memory_limit)
         reader = {".parquet": "read_parquet", ".json": "read_json_auto"}.get(ext, "read_csv_auto")
         source_literal = "'" + str(path).replace("'", "''") + "'"
         conn.execute(f"CREATE VIEW raw_source AS SELECT * FROM {reader}({source_literal})")
@@ -248,6 +281,14 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
             extra["delimiter"] = "\t"
     elif ext in {".xlsx", ".xlsm"}:
         frame = pd.read_excel(path, sheet_name=sheet if sheet is not None else 0)
+        # Strip trailing empty rows and columns
+        frame = frame.dropna(how='all').dropna(axis=1, how='all')
+        extra["sheet"] = sheet if sheet is not None else 0
+    elif ext == ".xls":
+        # Use xlrd engine for legacy .xls files
+        frame = pd.read_excel(path, sheet_name=sheet if sheet is not None else 0, engine='xlrd')
+        # Strip trailing empty rows and columns
+        frame = frame.dropna(how='all').dropna(axis=1, how='all')
         extra["sheet"] = sheet if sheet is not None else 0
     elif ext == ".json":
         try:

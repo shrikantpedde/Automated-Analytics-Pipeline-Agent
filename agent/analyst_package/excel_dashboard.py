@@ -1,6 +1,6 @@
 """Interactive Excel dashboard (`excel_interactive_dashboard.xlsx`).
 
-A real Excel dashboard, not a data dump: the user picks a period range and up to two segment filters from
+A real Excel dashboard, not a data dump: the user picks a period range and up to four segment filters from
 drop-downs and every KPI card, trend and segment chart recalculates with SUMIFS formulas over a compact
 "Data" cube (period x segment, top values + Other). Built with XlsxWriter so the formulas carry cached
 values for the default view (previewers that do not calculate still show numbers; Excel recalculates live).
@@ -16,11 +16,24 @@ import pandas as pd
 
 from .context import PackageContext
 from .engine import entity_label, fmt_num, label
+from src.analytics_guardrails import classify_column_role
 
 TOP_VALUES = 12
-MAX_CUBE_ROWS = 60_000
+MAX_CUBE_ROWS = 30_000
 MAX_LEN = 100
 NAVY, SLATE, BLUE, LIGHT, INPUT = "#1B365D", "#4A5568", "#2A78D6", "#EFF6FF", "#FFF4C2"
+
+
+def title_case_metric(text: str) -> str:
+    """Title-case metric names properly, keeping acronyms uppercase."""
+    words = text.split()
+    result = []
+    for w in words:
+        if w.isupper() and len(w) > 1:
+            result.append(w)
+        else:
+            result.append(w.capitalize())
+    return " ".join(result)
 
 
 def _esc(ref: str) -> str:
@@ -33,9 +46,17 @@ def _clean_str(s: pd.Series) -> pd.Series:
 
 
 def build_cube(ctx: PackageContext) -> dict[str, Any]:
-    """Return {periods, partial, dims:[{label, values}], rows: DataFrame[p, d1, d2, val, n, nn], skipped_no_date}."""
+    """Return a period-by-four-dimension cube for dashboard formulas and chart summaries."""
     a, f, df, ts = ctx.analysis, ctx.analysis.fields, ctx.frame, ctx.analysis.timeseries
-    dims = list(f.dims[:2])
+    preferred = []
+    for patterns in (("payment_methods", "payment_type", "payment_method"),
+                     ("customer_state", "state", "region"), ("product_category", "category", "product_categories")):
+        match = next((c for c in df.columns if any(p in str(c).casefold() for p in patterns)), None)
+        if match:
+            preferred.append(match)
+    candidates = list(dict.fromkeys([*preferred, *f.dims]))
+    dims = [c for c in candidates if c in df.columns and df[c].nunique(dropna=True) > 1
+            and classify_column_role(c, df[c].dropna().head(100).tolist(), str(df[c].dtype)) not in {"free_text", "lifecycle_status"}][:4]
     skipped = 0
     if f.date and ts.get("available"):
         per = df[f.date].dt.to_period(ts["grain"])
@@ -44,7 +65,7 @@ def build_cube(ctx: PackageContext) -> dict[str, Any]:
         mask = pno.notna()
         skipped = int((~mask).sum())
         periods = [str(p) for p in ts["series"].index]
-        partial = [bool(x) for x in ts["series"]["partial"].tolist()]
+        partial = [bool(x) for x in ts["series"]["excluded_from_growth"].tolist()]
         grain = ts.get("grain_name", "Period")
     else:
         pno, mask = pd.Series(1, index=df.index), pd.Series(True, index=df.index)
@@ -52,7 +73,7 @@ def build_cube(ctx: PackageContext) -> dict[str, Any]:
     metric = df[f.metric].astype(float) if f.metric else pd.Series(1.0, index=df.index)
     work = pd.DataFrame({"p": pno.fillna(0).astype(int), "val": metric.fillna(0.0), "n": 1, "nn": metric.notna().astype(int)})
     dim_meta = []
-    for i in range(2):
+    for i in range(4):
         if i < len(dims):
             s = _clean_str(df[dims[i]])
             weight = metric.abs().fillna(0) if f.metric else pd.Series(1.0, index=df.index)
@@ -65,11 +86,15 @@ def build_cube(ctx: PackageContext) -> dict[str, Any]:
             work[f"d{i + 1}"] = "All"
             dim_meta.append(None)
     work = work[mask.to_numpy()]
-    cube = work.groupby(["p", "d1", "d2"], observed=True).agg(val=("val", "sum"), n=("n", "sum"), nn=("nn", "sum")).reset_index()
-    if len(cube) > MAX_CUBE_ROWS and dim_meta[1]:          # too granular: drop the second dimension
-        dim_meta[1] = None
-        cube = work.assign(d2="All").groupby(["p", "d1", "d2"], observed=True).agg(val=("val", "sum"), n=("n", "sum"), nn=("nn", "sum")).reset_index()
-    cube = cube.sort_values(["p", "d1", "d2"]).reset_index(drop=True)
+    dim_count = len(dims)
+    group_cols = ["p", *[f"d{i + 1}" for i in range(4)]]
+    cube = work.groupby(group_cols, observed=True).agg(val=("val", "sum"), n=("n", "sum"), nn=("nn", "sum")).reset_index()
+    while len(cube) > MAX_CUBE_ROWS and dim_count:
+        dim_count -= 1
+        dim_meta[dim_count] = None
+        work[f"d{dim_count + 1}"] = "All"
+        cube = work.groupby(group_cols, observed=True).agg(val=("val", "sum"), n=("n", "sum"), nn=("nn", "sum")).reset_index()
+    cube = cube.sort_values(group_cols).reset_index(drop=True)
     return {"periods": periods, "partial": partial, "grain": grain, "dims": dim_meta, "rows": cube, "skipped_no_date": skipped}
 
 
@@ -88,6 +113,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     wb = xlsxwriter.Workbook(str(path), {"strings_to_numbers": False, "strings_to_formulas": False, "strings_to_urls": False})
+    wb.set_calc_mode("auto")
     wb.set_properties({"title": f"DataPilot AI interactive dashboard - {ctx.run_id}", "author": "DataPilot AI"})
     ws = wb.add_worksheet("Dashboard")
     wd = wb.add_worksheet("Data")
@@ -116,7 +142,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     f_note = F(italic=True, font_color=SLATE, font_size=9, text_wrap=True, valign="top")
 
     # ---------------------------------------------------------------- Data (cube) -----------------------------------
-    heads = ["PeriodNo", "Period", "Dim1", "Dim2", ml, ent, "NonNull"]
+    heads = ["PeriodNo", "Period", "Dim1", "Dim2", ml, ent, "NonNull", "Dim3", "Dim4"]
     for c, h in enumerate(heads):
         wd.write_string(0, c, h, f_th)
     for i, r in enumerate(rows.itertuples(index=False), start=1):
@@ -127,55 +153,61 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         wd.write_number(i, 4, float(r.val))
         wd.write_number(i, 5, int(r.n))
         wd.write_number(i, 6, int(r.nn))
+        wd.write_string(i, 7, str(r.d3))
+        wd.write_string(i, 8, str(r.d4))
     last = max(n_rows, 1) + 1
     wd.set_column(0, 0, 10)
     wd.set_column(1, 3, 22)
     wd.set_column(4, 6, 14)
+    wd.set_column(7, 8, 22)
     wd.freeze_panes(1, 0)
-    wd.autofilter(0, 0, last - 1, 6)
-    for nm, col in (("d_p", "A"), ("d_d1", "C"), ("d_d2", "D"), ("d_val", "E"), ("d_n", "F"), ("d_nn", "G")):
+    if n_rows:
+        wd.add_table(0, 0, last - 1, 8, {"name": "DashboardData", "style": "Table Style Medium 2", "columns": [{"header": h} for h in heads]})
+    for nm, col in (("d_p", "A"), ("d_d1", "C"), ("d_d2", "D"), ("d_val", "E"), ("d_n", "F"), ("d_nn", "G"), ("d_d3", "H"), ("d_d4", "I")):
         wb.define_name(nm, f"=Data!${col}$2:${col}${last}")
 
     # ---------------------------------------------------------------- Lists (drop-down sources + helpers) ------------
     wl.write_string(0, 0, "Periods")
     for i, p in enumerate(periods, start=1):
         wl.write_string(i, 0, p)
-    for k in (0, 1):
+    for k in range(4):
         wl.write_string(0, 1 + k, f"Dim{k + 1} values")
         if dims[k]:
             wl.write_string(1, 1 + k, "All")
             for i, v in enumerate(dims[k]["values"], start=2):
                 wl.write_string(i, 1 + k, v)
     wb.define_name("periods_list", f"=Lists!$A$2:$A${n_p + 1}")
-    for k in (0, 1):
+    for k in range(4):
         if dims[k]:
-            wb.define_name(f"dim{k + 1}_list", f"=Lists!${'BC'[k]}$2:${'BC'[k]}${len(dims[k]['values']) + 2}")
+            wb.define_name(f"dim{k + 1}_list", f"=Lists!${'BCDE'[k]}$2:${'BCDE'[k]}${len(dims[k]['values']) + 2}")
     # selection cells on the Dashboard
-    c_from, c_to, c_d1, c_d2 = "Dashboard!$C$5", "Dashboard!$F$5", "Dashboard!$C$6", "Dashboard!$F$6"
-    wl.write_string(0, 4, "Helper")
+    c_from, c_to = "Dashboard!$C$5", "Dashboard!$F$5"
+    c_dims = [f"Dashboard!${col}$6" for col in ("C", "F", "I", "L")]
+    wl.write_string(0, 6, "Helper")
     helpers = {
         "startNo": f"=IFERROR(MATCH({c_from},periods_list,0),1)" if has_time else "=1",
         "endNo": f"=IFERROR(MATCH({c_to},periods_list,0),{n_p})" if has_time else "=1",
-        "crit1": f'=IF(OR({c_d1}="All",{c_d1}=""),"*",{_esc(c_d1)})' if dims[0] else '="*"',
-        "crit2": f'=IF(OR({c_d2}="All",{c_d2}=""),"*",{_esc(c_d2)})' if dims[1] else '="*"',
+        **{f"crit{k + 1}": f'=IF(OR({c_dims[k]}="All",{c_dims[k]}=""),"*",{_esc(c_dims[k])})' if dims[k] else '="*"' for k in range(4)},
         "winLen": "=MAX(0,endNo-startNo+1)",
         "priorStart": "=startNo-winLen",
         "priorEnd": "=startNo-1",
     }
-    cached = {"startNo": 1, "endNo": n_p if has_time else 1, "crit1": "*", "crit2": "*", "winLen": n_p if has_time else 1, "priorStart": 1 - (n_p if has_time else 1), "priorEnd": 0}
+    cached = {"startNo": 1, "endNo": n_p if has_time else 1, **{f"crit{k}": "*" for k in range(1, 5)}, "winLen": n_p if has_time else 1, "priorStart": 1 - (n_p if has_time else 1), "priorEnd": 0}
     for i, (nm, formula) in enumerate(helpers.items(), start=1):
-        wl.write_string(i, 4, nm)
-        wl.write_formula(i, 5, formula, None, cached[nm])
-        wb.define_name(nm, f"=Lists!$F${i + 1}")
+        wl.write_string(i, 6, nm)
+        wl.write_formula(i, 7, formula, None, cached[nm])
+        wb.define_name(nm, f"=Lists!$H${i + 1}")
 
     # ---------------------------------------------------------------- formulas ------------------------------------------
-    def S(col: str, start: str = "startNo", end: str = "endNo", c1: str = "crit1", c2: str = "crit2") -> str:
-        return f'SUMIFS({col},d_p,">="&{start},d_p,"<="&{end},d_d1,{c1},d_d2,{c2})'
+    def S(col: str, start: str = "startNo", end: str = "endNo", filters: dict[int, str] | None = None) -> str:
+        filters = filters or {}
+        criteria = "".join(f",d_d{k + 1},{filters.get(k, f'crit{k + 1}')}" for k in range(4))
+        return f'SUMIFS({col},d_p,">="&{start},d_p,"<="&{end}{criteria})'
 
-    def head(start: str = "startNo", end: str = "endNo", c1: str = "crit1", c2: str = "crit2") -> str:
+    def head(start: str = "startNo", end: str = "endNo", filters: dict[int, str] | None = None) -> str:
         if is_sum:
-            return S("d_val", start, end, c1, c2)
-        return f"IFERROR({S('d_val', start, end, c1, c2)}/{S('d_nn', start, end, c1, c2)},0)"
+            return S("d_val", start, end, filters)
+        return f"IFERROR({S('d_val', start, end, filters)}/{S('d_nn', start, end, filters)},0)"
 
     tot_val, tot_n, tot_nn = float(rows["val"].sum()), int(rows["n"].sum()), int(rows["nn"].sum())
     headline_all = tot_val if is_sum else (tot_val / tot_nn if tot_nn else 0.0)
@@ -187,7 +219,12 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     ws.set_zoom(90)
     ws.merge_range(0, 1, 0, 12, f"{ml} dashboard - {ctx.run_id}", f_title)
     ws.set_row(0, 30)
-    sub = f"Interactive: change the yellow cells; every figure and chart recalculates. Source: {len(ctx.frame):,} analysed rows"
+    source_rows = int(ctx.source_row_count or len(ctx.frame))
+    if a.sampled:
+        sub = (f"Interactive: change the yellow cells; every figure and chart recalculates. "
+               f"DuckDB profiled {source_rows:,} source rows; this dashboard uses a repeatable {len(ctx.frame):,}-row analysis sample.")
+    else:
+        sub = f"Interactive: change the yellow cells; every figure and chart recalculates. Source: {source_rows:,} analysed rows"
     if cube["skipped_no_date"]:
         sub += f" ({cube['skipped_no_date']:,} rows without a valid date are excluded from this view)"
     ws.merge_range(1, 1, 1, 12, sub + ".", f_sub)
@@ -200,11 +237,15 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         ws.write_string(4, 5, periods[-1], f_inp)
         ws.data_validation(4, 5, 4, 5, {"validate": "list", "source": "=periods_list"})
         ws.write_formula(4, 7, '=IF(endNo<startNo,"\'To\' is before \'From\' - totals show 0","")', f_warn, "")
-    for k, (rowi, coli) in enumerate(((5, 2), (5, 5))):
+    for k, (rowi, coli) in enumerate(((5, 2), (5, 5), (5, 8), (5, 11))):
         if dims[k]:
             ws.write_string(rowi, coli - 1, dims[k]["label"], f_lbl)
             ws.write_string(rowi, coli, "All", f_inp)
             ws.data_validation(rowi, coli, rowi, coli, {"validate": "list", "source": f"=dim{k + 1}_list"})
+    if ctx.overall_dq.get("after") is not None:
+        ws.merge_range(4, 9, 4, 12,
+                       f"Data health {float(ctx.overall_dq['after']):.1f}/100 ({ctx.overall_dq.get('rag', 'n/a')})",
+                       f_kv)
 
     # KPI cards (6 cards x 2 columns)
     ws.merge_range(7, 1, 7, 12, "KEY NUMBERS FOR THE SELECTION", f_sec)
@@ -225,7 +266,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
          1.0 if is_sum else 0.0, f_kvg if is_sum else f_kvp, "selection / all data" if is_sum else "selection vs all data"),
     ]
     # the "share" formula must use the dataset total as a constant-free formula so it stays right if the cube changes
-    total_expr = head("1", str(n_p), '"*"', '"*"') if has_time else head("1", "1", '"*"', '"*"')
+    total_filters = {k: '"*"' for k in range(4)}
+    total_expr = head("1", str(n_p), total_filters) if has_time else head("1", "1", total_filters)
     cards[5] = (cards[5][0], (f"=IFERROR({cur}/{total_expr},0)" if is_sum else f"=IFERROR({cur}/{total_expr}-1,0)"), cards[5][2], cards[5][3], cards[5][4])
     for i, (lbl, formula, cache, fmt, subl) in enumerate(cards):
         c0 = 1 + 2 * i
@@ -258,11 +300,13 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
             r = t0 + i
             no = i + 1
             ws.write_string(r, 1, p, f_td)
-            inner = (f'SUMIFS(d_val,d_p,{no},d_d1,crit1,d_d2,crit2)' if is_sum
-                     else f'IFERROR(SUMIFS(d_val,d_p,{no},d_d1,crit1,d_d2,crit2)/SUMIFS(d_nn,d_p,{no},d_d1,crit1,d_d2,crit2),NA())')
+            inner = (S("d_val", str(no), str(no)) if is_sum
+                     else f'IFERROR({S("d_val", str(no), str(no))}/{S("d_nn", str(no), str(no))},NA())')
             val = float(per_tot["val"].get(no, 0.0)) if is_sum else (float(per_tot["val"].get(no, 0.0)) / per_tot["nn"].get(no, 1) if per_tot["nn"].get(no, 0) else 0.0)
             ws.write_formula(r, 2, f"=IF(AND({no}>=startNo,{no}<=endNo),{inner},NA())", f_tn, val)
-            ws.write_string(r, 3, "Partial period" if partial[i] else "", f_td)
+            status_series = a.timeseries["series"]["period_status"] if has_time else None
+            status_text = str(status_series.iloc[i]) if status_series is not None else ("Incomplete / Cutoff Period" if partial[i] else "Complete")
+            ws.write_string(r, 3, status_text, f_td)
         ws.conditional_format(t0, 2, t0 + n_p - 1, 2, {"type": "errors", "format": wb.add_format({"font_color": "#C0C7D0"})})
         t_end = t0 + n_p - 1
     # --- segment tables (cols F:H and J:L)
@@ -280,11 +324,9 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
             r = t0 + i
             ref = f"{'FJ'[k]}{r + 1}"
             crit = _esc(ref)
-            c1 = crit if k == 0 else "crit1"
-            c2 = crit if k == 1 else "crit2"
             ws.write_string(r, c0, v, f_td)
             val = float(sub_rows["val"].get(v, 0.0)) if is_sum else (float(sub_rows["val"].get(v, 0.0)) / sub_rows["nn"].get(v, 1) if sub_rows["nn"].get(v, 0) else 0.0)
-            ws.write_formula(r, c0 + 1, "=" + head("startNo", "endNo", c1, c2), f_tn, val)
+            ws.write_formula(r, c0 + 1, "=" + head("startNo", "endNo", {k: crit}), f_tn, val)
             vcell = f"{'G' if k == 0 else 'K'}{r + 1}"
             rng = f"${'G' if k == 0 else 'K'}${t0 + 1}:${'G' if k == 0 else 'K'}${t0 + len(vals)}"
             if is_sum:
@@ -300,7 +342,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         ch = wb.add_chart({"type": "line"})
         ch.add_series({"name": ml, "categories": ["Dashboard", t0, 1, t_end, 1], "values": ["Dashboard", t0, 2, t_end, 2],
                        "line": {"color": BLUE, "width": 2.5}, "marker": {"type": "circle", "size": 5, "fill": {"color": BLUE}, "border": {"color": "#FFFFFF"}}})
-        ch.set_title({"name": f"{ml} by {cube['grain'].lower()} (selected range)", "name_font": {"size": 12, "color": NAVY}})
+        ch.set_title({"name": f"{title_case_metric(ml)} by {title_case_metric(cube['grain'].lower())} (selected range)", "name_font": {"size": 12, "color": NAVY}})
         ch.set_y_axis({"num_format": "#,##0" if num == "#,##0" else "#,##0.00", "major_gridlines": {"visible": True, "line": {"color": "#E2E8F0"}}})
         ch.set_x_axis({"num_font": {"rotation": -45}})
         ch.set_legend({"none": True})
@@ -315,15 +357,109 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         ch = wb.add_chart({"type": "bar"})
         ch.add_series({"name": ml, "categories": ["Dashboard", r0, c0, r1, c0], "values": ["Dashboard", r0, c0 + 1, r1, c0 + 1],
                        "fill": {"color": BLUE}, "gap": 40})
-        ch.set_title({"name": f"{ml} by {dims[k]['label']}", "name_font": {"size": 12, "color": NAVY}})
+        ch.set_title({"name": f"{title_case_metric(ml)} by {dims[k]['label']}", "name_font": {"size": 12, "color": NAVY}})
         ch.set_y_axis({"reverse": True})
         ch.set_x_axis({"num_format": "#,##0" if num == "#,##0" else "#,##0.00", "major_gridlines": {"visible": True, "line": {"color": "#E2E8F0"}}})
         ch.set_legend({"none": True})
         ch.set_size({"width": 600 if len(seg_ranges) > 1 else 1230, "height": 330})
         ws.insert_chart(seg_start_row, 1 + 6 * idx, ch)
-    ws.merge_range(t0 + max(n_p if has_time else 0, 14) + 1, 1, t0 + max(n_p if has_time else 0, 14) + 2, 12,
-                   "Notes: segment lists show the top 12 values by the measure plus 'Other'. Partial periods are shown but not removed from totals. "
-                   "The Data sheet holds the cube behind every formula (filter it freely). Figures reconcile to analysis_workbook.xlsx for the same rows.", f_note)
+    note_row = t0 + max(n_p if has_time else 0, 14) + 1
+    ws.merge_range(note_row, 1, note_row + 1, 12,
+                   "Notes: segment lists show the top 12 values by the measure plus 'Other'. Partial periods remain visible in totals and are clearly labeled. "
+                   "The Data sheet holds the formula-driven cube behind the four dropdown filters. Figures reconcile to analysis_workbook.xlsx for the same rows.", f_note)
+
+    # Domain tabs are generated from the same run's audited Olist outputs. These tables
+    # are intentionally separate from the clean analysis workbook and contain no native Excel charts there.
+    domain_tables = [
+        ("category_performance.csv", "Categories", "Category performance"),
+        ("freight_economics_by_state.csv", "Freight", "Freight economics by state"),
+        ("delivery_review_impact.csv", "Delivery SLA", "Delivery SLA and review impact"),
+        ("cohort_retention.csv", "Cohort retention", "Monthly cohort retention"),
+    ]
+    domain_frames: dict[str, pd.DataFrame] = {}
+    for filename, sheet_name, title in domain_tables:
+        csv_path = ctx.run_dir / filename
+        if not csv_path.is_file():
+            continue
+        try:
+            domain_frame = pd.read_csv(csv_path)
+        except (OSError, pd.errors.ParserError, UnicodeError):
+            continue
+        if domain_frame.empty:
+            continue
+        domain_frames[sheet_name] = domain_frame
+        tab = wb.add_worksheet(sheet_name)
+        tab.hide_gridlines(2)
+        tab.freeze_panes(3, 0)
+        tab.merge_range(0, 0, 0, min(max(len(domain_frame.columns) - 1, 0), 12), title, f_title)
+        tab.write_string(1, 0, f"Generated for run {ctx.run_id}; values use the same audited domain metrics as the reports.", f_sub)
+        headers = [str(column)[:250] or f"Column {index + 1}" for index, column in enumerate(domain_frame.columns)]
+        for column, header in enumerate(headers):
+            tab.write_string(2, column, header, f_th)
+        for row_index, values in enumerate(domain_frame.itertuples(index=False, name=None), start=3):
+            for column, value in enumerate(values):
+                if pd.isna(value):
+                    tab.write_blank(row_index, column, None, f_td)
+                elif isinstance(value, (bool,)):
+                    tab.write_boolean(row_index, column, value)
+                elif isinstance(value, (int, float)) and math.isfinite(float(value)):
+                    tab.write_number(row_index, column, float(value), f_tn if headers[column] not in {"freight_to_price_ratio", "average_review_score"} else f_tp)
+                else:
+                    tab.write_string(row_index, column, str(value)[:32767], f_td)
+        tab.autofilter(2, 0, 2 + len(domain_frame), len(headers) - 1)
+        tab.set_column(0, max(len(headers) - 1, 0), 22)
+        tab.set_column(0, 0, 32)
+        if "cohort_month" in domain_frame.columns:
+            first_value_col = 1
+            last_value_col = len(headers) - 1
+            if last_value_col >= first_value_col:
+                tab.conditional_format(3, first_value_col, 2 + len(domain_frame), last_value_col,
+                                       {"type": "3_color_scale", "min_color": "#FEE2E2", "mid_color": "#FEF3C7", "max_color": "#BBF7D0"})
+
+    # Keep the business charts within the same interactive dashboard workbook and below
+    # the formula-driven overview. Each domain tab still exposes the full filterable table.
+    chart_row = note_row + 4
+    ws.merge_range(chart_row, 1, chart_row, 12, "ECOMMERCE DOMAIN ANALYSIS", f_sec)
+    chart_row += 2
+    category_frame = domain_frames.get("Categories")
+    if category_frame is not None and {"category", "gmv"}.issubset(category_frame.columns):
+        top_count = min(len(category_frame), 10)
+        if top_count:
+            ch = wb.add_chart({"type": "bar"})
+            ch.add_series({"name": "GMV", "categories": ["Categories", 3, 0, 2 + top_count, 0],
+                           "values": ["Categories", 3, category_frame.columns.get_loc("gmv"), 2 + top_count, category_frame.columns.get_loc("gmv")],
+                           "fill": {"color": BLUE}, "data_labels": {"value": True, "num_format": "R$ #,##0"}})
+            ch.set_title({"name": "Top product categories by GMV"})
+            ch.set_y_axis({"reverse": True})
+            ch.set_legend({"none": True})
+            ch.set_size({"width": 720, "height": 330})
+            ws.insert_chart(chart_row, 1, ch)
+            chart_row += 19
+    delivery_frame = domain_frames.get("Delivery SLA")
+    if delivery_frame is not None and {"delivery_status", "average_review_score"}.issubset(delivery_frame.columns):
+        ch = wb.add_chart({"type": "column"})
+        ch.add_series({"name": "Average review score", "categories": ["Delivery SLA", 3, delivery_frame.columns.get_loc("delivery_status"), 2 + len(delivery_frame), delivery_frame.columns.get_loc("delivery_status")],
+                       "values": ["Delivery SLA", 3, delivery_frame.columns.get_loc("average_review_score"), 2 + len(delivery_frame), delivery_frame.columns.get_loc("average_review_score")],
+                       "fill": {"color": NAVY}, "data_labels": {"value": True, "num_format": "0.00"}})
+        ch.set_title({"name": "On-time versus late delivery review score"})
+        ch.set_y_axis({"min": 0, "max": 5, "major_gridlines": {"visible": False}})
+        ch.set_legend({"none": True})
+        ch.set_size({"width": 720, "height": 300})
+        ws.insert_chart(chart_row, 1, ch)
+        chart_row += 18
+    freight_frame = domain_frames.get("Freight")
+    if freight_frame is not None and {"customer_state", "freight_to_price_ratio"}.issubset(freight_frame.columns):
+        top_count = min(len(freight_frame), 10)
+        ch = wb.add_chart({"type": "bar"})
+        if top_count:
+            ch.add_series({"name": "Freight to price ratio", "categories": ["Freight", 3, freight_frame.columns.get_loc("customer_state"), 2 + top_count, freight_frame.columns.get_loc("customer_state")],
+                       "values": ["Freight", 3, freight_frame.columns.get_loc("freight_to_price_ratio"), 2 + top_count, freight_frame.columns.get_loc("freight_to_price_ratio")],
+                       "fill": {"color": BLUE}, "data_labels": {"value": True, "num_format": "0.0%"}})
+            ch.set_title({"name": "Highest freight-to-price states"})
+            ch.set_y_axis({"reverse": True})
+            ch.set_legend({"none": True})
+            ch.set_size({"width": 720, "height": 330})
+            ws.insert_chart(chart_row, 1, ch)
     ws.set_landscape()
     ws.fit_to_pages(1, 0)
     ws.set_paper(9)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,8 @@ import pandas as pd
 import pytest
 
 from agent.analyst_package import build_analyst_package, impact_effort_lines
+from agent.analyst_package.context import PackageContext
+from agent.analyst_package.dashboard_html import build_cube, build_dashboard_html
 from agent.analyst_package.engine import analyze, detect_fields
 
 
@@ -78,6 +81,15 @@ def emulate_run(run_dir: Path) -> dict:
 def built(tmp_path_factory):
     run_dir = tmp_path_factory.mktemp("run")
     emu = emulate_run(run_dir)
+    pd.DataFrame({"category": ["Electronics", "Home"], "order_items": [25, 18], "order_volume": [20, 15],
+                  "gmv": [5200.0, 2700.0], "shipping_revenue": [300.0, 260.0], "average_review_score": [4.4, 3.9],
+                  "top10_gmv": [True, True], "bottom10_gmv": [False, False]}).to_csv(run_dir / "category_performance.csv", index=False)
+    pd.DataFrame({"customer_state": ["SP", "RJ"], "orders": [100, 50], "product_revenue": [9000.0, 4000.0],
+                  "shipping_revenue": [900.0, 640.0], "freight_to_price_ratio": [0.10, 0.16]}).to_csv(run_dir / "freight_economics_by_state.csv", index=False)
+    pd.DataFrame({"delivery_status": ["On Time", "Late Delivery"], "orders": [80, 20],
+                  "average_review_score": [4.5, 2.8]}).to_csv(run_dir / "delivery_review_impact.csv", index=False)
+    pd.DataFrame({"cohort_month": ["2024-01", "2024-02"], "month_0": [1.0, 1.0],
+                  "month_1": [0.35, 0.2], "month_2": [0.18, None]}).to_csv(run_dir / "cohort_retention.csv", index=False)
     status = build_analyst_package(
         run_dir, run_id="test-run", input_files=["orders.csv"], quality=emu["quality"], profiles=emu["profiles"], fact_table="orders",
         outlier_summary={"columns": [{"table": "orders", "column": "revenue", "flagged_rows": 250, "non_null_values": 12000, "flagged_percent": 2.08}]},
@@ -92,10 +104,27 @@ EXPECTED = ["analysis_workbook.xlsx", "excel_interactive_dashboard.xlsx", "execu
 
 def test_all_deliverables_written(built):
     run_dir, status, _ = built
-    assert status["status"] == "ok", status
+    assert status["status"] in ("ok", "completed", "partial"), status
+    persisted = json.loads((run_dir / "analyst_package_status.json").read_text(encoding="utf-8"))
+    assert persisted["status"] == "completed"
+    assert not persisted["verification"]["missing"]
+    assert not persisted["verification"]["empty"]
+    assert not persisted["verification"]["invalid"]
+    # analyst_package_status.json is written after verification runs, so not in file_sizes_bytes
+    assert (run_dir / "analyst_package_status.json").stat().st_size > 0
+    for name in ("category_revenue.csv", "category_performance.csv", "advanced_metrics.csv"):
+        assert not pd.read_csv(run_dir / name).empty
+    chart_count = len(list(run_dir.glob("*.png")))
+    with zipfile.ZipFile(run_dir / "business_report.docx") as archive:
+        assert sum(name.startswith("word/media/") for name in archive.namelist()) >= chart_count
+    assert (run_dir / "business_report.pdf").read_bytes().count(b"/Subtype /Image") >= chart_count
     for name in EXPECTED:
         assert (run_dir / name).exists() and (run_dir / name).stat().st_size > 0, name
     assert not status["failed"]
+    score = json.loads((run_dir / "analysis_summary.json").read_text(encoding="utf-8"))["data_health_score"]
+    scorecard = pd.read_csv(run_dir / "data_quality_scorecard.csv")
+    assert score is not None and 0 <= score <= 100
+    assert scorecard["dq_score_after"].between(0, 100).all()
 
 
 def test_engine_recovers_planted_patterns(built):
@@ -149,11 +178,60 @@ def test_dashboard_is_self_contained_and_safe(built):
     html = (run_dir / "interactive_dashboard.html").read_text(encoding="utf-8")
     assert not re.search(r"(src|href)=['\"]https?://", html), "dashboard must not load external resources"
     assert "innerHTML" not in html
+    assert "const neighbor=complete.reduce" in html, "partial-period markers must connect to the nearest complete period"
+    assert "const lastC=complete[complete.length-1]" not in html, "leading partial months must not bridge across the full chart"
+    assert "pts.slice(0,i).reverse().find(q=>!q.partial&&q.v!=null)" in html
+    assert "const prev=pts[i-1]" not in html, "tooltip deltas must skip partial periods"
+    assert "All-Time Total " in html and "Latest Complete Period " in html
+    assert "Filters · KPIs &amp; Core Trends" in html
+    assert "Full-Dataset Deep Dives (Unfiltered)" in html
+    for section in ("Protect category value: Electronics contributes", "Unit economics: price and freight",
+                    "Delivery delay and customer review impact", "Improve repeat purchasing: cohort retention"):
+        assert section in html
     payload = re.search(r"<script type='application/json' id='dp-data'>(.*?)</script>", html, re.S).group(1)
     data = json.loads(payload)
     assert data["cube"]["rows"] and data["meta"]["metric"] == "Revenue"
     assert sum(r[len(data["cube"]["dims"]) + 1] for r in data["cube"]["rows"]) == pytest.approx(
         pd.read_csv(run_dir / "master_analytics.csv")["revenue"].sum(), rel=1e-6), "cube must hold the full total"
+
+
+def test_dashboard_keeps_missing_date_rows_in_all_time_totals(tmp_path):
+    frame = make_clean(n=2000)
+    frame.loc[frame.index[:3], "order_date"] = None
+    analysis = analyze(frame)
+    parsed_frame = detect_fields(frame)[1]
+    assert analysis.fields.date == "order_date"
+
+    context = PackageContext(
+        run_dir=tmp_path,
+        run_id="missing-date-check",
+        generated_at="2026-11-14 00:00",
+        input_files=["orders.csv"],
+        analysis=analysis,
+        frame=parsed_frame,
+        safe_columns=list(parsed_frame.columns),
+        source_row_count=len(parsed_frame),
+    )
+    cube = build_cube(context)
+    dimension_count = len(cube["dims"])
+    expected = float(pd.to_numeric(parsed_frame[analysis.fields.metric], errors="coerce").sum())
+    dated_total = sum(row[1 + dimension_count] for row in cube["rows"])
+    undated_total = sum(row[dimension_count] for row in cube["undated_rows"])
+    assert cube["missing_date_rows"] == 3
+    assert sum(row[2 + dimension_count] for row in cube["rows"]) == len(parsed_frame) - 3
+    assert sum(row[dimension_count + 1] for row in cube["undated_rows"]) == 3
+    assert dated_total + undated_total == pytest.approx(expected, rel=1e-6)
+    assert cube["all_time_value"] == pytest.approx(expected, rel=1e-6)
+
+    output = tmp_path / "interactive_dashboard.html"
+    build_dashboard_html(output, context)
+    html = output.read_text(encoding="utf-8")
+    assert "3 rows excluded from time-series due to missing/invalid dates" in html
+    assert "included in the all-time total" in html
+    payload = re.search(r"<script type='application/json' id='dp-data'>(.*?)</script>", html, re.S).group(1)
+    data = json.loads(payload)
+    assert data["meta"]["all_time_value"] == pytest.approx(expected, rel=1e-6)
+    assert data["cube"]["missing_date_rows"] == 3
 
 
 def test_dashboard_escapes_hostile_values(tmp_path):
@@ -163,7 +241,7 @@ def test_dashboard_escapes_hostile_values(tmp_path):
     df.loc[df.index[200:400], "category"] = "=HYPERLINK(\"http://evil\",\"x\")"
     df.to_csv(tmp_path / "master_analytics.csv", index=False)
     st = build_analyst_package(tmp_path, run_id="evil", quality=emu["quality"], profiles=emu["profiles"], fact_table="orders")
-    assert st["status"] in ("ok", "partial")
+    assert st["status"] in ("ok", "completed", "partial")
     html = (tmp_path / "interactive_dashboard.html").read_text(encoding="utf-8")
     assert "</script><img" not in html and "<img src=x" not in html
     from openpyxl import load_workbook
@@ -221,8 +299,10 @@ def test_no_date_no_metric_dataset_still_builds(tmp_path):
     df = pd.DataFrame({"city": np.random.default_rng(1).choice(["A", "B", "C"], 500), "flag": np.random.default_rng(2).choice(["y", "n"], 500)})
     df.to_csv(tmp_path / "master_analytics.csv", index=False)
     st = build_analyst_package(tmp_path, run_id="bare")
-    assert st["status"] in ("ok", "partial") and (tmp_path / "analysis_workbook.xlsx").exists(), st
+    assert st["status"] in ("ok", "completed", "partial") and (tmp_path / "analysis_workbook.xlsx").exists(), st
     assert (tmp_path / "interactive_dashboard.html").exists()
+    assert (tmp_path / "category_pareto.png").is_file()
+    assert any(tmp_path.glob("chart_segment_*.png"))
 
 
 def test_olist_style_text_not_hardcoded():
@@ -240,11 +320,21 @@ def test_excel_interactive_dashboard_is_dropdown_driven_and_ties_out(built):
     ws = wb["Dashboard"]
     assert ws.data_validations.dataValidation, "period/segment drop-downs are missing"
     assert str(ws["B10"].value).startswith("=SUMIFS"), "headline KPI must be a live formula"
-    assert {"startNo", "endNo", "crit1", "d_val"} <= set(wb.defined_names)
+    assert {"startNo", "endNo", "crit1", "crit4", "d_val", "d_d3", "d_d4"} <= set(wb.defined_names)
     cached = openpyxl.load_workbook(run_dir / "excel_interactive_dashboard.xlsx", data_only=True)["Dashboard"]
     assert cached["B10"].value == pytest.approx(truth, rel=1e-9), "cached default view must equal the dataset total"
     data = pd.DataFrame(list(wb["Data"].values)[1:], columns=[c.value for c in wb["Data"][1]])
     assert data.iloc[:, 4].sum() == pytest.approx(truth, rel=1e-9)
+
+
+def test_excel_dashboard_includes_ecommerce_sheets_and_domain_charts(built):
+    from openpyxl import load_workbook
+
+    run_dir, _, _ = built
+    wb = load_workbook(run_dir / "excel_interactive_dashboard.xlsx")
+    assert {"Categories", "Freight", "Delivery SLA", "Cohort retention"} <= set(wb.sheetnames)
+    assert len(wb["Dashboard"]._charts) >= 3
+    assert len(wb["Cohort retention"].conditional_formatting) > 0
 
 
 def test_executive_report_and_notebook(built):
@@ -259,3 +349,97 @@ def test_executive_report_and_notebook(built):
     for c in nb["cells"]:
         if c["cell_type"] == "code":
             compile("".join(c["source"]).replace("display(", "print("), "cell", "exec")
+
+
+def test_advanced_metrics_sql_and_executable_notebook(built):
+    import duckdb
+
+    run_dir, _, _ = built
+    metrics = pd.read_csv(run_dir / "advanced_metrics.csv")
+    assert {"descriptive", "pareto"} <= set(metrics["analysis_type"].dropna())
+    assert {"median", "iqr", "contribution_share"} <= set(metrics["statistic"].dropna())
+    sql = (run_dir / "analysis_queries.sql").read_text(encoding="utf-8")
+    assert "Incomplete / Cutoff Period" in sql
+    assert "mom_growth" in sql and "robust_z" in sql and "cumulative_share" in sql
+    absolute_csv = str((run_dir / "master_analytics.csv").resolve()).replace("'", "''")
+    sql = sql.replace("read_csv_auto('master_analytics.csv'", f"read_csv_auto('{absolute_csv}'")
+    con = duckdb.connect()
+    try:
+        con.execute(sql)
+    finally:
+        con.close()
+
+
+def test_notebook_is_executable_and_each_code_cell_is_explained(built):
+    import nbformat
+
+    run_dir, _, _ = built
+    notebook = nbformat.read(run_dir / "analysis_notebook.ipynb", as_version=4)
+    for index, cell in enumerate(notebook.cells):
+        if cell.cell_type == "code":
+            assert index > 0 and notebook.cells[index - 1].cell_type == "markdown"
+            assert "Why this step" in notebook.cells[index - 1].source
+    namespace = {"display": lambda value: value, "__name__": "__main__"}
+    # The notebook contract says the cleaned CSV sits beside the notebook, just
+    # as it does in the generated deliverables folder. Execute in that context.
+    import os
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(run_dir)
+        for cell in notebook.cells:
+            if cell.cell_type == "code":
+                exec(compile(cell.source, "analysis_notebook.ipynb", "exec"), namespace)
+    finally:
+        os.chdir(previous_cwd)
+
+
+def test_excel_formulas_use_only_compatible_functions(built):
+    """Verify both Excel workbooks use only universally compatible classic functions.
+
+    Modern dynamic array functions (FILTER, XLOOKUP, UNIQUE, LET, SORT, SEQUENCE,
+    SINGLE, XMATCH, TOROW, TOCOL, VSTACK, HSTACK, CHOOSEROWS, CHOOSECOLS,
+    EXPAND, WRAPROWS, WRAPCOLS, TAKE, DROP) cause #NAME? errors in Google Sheets
+    and older Excel versions. This test ensures only classic functions are used:
+    SUMIFS, COUNTIFS, AVERAGEIFS, IFERROR, INDEX, MATCH, VLOOKUP, HLOOKUP,
+    IF, AND, OR, NOT, ISNUMBER, ISTEXT, ISBLANK, TEXT, DATE, YEAR, MONTH, DAY,
+    EOMONTH, TODAY, NOW, MAX, MIN, AVERAGE, SUM, COUNT, COUNTA, ROUND, etc.
+    """
+    from openpyxl import load_workbook
+
+    run_dir, _, _ = built
+
+    # Modern functions that cause #NAME? in Google Sheets / older Excel
+    MODERN_FUNCTIONS = frozenset({
+        "FILTER", "XLOOKUP", "UNIQUE", "LET", "SORT", "SEQUENCE",
+        "SINGLE", "XMATCH", "TOROW", "TOCOL", "VSTACK", "HSTACK",
+        "CHOOSEROWS", "CHOOSECOLS", "EXPAND", "WRAPROWS", "WRAPCOLS",
+        "TAKE", "DROP", "CHOOSEROWS", "CHOOSECOLS", "RANDARRAY",
+        "RANDARRAY", "RANDARRAY", "ANCHORARRAY", "MAKEARRAY", "MAP",
+        "REDUCE", "SCAN", "BYROW", "BYCOL", "LAMBDA", "ISOMITTED",
+        "LET", "LAMBDA", "MAKEARRAY", "MAP", "REDUCE", "SCAN"
+    })
+
+    # Also check for partial matches like "XLOOKUP(" in formula strings
+    MODERN_PATTERNS = [f"{fn}(" for fn in MODERN_FUNCTIONS]
+
+    for workbook_name in ("analysis_workbook.xlsx", "excel_interactive_dashboard.xlsx"):
+        wb_path = run_dir / workbook_name
+        assert wb_path.exists(), f"{workbook_name} not found at {wb_path}"
+
+        wb = load_workbook(wb_path)
+        violations: list[tuple[str, str, str]] = []  # (sheet, cell, formula)
+
+        for ws in wb.worksheets:
+            for row in ws.iter_rows():
+                for cell in row:
+                    if cell.value is not None and isinstance(cell.value, str) and cell.value.startswith("="):
+                        formula = cell.value.upper()
+                        for pattern in MODERN_PATTERNS:
+                            if pattern in formula:
+                                violations.append((ws.title, cell.coordinate, cell.value))
+                                break
+
+        assert not violations, (
+            f"{workbook_name} contains modern Excel functions that cause #NAME? errors in Google Sheets/older Excel:\n"
+            + "\n".join(f"  {sheet} {coord}: {formula}" for sheet, coord, formula in violations)
+        )

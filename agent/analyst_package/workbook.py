@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,7 @@ from openpyxl.utils import get_column_letter
 
 from .context import PackageContext
 from .engine import fmt_num, fmt_pct, label, MONTHS
+from agent.insights import strategic_memo_fields
 
 NAVY, SLATE, BLUE, LIGHT, ZEBRA, WHITE = "1B365D", "4A5568", "2A78D6", "EFF6FF", "F7FAFC", "FFFFFF"
 RAG_FILL = {"GREEN": "C6F6D5", "AMBER": "FEEBC8", "RED": "FED7D7", "High": "FED7D7", "Medium": "FEEBC8", "Low": "E6FFFA"}
@@ -32,7 +33,7 @@ EFFORT_FILL = {"Low": "C6F6D5", "Medium": "FEEBC8", "High": "FED7D7"}
 THIN = Side(style="thin", color="D9DEE5")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "Calibri"
-MAX_SAMPLE_ROWS = 20_000
+MAX_SAMPLE_ROWS = 1_000
 
 
 def _clean(v: Any) -> Any:
@@ -49,13 +50,19 @@ def _clean(v: Any) -> Any:
     if isinstance(v, Decimal):
         return float(v)
     if isinstance(v, pd.Timestamp):
-        return None if pd.isna(v) else v.to_pydatetime()
+        if pd.isna(v):
+            return None
+        if v.tzinfo is not None:
+            v = v.tz_convert("UTC").tz_localize(None)
+        return v.to_pydatetime()
     if isinstance(v, (pd.Period, pd.Interval)):
         return str(v)
     if v is pd.NaT or (not isinstance(v, (str, datetime, date)) and pd.isna(v)):
         return None
     if isinstance(v, str):
         return v[:32000]
+    if isinstance(v, datetime) and v.tzinfo is not None:
+        return v.astimezone(timezone.utc).replace(tzinfo=None)
     return v
 
 
@@ -245,9 +252,29 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
     for col, w in zip("ABCDEFGH", (18, 18, 18, 18, 18, 18, 18, 18)):
         ws.column_dimensions[col].width = w
     a = ctx.analysis
+    r = 4
+    if ctx.strategic_insights:
+        _put(ws, r, 1, "BLUF EXECUTIVE MEMO", bold=True, size=12, color=WHITE, fill=NAVY)
+        for col in range(2, 9):
+            ws.cell(row=r, column=col).fill = PatternFill("solid", fgColor=NAVY)
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=8)
+        r += 1
+        for index, insight in enumerate(ctx.strategic_insights, 1):
+            headline = str(insight.get("executive_headline") or f"Strategic insight {index}")
+            ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=8)
+            _put(ws, r, 1, headline, bold=True, size=11, color=NAVY, fill=LIGHT, wrap=True)
+            ws.row_dimensions[r].height = _text_height(headline, 105)
+            r += 1
+            for field_name, value in strategic_memo_fields(insight):
+                _put(ws, r, 1, field_name, bold=True, size=9, color=SLATE, fill=LIGHT, wrap=True)
+                ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=8)
+                _put(ws, r, 2, value, size=9, wrap=True)
+                ws.row_dimensions[r].height = _text_height(value, 96)
+                r += 1
+            r += 1
+        r += 1
     # KPI tiles
     tiles = [k for k in a.kpis if k["key"] in ("records", "metric_total", "avg_per_record", "mom", "yoy", "t12m", "margin", "repeat_rate", "customers")][:8]
-    r = 4
     for i, k in enumerate(tiles):
         col = 1 + (i % 4) * 2
         row = r + (i // 4) * 3

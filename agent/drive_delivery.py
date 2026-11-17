@@ -134,7 +134,7 @@ def upload_and_share_run(
 
     Each worker owns its own Google API service/client because the underlying
     HTTP transport is not shared across threads. Progress notifications run on
-    the caller thread so Streamlit can update safely.
+    the caller thread so UI consumers can update safely.
     """
     recipients = _normalize_recipients(recipient)
     try:

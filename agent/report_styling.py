@@ -41,6 +41,42 @@ def sanitize_for_docx(text: str) -> str:
     return re.sub(r'<[^>]+>', '', text)
 
 
+_INLINE_MARKDOWN = re.compile(r"(\*\*[^*]+\*\*|(?<!\*)\*[^*]+\*|`[^`]+`)")
+
+
+def _markdown_pdf(text: str) -> str:
+    """Render a small safe subset of Markdown as ReportLab inline markup."""
+    parts = []
+    for token in _INLINE_MARKDOWN.split(str(text)):
+        if not token:
+            continue
+        if token.startswith("**") and token.endswith("**"):
+            parts.append(f"<b>{escape(token[2:-2])}</b>")
+        elif token.startswith("*") and token.endswith("*"):
+            parts.append(f"<i>{escape(token[1:-1])}</i>")
+        elif token.startswith("`") and token.endswith("`"):
+            parts.append(f'<font name="Courier">{escape(token[1:-1])}</font>')
+        else:
+            parts.append(escape(token))
+    return "".join(parts)
+
+
+def _markdown_docx(paragraph, text: str) -> None:
+    """Add sanitized plain and inline Markdown runs to a python-docx paragraph."""
+    for token in _INLINE_MARKDOWN.split(sanitize_for_docx(str(text))):
+        if not token:
+            continue
+        if token.startswith("**") and token.endswith("**"):
+            paragraph.add_run(token[2:-2]).bold = True
+        elif token.startswith("*") and token.endswith("*"):
+            paragraph.add_run(token[1:-1]).italic = True
+        elif token.startswith("`") and token.endswith("`"):
+            run = paragraph.add_run(token[1:-1])
+            run.font.name = "Consolas"
+        else:
+            paragraph.add_run(token)
+
+
 def sanitize_text(text: str, target: str = "both") -> str:
     """Unified sanitization for report generation.
 
@@ -124,7 +160,11 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
     styles.add(ParagraphStyle(name="DPBullet", parent=styles["BodyText"], fontName="Helvetica",
         fontSize=11, leading=15, textColor=charcoal, leftIndent=20, bulletIndent=10, spaceAfter=4))
 
-    story = [Paragraph(sanitize_for_pdf(title), styles["DPTitle"])]
+    image_paths = [Path(item) for item in images]
+    image_lookup = {item.name: item for item in image_paths}
+    embedded_charts: set[str] = set()
+
+    story = [Paragraph(_markdown_pdf(title), styles["DPTitle"])]
     exec_kpis: list[tuple[str, str, str]] = []  # key, value, note for executive cards
     regular_kpis: list[tuple[str, str]] = []  # for table
     table_rows: list[list[str]] = []
@@ -135,8 +175,8 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
         if not exec_kpis:
             return
         for key, value, note in exec_kpis:
-            card = Table([[Paragraph("<b>" + sanitize_for_pdf(key) + "</b>", styles["DPSmall"]),
-                           Paragraph(sanitize_for_pdf(value), styles["DPBody"])]],
+            card = Table([[Paragraph("<b>" + _markdown_pdf(key) + "</b>", styles["DPSmall"]),
+                           Paragraph(_markdown_pdf(value), styles["DPBody"])]],
                           colWidths=[80 * mm, 75 * mm])
             card.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (-1, -1), callout_bg),
@@ -154,7 +194,7 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
         if not regular_kpis:
             return
         rows = [[Paragraph("<b>Metric</b>", styles["DPSmall"]), Paragraph("<b>Value</b>", styles["DPSmall"])]]
-        rows.extend([[Paragraph(sanitize_for_pdf(a), styles["DPSmall"]), Paragraph(sanitize_for_pdf(b), styles["DPSmall"])] for a, b in regular_kpis])
+        rows.extend([[Paragraph(_markdown_pdf(a), styles["DPSmall"]), Paragraph(_markdown_pdf(b), styles["DPSmall"])] for a, b in regular_kpis])
         table = Table(rows, colWidths=[105 * mm, 65 * mm], repeatRows=1, hAlign="LEFT")
         table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), header_bg), ("TEXTCOLOR", (0, 0), (-1, 0), header_text),
@@ -172,10 +212,10 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
             return
         # Build table with headers
         if table_headers:
-            rows = [[Paragraph("<b>" + sanitize_for_pdf(h) + "</b>", styles["DPSmall"]) for h in table_headers]]
+            rows = [[Paragraph("<b>" + _markdown_pdf(h) + "</b>", styles["DPSmall"]) for h in table_headers]]
         else:
             rows = []
-        rows.extend([[Paragraph(sanitize_for_pdf(cell), styles["DPSmall"]) for cell in row] for row in table_rows])
+        rows.extend([[Paragraph(_markdown_pdf(cell), styles["DPSmall"]) for cell in row] for row in table_rows])
 
         # Calculate column widths
         num_cols = len(rows[0]) if rows else 1
@@ -208,6 +248,23 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
 
     for raw in lines:
         line = str(raw).rstrip()
+
+        if line.startswith("CHART |"):
+            flush_table()
+            flush_kpis()
+            flush_executive_kpis()
+            parts = [part.strip() for part in line.split("|", 5)]
+            if len(parts) == 6:
+                _, filename, chart_title, observation, hypothesis, recommendation = parts
+                story.append(Paragraph(_markdown_pdf(chart_title), styles["DPH2"]))
+                image = image_lookup.get(Path(filename).name)
+                if image and image.is_file():
+                    story.append(Image(str(image), width=170 * mm, height=115 * mm, kind="proportional"))
+                    embedded_charts.add(image.name)
+                for label, value in (("Observation", observation), ("Hypothesis", hypothesis), ("Recommendation", recommendation)):
+                    story.append(Paragraph("<b>" + label + ":</b> " + _markdown_pdf(value), styles["DPBody"]))
+                story.append(Spacer(1, 8))
+            continue
 
         # Check for executive KPI
         exec_pair = _executive_kpi_parts(line)
@@ -247,7 +304,7 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
         if not line:
             story.append(Spacer(1, 4))
         elif line.startswith("CALLOUT |"):
-            box = Table([[Paragraph(sanitize_for_pdf(line.split("|", 1)[1].strip()), styles["DPBody"])]], colWidths=[170 * mm])
+            box = Table([[Paragraph(_markdown_pdf(line.split("|", 1)[1].strip()), styles["DPBody"])]], colWidths=[170 * mm])
             box.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (-1, -1), callout_bg),
                 ("LINEBEFORE", (0, 0), (0, -1), 4, coral),
@@ -258,23 +315,22 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
             ]))
             story.extend([box, Spacer(1, 10)])
         elif line.startswith("### "):
-            story.append(Paragraph(sanitize_for_pdf(line[4:]), styles["DPH2"]))
+            story.append(Paragraph(_markdown_pdf(line[4:]), styles["DPH2"]))
         elif line.startswith("## "):
-            story.append(Paragraph(sanitize_for_pdf(line[3:]), styles["DPH1"]))
+            story.append(Paragraph(_markdown_pdf(line[3:]), styles["DPH1"]))
         elif line.startswith("CODE |"):
-            story.append(Paragraph(sanitize_for_pdf(line.split("|", 1)[1].strip()), styles["DPCode"]))
+            story.append(Paragraph(_markdown_pdf(line.split("|", 1)[1].strip()), styles["DPCode"]))
         elif line.startswith("- ") or line.startswith("* "):
-            story.append(Paragraph("&#8226; " + sanitize_for_pdf(line[2:]), styles["DPBullet"]))
+            story.append(Paragraph("&#8226; " + _markdown_pdf(line[2:]), styles["DPBullet"]))
         else:
-            story.append(Paragraph(sanitize_for_pdf(line).replace("$", ""), styles["DPBody"]))
+            story.append(Paragraph(_markdown_pdf(line).replace("$", ""), styles["DPBody"]))
 
     flush_table()
     flush_kpis()
     flush_executive_kpis()
 
-    for image_path in images:
-        image = Path(image_path)
-        if image.is_file():
+    for image in image_paths:
+        if image.is_file() and image.name not in embedded_charts:
             story.extend([Spacer(1, 10), Image(str(image), width=170 * mm, height=115 * mm, kind="proportional")])
 
     def page(canvas, document) -> None:
@@ -330,6 +386,9 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
             style.paragraph_format.space_after = Pt(8)
 
     document.add_heading(sanitize_for_docx(title), 0)
+    image_paths = [Path(item) for item in images]
+    image_lookup = {item.name: item for item in image_paths}
+    embedded_charts: set[str] = set()
     kpis: list[tuple[str, str]] = []
     exec_kpis: list[tuple[str, str, str]] = []  # key, value, note
     table_rows: list[list[str]] = []
@@ -350,14 +409,20 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
             borders.append(element)
         cell._tc.get_or_add_tcPr().append(borders)
 
+    def set_markdown_cell(cell, text: str) -> None:
+        paragraph = cell.paragraphs[0]
+        for run in list(paragraph.runs):
+            run._element.getparent().remove(run._element)
+        _markdown_docx(paragraph, text)
+
     def add_kpi_card(label: str, value: str, note: str = "") -> None:
         """Add an executive KPI callout card."""
         table = document.add_table(rows=1, cols=2)
         table.style = "Table Grid"
         table.alignment = WD_TABLE_ALIGNMENT.LEFT
         hdr_cells = table.rows[0].cells
-        hdr_cells[0].text = sanitize_for_docx(label)
-        hdr_cells[1].text = sanitize_for_docx(value)
+        set_markdown_cell(hdr_cells[0], label)
+        set_markdown_cell(hdr_cells[1], value)
         for cell in hdr_cells:
             shade(cell, SOFT_GRAY)
             for paragraph in cell.paragraphs:
@@ -406,7 +471,8 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
                 run.font.size = Pt(9)
         for i, (label, value) in enumerate(kpis):
             cells = table.add_row().cells
-            cells[0].text, cells[1].text = sanitize_for_docx(label), sanitize_for_docx(value)
+            set_markdown_cell(cells[0], label)
+            set_markdown_cell(cells[1], value)
             for cell in cells:
                 shade(cell, SOFT_GRAY if i % 2 == 0 else ZEBRA_WHITE)
                 for run in cell.paragraphs[0].runs:
@@ -426,7 +492,7 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
         if table_headers:
             head = table.rows[0].cells
             for i, h in enumerate(table_headers):
-                head[i].text = sanitize_for_docx(h)
+                set_markdown_cell(head[i], h)
                 shade(head[i], HEADER_BG)
                 for run in head[i].paragraphs[0].runs:
                     run.bold = True
@@ -445,7 +511,7 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
             cells = table.add_row().cells
             for j, cell_data in enumerate(row_data):
                 if j < num_cols:
-                    cells[j].text = sanitize_for_docx(cell_data)
+                    set_markdown_cell(cells[j], cell_data)
                     shade(cells[j], ZEBRA_LIGHT if i % 2 == 0 else ZEBRA_WHITE)
                     for run in cells[j].paragraphs[0].runs:
                         run.font.size = Pt(9)
@@ -461,6 +527,25 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
 
     for raw in lines:
         line = str(raw).rstrip()
+
+        if line.startswith("CHART |"):
+            flush_table()
+            flush_kpis()
+            flush_exec_kpis()
+            parts = [part.strip() for part in line.split("|", 5)]
+            if len(parts) == 6:
+                _, filename, chart_title, observation, hypothesis, recommendation = parts
+                heading = document.add_heading(level=2)
+                _markdown_docx(heading, chart_title)
+                image = image_lookup.get(Path(filename).name)
+                if image and image.is_file():
+                    document.add_picture(str(image), width=Inches(6.25))
+                    embedded_charts.add(image.name)
+                for label, value in (("Observation", observation), ("Hypothesis", hypothesis), ("Recommendation", recommendation)):
+                    paragraph = document.add_paragraph()
+                    paragraph.add_run(label + ": ").bold = True
+                    _markdown_docx(paragraph, value)
+            continue
 
         # Check for executive KPI
         exec_pair = _executive_kpi_parts(line)
@@ -499,7 +584,7 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
             continue
         if line.startswith("CALLOUT |"):
             cell = document.add_table(rows=1, cols=1).cell(0, 0)
-            cell.text = sanitize_for_docx(line.split("|", 1)[1].strip())
+            _markdown_docx(cell.paragraphs[0], line.split("|", 1)[1].strip())
             shade(cell, CALLOUT_BG)
             for paragraph in cell.paragraphs:
                 paragraph.paragraph_format.line_spacing = 1.5
@@ -511,24 +596,379 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
             borders.append(left)
             cell._tc.get_or_add_tcPr().append(borders)
         elif line.startswith("## "):
-            document.add_heading(sanitize_for_docx(line[3:]), level=1)
+            heading = document.add_heading(level=1)
+            _markdown_docx(heading, line[3:])
         elif line.startswith("### "):
-            document.add_heading(sanitize_for_docx(line[4:]), level=2)
+            heading = document.add_heading(level=2)
+            _markdown_docx(heading, line[4:])
         elif line.startswith("- ") or line.startswith("* "):
-            p = document.add_paragraph(sanitize_for_docx(line[2:]), style="List Bullet")
+            p = document.add_paragraph(style="List Bullet")
+            _markdown_docx(p, line[2:])
             p.paragraph_format.line_spacing = 1.15
         elif line.startswith("CODE |"):
-            run = document.add_paragraph().add_run(sanitize_for_docx(line.split("|", 1)[1].strip()))
+            paragraph = document.add_paragraph()
+            _markdown_docx(paragraph, line.split("|", 1)[1].strip())
+            run = paragraph.runs[-1] if paragraph.runs else paragraph.add_run("")
             run.font.name, run.font.size = "Consolas", Pt(9)
         else:
-            document.add_paragraph(sanitize_for_docx(line.replace("$", "")))
+            paragraph = document.add_paragraph()
+            _markdown_docx(paragraph, line.replace("$", ""))
 
     flush_table()
     flush_kpis()
     flush_exec_kpis()
 
-    for image_path in images:
-        image = Path(image_path)
-        if image.is_file():
+    for image in image_paths:
+        if image.is_file() and image.name not in embedded_charts:
             document.add_picture(str(image), width=Inches(6.25))
     document.save(path)
+
+
+# =============================================================================
+# PPTX Executive Presentation Generator
+# =============================================================================
+
+def build_executive_presentation(
+    path: str | Path,
+    title: str,
+    ctx: PackageContext,
+    images: list[str | Path] = None,
+) -> None:
+    """
+    Build executive presentation (PPTX) with:
+    - Title slide
+    - Executive Summary with KPI callouts
+    - Top-3 Executive Decisions
+    - Causal Guardrails & Experiment Design
+    - Visual Analytics (charts)
+    - Key Insights & Recommendations
+    """
+    from pptx import Presentation
+    from pptx.util import Inches, Pt, Emu
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    from pptx.enum.shapes import MSO_SHAPE
+    import re
+
+    images = images or []
+    image_paths = [Path(item) for item in images]
+    image_lookup = {item.name: item for item in image_paths}
+
+    # Color palette (matching report_styling.py)
+    NAVY = RGBColor.from_string("1B365D")
+    SLATE = RGBColor.from_string("4A5568")
+    CORAL = RGBColor.from_string("E53E3E")
+    EMERALD = RGBColor.from_string("2F855A")
+    BLUE = RGBColor.from_string("3182CE")
+    CHARCOAL = RGBColor.from_string("1F2937")
+    SOFT_GRAY = RGBColor.from_string("F2F2F2")
+    CALLOUT_BG = RGBColor.from_string("EFF6FF")
+    WHITE = RGBColor.from_string("FFFFFF")
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+
+    def add_background(slide, color: RGBColor):
+        """Set slide background color."""
+        background = slide.background
+        fill = background.fill
+        fill.solid()
+        fill.fore_color.rgb = color
+
+    def add_shape(slide, left, top, width, height, fill_color: RGBColor, line_color=None):
+        """Add a rectangle shape."""
+        shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, left, top, width, height)
+        shape.fill.solid()
+        shape.fill.fore_color.rgb = fill_color
+        if line_color:
+            shape.line.color.rgb = line_color
+        else:
+            shape.line.fill.background()
+        return shape
+
+    def add_text_box(slide, left, top, width, height, text: str, font_size=14, bold=False, color=CHARCOAL, alignment=PP_ALIGN.LEFT, font_name="Calibri"):
+        """Add a text box with formatted text."""
+        txBox = slide.shapes.add_textbox(left, top, width, height)
+        tf = txBox.text_frame
+        tf.word_wrap = True
+        p = tf.paragraphs[0]
+        p.text = text
+        p.font.size = Pt(font_size)
+        p.font.bold = bold
+        p.font.color.rgb = color
+        p.font.name = font_name
+        p.alignment = alignment
+        return txBox
+
+    def add_rich_text_box(slide, left, top, width, height, runs: list[dict]):
+        """Add a text box with multiple formatted runs."""
+        txBox = slide.shapes.add_textbox(left, top, width, height)
+        tf = txBox.text_frame
+        tf.word_wrap = True
+        p = tf.paragraphs[0]
+        for run_data in runs:
+            run = p.add_run()
+            run.text = run_data.get("text", "")
+            run.font.size = Pt(run_data.get("size", 14))
+            run.font.bold = run_data.get("bold", False)
+            run.font.italic = run_data.get("italic", False)
+            run.font.color.rgb = run_data.get("color", CHARCOAL)
+            run.font.name = run_data.get("font", "Calibri")
+        p.alignment = run_data.get("alignment", PP_ALIGN.LEFT)
+        return txBox
+
+    def add_callout_box(slide, left, top, width, height, title: str, value: str, note: str = ""):
+        """Add a KPI callout card."""
+        # Background card
+        card = add_shape(slide, left, top, width, height, CALLOUT_BG)
+        card.line.color.rgb = CORAL
+        card.line.width = Pt(2)
+
+        # Title
+        add_text_box(slide, left + Inches(0.2), top + Inches(0.1), width - Inches(0.4), Inches(0.4),
+                     title, font_size=11, bold=True, color=NAVY)
+
+        # Value
+        add_text_box(slide, left + Inches(0.2), top + Inches(0.5), width - Inches(0.4), Inches(0.6),
+                     value, font_size=24, bold=True, color=CHARCOAL)
+
+        # Note
+        if note:
+            add_text_box(slide, left + Inches(0.2), top + Inches(1.1), width - Inches(0.4), Inches(0.4),
+                         note, font_size=10, color=SLATE)
+
+    # ===========================================================================
+    # SLIDE 1: Title Slide
+    # ===========================================================================
+    slide = prs.slides.add_slide(prs.slide_layouts[6])  # Blank layout
+    add_background(slide, NAVY)
+
+    # Accent bar
+    add_shape(slide, Inches(0), Inches(0), Inches(0.15), Inches(7.5), CORAL)
+
+    # Title
+    add_text_box(slide, Inches(1.0), Inches(1.5), Inches(11), Inches(1.5),
+                 title, font_size=44, bold=True, color=WHITE)
+
+    # Subtitle
+    add_text_box(slide, Inches(1.0), Inches(3.2), Inches(11), Inches(0.8),
+                 f"Run ID: {ctx.run_id}  •  Generated: {ctx.generated_at}",
+                 font_size=18, color=RGBColor.from_string("94A3B8"))
+
+    # Data scope
+    scope_text = f"{ctx.analysis.n_rows:,} rows analysed"
+    if ctx.analysis.sampled:
+        scope_text = f"Repeatable sample of {ctx.analysis.n_rows:,} from {ctx.source_row_count:,} source rows"
+    add_text_box(slide, Inches(1.0), Inches(4.2), Inches(11), Inches(0.5),
+                 scope_text, font_size=16, color=RGBColor.from_string("CBD5E1"))
+
+    # ===========================================================================
+    # SLIDE 2: Executive Summary with KPI Callouts
+    # ===========================================================================
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    add_background(slide, WHITE)
+
+    # Header bar
+    add_shape(slide, Inches(0), Inches(0), Inches(13.333), Inches(1.1), NAVY)
+    add_text_box(slide, Inches(0.6), Inches(0.2), Inches(12), Inches(0.7),
+                 "Executive Summary", font_size=32, bold=True, color=WHITE)
+
+    # Executive Answer in Brief
+    if ctx.strategic_insights:
+        headline = ctx.strategic_insights[0].get("executive_headline", "Strategic insight available.")
+    else:
+        headline = "The dataset has been cleaned, profiled and analysed."
+
+    add_text_box(slide, Inches(0.6), Inches(1.4), Inches(12), Inches(0.5),
+                 "Executive Answer in Brief", font_size=16, bold=True, color=CORAL)
+    add_text_box(slide, Inches(0.6), Inches(1.9), Inches(12), Inches(1.0),
+                 headline, font_size=16, color=CHARCOAL)
+
+    # KPI Callouts row
+    kpi_y = Inches(3.2)
+    kpi_width = Inches(2.8)
+    kpi_height = Inches(1.6)
+    kpi_gap = Inches(0.3)
+
+    for i, kpi in enumerate(ctx.analysis.kpis[:4]):
+        x = Inches(0.6) + i * (kpi_width + kpi_gap)
+        add_callout_box(slide, x, kpi_y, kpi_width, kpi_height,
+                        kpi["name"], kpi["display"], kpi["definition"])
+
+    # Data Quality Score
+    if ctx.overall_dq.get("after") is not None:
+        o = ctx.overall_dq
+        x = Inches(0.6) + 4 * (kpi_width + kpi_gap)
+        rag_color = EMERALD if o["after"] >= 95 else RGBColor.from_string("F59E0B") if o["after"] >= 85 else CORAL
+        add_callout_box(slide, x, kpi_y, kpi_width, kpi_height,
+                        "Data Quality", f"{o['after']:.1f}/100", f"({o['rag']}) — Was {o['before']:.1f}")
+
+    # ===========================================================================
+    # SLIDE 3: Top-3 Executive Decisions
+    # ===========================================================================
+    decisions = _get_executive_decisions(ctx)
+    if decisions:
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        add_background(slide, WHITE)
+
+        # Header
+        add_shape(slide, Inches(0), Inches(0), Inches(13.333), Inches(1.1), NAVY)
+        add_text_box(slide, Inches(0.6), Inches(0.2), Inches(12), Inches(0.7),
+                     "Top 3 Executive Decisions", font_size=32, bold=True, color=WHITE)
+
+        for i, d in enumerate(decisions):
+            y = Inches(1.4) + i * Inches(1.9)
+            # Decision number badge
+            badge = add_shape(slide, Inches(0.6), y, Inches(0.6), Inches(0.6), CORAL)
+            tf = badge.text_frame
+            tf.word_wrap = True
+            p = tf.paragraphs[0]
+            p.text = str(d["rank"])
+            p.font.size = Pt(24)
+            p.font.bold = True
+            p.font.color.rgb = WHITE
+            p.alignment = PP_ALIGN.CENTER
+            tf.paragraphs[0].space_before = Pt(0)
+            tf.paragraphs[0].space_after = Pt(0)
+            tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+
+            # Decision text
+            add_text_box(slide, Inches(1.4), y, Inches(11), Inches(0.5),
+                         f"Decision #{d['rank']}: {d['decision']}", font_size=18, bold=True, color=CHARCOAL)
+
+            # Rationale
+            add_text_box(slide, Inches(1.4), y + Inches(0.55), Inches(11), Inches(0.5),
+                         f"Rationale: {d['rationale']}", font_size=12, color=SLATE)
+
+            # Confidence & Next Step
+            conf_color = EMERALD if d["confidence"] == "High" else RGBColor.from_string("F59E0B")
+            add_rich_text_box(slide, Inches(1.4), y + Inches(1.05), Inches(11), Inches(0.5), [
+                {"text": f"Confidence: ", "size": 12, "bold": True, "color": CHARCOAL},
+                {"text": d["confidence"], "size": 12, "bold": True, "color": conf_color},
+                {"text": f"  |  Next Step: {d['next_step']}", "size": 12, "color": SLATE},
+            ])
+
+    # ===========================================================================
+    # SLIDE 4: Causal Guardrails & Experiment Design
+    # ===========================================================================
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    add_background(slide, WHITE)
+
+    # Header
+    add_shape(slide, Inches(0), Inches(0), Inches(13.333), Inches(1.1), NAVY)
+    add_text_box(slide, Inches(0.6), Inches(0.2), Inches(12), Inches(0.7),
+                 "Causal Guardrails & Experiment Design", font_size=32, bold=True, color=WHITE)
+
+    guardrails = [
+        "All relationships reported are associative, not causal. Observational data cannot establish causality without controlled experimentation.",
+        "Confounding variables (seasonality, marketing spend, pricing changes, customer segment shifts) may influence observed patterns.",
+        "Recommended experiment design: A/B test with randomized holdout groups (minimum 10% holdout, 95% power, 4-week minimum run).",
+        "Pre-register primary metric, segment definitions, and stopping rules before launch to avoid p-hacking.",
+        "Monitor guardrail metrics (churn, support tickets, refund rate) alongside primary KPI to detect adverse effects early.",
+    ]
+
+    for i, g in enumerate(guardrails):
+        y = Inches(1.4) + i * Inches(1.1)
+        # Bullet
+        add_text_box(slide, Inches(0.6), y, Inches(0.4), Inches(0.8),
+                     "▸", font_size=20, bold=True, color=CORAL)
+        # Text
+        add_text_box(slide, Inches(1.1), y, Inches(11.5), Inches(0.9),
+                     g, font_size=14, color=CHARCOAL)
+
+    # ===========================================================================
+    # SLIDES 5+: Visual Analytics (charts)
+    # ===========================================================================
+    chart_files = [f for f in ctx.chart_files if (Path(ctx.run_dir) / f).is_file()]
+    for idx, chart_file in enumerate(chart_files[:6]):
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        add_background(slide, WHITE)
+
+        image_path = Path(ctx.run_dir) / chart_file
+        if image_path.is_file():
+            # Chart title
+            chart_title = Path(chart_file).stem.replace("_", " ").title()
+            add_shape(slide, Inches(0), Inches(0), Inches(13.333), Inches(1.1), NAVY)
+            add_text_box(slide, Inches(0.6), Inches(0.2), Inches(12), Inches(0.7),
+                         chart_title, font_size=32, bold=True, color=WHITE)
+
+            # Add image
+            try:
+                slide.shapes.add_picture(str(image_path), Inches(0.5), Inches(1.3),
+                                         width=Inches(12.3), height=Inches(5.8))
+            except Exception:
+                add_text_box(slide, Inches(0.6), Inches(3.0), Inches(12), Inches(1.0),
+                             f"Could not load chart: {chart_file}", font_size=16, color=CORAL)
+
+    # ===========================================================================
+    # FINAL SLIDE: Key Insights & Recommendations
+    # ===========================================================================
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    add_background(slide, WHITE)
+
+    add_shape(slide, Inches(0), Inches(0), Inches(13.333), Inches(1.1), NAVY)
+    add_text_box(slide, Inches(0.6), Inches(0.2), Inches(12), Inches(0.7),
+                 "Key Insights & Recommendations", font_size=32, bold=True, color=WHITE)
+
+    # Insights
+    y = Inches(1.4)
+    if ctx.strategic_insights:
+        for insight in ctx.strategic_insights[:3]:
+            if y > Inches(5.5):
+                break
+            headline = insight.get("executive_headline", "Executive Finding")
+            action = insight.get("actionable_recommendation", insight.get("prescriptive_action", ""))
+
+            add_text_box(slide, Inches(0.6), y, Inches(12), Inches(0.4),
+                         f"▸ {headline}", font_size=16, bold=True, color=CHARCOAL)
+            y += Inches(0.4)
+            if action:
+                add_text_box(slide, Inches(1.2), y, Inches(11.5), Inches(0.6),
+                             f"→ {action}", font_size=13, color=SLATE)
+            y += Inches(0.7)
+
+    # Recommendations
+    y += Inches(0.3)
+    add_text_box(slide, Inches(0.6), y, Inches(12), Inches(0.4),
+                 "Recommended Actions:", font_size=18, bold=True, color=CORAL)
+    y += Inches(0.5)
+
+    for rec in ctx.recommendations[:4]:
+        if y > Inches(6.5):
+            break
+        add_text_box(slide, Inches(0.6), y, Inches(12), Inches(0.5),
+                     f"{rec['priority']}. {rec['title']}: {rec['action']}  (Impact: {rec['impact']}, Effort: {rec['effort']})",
+                     font_size=13, color=CHARCOAL)
+        y += Inches(0.55)
+
+    # Save
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    prs.save(str(path))
+
+
+def _get_executive_decisions(ctx: PackageContext) -> list[dict[str, Any]]:
+    """Synthesize Top-3 Executive Decisions from strategic insights."""
+    if not ctx.strategic_insights:
+        return []
+
+    decisions = []
+    for i, insight in enumerate(ctx.strategic_insights[:3]):
+        headline = insight.get("executive_headline", "Executive Finding")
+        financial_impact = insight.get("financial_impact", "")
+        actionable = insight.get("actionable_recommendation", insight.get("prescriptive_action", ""))
+        obs = insight.get("observation", insight.get("finding", ""))
+        proof = insight.get("statistical_proof", "Deterministic metric")
+
+        confidence = "High" if "p=" in str(proof).lower() or "ci" in str(proof).lower() else "Medium"
+
+        decision = {
+            "rank": i + 1,
+            "decision": actionable or f"Act on: {headline}",
+            "rationale": f"{obs} | Financial Impact: {financial_impact} | Evidence: {proof}",
+            "confidence": confidence,
+            "next_step": f"Validate with holdout test; implement pilot for {headline.lower()}",
+        }
+        decisions.append(decision)
+
+    return decisions

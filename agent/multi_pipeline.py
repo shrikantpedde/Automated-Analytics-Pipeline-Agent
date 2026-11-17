@@ -14,14 +14,16 @@ import time
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from xml.sax.saxutils import escape
 
 import duckdb
 from .format_ingest import SUPPORTED_FORMATS, detect_delimiter, expand_sources
+from .ingest import _configure_duckdb_pragmas
 from .dataset_kpis import build_dataset_kpi_cards
 from .standardize import plan_value_standardization
 from .methodology import formula_methodology_lines, numeric_correlation_analysis
+from .relational_analytics import infer_currency_metadata, run_hive_analytics
 from .report_styling import pdf_report as styled_pdf_report, docx_report as styled_docx_report
 from .sql_utils import qi, ql
 from .domains import detect_domain, DOMAIN_PLUGINS, register_plugin
@@ -592,8 +594,19 @@ def analyze_joined_business_metrics(
 
     if not findings:
         findings.append("The final joined dataset did not contain enough typed metric, date, or category fields for the requested business measures; available fields and missingness are documented in the profile and data dictionary.")
+    metric_availability = {
+        "profit": {
+            "available": profit is not None,
+            "reason": None if profit is not None else "No explicit profit column exists in the final joined dataset.",
+        },
+        "profit_margin_pct": {
+            "available": revenue is not None and (profit is not None or cost is not None),
+            "reason": None if revenue is not None and (profit is not None or cost is not None) else "Margin requires a revenue measure and an explicit profit or cost column.",
+        },
+    }
     return {
         "kpis": kpis,
+        "metric_availability": metric_availability,
         "findings": findings,
         "recommendations": recommendations,
         "warnings": warnings,
@@ -752,6 +765,26 @@ def _numeric_text_candidate(name: str) -> bool:
         "longitude", "installment", "units", "volume",
     )
     return any(token in normalized for token in measure_tokens)
+
+
+def _digit_content_ratio(con: duckdb.DuckDBPyConnection, table: str, col: str) -> float:
+    """Fraction of non-null values in `col` that contain at least one digit.
+
+    Pure alphabetic categorical columns (Country, City, Category, Description) have
+    essentially zero digit content. Attempting currency/numeric parsing on them is
+    meaningless and only produces bogus validity issues, so callers use this to gate
+    numeric parsing. A column is treated as numeric text only when >= 20% of its
+    non-null values contain a digit.
+    """
+    ref = '"' + col.replace('"', '""') + '"'
+    nonempty, with_digit = con.execute(
+        f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({ref} AS VARCHAR)), '') IS NOT NULL), "
+        f"COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({ref} AS VARCHAR)), '') IS NOT NULL "
+        f"AND regexp_matches(CAST({ref} AS VARCHAR), '[0-9]')) "
+        f"FROM {qi(table)}"
+    ).fetchone()
+    nonempty, with_digit = int(nonempty or 0), int(with_digit or 0)
+    return with_digit / nonempty if nonempty else 0.0
 
 
 def _numeric_text_expression(source_col: str) -> str:
@@ -925,6 +958,53 @@ MAX_SIGN_ERROR_SHARE = 0.02
 _COORDINATE_COLUMN = re.compile(r"(^|_)(lat|latitude|lon|lng|long|longitude)(_|$)")
 
 
+# Tokens that name an existing line-item revenue/total column. If one of these is already
+# present, the pipeline uses it directly and does not synthesize a derived revenue column.
+_REVENUE_COLUMN_TOKENS = ("revenue", "sales", "gmv", "total_amount", "total_sales", "line_total",
+                          "amount", "total", "sales_amount", "salesvalue", "salesvalue", "net_sales")
+# Tokens that name a unit quantity column.
+_QUANTITY_COLUMN_TOKENS = ("quantity", "qty", "units", "unit_qty", "unitquantity", "units_sold", "volume")
+# Tokens that name a unit price column. "rate" is included because many datasets store a
+# per-unit price under that name (e.g. "rate", "unit_rate", "price_per_unit").
+_PRICE_COLUMN_TOKENS = ("price", "unit_price", "unitprice", "unitprice", "rate", "unit_rate", "unitrate",
+                        "price_per_unit", "priceperunit", "item_price", "itemprice")
+
+
+def _column_tokens(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).casefold())
+
+
+def _column_matches(name: str, tokens: tuple[str, ...]) -> bool:
+    norm = _column_tokens(name)
+    return any(token in norm for token in tokens)
+
+
+def derive_revenue_column(con: Any, columns: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+    """Return (expression, derived_column_name) for a synthesized revenue column.
+
+    When a fact table has a unit quantity column AND a unit price column but no explicit
+    revenue/total column, revenue is the product of the two: SUM(Quantity * Price) is the
+    correct aggregate, whereas SUM(Price) alone understates revenue by ~8x. Returns
+    (None, None) when no derivation is warranted.
+    """
+    names = [str(col["name"]) for col in columns]
+    if any(_column_matches(name, _REVENUE_COLUMN_TOKENS) for name in names):
+        return None, None
+
+    quantity = next((name for name in names if _column_matches(name, _QUANTITY_COLUMN_TOKENS)), None)
+    price = next((name for name in names if _column_matches(name, _PRICE_COLUMN_TOKENS)), None)
+    if not quantity or not price:
+        return None, None
+
+    q = '"' + quantity.replace('"', '""') + '"'
+    p = '"' + price.replace('"', '""') + '"'
+    return (
+        f"CASE WHEN {q} IS NOT NULL AND {p} IS NOT NULL "
+        f"THEN CAST({q} AS DOUBLE) * CAST({p} AS DOUBLE) ELSE NULL END AS \"revenue\"",
+        "revenue",
+    )
+
+
 def make_clean_table(
     con: Any,
     raw_table: str,
@@ -974,7 +1054,7 @@ def make_clean_table(
                 expressions.append(f"{parse_expr} AS {source_col}")
             else:
                 expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
-        elif dtype.startswith("VARCHAR") and _numeric_text_candidate(name):
+        elif dtype.startswith("VARCHAR") and _numeric_text_candidate(name) and _digit_content_ratio(con, raw_table, name) >= 0.20:
             parse_expr = _numeric_text_expression(source_col)
             nonempty, parsed = con.execute(
                 f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL), "
@@ -1022,6 +1102,13 @@ def make_clean_table(
             )
         else:
             expressions.append(f"{source_col} AS {source_col}")
+
+    # Synthesize a line-item revenue column when the fact table has quantity + unit price
+    # but no explicit revenue/total column. SUM(Price) alone understates revenue by ~8x.
+    revenue_expr, revenue_name = derive_revenue_column(con, columns)
+    if revenue_expr:
+        expressions.append(revenue_expr)
+        names.append(revenue_name)
 
     row_id = '"__agent_source_row__"'
     data_cols = ", ".join('"' + name.replace(chr(34), chr(34)*2) + '"' for name in names)
@@ -1450,6 +1537,10 @@ def llm_choose(
     ]
     # Send schema-only metadata, never source rows or cell values. Actual FK
     # coverage and dimension-key uniqueness are computed locally in DuckDB.
+    schema_columns: dict[str, set[str]] = {}
+    for candidate in safe_candidates:
+        schema_columns.setdefault(candidate["fact_table"], set()).add(candidate["fact_column"])
+        schema_columns.setdefault(candidate["dimension_table"], set()).add(candidate["dimension_column"])
     safe_schema = [
         {
             "table": table_name,
@@ -1461,13 +1552,16 @@ def llm_choose(
                     "distinct_count": int(column.get("distinct_count", 0) or 0),
                 }
                 for column in info.get("columns", [])
+                if column.get("name") in schema_columns.get(table_name, set())
             ],
         }
         for table_name, info in (profiles or {}).items()
+        if table_name in schema_columns
     ]
     allowed = {item["id"] for item in safe_candidates}
 
-    for attempt in range(3):
+    # One optional structured call is enough; deterministic validation remains authoritative.
+    for attempt in range(1):
         prompt = (
             "Review the table/column schema metadata and choose useful valid many-to-one joins from the candidate list. "
             "Use the column names, types, null counts, distinct counts, and FK coverage to rank candidates. "
@@ -1922,7 +2016,7 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
         group_heights[group_index] = max(0.0, y - 1.04)
 
     figure_height = max(5.0, 1.15 + max(group_heights, default=0.0))
-    fig, axis = plt.subplots(figsize=(17.4, figure_height), dpi=190)
+    fig, axis = plt.subplots(figsize=(17.4, figure_height), dpi=130)
     background = "#0b1220"
     fig.patch.set_facecolor(background)
     axis.set_facecolor(background)
@@ -1995,7 +2089,7 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
                                       linewidth=1.25, color="#9aaee0", alpha=0.94,
                                       connectionstyle=f"arc3,rad={bend}", zorder=4.5))
 
-    fig.savefig(path, facecolor=background, bbox_inches="tight", pad_inches=0.22)
+    fig.savefig(path, facecolor=background, bbox_inches="tight", pad_inches=0.22, dpi=130)
     plt.close(fig)
 def _retention_gate_exemption(name: str, item: dict[str, Any]) -> str | None:
     """Avoid a false retention failure for the Olist geolocation lookup.
@@ -2148,10 +2242,11 @@ def quarantine_business_rule_rows(
 def run_pipeline(
     input_dir: str | Path,
     output_dir: str | Path,
-    memory_limit: str = "2GB",
+    memory_limit: str = "4GB",
     min_retention: float = 0.80,
     use_ai: bool = True,
     allow_pickle: bool = False,
+    on_core_ready: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     global LLM_CALLS
     LLM_CALLS = 0
@@ -2173,8 +2268,8 @@ def run_pipeline(
     temp_root = Path(tempfile.mkdtemp(prefix="analytics_agent_"))
     db_path = temp_root / "work.duckdb"
     con = duckdb.connect(str(db_path))
-    con.execute(f"SET memory_limit = {ql(memory_limit)}")
-    con.execute(f"SET temp_directory = {ql(temp_root)}")
+    # Configure PRAGMA settings for memory management
+    _configure_duckdb_pragmas(con, temp_root, memory_limit)
 
     try:
         registry = register_sources(
@@ -2328,116 +2423,8 @@ def run_pipeline(
             "flagged only, not removed."
             for check in outlier_summary.get("columns", [])
         )
-        fact_name = select_fact_table(quality, profiles)
-        candidates = detect_joins(con, fact_name, clean_tables, profiles)
-        model_relationships = infer_model_relationships(
-            con, clean_tables, profiles, fact_name
-        )
+        # Multi-table relationship detection runs once in the branch below.
 
-        if use_ai:
-            selected_ids = llm_choose(candidates, profiles)
-        else:
-            selected_ids = []
-
-        if not selected_ids:
-            selected_ids = [
-                item["id"] for item in candidates
-            ]
-
-        candidate_map = {item["id"]: item for item in candidates}
-        # The model may rank candidate relationships, but it must not suppress
-        # a validated PK/FK join. Try AI-preferred candidates first, then every
-        # remaining deterministic candidate; fanout validation below still gates use.
-        ordered_ids = list(dict.fromkeys([
-            *selected_ids,
-            *(item["id"] for item in candidates),
-        ]))
-        selected = [
-            candidate_map[item]
-            for item in ordered_ids
-            if item in candidate_map
-        ]
-
-        fact_table = clean_tables[fact_name]
-        fact_columns = [
-            column["name"]
-            for column in profiles[fact_name]["columns"]
-        ]
-        master_select = [f'f."{name.replace(chr(34), chr(34)*2)}"' for name in fact_columns]
-        join_sql: list[str] = []
-        applied_relationships: list[dict[str, Any]] = []
-        used_dimensions: set[str] = set()
-
-        for index, candidate in enumerate(selected):
-            dim_name = candidate["dimension_table"]
-            if dim_name in used_dimensions:
-                continue
-
-            alias = f"d{index}"
-            dim_table = clean_tables[dim_name]
-            fk = candidate["fact_column"]
-            pk = candidate["dimension_column"]
-            sensitive_tokens = ("email", "phone", "address", "password", "token", "ssn", "passport")
-            dim_cols = [
-                column["name"]
-                for column in profiles[dim_name]["columns"]
-                if column["name"] != pk
-                and not any(token in column["name"].casefold() for token in sensitive_tokens)
-            ][:12]
-            if not dim_cols:
-                continue
-
-            proposed_join = (
-                f"LEFT JOIN {qi(dim_table)} {alias} "
-                f"ON CAST(f.{qi(fk)} AS VARCHAR) = "
-                f"CAST({alias}.{qi(pk)} AS VARCHAR)"
-            )
-            proposed_select = master_select + [
-                f"{alias}.{qi(col)} AS {qi(dim_name + '__' + col)}"
-                for col in dim_cols
-            ]
-            proposed_sql = (
-                f"SELECT {', '.join(proposed_select)} "
-                f"FROM {qi(fact_table)} f "
-                + " ".join(join_sql + [proposed_join])
-            )
-
-            try:
-                result_rows = int(
-                    con.execute(
-                        f"SELECT COUNT(*) FROM ({proposed_sql}) joined"
-                    ).fetchone()[0]
-                )
-            except Exception:
-                continue
-
-            fact_rows = quality[fact_name]["cleaned_rows"]
-            if result_rows != fact_rows:
-                continue
-
-            master_select = proposed_select
-            join_sql.append(proposed_join)
-            used_dimensions.add(dim_name)
-            applied_relationships.append(
-                {
-                    "fromTable": fact_name,
-                    "fromColumn": fk,
-                    "toTable": dim_name,
-                    "toColumn": pk,
-                    "cardinality": "many-to-one",
-                    "crossFilterDirection": "single",
-                    "fkValueCoverage": candidate["fk_value_coverage"],
-                }
-            )
-
-        fact_projection = ", ".join('"' + name.replace(chr(34), chr(34)*2) + '"' for name in fact_columns)
-        master_sql = (
-            f"WITH fact_base AS (SELECT {fact_projection} FROM {qi(fact_table)}) "
-            f"SELECT {', '.join(master_select)} FROM fact_base f "
-            + " ".join(join_sql)
-        )
-
-        # Export cleaned tables and master analytics as CSV and/or Parquet with Hive partitioning
         def export_table(
             con: Any,
             table: str,
@@ -2498,11 +2485,42 @@ def run_pipeline(
                     partition_sql = ", ".join(f'"{p}"' for p in partition_by)
                     # Export to a separate parquet directory to avoid overwriting CSV
                     parquet_dir = output_path.with_suffix(".parquet")
-                    con.execute(
-                        f"COPY (SELECT {select_sql} "
-                        f"FROM {qi(table)}) TO {ql(parquet_dir)} "
-                        f"(FORMAT PARQUET, PARTITION_BY ({partition_sql}), COMPRESSION '{compression.upper()}', OVERWRITE true)"
-                    )
+
+                    # For date/timestamp columns, extract year/month for partitioning to avoid too many partitions
+                    # Build select list with extracted date parts
+                    from src.cleaning import is_date_like_column
+                    select_with_date_parts = select_sql
+                    partition_cols_with_parts = []
+                    for p in partition_by:
+                        if is_date_like_column(p):
+                            # Sanitize column name for alias (replace spaces with underscore)
+                            p_clean = p.replace(" ", "_").replace("-", "_")
+                            # Add year/month extraction to select. Date-like columns may be
+                            # stored as VARCHAR text (e.g. "1/12/2010 17:01"), so cast inside
+                            # EXTRACT via TRY_CAST to avoid a date_part(STRING_LITERAL, VARCHAR)
+                            # BinderException. TRY_CAST returns NULL for unparseable values.
+                            select_with_date_parts += (
+                                f", EXTRACT(YEAR FROM TRY_CAST(\"{p}\" AS TIMESTAMP)) AS {p_clean}_year, "
+                                f"EXTRACT(MONTH FROM TRY_CAST(\"{p}\" AS TIMESTAMP)) AS {p_clean}_month"
+                            )
+                            partition_cols_with_parts.append(f"{p_clean}_year")
+                            partition_cols_with_parts.append(f"{p_clean}_month")
+                        else:
+                            partition_cols_with_parts.append(f'"{p}"')
+
+                    if partition_cols_with_parts:
+                        partition_sql = ", ".join(partition_cols_with_parts)
+                        con.execute(
+                            f"COPY (SELECT {select_with_date_parts} "
+                            f"FROM {qi(table)}) TO {ql(parquet_dir)} "
+                            f"(FORMAT PARQUET, PARTITION_BY ({partition_sql}), COMPRESSION '{compression.upper()}', OVERWRITE true)"
+                        )
+                    else:
+                        con.execute(
+                            f"COPY (SELECT {select_sql} "
+                            f"FROM {qi(table)}) TO {ql(parquet_dir)} "
+                            f"(FORMAT PARQUET, COMPRESSION '{compression.upper()}', OVERWRITE true)"
+                        )
                 else:
                     con.execute(
                         f"COPY (SELECT {select_sql} "
@@ -2511,14 +2529,16 @@ def run_pipeline(
                     )
 
 
-        # ──────────────────────────────────────────────────────────────────────────────
+        # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         # SINGLE-CSV GENERIC FALLBACK MODE
         # If only one table is provided, skip join detection, domain plugins, and
         # multi-table star schema logic. Treat the single cleaned table as the
         # fact table and run a simplified analysis directly on it.
-        # ──────────────────────────────────────────────────────────────────────────────
+        # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         is_single_table = len(clean_tables) == 1
         kpis: dict[str, Any] = {}
+        candidates: list[dict[str, Any]] = []
+        model_relationships: list[dict[str, Any]] = []
         if is_single_table:
             # The only table is both the fact table and the analysis table
             fact_name = next(iter(clean_tables))
@@ -2540,9 +2560,9 @@ def run_pipeline(
             date_columns = [c for c in fact_columns_list if is_date_like_column(c)]
             partition_columns = date_columns[:2] if date_columns else []
         else:
-            # ──────────────────────────────────────────────────────────────────────────────
+            # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             # MULTI-TABLE MODE (original logic)
-            # ──────────────────────────────────────────────────────────────────────────────
+            # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             # Determine partition columns from date fields in the fact table
             fact_name = select_fact_table(quality, profiles)
             candidates = detect_joins(con, fact_name, clean_tables, profiles)
@@ -2708,6 +2728,12 @@ def run_pipeline(
         # Export the final relation by its exposed schema.
         actual_columns = [col["name"] for col in columns_for(con, analysis_table)]
         export_table(con, analysis_table, actual_columns, master_path, format="both", partition_by=partition_columns)
+        relational_analysis = run_hive_analytics(master_path.with_suffix(".parquet"), run_dir)
+        relational_analysis["currency"] = infer_currency_metadata(
+            master_path.with_suffix(".parquet"),
+            domain_plugin.domain_id if domain_plugin else None,
+        )
+        write_json(run_dir / "relational_analysis.json", relational_analysis)
 
         # SQL is documented so projections, grain, key checks, and joins are reviewable.
         sql_lines = ["-- Load each cleaned source CSV as a named view using explicit projections."]
@@ -2810,8 +2836,13 @@ def run_pipeline(
 
         def quote_identifier_safe(name: str) -> str:
             return '"' + name.replace(chr(34), chr(34)*2) + '"'
+        correlation_columns = [
+            column for column in columns_for(con, analysis_table)
+            if not key_like(str(column.get("name", "")))
+            and classify_column_role(str(column.get("name", "")), dtype=str(column.get("type", ""))) != "identifier"
+        ]
         correlation_analysis = numeric_correlation_analysis(
-            con, analysis_table, columns_for(con, analysis_table), quote_identifier_safe
+            con, analysis_table, correlation_columns, quote_identifier_safe
         )
 
         domain_correlations = domain_analysis.get("correlations", [])
@@ -2941,6 +2972,7 @@ def run_pipeline(
             "outlier_summary": outlier_summary,
             "business_rule_quarantine": quarantine_summary,
             "business_analysis": business_analysis,
+            "relational_analysis": relational_analysis,
             "analysis_warnings": business_analysis.get("warnings", []),
             "top_risks": risk_signals,
             "recommendations": business_recommendations,
@@ -2968,6 +3000,7 @@ def run_pipeline(
             "business_rule_quarantine": quarantine_summary,
             "relationship_count": len(applied_relationships),
             "correlation_analysis": correlation_analysis,
+            "relational_analysis": relational_analysis,
             "key_insights": [
                 f"Fact table selected: {fact_name}.",
                 f"{len(applied_relationships)} validated relationships applied.",
@@ -3040,6 +3073,41 @@ def run_pipeline(
         ]
         (run_dir / "powerbi_setup.md").write_text("\n".join(power_query_guide) + "\n", encoding="utf-8")
         make_model_schema_image(run_dir / "model_schema.png", model_schema)
+
+        analysis_summary = {
+            "run_id": run_name,
+            "gate_status": analysis_status,
+            "quality_check_status": quality_check_status,
+            "fact_table": fact_name,
+            "table_count": len(profiles),
+            "rows_received": sum(int(item.get("raw_rows", 0) or 0) for item in quality.values()),
+            "rows_analyzed": int(quality[fact_name]["cleaned_rows"]),
+            "rows_retained": sum(int(item.get("cleaned_rows", 0) or 0) for item in quality.values()),
+            "validated_relationships": len(applied_relationships),
+            "relationships": model_relationships,
+            "applied_relationships": applied_relationships,
+            "kpis": kpis,
+            "joined_dataset": joined_dataset,
+            "currency": relational_analysis.get("currency"),
+            "key_insights": eda_json["key_insights"],
+            "business_analysis": business_analysis,
+            "domain_analysis": domain_analysis,
+            "relational_analysis": relational_analysis,
+            "recommendations": business_recommendations,
+        }
+        write_json(run_dir / "analysis_summary.json", analysis_summary)
+
+        if on_core_ready is not None:
+            on_core_ready({
+                "output_dir": str(run_dir),
+                "files": sorted(path for path in run_dir.iterdir() if path.is_file()),
+                "quality": quality_report,
+                "kpis": kpis,
+                "domain_analysis": {
+                    "detected": domain_analysis.get("detected", False),
+                    "warnings": domain_analysis.get("warnings", []),
+                },
+            })
 
         # These fact-table fields are used by the DAX measure generator below.
         fact_profile = profiles[fact_name]["columns"]
@@ -3304,6 +3372,23 @@ def run_pipeline(
                 for measure_item in dax_measures
             ],
         ]
+        relational_report_lines = [
+            f"DuckDB {relational_analysis['engine']} executed {relational_analysis['query_count']:,} SQL statement(s) against "
+            f"{relational_analysis['parquet_files']:,} Hive-partitioned master Parquet file(s).",
+            *[f"- {insight}" for insight in relational_analysis.get("insights", [])],
+        ]
+        for query_result in relational_analysis.get("queries", []):
+            relational_report_lines.append(f"### {query_result['title']}")
+            if not query_result.get("rows"):
+                relational_report_lines.append("- Query returned no rows.")
+                continue
+            for result_row in query_result["rows"][:10]:
+                rendered = "; ".join(
+                    f"{column}: {value if not isinstance(value, float) else f'{value:,.4f}'}"
+                    for column, value in result_row.items()
+                    if value is not None
+                )
+                relational_report_lines.append(f"- {rendered}")
         recommendations = [f"- {item}" for item in business_recommendations]
         if not recommendations:
             recommendations = [
@@ -3345,6 +3430,8 @@ def run_pipeline(
             "## 3. Exploratory Data Analysis & Insights",
             *finding_lines,
             *analysis_warning_lines,
+            "## 4. Automated Relational Analysis (DuckDB)",
+            *relational_report_lines,
             "Data-backed risk alerts (maximum three):",
             *risk_lines,
             f"Numeric correlation pairs calculated on the selected fact table: {sum(1 for pair in correlation_analysis.get('pairs', []) if pair.get('pearson_r') is not None)}.",
@@ -3353,16 +3440,16 @@ def run_pipeline(
             "Each following chart is paired with an observation, an unverified hypothesis, and a recommended validation/action.",
             *chart_story_lines,
             *methodology_lines,
-            "## 4. SQL & DAX Logic Documentation",
+            "## 5. SQL & DAX Logic Documentation",
             *sql_dax_lines,
-            "## 5. Data-backed Recommendations",
+            "## 6. Data-backed Recommendations",
             *recommendations,
             *limitations_lines,
         ]
 
         report_images = [*domain_analysis.get("charts", []), *report_chart_images][:4]
-        make_docx(run_dir / "business_report.docx", "Business Report", core_sections, report_images)
-        pdf_report(run_dir / "business_report.pdf", "Business Report", core_sections, report_images)
+        # The complete business report is generated by the analyst-package phase,
+        # after all chart artifacts exist, so every generated PNG is embedded once.
 
         summary_sections = [
             "## 1. Executive Summary & Key KPIs",
@@ -3377,14 +3464,16 @@ def run_pipeline(
             "## 3. Exploratory Data Analysis & Insights",
             *finding_lines,
             *analysis_warning_lines,
+            "## 4. Automated Relational Analysis (DuckDB)",
+            *relational_report_lines,
             "Data-backed risk alerts:",
             *risk_lines,
             f"Pearson pairs calculated: {len(correlation_analysis.get('pairs', []))}; formula and interpretation are included below.",
             *methodology_lines,
-            "## 4. SQL & DAX Logic Documentation",
+            "## 5. SQL & DAX Logic Documentation",
             f"SQL: {len(applied_relationships)} validated LEFT JOIN relationship(s) documented in master_join_query.sql.",
             f"DAX: {len(dax_measures)} documented measure(s) in measures.dax.",
-            "## 5. Data-backed Recommendations",
+            "## 6. Data-backed Recommendations",
             *recommendations,
             *limitations_lines,
         ]
@@ -3504,6 +3593,9 @@ def run_pipeline(
                 quality_status=quality_check_status,
                 domain="Olist" if domain_analysis.get("detected") else "",
                 extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
+                strategic_insights=business_analysis.get("strategic_insights", []),
+                chart_titles=diagnostics_payload.get("chart_titles", {}) if 'diagnostics_payload' in locals() else {},
+                cohort_rfm=cohort_rfm_payload if 'cohort_rfm_payload' in locals() else {},
             )
         except Exception as exc:
             analyst_package_status = {

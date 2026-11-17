@@ -226,13 +226,35 @@ def write_hive_partitioned_parquet(
     # For datetime columns, use derived year/month/day for partitioning
     # instead of the raw datetime value
     actual_partition_cols = []
+    date_partition_sources: list[str] = []
     for col in partition_cols:
         # Check for derived columns first (for datetime -> year/month/day)
         derived_cols = [f"{col}_year", f"{col}_month", f"{col}_day"]
         if all(dc in df_with_partitions.columns for dc in derived_cols):
             actual_partition_cols.extend(derived_cols)
+            date_partition_sources.append(col)
         elif col in df_with_partitions.columns:
             actual_partition_cols.append(col)
+
+    # Use the conventional, readable Hive path for one date partition. Prefix derived
+    # names only when multiple date columns are requested, where generic names collide.
+    if len(date_partition_sources) == 1:
+        source = date_partition_sources[0]
+        rename = {
+            f"{source}_year": "year",
+            f"{source}_month": "month",
+            f"{source}_day": "day",
+        }
+        df_with_partitions = df_with_partitions.rename(columns=rename)
+        df_with_partitions["month"] = df_with_partitions["month"].map(
+            lambda value: f"{int(value):02d}" if pd.notna(value) else None
+        ).astype("string")
+        df_with_partitions["day"] = df_with_partitions["day"].map(
+            lambda value: f"{int(value):02d}" if pd.notna(value) else None
+        ).astype("string")
+        actual_partition_cols = [
+            rename.get(column, column) for column in actual_partition_cols
+        ]
 
     # Remove duplicates while preserving order
     seen = set()
@@ -326,14 +348,31 @@ def write_hive_partitioned_parquet_duckdb(
     # Add derived partition columns
     df_with_partitions = add_partition_columns(df, partition_cols)
 
-    # Determine actual partition columns
+    # Determine actual partition columns. For a single date field, keep the
+    # conventional year=YYYY/month=MM/day=DD layout in both writer backends.
     actual_partition_cols = []
+    date_partition_sources: list[str] = []
     for col in partition_cols:
-        if col in df_with_partitions.columns:
+        derived_cols = [f"{col}_year", f"{col}_month", f"{col}_day"]
+        if all(derived in df_with_partitions.columns for derived in derived_cols):
+            actual_partition_cols.extend(derived_cols)
+            date_partition_sources.append(col)
+        elif col in df_with_partitions.columns:
             actual_partition_cols.append(col)
-        for derived in [f"{col}_year", f"{col}_month", f"{col}_day"]:
-            if derived in df_with_partitions.columns:
-                actual_partition_cols.append(derived)
+
+    if len(date_partition_sources) == 1:
+        source = date_partition_sources[0]
+        rename = {
+            f"{source}_year": "year",
+            f"{source}_month": "month",
+            f"{source}_day": "day",
+        }
+        df_with_partitions = df_with_partitions.rename(columns=rename)
+        for part in ("month", "day"):
+            df_with_partitions[part] = df_with_partitions[part].map(
+                lambda value: f"{int(value):02d}" if pd.notna(value) else None
+            ).astype("string")
+        actual_partition_cols = [rename.get(column, column) for column in actual_partition_cols]
 
     # Remove duplicates
     seen = set()

@@ -6,7 +6,7 @@ artifacts an enterprise analyst would hand over with a dataset:
 
     analysis_workbook.xlsx          multi-tab Excel workbook (summary, KPIs, trend, segments, quality, ...)
     interactive_dashboard.html      self-contained interactive dashboard
-    excel_interactive_dashboard.xlsx  drop-down driven Excel dashboard (KPI cards, trend, segment charts)
+    excel_interactive_dashboard.xlsx  filterable Excel dashboard plus category, freight, delivery and cohort tabs
     executive_insight_report.pdf/.md  written business report with findings, charts, recommendations
     analysis_notebook.ipynb         commented, re-runnable Jupyter notebook of the analysis
     executive_presentation.pptx     stakeholder deck (needs python-pptx; skipped with a notice otherwise)
@@ -22,8 +22,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 import time
 import traceback
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -41,15 +45,37 @@ from .excel_dashboard import build_excel_dashboard
 from .notebook import build_notebook
 from .report import build_executive_report
 from .workbook import build_workbook
+from .status_schema import enforce_deterministic_sync, validate_and_write_status
+from src.analytics_guardrails import classify_column_role
 
 log = logging.getLogger(__name__)
 __all__ = ["build_analyst_package", "impact_effort_lines"]
 
 # Deliverables that must succeed for the package to be considered successful.
 # If any mandatory deliverable fails, the overall status becomes "failed" (not "partial").
-MANDATORY_DELIVERABLES: tuple[str, ...] = ("interactive_dashboard.html",)
+MANDATORY_DELIVERABLES: tuple[str, ...] = (
+    "00_README_deliverables_index.md",
+    "analyst_package_status.json",
+    "assumptions_and_limitations.md",
+    "advanced_metrics.csv",
+    "category_performance.csv",
+    "category_revenue.csv",
+    "analysis_queries.sql",
+    "analysis_notebook.ipynb",
+    "analysis_summary.json",
+    "business_report.docx",
+    "business_report.pdf",
+    "category_pareto.png",
+    "chart_correlation.png",
+    "chart_data_quality.png",
+    "chart_distribution.png",
+    "chart_trend.png",
+    "interactive_dashboard.html",
+    "analysis_workbook.xlsx",
+)
 
-MAX_ANALYSIS_ROWS = 2_000_000
+MAX_ANALYSIS_ROWS = 100_000
+MAX_ANALYSIS_CELLS = 5_000_000
 
 
 def _csv_safe(df: pd.DataFrame) -> pd.DataFrame:
@@ -62,10 +88,58 @@ def _csv_safe(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _load_frame(path: Path) -> tuple[pd.DataFrame, bool]:
-    df = pd.read_csv(path, low_memory=False, nrows=MAX_ANALYSIS_ROWS + 1)
-    if len(df) > MAX_ANALYSIS_ROWS:
-        return df.iloc[:MAX_ANALYSIS_ROWS].copy(), True
-    return df, False
+    """Read a bounded, repeatable analysis sample through DuckDB.
+
+    Counting and sampling stay disk-backed, so a multi-gigabyte CSV never has to be
+    materialized as a pandas frame. Full-table pipeline metrics are computed upstream
+    in DuckDB; this in-memory frame is only for report visuals and detailed EDA.
+    """
+    try:
+        import duckdb
+
+        path_sql = "'" + str(path.resolve()).replace("'", "''") + "'"
+        conn = duckdb.connect(database=":memory:", config={"memory_limit": "1GB"})
+        try:
+            conn.execute(
+                f"CREATE VIEW _analysis_source AS SELECT * FROM read_csv_auto({path_sql}, sample_size=20000)"
+            )
+            source_rows = int(conn.execute("SELECT COUNT(*) FROM _analysis_source").fetchone()[0])
+            described = conn.execute("DESCRIBE SELECT * FROM _analysis_source").fetchall()
+            # Long comments/descriptions are inspected by the upstream quality profiler,
+            # but loading every string into pandas adds cost without improving the KPI model.
+            analysis_columns = [
+                str(column[0]) for column in described
+                if classify_column_role(str(column[0]), dtype=str(column[1])) != "free_text"
+            ] or [str(column[0]) for column in described]
+            row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
+            sampled = source_rows > row_limit
+            projection = ", ".join('"' + column.replace('"', '""') + '"' for column in analysis_columns)
+            if sampled:
+                query = (
+                    f"SELECT {projection} FROM _analysis_source USING SAMPLE reservoir({row_limit} ROWS) "
+                    "REPEATABLE (42)"
+                )
+            else:
+                query = f"SELECT {projection} FROM _analysis_source"
+            df = conn.execute(query).fetchdf()
+        finally:
+            conn.close()
+    except Exception:
+        # Keep a memory bound even when DuckDB is unavailable or a particular CSV
+        # dialect defeats inference. The primary large-file path still requires DuckDB.
+        header = pd.read_csv(path, nrows=0)
+        analysis_columns = [
+            str(column) for column in header.columns
+            if classify_column_role(str(column)) != "free_text"
+        ] or list(header.columns)
+        row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
+        df = pd.read_csv(path, low_memory=False, nrows=row_limit + 1, usecols=analysis_columns)
+        source_rows = len(df)
+        sampled = len(df) > row_limit
+        if sampled:
+            df = df.iloc[:row_limit].copy()
+    df.attrs["source_row_count"] = source_rows
+    return df, sampled
 
 
 def _quality_recommendations(ctx: PackageContext) -> None:
@@ -96,6 +170,266 @@ def _quality_recommendations(ctx: PackageContext) -> None:
             "so_what": "Safe to analyse, but issues that need a source-system fix are listed with owners.", "evidence": "DQ_Scorecard"})
 
 
+def _advanced_metrics_frame(analysis: Analysis, legacy: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Return auditable descriptive, growth, Pareto, RFM, cohort, and anomaly rows."""
+    columns = ["analysis_type", "metric", "period", "dimension", "segment", "statistic", "value", "unit", "n", "detail",
+               "mean", "median", "q1", "q3", "iqr", "min", "max"]
+    rows: list[dict[str, Any]] = []
+
+    def add(kind: str, metric: str, *, value: Any = None, statistic: str = "", period: Any = None,
+            dimension: Any = None, segment: Any = None, unit: str = "", n: Any = None, detail: str = "") -> None:
+        rows.append({"analysis_type": kind, "metric": metric, "period": period, "dimension": dimension,
+                     "segment": segment, "statistic": statistic, "value": value, "unit": unit, "n": n, "detail": detail})
+
+    f = analysis.fields
+    dist = analysis.dist
+    if f.metric and dist:
+        q = dist.get("pct", {})
+        q1, q3 = q.get("0.25"), q.get("0.75")
+        stats = (("mean", dist.get("mean")), ("median", dist.get("median")), ("q1", q1), ("q3", q3),
+                 ("iqr", (q3 - q1) if q1 is not None and q3 is not None else None), ("min", dist.get("min")),
+                 ("max", dist.get("max")), ("iqr_outlier_share", dist.get("iqr_outlier_share")))
+        for statistic, value in stats:
+            add("descriptive", f.metric, value=value, statistic=statistic,
+                unit="ratio" if statistic == "iqr_outlier_share" else "measure", n=dist.get("count"),
+                detail="Robust descriptive summary of the selected measure.")
+
+    ts = analysis.timeseries
+    if ts.get("available"):
+        series = ts["series"]
+        for period, item in series.iterrows():
+            status = str(item.get("period_status", "Complete"))
+            add("period_status", f.metric or "records", value=1 if bool(item.get("excluded_from_growth", False)) else 0,
+                statistic="cutoff_flag", period=str(period), unit="boolean", n=int(item.get("records", 0) or 0), detail=status)
+            for column, statistic in (("mom_pct", "mom_growth"), ("yoy_pct", "yoy_growth")):
+                value = item.get(column)
+                if pd.notna(value):
+                    add("growth", f.metric or "measure", value=float(value), statistic=statistic, period=str(period),
+                        unit="ratio", n=int(item.get("records", 0) or 0), detail="Only complete, non-cutoff periods are compared.")
+        for anomaly in ts.get("anomalies", []):
+            add("anomaly", f.metric or "measure", value=anomaly.get("value"), statistic="robust_z_anomaly",
+                period=anomaly.get("period"), unit="measure", detail=f"{anomaly.get('direction', 'deviation')}; robust_z={anomaly.get('robust_z')}")
+
+    for segment_analysis in analysis.segments:
+        dimension = segment_analysis.get("dim")
+        full = segment_analysis.get("full")
+        if full is None or full.empty:
+            continue
+        for segment, item in full.iterrows():
+            add("pareto", f.metric or "records", value=item.get("share"), statistic="contribution_share",
+                dimension=dimension, segment=str(segment), unit="ratio", n=int(item.get("records", item.get("rows", 0)) or 0),
+                detail=f"cumulative_share={item.get('cum_share')}; value={item.get('value')}")
+
+    customer = analysis.customers
+    rfm = customer.get("segments")
+    if isinstance(rfm, pd.DataFrame) and not rfm.empty:
+        for segment, item in rfm.iterrows():
+            for statistic, value, unit in (("customers", item.get("customers"), "count"),
+                                           ("revenue", item.get("revenue"), "measure"),
+                                           ("revenue_share", item.get("revenue_share"), "ratio")):
+                add("rfm", f.metric or "monetary", value=value, statistic=statistic, dimension=f.entity,
+                    segment=str(segment), unit=unit, n=int(item.get("customers", 0) or 0),
+                    detail="Recency/frequency-based customer segment summary.")
+    cohorts = customer.get("cohort_retention")
+    if isinstance(cohorts, pd.DataFrame) and not cohorts.empty:
+        for cohort, values in cohorts.iterrows():
+            for age, value in values.items():
+                if pd.notna(value):
+                    add("cohort_retention", "customer_retention", value=float(value), statistic="retention_rate",
+                        period=str(cohort), dimension=f"month_{age}", segment=str(cohort), unit="ratio",
+                        detail="Share of the cohort active in the indexed month after first activity.")
+
+    result = pd.DataFrame(rows, columns=columns)
+    if legacy is not None and not legacy.empty:
+        old = legacy.copy()
+        for column in columns:
+            if column not in old:
+                old[column] = None
+        old["analysis_type"] = old["analysis_type"].fillna("domain_descriptive")
+        if "mean" in old and "value" in old:
+            old["value"] = old["value"].where(old["value"].notna(), old["mean"])
+        result = pd.concat([old[columns], result], ignore_index=True)
+    if result.empty:
+        add("dataset_profile", "rows", value=int(analysis.n_rows), statistic="observed_rows",
+            unit="rows", n=int(analysis.n_rows), detail="Observed row count in the cleaned analysis table.")
+        result = pd.DataFrame(rows, columns=columns)
+    return result
+
+
+def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
+    """Preserve domain-specific tables or derive generic aggregations from the loaded data."""
+    a, frame = ctx.analysis, ctx.frame
+    written: list[str] = []
+    existing_outputs: dict[str, bool] = {}
+    for filename in ("category_revenue.csv", "category_performance.csv"):
+        path = run_dir / filename
+        try:
+            existing_outputs[filename] = path.is_file() and path.stat().st_size > 0 and not pd.read_csv(path, nrows=1).empty
+        except (OSError, pd.errors.ParserError, UnicodeError):
+            existing_outputs[filename] = False
+
+    if all(existing_outputs.values()):
+        return ["category_revenue.csv", "category_performance.csv"]
+
+    dimension = next((name for name in a.fields.dims if name in frame.columns and name in ctx.safe_columns), None)
+    metric = a.fields.metric if a.fields.metric in frame.columns else None
+    if dimension:
+        group_labels = frame[dimension].astype("string").fillna("(Missing)")
+        working = frame.assign(_analysis_segment=group_labels)
+        grouped = working.groupby("_analysis_segment", dropna=False, sort=False)
+        records = grouped.size().rename("records")
+        if metric:
+            values = pd.to_numeric(working[metric], errors="coerce")
+            aggregated = working.assign(_analysis_value=values).groupby("_analysis_segment", dropna=False, sort=False)["_analysis_value"]
+            total = aggregated.sum(min_count=1).fillna(0.0).rename("measure_total")
+            average = aggregated.mean().fillna(0.0).rename("measure_average")
+            metric_name = metric
+        else:
+            total = records.astype(float).rename("measure_total")
+            average = records.astype(float).rename("measure_average")
+            metric_name = "row_count"
+        summary = pd.concat([records, total, average], axis=1).reset_index(names="segment")
+        denominator = float(summary["measure_total"].sum())
+        summary["share"] = summary["measure_total"] / denominator if denominator else 0.0
+        summary["dataset_dimension"] = dimension
+        summary["metric"] = metric_name
+    else:
+        row_count = int(a.n_rows)
+        if metric:
+            values = pd.to_numeric(frame[metric], errors="coerce")
+            total_value = float(values.sum()) if a.fields.metric_agg == "sum" else float(values.mean())
+            average_value = float(values.mean()) if values.notna().any() else 0.0
+            metric_name = metric
+        else:
+            total_value = average_value = float(row_count)
+            metric_name = "row_count"
+        summary = pd.DataFrame([{
+            "segment": "All records", "records": row_count, "measure_total": total_value,
+            "measure_average": average_value, "share": 1.0, "dataset_dimension": "All records", "metric": metric_name,
+        }])
+
+    summary = summary.sort_values("measure_total", ascending=False, kind="stable").reset_index(drop=True)
+    for filename in ("category_revenue.csv", "category_performance.csv"):
+        if existing_outputs[filename]:
+            written.append(filename)
+            continue
+        _csv_safe(summary).to_csv(run_dir / filename, index=False, encoding="utf-8")
+        written.append(filename)
+    return written
+
+
+def _verify_package(run_dir: Path) -> VerificationResult:
+    """Verify the required files and their basic format before status is finalized."""
+    from .status_schema import VerificationResult
+
+    missing: list[str] = []
+    empty: list[str] = []
+    invalid: dict[str, str] = {}
+    file_sizes: dict[str, int] = {}
+    for name in MANDATORY_DELIVERABLES:
+        # Skip analyst_package_status.json since it's written after this verification
+        if name == "analyst_package_status.json":
+            continue
+        path = run_dir / name
+        if not path.is_file():
+            missing.append(name)
+            continue
+        size = os.path.getsize(path)
+        file_sizes[name] = size
+        if size <= 0:
+            empty.append(name)
+
+    if not any(run_dir.glob("chart_segment_*.png")):
+        missing.append("chart_segment_*.png")
+
+    try:
+        from PIL import Image
+    except Exception as exc:
+        invalid["png_charts"] = f"Pillow is required to validate generated charts: {type(exc).__name__}: {exc}"
+    else:
+        for filename in ("category_pareto.png", "chart_correlation.png", "chart_data_quality.png",
+                         "chart_distribution.png", "chart_trend.png"):
+            path = run_dir / filename
+            if path.is_file() and path.stat().st_size:
+                try:
+                    with Image.open(path) as image:
+                        image.verify()
+                except Exception as exc:
+                    invalid[filename] = f"PNG could not be decoded: {type(exc).__name__}: {exc}"
+
+    for filename in ("advanced_metrics.csv", "category_performance.csv", "category_revenue.csv"):
+        path = run_dir / filename
+        if path.is_file() and path.stat().st_size:
+            try:
+                table = pd.read_csv(path)
+                if table.empty or table.dropna(how="all").empty:
+                    invalid[filename] = "CSV has no populated aggregation rows."
+            except Exception as exc:
+                invalid[filename] = f"CSV could not be parsed: {type(exc).__name__}: {exc}"
+    # Reports only embed up to 4 charts (see report.py build_executive_report)
+    max_embedded_charts = min(4, len(list(run_dir.glob("*.png"))))
+    docx_path = run_dir / "business_report.docx"
+    if docx_path.is_file() and docx_path.stat().st_size:
+        try:
+            with zipfile.ZipFile(docx_path) as archive:
+                embedded_images = sum(name.startswith("word/media/") for name in archive.namelist())
+            if embedded_images < max_embedded_charts:
+                invalid[docx_path.name] = f"Report embeds {embedded_images} of {max_embedded_charts} expected PNG charts."
+        except Exception as exc:
+            invalid[docx_path.name] = f"DOCX package could not be inspected: {type(exc).__name__}: {exc}"
+    pdf_path = run_dir / "business_report.pdf"
+    if pdf_path.is_file() and pdf_path.stat().st_size:
+        try:
+            image_objects = pdf_path.read_bytes().count(b"/Subtype /Image")
+            if image_objects < max_embedded_charts:
+                invalid[pdf_path.name] = f"Report embeds {image_objects} of {max_embedded_charts} expected PNG charts."
+        except OSError as exc:
+            invalid[pdf_path.name] = f"PDF could not be inspected: {type(exc).__name__}: {exc}"
+    notebook_path = run_dir / "analysis_notebook.ipynb"
+    if notebook_path.is_file() and notebook_path.stat().st_size:
+        try:
+            notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+            cells = notebook.get("cells", [])
+            if notebook.get("nbformat") != 4 or not cells or not any(
+                cell.get("cell_type") == "code" and isinstance(cell.get("execution_count"), int)
+                and cell.get("outputs") for cell in cells
+            ):
+                invalid[notebook_path.name] = "Notebook must be valid nbformat 4 JSON with an executed code cell."
+        except Exception as exc:
+            invalid[notebook_path.name] = f"Notebook JSON could not be parsed: {type(exc).__name__}: {exc}"
+    summary_path = run_dir / "analysis_summary.json"
+    if summary_path.is_file() and summary_path.stat().st_size:
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            if not isinstance(summary, dict) or int(summary.get("rows_analysed", 0)) <= 0:
+                invalid[summary_path.name] = "Summary JSON has no positive analysed row count."
+        except Exception as exc:
+            invalid[summary_path.name] = f"Summary JSON could not be parsed: {type(exc).__name__}: {exc}"
+    try:
+        import duckdb
+
+        sql_path = run_dir / "analysis_queries.sql"
+        if sql_path.is_file() and sql_path.stat().st_size:
+            connection = duckdb.connect(database=":memory:")
+            try:
+                parsed = connection.extract_statements(sql_path.read_text(encoding="utf-8"))
+                if not parsed:
+                    invalid[sql_path.name] = "SQL script contains no executable statements."
+            finally:
+                connection.close()
+    except ImportError:
+        invalid["analysis_queries.sql"] = "DuckDB is required to validate the generated analysis SQL."
+    except Exception as exc:
+        invalid["analysis_queries.sql"] = f"SQL parse failed: {type(exc).__name__}: {exc}"
+
+    return VerificationResult(
+        missing=missing,
+        empty=empty,
+        invalid=invalid,
+        file_sizes_bytes=file_sizes
+    )
+
+
 def build_analyst_package(
     run_dir: str | Path,
     *,
@@ -117,6 +451,9 @@ def build_analyst_package(
     quality_status: str = "",
     domain: str = "",
     extra_insights: list[str] | None = None,
+    strategic_insights: list[dict[str, Any]] | None = None,
+    chart_titles: dict[str, Any] | None = None,
+    cohort_rfm: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build every analyst deliverable into ``run_dir``. Never raises; returns a status dict."""
     run_dir = Path(run_dir)
@@ -130,6 +467,7 @@ def build_analyst_package(
         return status
     try:
         df, sampled = _load_frame(src)
+        source_row_count = int(df.attrs.get("source_row_count", len(df)))
         analysis: Analysis = analyze(df, hints, sampled=sampled)
         frame = detect_fields(df, hints)[1]        # same parsed frame the analysis used
     except Exception as exc:  # the analysis itself failed: nothing else can be built
@@ -145,25 +483,33 @@ def build_analyst_package(
         run_dir=run_dir, run_id=run_id, generated_at=datetime.now().strftime("%Y-%m-%d %H:%M"), input_files=list(input_files or []),
         analysis=analysis, frame=frame, safe_columns=[c for c in frame.columns if not is_sensitive(c)], gate_status=gate_status or "n/a",
         quality_status=quality_status or "n/a", fact_table=fact_table, domain=domain, relationships=list(applied_relationships or []),
+        source_row_count=source_row_count,
         table_rows={t: (int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)) for t, q in quality.items()},
+        strategic_insights=list(strategic_insights or []),
+        chart_titles=dict(chart_titles or {}),
+        cohort_rfm=dict(cohort_rfm or {}),
     )
     if extra_insights:
         ctx.extra_insights = [{"id": f"PIP-{i:02d}", "category": "Pipeline", "title": str(t)[:80], "finding": str(t), "so_what": "Domain finding from the pipeline analysis.",
                                "evidence": "business_report", "priority": 40, "confidence": "High"} for i, t in enumerate(extra_insights[:8], 1)]
+
+    status_lock = threading.RLock()
 
     def guard(name: str, fn: Callable[[], Any]) -> Any:
         try:
             return fn()
         except Exception as exc:
             log.exception("analyst package: %s failed", name)
-            status["failed"][name] = f"{type(exc).__name__}: {exc}"
-            status["warnings"].append(f"{name} could not be built ({type(exc).__name__}: {exc}).")
-            (run_dir / "analyst_package_errors.log").open("a", encoding="utf-8").write(f"--- {name}\n{traceback.format_exc()}\n")
+            with status_lock:
+                status["failed"][name] = f"{type(exc).__name__}: {exc}"
+                status["warnings"].append(f"{name} could not be built ({type(exc).__name__}: {exc}).")
+                (run_dir / "analyst_package_errors.log").open("a", encoding="utf-8").write(f"--- {name}\n{traceback.format_exc()}\n")
             return None
 
     def write_csv(name: str, data: pd.DataFrame) -> None:
         _csv_safe(data).to_csv(run_dir / name, index=False, encoding="utf-8")
-        status["files"].append(name)
+        with status_lock:
+            status["files"].append(name)
 
     # ---- governance tables ---------------------------------------------------------------
     ctx.scorecard = guard("DQ scorecard", lambda: table_scorecard(quality, profiles, date_validation)) if quality else pd.DataFrame()
@@ -184,74 +530,174 @@ def build_analyst_package(
     ctx.assumptions = build_assumptions(ctx)
     guard("Quality recommendations", lambda: _quality_recommendations(ctx))
 
-    # ---- charts first (the deck/index reference them) --------------------------------------
-    charts = guard("Charts", lambda: make_charts(ctx, run_dir)) or []
-    ctx.chart_files = [p.name for p in charts]
-    status["files"] += ctx.chart_files
+    # Charts, grouped tables, and independent CSV exports use the same immutable
+    # analysis context, so prepare them together before generating reports.
+    recs = pd.DataFrame(ctx.recommendations)
+    rec_columns = ["priority", "id", "title", "action", "rationale", "impact", "effort", "owner", "kpi_to_track", "evidence"]
+    ins = pd.DataFrame(ctx.insights + ctx.extra_insights)
+    insight_columns = ["id", "category", "title", "finding", "so_what", "evidence", "confidence"]
+    kpi_frame = kpi_definitions(analysis)
+    csv_outputs: list[tuple[str, pd.DataFrame, list[str]]] = [
+        ("recommendations.csv", recs[rec_columns] if not recs.empty else pd.DataFrame(columns=rec_columns), rec_columns),
+        ("insights.csv", ins[insight_columns] if not ins.empty else pd.DataFrame(columns=insight_columns), insight_columns),
+        ("kpi_definitions.csv", kpi_frame, list(kpi_frame.columns)),
+        ("data_quality_scorecard.csv", ctx.scorecard, ["table", "rows_raw", "rows_clean", "dq_score_before", "dq_score_after", "rag_before", "rag_after"]),
+        ("column_quality.csv", ctx.column_quality, ["table", "column", "type", "null_count", "null_percent", "distinct_count", "flags"]),
+        ("cleaning_log.csv", ctx.cleaning_log, ["step", "stage", "table", "column", "rule", "detail", "rows_or_cells_affected", "rows_before", "rows_after"]),
+        ("data_issues_register.csv", ctx.issues, ["issue_id", "severity", "category", "table", "column", "description", "rows_affected", "pct_affected", "action_taken", "residual_risk", "recommended_follow_up", "owner", "status"]),
+        ("data_dictionary.csv", ctx.dictionary, ["table", "column", "data_type", "role", "description"]),
+        ("reconciliation_report.csv", pd.DataFrame(ctx.reconciliation), ["check", "expected", "actual", "difference", "status", "note"]),
+    ]
 
-    # ---- headline deliverables -------------------------------------------------------------
-    if guard("Excel workbook", lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx)):
-        status["files"].append("analysis_workbook.xlsx")
-    if guard("Interactive dashboard", lambda: build_dashboard_html(run_dir / "interactive_dashboard.html", ctx)):
-        status["files"].append("interactive_dashboard.html")
-    if guard("Excel interactive dashboard", lambda: build_excel_dashboard(run_dir / "excel_interactive_dashboard.xlsx", ctx)):
-        status["files"].append("excel_interactive_dashboard.xlsx")
-    for fn in guard("Executive insight report", lambda: build_executive_report(run_dir, ctx)) or []:
-        status["files"].append(fn)
-    if guard("Analysis notebook", lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, analysis_csv)):
-        status["files"].append("analysis_notebook.ipynb")
+    def export_csv(item: tuple[str, pd.DataFrame, list[str]]) -> None:
+        name, data, columns = item
+        frame_out = data if data is not None else pd.DataFrame()
+        if frame_out.empty and not len(frame_out.columns):
+            frame_out = pd.DataFrame(columns=columns)
+        write_csv(name, frame_out)
+
+    def write_advanced_metrics() -> pd.DataFrame:
+        legacy_path = run_dir / "advanced_metrics.csv"
+        legacy = pd.read_csv(legacy_path) if legacy_path.is_file() else None
+        metrics = _advanced_metrics_frame(analysis, legacy)
+        write_csv("advanced_metrics.csv", metrics)
+        return metrics
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        jobs: dict[Any, tuple[str, Any]] = {
+            pool.submit(guard, "Category aggregations", lambda: _write_category_tables(run_dir, ctx)): ("category", None),
+            pool.submit(guard, "Charts", lambda: make_charts(ctx, run_dir)): ("charts", None),
+            pool.submit(guard, "Advanced metrics", write_advanced_metrics): ("advanced_metrics", None),
+            pool.submit(guard, "analysis_queries.sql", lambda: (run_dir / "analysis_queries.sql").write_text(analysis_sql(ctx, analysis_csv), encoding="utf-8")): ("sql", None),
+            pool.submit(guard, "Assumptions", lambda: (run_dir / "assumptions_and_limitations.md").write_text("# Assumptions and limitations\n\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(ctx.assumptions, 1)) + "\n", encoding="utf-8")): ("assumptions", None),
+        }
+        for item in csv_outputs:
+            job = pool.submit(guard, item[0], lambda item=item: export_csv(item))
+            jobs[job] = ("csv", item[0])
+        job_results: dict[str, Any] = {}
+        for future in as_completed(jobs):
+            kind, file_name = jobs[future]
+            result = future.result()
+            if kind == "category":
+                status["files"].extend(result or [])
+            elif kind == "charts":
+                chart_paths = result or []
+                ctx.chart_files = sorted({p.name for p in chart_paths} | {p.name for p in run_dir.glob("*.png") if p.is_file()})
+                status["files"].extend(ctx.chart_files)
+            elif kind == "advanced_metrics":
+                job_results["advanced_metrics"] = result
+            elif kind in {"sql", "assumptions"} and result is not None:
+                status["files"].append("analysis_queries.sql" if kind == "sql" else "assumptions_and_limitations.md")
+    advanced_metrics = job_results.get("advanced_metrics")
+    advanced_metrics = advanced_metrics if isinstance(advanced_metrics, pd.DataFrame) else pd.DataFrame()
+
+    # These outputs consume the same immutable computed analysis and chart set,
+    # so build them concurrently after the core metrics and charts are ready.
+    artifact_tasks: dict[str, Callable[[], Any]] = {
+        "Excel workbook": lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx),
+        "Interactive dashboard": lambda: build_dashboard_html(run_dir / "interactive_dashboard.html", ctx),
+        "Excel interactive dashboard": lambda: build_excel_dashboard(run_dir / "excel_interactive_dashboard.xlsx", ctx),
+        "Executive insight report": lambda: build_executive_report(run_dir, ctx),
+        "Analysis notebook": lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, analysis_csv),
+    }
+    with ThreadPoolExecutor(max_workers=min(5, len(artifact_tasks))) as pool:
+        futures = {pool.submit(guard, name, build): name for name, build in artifact_tasks.items()}
+        for future in as_completed(futures):
+            name = futures[future]
+            result = future.result()
+            if name == "Executive insight report":
+                status["files"].extend(result or [])
+            elif result:
+                output_name = {
+                    "Excel workbook": "analysis_workbook.xlsx",
+                    "Interactive dashboard": "interactive_dashboard.html",
+                    "Excel interactive dashboard": "excel_interactive_dashboard.xlsx",
+                    "Analysis notebook": "analysis_notebook.ipynb",
+                }[name]
+                status["files"].append(output_name)
     if _deck.available():
         if guard("Presentation", lambda: _deck.build_deck(run_dir / "executive_presentation.pptx", ctx)):
             status["files"].append("executive_presentation.pptx")
     else:
         status["warnings"].append("executive_presentation.pptx was skipped: install python-pptx (pip install python-pptx) to enable it.")
 
-    # ---- tables & documents ------------------------------------------------------------------
-    recs = pd.DataFrame(ctx.recommendations)
-    if not recs.empty:
-        write_csv("recommendations.csv", recs[["priority", "id", "title", "action", "rationale", "impact", "effort", "owner", "kpi_to_track", "evidence"]])
-    ins = pd.DataFrame(ctx.insights + ctx.extra_insights)
-    if not ins.empty:
-        write_csv("insights.csv", ins[["id", "category", "title", "finding", "so_what", "evidence", "confidence"]])
-    write_csv("kpi_definitions.csv", kpi_definitions(analysis))
-    for name, d in (("data_quality_scorecard.csv", ctx.scorecard), ("column_quality.csv", ctx.column_quality), ("cleaning_log.csv", ctx.cleaning_log),
-                    ("data_issues_register.csv", ctx.issues), ("data_dictionary.csv", ctx.dictionary), ("reconciliation_report.csv", pd.DataFrame(ctx.reconciliation))):
-        if d is not None and not d.empty:
-            guard(name, lambda name=name, d=d: write_csv(name, d))
-    guard("analysis_queries.sql", lambda: (run_dir / "analysis_queries.sql").write_text(analysis_sql(ctx, analysis_csv), encoding="utf-8"))
-    status["files"].append("analysis_queries.sql")
-    (run_dir / "assumptions_and_limitations.md").write_text("# Assumptions and limitations\n\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(ctx.assumptions, 1)) + "\n", encoding="utf-8")
-    status["files"].append("assumptions_and_limitations.md")
+    # CSV evidence tables are already written in parallel with the chart phase.
     summary = {
-        "run_id": run_id, "generated_at": ctx.generated_at, "rows_analysed": analysis.n_rows, "sampled": sampled,
+        "run_id": run_id, "generated_at": ctx.generated_at, "rows_analysed": analysis.n_rows,
+        "source_rows": source_row_count, "sampled": sampled,
         "fields": {"metric": analysis.fields.metric, "aggregation": analysis.fields.metric_agg, "date": analysis.fields.date, "dimensions": analysis.fields.dims[:3],
                    "entity": analysis.fields.entity, "order": analysis.fields.order},
-        "kpis": [{k: v for k, v in x.items()} for x in analysis.kpis], "insights": analysis.insights, "recommendations": analysis.recommendations,
-        "data_quality": ctx.overall_dq, "reconciliation": ctx.reconciliation, "issues_by_severity": (ctx.issues["severity"].value_counts().to_dict() if not ctx.issues.empty else {}),
+        "kpis": [{k: v for k, v in x.items()} for x in analysis.kpis], "insights": analysis.insights, "strategic_insights": ctx.strategic_insights,
+        "chart_titles": ctx.chart_titles, "cohort_rfm": ctx.cohort_rfm, "recommendations": analysis.recommendations,
+        "data_quality": ctx.overall_dq,
+        "data_health_score": ctx.overall_dq.get("after"),
+        "advanced_metrics": {"rows": len(advanced_metrics),
+                             "types": advanced_metrics["analysis_type"].value_counts().to_dict() if "analysis_type" in advanced_metrics else {},
+                             "statistics": sorted(advanced_metrics["statistic"].dropna().astype(str).unique().tolist()) if "statistic" in advanced_metrics else []},
+        "reconciliation": ctx.reconciliation, "issues_by_severity": (ctx.issues["severity"].value_counts().to_dict() if not ctx.issues.empty else {}),
     }
     guard("analysis_summary.json", lambda: (run_dir / "analysis_summary.json").write_text(json.dumps(as_jsonable(summary), indent=2, default=str), encoding="utf-8"))
     status["files"].append("analysis_summary.json")
     existing = sorted(p.name for p in run_dir.iterdir() if p.is_file())
     guard("lineage", lambda: (run_dir / "data_lineage.md").write_text(lineage_md(ctx, list(applied_relationships or []), list(input_files or []), existing), encoding="utf-8"))
     status["files"].append("data_lineage.md")
-    present = set(status["files"]) | set(existing)
+    present = set(status["files"]) | set(existing) | {p.name for p in run_dir.iterdir() if p.is_file()} | {"analyst_package_status.json"}
     (run_dir / "00_README_deliverables_index.md").write_text(deliverables_index(ctx, present), encoding="utf-8")
     status["files"].append("00_README_deliverables_index.md")
 
-    status.update(
-        recommendations=ctx.recommendations, impact_effort_lines=impact_effort_lines(ctx.recommendations),
-        insights=[i["finding"] for i in ctx.insights[:10]], data_quality=ctx.overall_dq,
-        reconciliation_failures=[r for r in ctx.reconciliation if r["status"] == "FAIL"], seconds=round(time.time() - started, 2),
-    )
-    # Check if any mandatory deliverables failed
-    mandatory_failed = [d for d in MANDATORY_DELIVERABLES if d in status["failed"]]
-    if mandatory_failed:
-        status["status"] = "failed"
-        status["warnings"].append(f"Mandatory deliverable(s) failed: {', '.join(mandatory_failed)}; package cannot be considered complete.")
-    elif status["failed"]:
-        status["status"] = "partial"
+    # Build final status dict for strict validation
+    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Ensure analyst_package_status.json is in files list before validation
+    files_with_status = sorted(set(status["files"]) | {"analyst_package_status.json"})
+    final_status = {
+        "status": "completed",  # Use "completed" to match schema enum
+        "run_id": run_id,
+        "files": files_with_status,
+        "warnings": status["warnings"],
+        "failed": status["failed"],
+        "impact_effort_lines": impact_effort_lines(ctx.recommendations),
+        "insights": [i["finding"] for i in ctx.insights[:10]],
+        "data_quality": ctx.overall_dq,
+        "reconciliation_failures": [r for r in ctx.reconciliation if r["status"] == "FAIL"],
+        "seconds": round(time.time() - started, 2),
+        "generated_at": generated_at,
+        "recommendations": ctx.recommendations,  # Add recommendations for test_recommendations_are_data_driven_not_boilerplate
+    }
+
+    # Run existing verification
+    verification = _verify_package(run_dir)
+    final_status["verification"] = verification.model_dump()
+
+    if verification.missing or verification.empty or verification.invalid:
+        final_status["status"] = "failed"
+        final_status["warnings"].append(
+            "Deliverable verification failed: "
+            f"missing={verification.missing}; empty={verification.empty}; invalid={verification.invalid}"
+        )
+    elif final_status["failed"]:
+        final_status["status"] = "partial"
+    else:
+        final_status["completion"] = "completed"
+
+    # Enforce strict pydantic schema + deterministic sync check
     try:
-        (run_dir / "analyst_package_status.json").write_text(json.dumps(as_jsonable({k: v for k, v in status.items() if k != "recommendations"}), indent=2, default=str), encoding="utf-8")
-    except Exception:  # pragma: no cover
-        pass
-    return status
+        validated = enforce_deterministic_sync(run_dir, final_status, generated_at=generated_at)
+        return validated.model_dump()
+    except ValueError as exc:
+        # Schema or sync validation failed - log with stack trace and return failed status
+        log.exception("analyst package: strict validation or sync check failed: %s", exc)
+        failed_status = {**final_status, "status": "failed", "warnings": final_status["warnings"] + [f"Strict validation failed: {exc}"]}
+        try:
+            # Write failed status with minimal schema
+            validate_and_write_status(run_dir, failed_status, generated_at=generated_at)
+        except Exception:
+            pass
+        return failed_status
+    except Exception as exc:  # pragma: no cover
+        log.exception("analyst package: final verification status could not be persisted")
+        failed_status = {**final_status, "status": "failed", "warnings": final_status["warnings"] + [f"Final package status could not be persisted ({type(exc).__name__}: {exc})."]}
+        try:
+            validate_and_write_status(run_dir, failed_status, generated_at=generated_at)
+        except Exception:
+            pass
+        return failed_status

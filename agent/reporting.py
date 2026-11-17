@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .insights import strategic_memo_fields
 from .methodology import formula_methodology_lines
 from .report_styling import docx_report, pdf_report
 
@@ -139,13 +140,33 @@ def _build_visual_analytics(summary: dict[str, Any], charts: list[str], profile:
     lines = ["## 3. Visual Analytics & Data Storytelling"]
 
     findings = summary.get("findings", [])
+    titles = summary.get("chart_titles") or {}
+
+    def chart_title(chart_path: str) -> str:
+        name = Path(chart_path).stem.casefold()
+        if "trend" in name:
+            return str(titles.get("trend") or "Review the latest period movement.")
+        if "correlation" in name or "driver" in name:
+            return str(titles.get("driver") or "Validate tested relationships before changing policy.")
+        if "distribution" in name:
+            return str(titles.get("distribution") or "Review the spread of the primary metric.")
+        if "segment" in name:
+            for dimension, title in (titles.get("dimensions") or {}).items():
+                token = str(dimension).casefold().replace(" ", "_")
+                if token in name:
+                    return str(title)
+        if "category" in name:
+            return str(titles.get("concentration") or "Review category concentration in the primary metric.")
+        return str(titles.get("concentration") or Path(chart_path).stem.replace("_", " ").title())
 
     if charts:
         lines.append("### Embedded Visualizations")
         for chart_path in charts:
-            chart_name = Path(chart_path).stem.replace('_', ' ').title()
-            lines.append(f"- **{chart_name}**: {chart_path}")
+            lines.append(f"- **{chart_title(chart_path)}**: {chart_path}")
         lines.append("")
+
+    if titles.get("retention"):
+        lines.append(f"- **{titles['retention']}**")
 
     lines.append("### Analytical Narrative")
     if findings:
@@ -325,7 +346,19 @@ def build_reports(
     dax_lines = pbi_path.read_text(encoding="utf-8").splitlines() if pbi_path.is_file() else ["No DAX measure file was generated."]
 
     # Build core report sections
+    bluf_lines: list[str] = []
+    for index, insight in enumerate(summary.get("strategic_insights") or [], 1):
+        bluf_lines.extend([
+            f"### Strategic Insight {index}",
+            f"CALLOUT | {insight.get('executive_headline', 'Executive finding')}",
+            *[f"- **{name}:** {value}" for name, value in strategic_memo_fields(insight)],
+            "",
+        ])
+    if bluf_lines:
+        bluf_lines.insert(0, "## BLUF Executive Memo")
+        bluf_lines.append("")
     core = [
+        *bluf_lines,
         "## 1. Executive Summary & Key KPIs",
         summary.get("executive_summary", "Automated analytics pipeline completed successfully."),
         *exec_kpis,
@@ -353,6 +386,8 @@ def build_reports(
             markdown.append(f"- **{label}:** {value}")
         elif line.startswith("CODE |"):
             markdown.append("    " + line.split("|", 1)[1].strip())
+        elif line.startswith("CALLOUT |"):
+            markdown.append("> **Bottom line:** " + line.split("|", 1)[1].strip())
         elif line.startswith("TABLE_HEADER |") or line.startswith("TABLE |"):
             continue  # Skip table markup in markdown
         else:

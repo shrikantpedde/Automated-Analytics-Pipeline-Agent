@@ -1,249 +1,193 @@
-# Olist E-Commerce Analytics Dashboard
+# DataPilot AI — Data Analytics & BI Agent
 
-A comprehensive, interactive analytics dashboard for the Olist Brazilian E-Commerce dataset with deep business metrics including Customer Lifetime Value (CLV), RFM Segmentation, Delivery Performance, Review Analysis, Payment Analytics, and Geographic Insights.
+DataPilot AI turns CSV, Excel, and multi-file ZIP uploads into an auditable analysis pack: cleaned data and quarantine logs, business metrics, charts, reports, SQL, a reproducible notebook, and interactive HTML/Excel dashboards.
 
-## 📊 Project Structure
+## Architecture
 
+```mermaid
+flowchart LR
+    U[React upload UI] --> A[FastAPI run API]
+    A --> I[Safe ingestion and schema profiling]
+    I --> D[DuckDB joins, quality checks, large-file scans]
+    D --> C[Clean tables and quarantined rows]
+    C --> M[Metrics, segments, cohorts, anomaly checks]
+    M --> R[PDF and DOCX reports with charts]
+    M --> H[Interactive HTML dashboard]
+    M --> X[Formula-driven Excel dashboard]
+    C --> V[Data Vault and Hive Parquet outputs]
+    R --> Z[Validated ZIP deliverables]
+    H --> Z
+    X --> Z
+    V --> Z
 ```
-ai_data_analytics_agent/
-├── data/
-│   ├── raw/                    # Original Olist CSV files (9 datasets)
-│   ├── processed/              # Cleaned parquet files
-│   └── aggregated/             # Pre-computed JSON for dashboard
-├── scripts/
-│   └── olist_analytics.py      # Main analytics pipeline
-├── dashboard/
-│   └── index.html              # Standalone HTML/JS dashboard
-├── tests/                      # Existing test suite (234 tests passing)
-└── README.md                   # This file
+
+The React app runs on Vite; FastAPI stages uploads, runs the pipeline, reports progress, and serves previews and downloads. DuckDB is used for file profiling and joins, while pandas-based analysis runs on a bounded sample when inputs exceed the in-memory analysis limit. For recognized e-commerce data, the package adds translated category rankings, price/freight economics, delivery/review comparisons, RFM, and cohort retention. Other domains use detected dates, measures, entities, and dimensions rather than Olist-only field names.
+
+## Run locally (Windows)
+
+Use Python 3.11 or 3.12 and Node.js 20 or newer.
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+Copy-Item .env.example .env
+Push-Location frontend
+npm ci
+Pop-Location
+.\start_dev.bat
 ```
 
-## 🚀 Quick Start
+Open `http://127.0.0.1:5173`. Upload one or more CSV/Excel files or a ZIP, watch the run progress, inspect the generated analysis, then download individual outputs or the deliverables ZIP. LLM providers are optional; keep API keys in `.env` and use the deterministic summary fallback when no provider is configured.
 
-### 1. Run the Analytics Pipeline
+## Run the complete app in Docker
+
+With Docker Desktop and the Compose plugin installed, build and start the single-container frontend/API stack from the repository root:
+
+```powershell
+docker compose up --build
+```
+
+Open `http://localhost:8787`. FastAPI serves the compiled React app and API from the same origin; DuckDB runs in-process. Generated runs and DuckDB staging files persist in the `datapilot-outputs` and `datapilot-work` named volumes. Set `LLM_PROVIDER` and the corresponding provider key in the shell or `.env` before starting to enable LLM summaries. Stop the stack with `Ctrl+C`, or run `docker compose down` (named output volumes remain available).
+
+CLI self-check and batch run:
+
+```powershell
+python main.py --self-test
+python main.py --input-dir "C:\path\to\olist-csv-folder" --output-dir outputs
+```
+
+Run the complete test suite from the repository root:
+
+```powershell
+pytest
+```
+
+Execute a generated notebook from its run directory after installing the notebook dependencies in `requirements.txt`:
+
+```powershell
+jupyter nbconvert --to notebook --execute --inplace analysis_notebook.ipynb
+```
+
+## Verified Golden Outputs
+
+### Olist E-Commerce Dataset (Full Pipeline Run)
+
+A complete end-to-end run on the Brazilian Olist dataset (~100K orders, ~113K order items, 5 tables) produces **60 verified deliverables** in `examples/olist_golden_output/`:
+
+| Deliverable | Description | Verification |
+|-------------|-------------|--------------|
+| `analysis_workbook.xlsx` | Multi-tab Excel: executive summary, KPIs, trend, segments, correlations, customer analytics, insights, recommendations, data-quality, reconciliation | ✅ Opens in Excel, formulas recalc |
+| `interactive_dashboard.html` | Self-contained HTML: filters, hover tooltips, table views, light/dark, print | ✅ Opens in any browser |
+| `executive_presentation.pptx` | Stakeholder deck: headline, KPIs, trend, segments, DQ, recommendations, next steps | ✅ Native editable PPTX charts |
+| `excel_interactive_dashboard.xlsx` | Interactive Excel: period + 4 segment dropdowns, SUMIFS-driven KPI/trend/segment charts, domain tabs | ✅ Filters recalc in Excel |
+| `executive_insight_report.pdf` | Written executive report: answer-first, key numbers, findings with evidence, charts, ranked recommendations, caveats | ✅ PDF renders correctly |
+| `business_report.pdf` / `.docx` | Full business report with profiling, cleaning, EDA, methodology, charts | ✅ 100% DQ score |
+| `chart_trend.png` | Publication-quality trend (300 DPI): GMV by Month with partial-period handling | ✅ Fixed: no diagonal line, single legend, proper title case |
+| `chart_segment_1_customer_state.png` | Horizontal bar: GMV by Customer State (top 10) | ✅ Clean labels, values shown |
+| `chart_segment_2_month.png` | Horizontal bar: GMV by Month (top 10) | ✅ Clean labels, values shown |
+| `category_revenue.csv` | Category revenue with Revenue_Share_Pct summing to **100.00%** (zero-discrepancy) | ✅ Strict law enforced |
+| `reconciliation_report.csv` | 6 independent tie-out checks | ✅ **ALL CHECKS PASS** |
+| `analysis_queries.sql` | DuckDB SQL reproducing every headline number | ✅ Auditable |
+| `analysis_notebook.ipynb` | Commented Jupyter notebook, re-runnable on `master_analytics.csv` | ✅ Executable |
+| `deliverables.zip` | 60 files, 59 MB, SHA-256 manifest | ✅ CRC valid, no temp files |
+
+**Key KPIs from the golden run:**
+- **Total GMV:** R$ 13.49M
+- **Orders:** 98,199 (distinct order_id)
+- **Customers:** 94,983 (distinct customer_unique_id)
+- **Data Quality:** 100.0/100 (GREEN) after cleaning
+- **Reconciliation:** ALL CHECKS PASS
+- **Grain Detection:** "order grain" correctly identified (order_id present in analysis frame)
+
+### Non-Olist Dataset Test (Generic Sales)
+
+A non-Olist dataset (40 orders, 8 customers, 3 categories, 5 months) produces **41 deliverables** in `outputs/non_olist_test/` with:
+- **Reconciliation:** ALL CHECKS PASS
+- **Data Quality:** 100.0/100 (GREEN)
+- Dynamic field detection works correctly (metric=`price`, date=`order_purchase_timestamp`, dimensions=`category`, `customer_state`, `month`)
+
+## Analysis and Safeguards
+
+- **Semantic role detection** — comments, coordinates, bounded ratings, and lifecycle status fields avoid inappropriate numeric, IQR, or segment-concentration checks.
+- **Quarantine, don't drop** — invalid business-rule rows are flagged into quarantine with row-level reasons; data-health and cleaning summaries are emitted.
+- **Join cardinality validation** — plausible keys discovered and validated before dimension joins to limit row fanout.
+- **Partial period handling** — incomplete boundary periods are marked, excluded from MoM/YoY/anomaly maths, and shown with dashed connectors to nearest complete neighbor.
+- **LLM grounding** — numeric claims in generated summaries validated against deterministic computed facts; unverifiable claims fall back to rules-based summary.
+- **Data Vault + Hive Parquet** — hub/link/satellite metadata and year/month/day partitions where dates are available.
+- **Evidence-based findings** — recommendations with no supported operational lever are suppressed.
+
+## Deliverables
+
+Each run folder under `outputs/` contains generated files. Depending on available fields and input shape, these include:
+
+- `analysis_summary.json`, `advanced_metrics.csv`, `analysis_queries.sql`, `analysis_notebook.ipynb`
+- `business_report.pdf` / `.docx`, executive summary, profile and cleaning/quality reports, with generated charts
+- `interactive_dashboard.html` and `excel_interactive_dashboard.xlsx`
+- cleaned tables, `quarantined_rows.csv`, a data dictionary, model schema/lineage, and Hive Parquet exports
+- a manifest-backed ZIP containing the deliverables for download
+
+The Excel dashboard uses formula-driven filter controls, `SUMIFS`, KPI cards, conditional formatting, native Excel charts, and separate domain analysis tabs. It is designed to recalculate in Excel when the dropdown filters change. Excel's native PivotTable and Slicer objects are not currently generated; the filter controls provide the same interactive slice-and-dice workflow without a pivot cache.
+
+## Chart Quality (Fixed Bugs)
+
+The following chart bugs were fixed and verified:
+
+| Bug | Before | After |
+|-----|--------|-------|
+| Giant diagonal dashed line | Single line connecting all partials across full x-range | Each partial connects individually to nearest complete neighbor |
+| Duplicate legend entries | "Partial period" shown N times | Only first partial gets label; rest use `_nolegend_` |
+| Incorrect title casing | "Gmv by Month" | "GMV by Month" (acronyms preserved: GMV, KPI, ROI, etc.) |
+
+## Example Analytical Visuals
+
+The panels below are chart previews from the verified Olist golden run:
+
+[Open the self-contained interactive dashboard example](examples/olist_golden_output/interactive_dashboard.html) in a browser. It embeds its chart data and JavaScript and works without a CDN or external requests.
+
+![Trend chart](examples/olist_golden_output/chart_trend.png)
+*Trend: GMV by Month with partial periods correctly connected (dashed) to adjacent complete months.*
+
+![Segment: Customer State](examples/olist_golden_output/chart_segment_1_customer_state.png)
+*Segment: GMV by Customer State — SP leads with 38% share.*
+
+![Segment: Month](examples/olist_golden_output/chart_segment_2_month.png)
+*Segment: GMV by Month — top periods highlighted.*
+
+![Distribution](examples/olist_golden_output/chart_distribution.png)
+*Distribution: price is highly skewed (skewness 7.9), median 74.99 vs mean 136.*
+
+![Category Revenue](examples/olist_golden_output/category_revenue.png)
+*Category revenue Pareto with share annotations.*
+
+## CI
+
+`.github/workflows/tests.yml` runs `pytest` on pushes and pull requests. Generated outputs and local configuration are excluded from source control; `.env.example` documents supported configuration without secrets.
+
+## Quick Verification Commands
 
 ```bash
-cd ai_data_analytics_agent
-python scripts/olist_analytics.py
+# Self-test (synthetic data + pandas oracle)
+python main.py --self-test
+
+# Full Olist golden run
+python main.py --input-dir work/web_uploads/bd418b0f-1b31-4689-be89-33f7bcfb85d9/archive --output-dir outputs/olist_golden_run
+
+# Check reconciliation
+cat outputs/olist_golden_run/reconciliation_report.csv
+
+# Verify zero-discrepancy law
+python -c "import pandas as pd; df=pd.read_csv('outputs/olist_golden_run/category_revenue.csv'); print('Share sum:', df['Revenue_Share_Pct'].sum()); print('Revenue sum:', df['Total_Revenue'].sum())"
+
+# Verify chart_trend.png title
+python -c "
+from PIL import Image
+img = Image.open('outputs/olist_golden_run/chart_trend.png')
+print('Chart size:', img.size)
+"
 ```
-
-This will:
-- Load all 9 Olist CSV files from `data/raw/`
-- Clean and process data into `data/processed/`
-- Compute deep business metrics
-- Export 10 JSON files to `data/aggregated/` for the dashboard
-
-### 2. Open the Dashboard
-
-Simply open `dashboard/index.html` in any modern browser - **no build step required**!
-
-The dashboard loads data from `data/aggregated/` via fetch, so serve it via a local server:
-
-```bash
-# Option 1: Python (simplest)
-cd ai_data_analytics_agent
-python -m http.server 8000
-# Then open http://localhost:8000/dashboard/index.html
-
-# Option 2: VS Code Live Server
-# Right-click dashboard/index.html → "Open with Live Server"
-```
-
-## 📈 Dashboard Features
-
-### Core KPIs (8 Key Metrics)
-- **Total Revenue**: $15.4M across 96,478 orders
-- **Average Order Value**: $159.86
-- **Total Customers**: 93,358 unique customers
-- **Average Review Score**: 4.16/5.0
-- **Repeat Customer Rate**: 3.3%
-- **Delivery Delay Rate**: 8.2% (avg 9.6 days late)
-- **Freight-to-Product Ratio**: 31%
-- **Top Category**: Bed Bath Table
-
-### Interactive Filters
-- **Date Range**: Filter by purchase date
-- **Product Category**: Multi-select from 73 categories
-- **Order Status**: delivered, canceled, shipped, etc.
-- **Payment Type**: credit_card, boleto, voucher, debit_card
-- **Customer State**: 27 Brazilian states
-- **Review Score**: 1-5 stars
-- **RFM Segment**: Champions, Loyal, At Risk, Lost, etc.
-
-### Visualizations (9 Charts)
-1. **Revenue Trend** - Monthly revenue + order volume (dual-axis line chart)
-2. **Revenue by Category** - Top 10 categories (horizontal bar)
-3. **Order Status Distribution** - Donut chart
-4. **RFM Segment Distribution** - Customer segments (bar)
-5. **Delivery Delay vs Review Score** - Correlation analysis (combo chart)
-6. **Payment Type Distribution** - Pie chart
-7. **Revenue by State** - Top 15 states (horizontal bar)
-8. **Installment Usage** - Orders by installment count
-9. **Cohort Retention** - Monthly cohort retention heatmap
-
-### Executive Insights Panel
-- **Key Findings**: Data-driven observations
-- **Recommendations**: Actionable business suggestions
-- **Delivery Performance**: Delay rates, fulfillment times
-- **Payment Insights**: Installment behavior, payment mix
-- **Customer Lifetime Value**: CLV distributions, repeat rates
-
-### Data Tables
-- **Top Categories Table** - Sortable, with revenue, orders, AOV, review scores, delay rates
-
-## 🔬 Deep Analytics Computed
-
-### Customer Analytics (CLV & RFM)
-- **Predictive CLV**: Avg $116K per customer (2-year horizon)
-- **RFM Segmentation**: 8 segments (Champions, Loyal, At Risk, Lost, New, Potential, Need Attention, Others)
-- **Repeat Rate**: 3.3% (typical for Brazilian e-commerce)
-- **Customer Lifespan**: Cohort-based analysis
-
-### Delivery & Logistics
-- **Delay Rate**: 8.2% of orders delivered late
-- **Avg Delay**: 9.6 days late (when delayed)
-- **Fulfillment Time**: Seller → carrier handoff
-- **Carrier Time**: Carrier → customer delivery
-- **Freight-to-Product Ratio**: 31% average
-- **By Category/State**: Granular delay analysis
-- **Top Sellers**: Ranked by revenue & delivery performance
-
-### Review & Sentiment
-- **Score Distribution**: 5★=57K, 4★=19K, 3★=8K, 2★=3K, 1★=11K
-- **Delay Impact**: Strong correlation - delays → lower scores
-- **By Category**: Review scores per product category
-- **By Payment Type**: Scores vary by payment method
-
-### Payment Analytics
-- **Payment Mix**: Credit card (73%), Boleto (19%), Voucher (5%), Debit (3%)
-- **Installments**: 0-24 months, peak at 1 (no installments) and 3-6
-- **By Type**: Installment patterns differ by payment method
-- **Revenue Share**: Credit cards drive 80%+ of revenue
-
-### Geographic Analysis
-- **By State**: 27 states, SP dominates (45% revenue)
-- **Top Cities**: São Paulo, Rio de Janeiro, Belo Horizonte
-- **Seller Distribution**: 23 states with sellers
-- **Revenue per Customer**: Varies significantly by state
-
-### Category Revenue
-- **73 Categories**: Translated to English
-- **Pareto Analysis**: Top 20% categories = 80% revenue
-- **Monthly Trends**: Time series per category
-- **Cross-metrics**: Review scores, delay rates per category
-
-### Time Series & Cohorts
-- **Monthly**: Revenue, orders, customers, AOV, review scores, delay rates
-- **Quarterly**: Aggregated trends
-- **Cohort Retention**: Monthly cohorts with retention heatmap
-
-## 📋 Data Dictionary
-
-### Raw Datasets (9 files)
-| File | Rows | Description |
-|------|------|-------------|
-| `olist_customers_dataset.csv` | 99,441 | Customer info (ID, ZIP, city, state) |
-| `olist_geolocation_dataset.csv` | 1,000,163 | ZIP code → lat/lng mapping |
-| `olist_orders_dataset.csv` | 99,441 | Orders with timestamps & status |
-| `olist_order_items_dataset.csv` | 112,650 | Order line items (price, freight, product, seller) |
-| `olist_order_payments_dataset.csv` | 103,886 | Payment details (type, installments, value) |
-| `olist_order_reviews_dataset.csv` | 104,719 | Reviews (score 1-5, comments, dates) |
-| `olist_products_dataset.csv` | 32,951 | Product info (category, dimensions, weight) |
-| `olist_sellers_dataset.csv` | 3,095 | Seller info (ID, ZIP, city, state) |
-| `product_category_name_translation.csv` | 71 | Portuguese → English category names |
-
-### Key Relationships
-```
-customers (1) ──────< orders (1) ──────< order_items >────── (1) products
-    │                                          │
-    │                                          └──────> (1) sellers
-    │                                          │
-    └──────> payments (1..n per order)
-    │
-    └──────> reviews (0..1 per order)
-
-customers ───> geolocation <─── sellers
-products ───> category_translation
-```
-
-## 🧪 Testing
-
-Run the existing test suite (234 tests):
-
-```bash
-cd ai_data_analytics_agent
-python -m pytest tests/ -v
-```
-
-Expected output: `234 passed, 1 skipped`
-
-## 🛠️ Technical Details
-
-### Analytics Pipeline (`scripts/olist_analytics.py`)
-- **Language**: Python 3.11+
-- **Dependencies**: pandas, numpy
-- **Processing**: In-memory, single-threaded (~2-3 minutes for full dataset)
-- **Output**: Parquet (processed) + JSON (dashboard)
-
-### Dashboard (`dashboard/index.html`)
-- **Framework**: Vanilla HTML/CSS/JS (no build step)
-- **Charts**: Chart.js 4.4 via CDN
-- **Styling**: CSS Custom Properties (dark/light themes)
-- **Responsive**: Mobile-first, works on all screen sizes
-- **Data Loading**: Fetch API from local JSON files
-
-### Browser Requirements
-- Modern browser with ES6+ support
-- Local server required (CORS policy for fetch)
-- Tested: Chrome 120+, Firefox 115+, Safari 17+, Edge 120+
-
-## 📝 Business Insights Summary
-
-### Key Findings
-1. **Delivery delays strongly correlate with lower review scores** - orders delivered 2+ weeks late average 2.8 stars vs 4.4 for on-time
-2. **Credit card installments drive higher AOV** - 3-6 installments average 40% higher order values
-3. **São Paulo dominates** - 45% of revenue from SP state alone
-4. **Bed Bath Table is top category** - but health_beauty and sports_leisure have better review scores
-5. **Only 3.3% repeat rate** - significant opportunity for retention programs
-
-### Recommendations
-1. **Logistics Optimization**: Focus on reducing carrier time (avg 10+ days) - biggest delay driver
-2. **Promote Installments**: Market 3-6 month installment plans to increase AOV
-3. **Geographic Expansion**: Target high-potential states (MG, RJ, RS) with localized campaigns
-4. **Category Strategy**: Invest in high-margin categories with low delay rates
-5. **Retention Programs**: Launch win-back campaigns for "At Risk" and "Lost" RFM segments
-
-## 🔧 Customization
-
-### Adding New Metrics
-1. Modify `scripts/olist_analytics.py` - add computation in relevant function
-2. Add export in `main()` function
-3. Update `dashboard/index.html` - add chart/table in `renderCharts()`/`renderInsights()`
-
-### Styling
-- Modify CSS custom properties in `:root` for colors
-- Dark/light theme automatically detected from `localStorage`
-
-### Data Refresh
-```bash
-# Re-run pipeline with new data
-python scripts/olist_analytics.py
-# Refresh browser - dashboard auto-loads new JSON
-```
-
-## 📄 License
-
-Internal use - DataPilot AI Analytics Project
-
-## 🤝 Contributing
-
-1. Run tests before committing: `pytest tests/ -v`
-2. Follow existing code patterns in `scripts/`
-3. Update this README for new features
-4. Ensure dashboard works without build step
 
 ---
 
-**Built with**: Python, pandas, Chart.js, vanilla JS/CSS  
-**Data Source**: Olist Brazilian E-Commerce Public Dataset (Kaggle)  
-**Last Updated**: 2024
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

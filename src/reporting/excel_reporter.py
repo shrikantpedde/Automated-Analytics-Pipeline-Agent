@@ -1,9 +1,10 @@
 """Excel Dashboard Generator - C-suite business reports as styled .xlsx workbooks.
 
-Produces three dedicated tabs:
-1. Summary / KPI Overview - metric cards with conditional formatting
-2. Pivot & Data Aggregations - formula-driven summary tables
-3. Raw & Cleaned Data - formatted headers, auto widths, grid lines
+Produces four dedicated tabs:
+1. Executive Summary - KPI cards with dynamic formulas and Pareto insights
+2. KPI Overview - metric cards with conditional formatting
+3. Pivot & Data Aggregations - formula-driven summary tables
+4. Raw & Cleaned Data - formatted headers, auto widths, grid lines
 
 This module replaces the legacy report_generator.py and reporter.py pipelines,
 providing a single source of truth for Excel output with consistent
@@ -43,6 +44,8 @@ BORDER_GRAY = "FFCBD5E1"
 ACCENT_CORAL = "ffe53e3e"
 ACCENT_MINT = "FF10B981"
 ACCENT_AMBER = "FFD97706"
+SLATE_BLUE = "FF4F46A5"
+MINT_ACCENT = ACCENT_MINT
 
 # Solid fills for KPI cards / headers
 FILL_PRIMARY = PatternFill(start_color=PRIMARY_BLUE, end_color=PRIMARY_BLUE, fill_type="solid")
@@ -204,7 +207,7 @@ def generate_excel_dashboard(
 
     # Use provided sheet names or defaults
     if sheet_names is None:
-        sheet_names = {"kpi": "KPI Overview", "pivot": "Pivot & Aggregations", "data": "Raw & Cleaned Data"}
+        sheet_names = {"kpi": "KPI Overview", "pivot": "Pivot & Aggregations", "data": "Raw & Cleaned Data", "exec_summary": "Executive Summary"}
     else:
         # Ensure defaults exist for any missing keys
         if "kpi" not in sheet_names:
@@ -213,6 +216,8 @@ def generate_excel_dashboard(
             sheet_names["pivot"] = "Pivot & Aggregations"
         if "data" not in sheet_names:
             sheet_names["data"] = "Raw & Cleaned Data"
+        if "exec_summary" not in sheet_names:
+            sheet_names["exec_summary"] = "Executive Summary"
 
     # ------------------------------------------------------------------
     # Workbook & style constants
@@ -225,7 +230,87 @@ def generate_excel_dashboard(
         wb.remove(default_sheet)
 
     # ------------------------------------------------------------------
-    # TAB 1: KPI Overview
+    # TAB 1: Executive Summary (Insert at position 0 first)
+    # ------------------------------------------------------------------
+    ws_exec = wb.create_sheet(sheet_names["exec_summary"], 0)
+
+    # Title
+    ws_exec.cell(row=1, column=1, value="Executive Summary").font = Font(name="Calibri", size=16, bold=True, color=PRIMARY_BLUE)
+    ws_exec.merge_cells(start_row=1, start_column=1, end_row=1, end_column=5)
+
+    row = 3
+
+    # Compute dynamic row index for total revenue in Pivot tab
+    # Header row is 4, data starts at row 5, total row is one less than data count
+    pivot_total_row = 4 + len(cat_df) if cat_df is not None else 4
+
+    # Wrap sheet names with spaces in single quotes for valid Excel formulas
+    pivot_sheet_ref = f"'{sheet_names['pivot']}'"
+
+    # KPI Card: Total Revenue with dynamic formula
+    total_rev_val = kpis.get('total_revenue', 0)
+    ws_exec.cell(row=row, column=1, value="Total Revenue:").font = Font(name="Calibri", size=11, bold=True, color=CHARCOAL)
+    ws_exec.cell(row=row, column=2, value=f"={pivot_sheet_ref}!B{pivot_total_row}").font = Font(name="Calibri", size=14, bold=True, color=PRIMARY_BLUE)
+    ws_exec.cell(row=row, column=2).number_format = '$#,##0.00'
+    ws_exec.cell(row=row, column=3, value=f"${total_rev_val:,.0f} GMV").font = Font(name="Calibri", size=10, color=MUTED_SLATE)
+    row += 2
+
+    # KPI Card: Total Orders
+    total_orders = kpis.get('total_orders', 0)
+    ws_exec.cell(row=row, column=1, value="Total Orders:").font = Font(name="Calibri", size=11, bold=True, color=CHARCOAL)
+    ws_exec.cell(row=row, column=2, value=f"={pivot_sheet_ref}!C{pivot_total_row}").font = Font(name="Calibri", size=14, bold=True, color=DEEP_TEAL)
+    ws_exec.cell(row=row, column=2).number_format = '#,##0'
+    ws_exec.cell(row=row, column=3, value=f"{total_orders:,} verified").font = Font(name="Calibri", size=10, color=MUTED_SLATE)
+    row += 2
+
+    # KPI Card: AOV
+    aov = kpis.get('average_order_value', 0)
+    ws_exec.cell(row=row, column=1, value="Average Order Value:").font = Font(name="Calibri", size=11, bold=True, color=CHARCOAL)
+    ws_exec.cell(row=row, column=2, value=f"={pivot_sheet_ref}!D{pivot_total_row}").font = Font(name="Calibri", size=14, bold=True, color=CHARCOAL)
+    ws_exec.cell(row=row, column=2).number_format = '$#,##0.00'
+    ws_exec.cell(row=row, column=3, value=f"${aov:,.0f} avg checkout").font = Font(name="Calibri", size=10, color=MUTED_SLATE)
+    row += 2
+
+    # KPI Card: Margin
+    margin_pct = kpis.get('overall_margin_pct', 0)
+    ws_exec.cell(row=row, column=1, value="Overall Margin:").font = Font(name="Calibri", size=11, bold=True, color=CHARCOAL)
+    ws_exec.cell(row=row, column=2, value=f"={pivot_sheet_ref}!F{pivot_total_row}").font = Font(name="Calibri", size=14, bold=True, color=MINT_ACCENT)
+    ws_exec.cell(row=row, column=2).number_format = '0.00"%"'
+    ws_exec.cell(row=row, column=3, value=f"{margin_pct:.1f}% gross.").font = Font(name="Calibri", size=10, color=MUTED_SLATE)
+    row += 2
+
+    # KPI Card: Top Category
+    ws_exec.cell(row=row, column=1, value="Top Category:").font = Font(name="Calibri", size=11, bold=True, color=CHARCOAL)
+    if cat_df is not None and not cat_df.empty:
+        top_cat = str(cat_df.iloc[0]['Category'])
+        top_cat_share = float(cat_df.iloc[0].get('Revenue_Share_Pct', 0))
+        ws_exec.cell(row=row, column=2, value=top_cat).font = Font(name="Calibri", size=14, bold=True, color=SLATE_BLUE)
+        ws_exec.cell(row=row, column=3, value=f"{top_cat_share:.1f}% share").font = Font(name="Calibri", size=11, color=MUTED_SLATE)
+    else:
+        ws_exec.cell(row=row, column=2, value="N/A").font = Font(name="Calibri", size=14, bold=True, color=CHARCOAL)
+    row += 2
+
+    # Executive Insight: Pareto Analysis
+    if cat_df is not None and not cat_df.empty:
+        top_3_pct = cat_df.head(3)['Total_Revenue'].sum() / kpis.get('total_revenue', 1) * 100 if kpis.get('total_revenue', 0) > 0 else 0
+        pareto_80_20 = cat_df.nsmallest(max(1, int(len(cat_df) * 0.2)), 'Total_Revenue')['Total_Revenue'].sum() / kpis.get('total_revenue', 1) * 100 if kpis.get('total_revenue', 0) > 0 else 0
+
+        ws_exec.cell(row=row, column=1, value="Pareto Analysis:").font = Font(name="Calibri", size=11, bold=True, color=CHARCOAL)
+        ws_exec.merge_cells(start_row=row, start_column=2, end_row=row, end_column=5)
+        ws_exec.cell(row=row, column=2, value=f"Top 3 categories drive {top_3_pct:.1f}% of revenue | Bottom 20% of categories generate {pareto_80_20:.1f}% of revenue").font = Font(name="Calibri", size=10, color=MUTED_SLATE)
+        row += 2
+
+    # Add borders to summary area
+    ws_exec.column_dimensions["A"].width = 28
+    ws_exec.column_dimensions["B"].width = 22
+    ws_exec.column_dimensions["C"].width = 30
+    ws_exec.column_dimensions["D"].width = 22
+    ws_exec.column_dimensions["E"].width = 28
+
+    _apply_border_range(ws_exec, 1, row, 1, 3)
+
+    # ------------------------------------------------------------------
+    # TAB 2: KPI Overview (was TAB 1, now TAB 2)
     # ------------------------------------------------------------------
     ws_kpi = wb.create_sheet(sheet_names["kpi"])
 

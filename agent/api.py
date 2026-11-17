@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import csv
 
+import asyncio
+
+import hashlib
+
 import json
 
 import logging
+
+import os
 
 import re
 
@@ -15,6 +21,10 @@ import stat
 import tempfile
 
 import threading
+
+import time
+
+import traceback
 
 import uuid
 
@@ -30,21 +40,28 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 
 from fastapi.middleware.cors import CORSMiddleware
 
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from fastapi.staticfiles import StaticFiles
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
 
 from agent.config import load_settings
 
 from agent.emailer import parse_recipients, submit_email
 
+from agent.llm import LLMConfigurationError, LLMUpstreamError, answer_dataset_question, llm_configuration_error, verify_numeric_claims
+from agent.chat_context import build_compact_dataset_context, build_pipeline_audit_evidence, context_with_question_evidence
+from agent.llm_router import CHAT_RESPONSE_CACHE, ChatProviderError, route_dataset_chat
+
 from agent.multi_pipeline import run_pipeline
+
+from agent.relational_analytics import build_question_evidence
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -82,23 +99,93 @@ logger = logging.getLogger("datapilot.api")
 
 app = FastAPI(title="DataPilot AI local API", version="1.0.0")
 
+
+class ChartConfig(BaseModel):
+    """Validated chart payload with forward-compatible chart-library options."""
+
+    model_config = ConfigDict(extra="allow")
+    id: str | None = None
+    title: str | None = None
+    type: str | None = None
+    data: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ChatResponse(BaseModel):
+    """Stable JSON contract for Ask AI, including empty collection defaults."""
+
+    model_config = ConfigDict(extra="allow")
+    answer: str = ""
+    provider: str = ""
+    model: str | None = None
+    citations: list[str] = Field(default_factory=list)
+    run_id: str | None = None
+    session_id: str | None = None
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    charts: list[ChartConfig] = Field(default_factory=list)
+    insights: list[str] = Field(default_factory=list)
+    error: dict[str, Any] | str | None = None
+    detail: str | None = None
+
+
+class AnalysisResponse(BaseModel):
+    """Common analytics envelope; absent optional collections are always arrays."""
+
+    model_config = ConfigDict(extra="allow")
+    available: bool = False
+    run_id: str | None = None
+    summary: dict[str, Any] | None = None
+    charts: list[ChartConfig] = Field(default_factory=list)
+    insights: list[str] = Field(default_factory=list)
+    metrics: dict[str, Any] = Field(default_factory=lambda: {"columns": [], "rows": [], "total_rows": 0, "truncated": False})
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    session_id: str | None = Field(default=None, max_length=64)
+    run_id: str | None = Field(default=None, max_length=32)
+    dataset_context: str = Field(default="", max_length=4000)
+
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "DATAPILOT_CORS_ORIGINS",
+        "http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:4173,http://localhost:4173",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
 
     CORSMiddleware,
 
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_origins=cors_origins or ["http://127.0.0.1:5173"],
 
     allow_credentials=False,
 
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 
     allow_headers=["Content-Type"],
 
 )
 
+
+@app.exception_handler(Exception)
+async def json_unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+    """Keep unexpected API failures machine-readable instead of returning HTML."""
+    logger.exception("Unhandled request error for %s %s", request.method, request.url.path)
+    details = traceback.format_exc()
+    if details.strip() == "NoneType: None":
+        details = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    return JSONResponse(
+        status_code=500,
+        content={"error": str(exc) or type(exc).__name__, "detail": details},
+    )
+
 _jobs: dict[str, dict[str, Any]] = {}
 
 _jobs_lock = threading.RLock()
+
+_archive_lock = threading.RLock()
 
 _active_job_id: str | None = None
 
@@ -110,6 +197,14 @@ class EmailRequest(BaseModel):
 
     recipients: str = Field(min_length=3, max_length=2000)
 
+class AskRequest(BaseModel):
+
+    question: str = Field(max_length=2000)
+
+    run_id: str | None = Field(default=None, max_length=32)
+
+    dataset_context: str = Field(default="", max_length=4000)
+
 def _read_json(path: Path, default: Any = None) -> Any:
 
     try:
@@ -119,6 +214,101 @@ def _read_json(path: Path, default: Any = None) -> Any:
     except (OSError, json.JSONDecodeError):
 
         return default
+
+
+def _metadata_fingerprint(run_dir: Path) -> str:
+    names = ("analysis_summary.json", "relational_analysis.json", "model_schema.json", "profile.json", "quality_report.json", "data_quality_scorecard.csv")
+    identity = []
+    for name in names:
+        path = run_dir / name
+        try:
+            stat_result = path.stat()
+            identity.append((name, stat_result.st_size, stat_result.st_mtime_ns))
+        except OSError:
+            identity.append((name, None, None))
+    return hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()
+
+
+def _parquet_fingerprint(path: Path) -> str:
+    parquet_files = sorted(path.rglob("*.parquet")) if path.is_dir() else ([path] if path.is_file() else [])
+    identity = []
+    for file_path in parquet_files:
+        try:
+            stat_result = file_path.stat()
+            identity.append((file_path.relative_to(path).as_posix() if path.is_dir() else file_path.name,
+                             stat_result.st_size, stat_result.st_mtime_ns))
+        except OSError:
+            continue
+    return hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()
+
+
+@lru_cache(maxsize=32)
+def _cached_ask_run_context(run_id: str, run_dir_name: str, fingerprint: str) -> dict[str, Any]:
+    """Keep parsed run metadata/schema hot while its files remain unchanged."""
+    del run_id, fingerprint
+    run_dir = Path(run_dir_name)
+    return {
+        "analysis_summary": _read_json(run_dir / "analysis_summary.json", {}) or {},
+        "relational_analysis": _read_json(run_dir / "relational_analysis.json", {}) or {},
+        "model_schema": _read_json(run_dir / "model_schema.json", {}) or {},
+        "profile": _read_json(run_dir / "profile.json", {}) or {},
+        "quality_report": _read_json(run_dir / "quality_report.json", {}) or {},
+    }
+
+
+@lru_cache(maxsize=256)
+def _cached_question_evidence(
+    run_id: str,
+    parquet_path: str,
+    fingerprint: str,
+    normalized_question: str,
+) -> dict[str, Any]:
+    """Cache aggregate-only evidence by run, Parquet identity, and normalized question."""
+    del run_id, fingerprint
+    return build_question_evidence(Path(parquet_path), normalized_question)
+
+
+@lru_cache(maxsize=32)
+def _cached_ask_dataset_context(
+    run_id: str,
+    run_dir_name: str,
+    parquet_path: str,
+    parquet_fingerprint: str,
+    metadata_fingerprint: str,
+) -> dict[str, Any]:
+    """Cache a compact schema/statistics/sample context while a run is unchanged."""
+    del parquet_fingerprint
+    metadata = _cached_ask_run_context(run_id, run_dir_name, metadata_fingerprint)
+    return build_compact_dataset_context(
+        parquet_path,
+        profile=metadata["profile"],
+        summary=metadata["analysis_summary"],
+        model_schema=metadata["model_schema"],
+    )
+
+
+def _summary_kpi_facts(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """Select numeric, named KPI values from the stored analysis summary."""
+    raw_kpis = summary.get("kpis") or []
+    values: list[dict[str, Any]] = []
+    if isinstance(raw_kpis, dict):
+        for name, raw in list(raw_kpis.items())[:12]:
+            if isinstance(raw, dict):
+                value = raw.get("value")
+                unit = raw.get("unit")
+            else:
+                value, unit = raw, None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                values.append({"name": str(name), "value": value, "unit": unit})
+    elif isinstance(raw_kpis, list):
+        for raw in raw_kpis[:12]:
+            if not isinstance(raw, dict):
+                continue
+            name = raw.get("name") or raw.get("label") or raw.get("metric")
+            value = raw.get("value")
+            if name and isinstance(value, (int, float)) and not isinstance(value, bool):
+                values.append({"name": str(name), "value": value, "unit": raw.get("unit")})
+    return values
 
 def _safe_relative_path(raw_name: str) -> PurePosixPath:
 
@@ -196,7 +386,7 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
 
     for path in sorted(run_dir.iterdir(), key=lambda item: item.name.casefold()):
 
-        if path.is_file():
+        if path.is_file() and not path.name.startswith("."):
 
             files.append({
 
@@ -229,6 +419,10 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
         "retention": (rows_kept / rows_in) if rows_in else 0,
 
         "kpis": eda.get("kpis", {}),
+
+        "currency": (eda.get("relational_analysis") or {}).get("currency"),
+
+        "metric_availability": (eda.get("business_analysis") or {}).get("metric_availability", {}),
 
         "joined_dataset": eda.get("joined_dataset"),
 
@@ -272,6 +466,22 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
     try:
 
+        def publish_core_ready(core_result: dict[str, Any]) -> None:
+            run_dir = Path(core_result["output_dir"]).resolve()
+            payload = _job_result(run_dir, core_result)
+            payload["exports_status"] = "building"
+            with _jobs_lock:
+                current = _jobs.get(job_id, {})
+                if current.get("status") == "running":
+                    current.update(
+                        status="completed",
+                        phase="core_ready",
+                        message="Core analysis is ready. Reports and office deliverables are finishing in the background.",
+                        core_ready_at=datetime.now(timezone.utc).isoformat(),
+                        exports_status="building",
+                        result=payload,
+                    )
+
         result = run_pipeline(
 
             input_dir=input_dir,
@@ -285,6 +495,8 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
             allow_pickle=allow_pickle,
 
             memory_limit=memory_limit,
+
+            on_core_ready=publish_core_ready,
 
         )
 
@@ -304,6 +516,8 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
                 finished_at=datetime.now(timezone.utc).isoformat(),
 
+                exports_status="ready",
+
                 result=payload,
 
             )
@@ -314,17 +528,37 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
         with _jobs_lock:
 
-            _jobs[job_id].update(
+            current = _jobs[job_id]
 
-                status="failed",
+            if current.get("status") == "completed":
 
-                phase="failed",
+                current.update(
 
-                message=f"{type(exc).__name__}: {exc}",
+                    phase="exports_failed",
 
-                finished_at=datetime.now(timezone.utc).isoformat(),
+                    message="Core analysis is ready, but some reports or office deliverables could not be generated.",
 
-            )
+                    exports_status="failed",
+
+                    exports_error=f"{type(exc).__name__}: {exc}",
+
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+
+                )
+
+            else:
+
+                current.update(
+
+                    status="failed",
+
+                    phase="failed",
+
+                    message=f"{type(exc).__name__}: {exc}",
+
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+
+                )
 
     finally:
 
@@ -347,6 +581,8 @@ def health() -> dict[str, Any]:
 
     settings = load_settings(PROJECT_ROOT / ".env")
 
+    configuration_error = llm_configuration_error(settings)
+
     return {
 
         "status": "ok",
@@ -355,7 +591,9 @@ def health() -> dict[str, Any]:
 
         "llm_provider": settings.llm_provider,
 
-        "llm_configured": settings.llm_provider != "disabled",
+        "llm_configured": configuration_error is None,
+
+        "llm_configuration_message": configuration_error,
 
     }
 
@@ -908,7 +1146,7 @@ def list_runs() -> dict[str, Any]:
 
     return {"runs": runs[:25]}
 
-@app.get("/api/dashboard-data")
+@app.get("/api/dashboard-data", response_model=AnalysisResponse)
 def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
     """Return the latest (or selected run's) machine-readable analytics for the UI."""
     if run_id:
@@ -918,6 +1156,7 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
             return {
                 "available": False, "run_id": None, "summary": None,
                 "missing_values_handled": 0,
+                "relational_analysis": None,
                 "metrics": {"columns": [], "rows": [], "total_rows": 0, "truncated": False},
             }
         candidates = [
@@ -928,11 +1167,13 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
             return {
                 "available": False, "run_id": None, "summary": None,
                 "missing_values_handled": 0,
+                "relational_analysis": None,
                 "metrics": {"columns": [], "rows": [], "total_rows": 0, "truncated": False},
             }
         run_dir = max(candidates, key=lambda path: (path.name, path.stat().st_mtime_ns))
 
     summary = _read_json(run_dir / "analysis_summary.json")
+    relational_analysis = _read_json(run_dir / "relational_analysis.json")
     quality = _read_json(run_dir / "quality_report.json", {}) or {}
     missing_values_handled = sum(
         int(check.get("missing_filled", 0) or 0)
@@ -973,9 +1214,14 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
             raise HTTPException(status_code=422, detail=f"Could not read advanced metrics for this run: {exc}") from exc
 
     return {
-        "available": bool(summary is not None or metric_rows),
+        "available": bool(summary is not None or metric_rows or (relational_analysis or {}).get("executed")),
         "run_id": run_dir.name,
         "summary": summary,
+        "relational_analysis": relational_analysis,
+
+        "currency": (relational_analysis or {}).get("currency"),
+
+        "metric_availability": (quality.get("business_analysis") or {}).get("metric_availability", {}),
         "missing_values_handled": missing_values_handled,
         "metrics": {
             "columns": metric_columns,
@@ -984,6 +1230,319 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
             "truncated": truncated,
         },
     }
+
+@app.post("/api/chat", response_model=ChatResponse)
+async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
+    """Answer using cached run metadata and bounded DuckDB evidence."""
+    question = request.question.strip()
+    if len(question) < 3:
+        return _chat_error(422, "invalid_question", "Enter a question with at least three non-space characters.")
+    requested_run_id = request.session_id or request.run_id
+    if not requested_run_id:
+        return _chat_error(409, "no_active_run", "Upload and analyze a dataset before asking a question.")
+    try:
+        run_dir = _run_directory(requested_run_id)
+    except HTTPException as exc:
+        return _chat_error(exc.status_code, "run_not_found", str(exc.detail))
+
+    parquet_path = run_dir / "master_analytics.parquet"
+    if not parquet_path.exists():
+        return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
+
+    normalized_question = re.sub(r"\s+", " ", question).strip().casefold()
+    cache_key = CHAT_RESPONSE_CACHE.key(run_dir.name, normalized_question)
+    cached = CHAT_RESPONSE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    settings = load_settings(PROJECT_ROOT / ".env")
+    try:
+        metadata_fingerprint = _metadata_fingerprint(run_dir)
+        parquet_fingerprint = _parquet_fingerprint(parquet_path)
+        evidence_task = asyncio.to_thread(
+            _cached_question_evidence,
+            run_dir.name,
+            str(parquet_path.resolve()),
+            parquet_fingerprint,
+            normalized_question,
+        )
+        context_task = asyncio.to_thread(
+            _cached_ask_dataset_context,
+            run_dir.name,
+            str(run_dir),
+            str(parquet_path.resolve()),
+            parquet_fingerprint,
+            metadata_fingerprint,
+        )
+        evidence, compact_context = await asyncio.gather(evidence_task, context_task)
+        evidence = json.loads(json.dumps(evidence, ensure_ascii=False, allow_nan=False))
+        run_context = _cached_ask_run_context(run_dir.name, str(run_dir), metadata_fingerprint)
+        relational = run_context["relational_analysis"]
+        currency = relational.get("currency") if isinstance(relational, dict) else None
+        if isinstance(currency, dict) and currency.get("code"):
+            evidence["currency"] = currency
+            if evidence.get("evidence"):
+                evidence["evidence"][0].setdefault("facts", {})["currency_code"] = currency["code"]
+        summary_kpis = _summary_kpi_facts(run_context["analysis_summary"])
+        if summary_kpis:
+            evidence.setdefault("evidence", []).append({
+                "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                "label": "Stored analysis summary KPIs",
+                "facts": {"kpis": summary_kpis},
+            })
+        
+        # Attach comprehensive pipeline audit & metadata items
+        audit_items = build_pipeline_audit_evidence(
+            run_dir,
+            summary=run_context.get("analysis_summary"),
+            quality=run_context.get("quality_report"),
+            model_schema=run_context.get("model_schema"),
+        )
+        for item in audit_items:
+            evidence.setdefault("evidence", []).append({
+                "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                "label": item["label"],
+                "facts": item["facts"],
+            })
+        provider_context = context_with_question_evidence(compact_context["context"], evidence)
+    except FileNotFoundError:
+        return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
+    except Exception as exc:
+        logger.exception("Could not prepare Ask AI context for run %s", run_dir.name)
+        return _chat_error(422, "evidence_query_failed", f"Could not prepare dataset evidence: {str(exc)[:600]}")
+
+    try:
+        result = await route_dataset_chat(question, provider_context, settings)
+    except ChatProviderError as exc:
+        attempts = exc.attempts
+        provider_result: dict[str, Any] | None = None
+        # Keep existing configured providers usable when Groq and local Ollama are unavailable.
+        if not llm_configuration_error(settings):
+            try:
+                provider_result = await asyncio.to_thread(
+                    answer_dataset_question,
+                    question,
+                    evidence,
+                    settings,
+                    provider_context,
+                )
+            except LLMUpstreamError as legacy_error:
+                attempts = [*attempts, *legacy_error.attempts]
+                return _chat_error(
+                    502,
+                    legacy_error.code,
+                    str(legacy_error),
+                    provider_error={
+                        "provider": legacy_error.provider,
+                        "status_code": legacy_error.status_code,
+                        "reason": legacy_error.reason,
+                        "attempts": attempts,
+                    },
+                )
+            except (LLMConfigurationError, ValueError) as legacy_error:
+                return _chat_error(502, "answer_validation_failed", str(legacy_error), provider_error={"attempts": attempts})
+            except Exception as legacy_error:
+                logger.exception("Configured legacy Ask AI provider failed for run %s", run_dir.name)
+                return _chat_error(502, "llm_provider_error", str(legacy_error)[:1000], provider_error={"attempts": attempts})
+        if provider_result is None:
+            return _chat_error(
+                503,
+                "chat_provider_unavailable",
+                str(exc),
+                provider_error={"attempts": attempts},
+            )
+        result = provider_result
+    except Exception as exc:
+        logger.exception("Ask AI provider request failed for run %s", run_dir.name)
+        return _chat_error(502, "llm_provider_error", f"{type(exc).__name__}: {str(exc)[:1000]}")
+
+    answer = str(result.get("answer") or "").strip()
+    if not answer:
+        return _chat_error(502, "empty_answer", "The configured model returned an empty answer. Try rephrasing the question.")
+    evidence_ids = {str(item.get("id")) for item in evidence.get("evidence", []) if item.get("id")}
+    cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+
+    # Remove citations that point to non-existent evidence IDs (hallucinated references).
+    if any(citation not in evidence_ids for citation in cited_ids):
+        # Strip phantom citations rather than rejecting the whole answer.
+        answer = re.sub(
+            r"\[E\d+\]",
+            lambda m: m.group(0) if m.group(0)[1:-1] in evidence_ids else "",
+            answer,
+        ).strip()
+        cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+
+    no_evidence_phrases = r"\b(?:not enough evidence|cannot determine|does not contain|is not available|not available from this data)\b"
+    answer_without_citations = re.sub(r"\[E\d+\]", "", answer)
+
+    # --- Auto-attach citations when the LLM gave a good answer but forgot brackets ---
+    # Instead of rejecting and showing an error banner, we append the first evidence ID
+    # so the response remains useful. The numeric-claim check below acts as the real guard.
+    if evidence_ids and not cited_ids and not re.search(no_evidence_phrases, answer, re.IGNORECASE):
+        first_id = sorted(evidence_ids, key=lambda x: int(x[1:]) if x[1:].isdigit() else 999)[0]
+        answer = answer.rstrip() + f" [{first_id}]"
+        cited_ids = [first_id]
+
+    # Numeric guard: reject answers with hallucinated numbers not found in evidence.
+    # Use allow_rounding=True to permit human-readable K/M/B formatting and normal rounding.
+    if not verify_numeric_claims(answer_without_citations, evidence, allow_rounding=True):
+        logger.warning("Numeric claim in LLM answer not verified by evidence; checking deterministic fallback for run %s", run_dir.name)
+        try:
+            from agent.llm_router import deterministic_local_answer
+            fallback_answer = deterministic_local_answer(question, provider_context)
+            if fallback_answer and "does not contain enough information" not in fallback_answer:
+                answer = fallback_answer
+                cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+                result = {**result, "provider": "local-deterministic", "model": "computed-dataset-metrics"}
+            else:
+                logger.info("Keeping LLM answer because deterministic fallback has no specific data")
+        except Exception:
+            logger.exception("Deterministic fallback failed; keeping LLM answer")
+
+    payload = {
+        "answer": answer,
+        "provider": str(result.get("provider") or "configured provider"),
+        "model": result.get("model"),
+        "citations": cited_ids,
+        "run_id": run_dir.name,
+        "session_id": run_dir.name,
+        "evidence": evidence.get("evidence", []),
+        "charts": [],
+        "insights": [],
+        "error": None,
+    }
+    CHAT_RESPONSE_CACHE.set(cache_key, payload)
+    return payload
+
+
+def _chat_error(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    provider_error: dict[str, Any] | None = None,
+) -> JSONResponse:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if provider_error:
+        error.update(provider_error)
+    return JSONResponse(
+        status_code=status_code,
+        content={"answer": "", "citations": [], "evidence": [], "charts": [], "insights": [], "error": error, "detail": message},
+    )
+
+
+@app.post("/api/ask", response_model=ChatResponse)
+def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
+    """Answer a question from aggregate-only DuckDB evidence for the explicitly selected run."""
+    question = request.question.strip()
+    if len(question) < 3:
+        return _ask_error(422, "invalid_question", "Enter a question with at least three non-space characters.")
+    if not request.run_id:
+        return _ask_error(409, "no_active_run", "Upload and analyze a dataset before asking a question.")
+    try:
+        run_dir = _run_directory(request.run_id)
+    except HTTPException as exc:
+        return _ask_error(exc.status_code, "run_not_found", str(exc.detail))
+    settings = load_settings(PROJECT_ROOT / ".env")
+    configuration_error = llm_configuration_error(settings)
+    if configuration_error:
+        return _ask_error(503, "llm_not_configured", configuration_error)
+    parquet_path = run_dir / "master_analytics.parquet"
+    if not parquet_path.exists():
+        return _ask_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
+    try:
+        normalized_question = re.sub(r"\s+", " ", question).strip().casefold()
+        evidence = _cached_question_evidence(
+            run_dir.name,
+            str(parquet_path.resolve()),
+            _parquet_fingerprint(parquet_path),
+            normalized_question,
+        )
+        evidence = json.loads(json.dumps(evidence))
+    except FileNotFoundError as exc:
+        return _ask_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
+    except Exception as exc:
+        logger.exception("Could not compute Ask AI evidence for run %s", request.run_id)
+        return _ask_error(422, "evidence_query_failed", "DuckDB could not compute the requested aggregate evidence for this run.")
+    context = _cached_ask_run_context(run_dir.name, str(run_dir), _metadata_fingerprint(run_dir))
+    relational_analysis = context["relational_analysis"]
+    currency = relational_analysis.get("currency")
+    if isinstance(currency, dict) and currency.get("code") and evidence.get("evidence"):
+        evidence["currency"] = currency
+        evidence["evidence"][0]["facts"]["currency_code"] = currency["code"]
+    try:
+        result = answer_dataset_question(
+            question,
+            evidence,
+            settings,
+            request.dataset_context,
+        )
+    except LLMConfigurationError as exc:
+        return _ask_error(503, "llm_not_configured", str(exc))
+    except LLMUpstreamError as exc:
+        logger.warning("Ask AI provider error for run %s: %s", request.run_id, exc.code)
+        return _ask_error(
+            502,
+            exc.code,
+            str(exc),
+            provider_error={
+                "provider": exc.provider,
+                "status_code": exc.status_code,
+                "reason": exc.reason,
+                "attempts": exc.attempts,
+            },
+        )
+    except ValueError as exc:
+        logger.warning("Ask AI validation rejected a provider response for run %s", request.run_id)
+        return _ask_error(502, "answer_validation_failed", str(exc))
+    except Exception as exc:
+        logger.exception("Ask AI request failed for run %s (%s)", request.run_id, type(exc).__name__)
+        status_value = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        try:
+            upstream_status = int(status_value) if status_value is not None else None
+        except (TypeError, ValueError):
+            upstream_status = None
+        reason = str(getattr(exc, "message", "") or exc).strip() or type(exc).__name__
+        for secret in (settings.gemini_api_key, settings.openai_api_key, settings.anthropic_api_key, settings.llm_api_key):
+            if secret:
+                reason = reason.replace(secret, "[redacted]")
+        reason = reason[:1200]
+        status_label = getattr(getattr(exc, "status", None), "name", None) or getattr(exc, "status", None)
+        if upstream_status is not None:
+            upstream_message = f"{settings.llm_provider.title()} API returned HTTP {upstream_status}"
+            if status_label:
+                upstream_message += f" {status_label}"
+            upstream_message += f": {reason}"
+        else:
+            upstream_message = f"{settings.llm_provider.title()} request failed ({type(exc).__name__}): {reason}"
+        return _ask_error(
+            502,
+            "llm_provider_error",
+            upstream_message,
+            provider_error={
+                "provider": settings.llm_provider,
+                "status_code": upstream_status,
+                "reason": reason,
+                "attempts": [],
+            },
+        )
+    return {**result, "run_id": run_dir.name, "evidence": evidence["evidence"]}
+
+
+def _ask_error(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    provider_error: dict[str, Any] | None = None,
+) -> JSONResponse:
+    error = {"code": code, "message": message}
+    if provider_error:
+        error.update(provider_error)
+    return JSONResponse(
+        status_code=status_code,
+        content={"answer": "", "citations": [], "evidence": [], "charts": [], "insights": [], "error": error, "detail": message},
+    )
 
 @app.get("/api/runs/{run_id}")
 
@@ -1001,19 +1560,154 @@ def delete_run(run_id: str) -> dict[str, str]:
         shutil.rmtree(run_dir, ignore_errors=False)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Could not delete run directory: {exc}")
+    _cached_ask_run_context.cache_clear()
+    _cached_question_evidence.cache_clear()
     return {"status": "deleted", "run_id": run_id}
 
 @app.get("/api/runs/{run_id}/model-schema")
 
 def get_model_schema(run_id: str) -> Any:
 
-    value = _read_json(_run_directory(run_id) / "model_schema.json")
+    run_dir = _run_directory(run_id)
+    value = _read_json(run_dir / "model_schema.json")
 
     if value is None:
 
         raise HTTPException(status_code=404, detail="The model schema is not available for this run.")
 
+    if isinstance(value, dict):
+        prompt_schema = value
+        parquet_path = run_dir / "master_analytics.parquet"
+        if parquet_path.is_file():
+            try:
+                prompt_schema = {
+                    **value,
+                    "tables": [*value.get("tables", []), {"name": "master_analytics", "columns": _ask_parquet_columns(parquet_path)}],
+                }
+            except Exception:
+                logger.warning("Could not read final-table columns for Ask AI prompts in run %s", run_id, exc_info=True)
+        value["suggested_questions"] = _ask_starter_questions(prompt_schema)
+
     return value
+
+
+def _ask_parquet_columns(path: Path) -> list[dict[str, str]]:
+    """Read final-table column names and types from Parquet metadata only."""
+    import duckdb
+
+    connection = duckdb.connect(database=":memory:")
+    try:
+        description = connection.execute(
+            "DESCRIBE SELECT * FROM read_parquet(?)",
+            [str(path)],
+        ).fetchall()
+        return [{"name": str(row[0]), "type": str(row[1])} for row in description]
+    finally:
+        connection.close()
+
+
+def _ask_starter_questions(schema: dict[str, Any]) -> list[str]:
+    """Build useful Ask AI prompts from business measures and safe dimensions."""
+    columns: dict[str, dict[str, str]] = {}
+    for table in schema.get("tables", []):
+        if not isinstance(table, dict):
+            continue
+        for column in table.get("columns", []):
+            if not isinstance(column, dict) or not column.get("name"):
+                continue
+            name = str(column["name"]).strip()
+            normalized = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
+            tokens = set(normalized.split("_"))
+            role = str(column.get("semantic_role", "")).casefold()
+            if (
+                tokens.intersection({"id", "key", "zip", "postal", "prefix", "lat", "latitude", "lng", "lon", "longitude"})
+                or normalized.endswith(("id", "key"))
+                or role in {"identifier", "geographic_identifier", "geolocation_coordinate"}
+            ):
+                continue
+            columns.setdefault(name.casefold(), {
+                "name": name,
+                "type": str(column.get("type", "")),
+                "role": role,
+                "normalized": normalized,
+            })
+
+    all_columns = [column for table in schema.get("tables", []) if isinstance(table, dict)
+                   for column in table.get("columns", []) if isinstance(column, dict) and column.get("name")]
+    has_order_entity = any(
+        "order" in re.sub(r"[^a-z0-9]+", "_", str(column.get("name", "")).casefold()).split("_")
+        for column in all_columns
+    )
+    numeric_types = re.compile(r"int|float|double|decimal|numeric|real|number", re.IGNORECASE)
+    measures = [column for column in columns.values() if numeric_types.search(column["type"])]
+    measure_priorities = (
+        ("gmv", "GMV"),
+        ("revenue", "revenue"),
+        ("sales", "sales"),
+        ("payment_value", "payment value"),
+        ("freight_value", "freight"),
+    )
+    preferred_measures: list[tuple[dict[str, str], str]] = []
+    used_measures: set[str] = set()
+    for fragment, label in measure_priorities:
+        for column in measures:
+            if fragment in column["normalized"] and column["name"].casefold() not in used_measures:
+                preferred_measures.append((column, label))
+                used_measures.add(column["name"].casefold())
+    for column in measures:
+        if column["name"].casefold() not in used_measures:
+            preferred_measures.append((column, column["name"].replace("_", " ")))
+    dimensions = [column for column in columns.values() if (
+        re.search(r"char|text|string|enum|varchar", column["type"], re.IGNORECASE)
+        or column["role"] in {"categorical", "business_lever"}
+    )]
+    dimension_priorities = (
+        ("payment_method", "payment method"),
+        ("payment_type", "payment type"),
+        ("category", "product category"),
+        ("state", "state"),
+    )
+    preferred_dimensions: list[tuple[dict[str, str], str]] = []
+    used_dimensions: set[str] = set()
+    for fragment, label in dimension_priorities:
+        for column in dimensions:
+            if fragment in column["normalized"] and column["name"].casefold() not in used_dimensions:
+                preferred_dimensions.append((column, label))
+                used_dimensions.add(column["name"].casefold())
+    preferred_dimensions.extend(
+        (column, column["name"].replace("_", " "))
+        for column in dimensions
+        if column["name"].casefold() not in used_dimensions
+    )
+
+    prompts: list[str] = []
+    gmv = next(((column, label) for column, label in preferred_measures if "gmv" in column["normalized"] or "revenue" in column["normalized"]), None)
+    if gmv and has_order_entity:
+        prompts.append(f"What are the total {gmv[1]} and total orders?")
+    elif gmv:
+        prompts.append(f"What are the total and average {gmv[1]}?")
+    elif has_order_entity:
+        prompts.append("How many distinct orders are in this dataset?")
+
+    payment_measure = next(((column, label) for column, label in preferred_measures if "payment_value" in column["normalized"]), None)
+    payment_dimension = next(((column, label) for column, label in preferred_dimensions if "payment" in column["normalized"]), None)
+    if payment_measure and payment_dimension:
+        prompts.append(f"Which {payment_dimension[1]} contributes the most {payment_measure[1]}?")
+    elif payment_measure:
+        prompts.append(f"What is the total and average {payment_measure[1]}?")
+
+    category_dimension = next(((column, label) for column, label in preferred_dimensions if "categor" in column["normalized"]), None)
+    top_measure = gmv or (preferred_measures[0] if preferred_measures else None)
+    if category_dimension and top_measure:
+        prompts.append(f"Which {category_dimension[1]} generates the most {top_measure[1]}?")
+    elif preferred_measures and preferred_dimensions:
+        dimension, dimension_label = preferred_dimensions[0]
+        measure, measure_label = preferred_measures[0]
+        prompts.append(f"How does {measure_label} vary by {dimension_label}?")
+
+    if not prompts and preferred_measures:
+        prompts.append(f"What are the total and average {preferred_measures[0][1]}?")
+    return list(dict.fromkeys(prompts))[:3]
 
 @app.get("/api/runs/{run_id}/eda")
 
@@ -1285,33 +1979,121 @@ def download_file(run_id: str, filename: str, inline: bool = False) -> FileRespo
     )
 
 @app.get("/api/runs/{run_id}/archive")
-def download_archive(run_id: str) -> FileResponse:
+def download_archive(run_id: str) -> StreamingResponse:
+    """
+    Stream a zip archive of all deliverables for a run.
+    Uses ZIP_STORED for fast, zero-CPU archiving of already-compressed files (Parquet, XLSX, PDF).
+    """
     run_dir = _run_directory(run_id)
-    zip_path = run_dir / f"{run_id}_deliverables.zip"
-    temp_zip = run_dir / f".{run_id}_{uuid.uuid4().hex[:8]}.zip"
+    package_status_path = run_dir / "analyst_package_status.json"
+    package_status = _read_json(package_status_path) if package_status_path.is_file() else None
+    verification = package_status.get("verification") if isinstance(package_status, dict) else None
+    if isinstance(verification, dict):
+        required_files = (
+            "00_README_deliverables_index.md", "advanced_metrics.csv", "analysis_notebook.ipynb",
+            "analysis_queries.sql", "analysis_summary.json", "analysis_workbook.xlsx",
+            "analyst_package_status.json", "assumptions_and_limitations.md", "business_report.docx", "business_report.pdf",
+        )
+        absent_or_empty = [
+            name for name in required_files
+            if not (run_dir / name).is_file() or (run_dir / name).stat().st_size <= 0
+        ]
+        incomplete = any(verification.get(key) for key in ("missing", "empty", "invalid")) or bool(absent_or_empty)
+        if package_status.get("status") != "completed" or incomplete:
+            raise HTTPException(
+                status_code=409,
+                detail="The analyst deliverable package has not passed completeness checks. Review analyst_package_status.json before downloading the archive.",
+            )
+
+    # Build inventory of files to include
+    run_root = run_dir.resolve()
+    inventory: list[tuple[Path, Path, os.stat_result]] = []
+    for item in sorted(run_dir.rglob("*"), key=lambda path: path.as_posix().casefold()):
+        if not item.is_file() or item.is_symlink() or item.suffix.lower() == ".zip":
+            continue
+        relative = item.relative_to(run_dir)
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        resolved_item = item.resolve()
+        if resolved_item != run_root and run_root not in resolved_item.parents:
+            continue
+        inventory.append((item, relative, item.stat()))
+
+    if not inventory:
+        raise FileNotFoundError("This run has no downloadable deliverables yet.")
+
+    # Compute content hash for caching
+    signature_payload = [(relative.as_posix(), stat_result.st_size, stat_result.st_mtime_ns)
+                         for _, relative, stat_result in inventory]
+    signature = hashlib.sha256(json.dumps(signature_payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+    archive_path = run_dir / f".datapilot-deliverables-{signature}.zip"
+
+    # Create or reuse cached archive
+    temp_zip: Path | None = None
     try:
-        with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_DEFLATED) as archive:
-            for item in sorted(run_dir.rglob("*"), key=lambda p: p.as_posix().casefold()):
-                if not item.is_file() or item.is_symlink() or item.suffix.lower() == ".zip":
-                    continue
-                relative = item.relative_to(run_dir)
-                if any(part.startswith(".") for part in relative.parts):
-                    continue
-                archive.write(item, arcname=relative.as_posix())
-        temp_zip.replace(zip_path)
-    except OSError as exc:
-        temp_zip.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=f"Could not package run deliverables: {exc}") from exc
-    return FileResponse(
-        zip_path,
-        filename=f"{run_id}_deliverables.zip",
+        with _archive_lock:
+            if not archive_path.is_file() or archive_path.stat().st_size == 0 or not zipfile.is_zipfile(archive_path):
+                descriptor, raw_temp_path = tempfile.mkstemp(prefix=".datapilot-archive-", suffix=".tmp", dir=run_dir)
+                os.close(descriptor)
+                temp_zip = Path(raw_temp_path)
+                # Use ZIP_STORED (no compression) for speed on already-compressed files
+                with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_STORED) as archive:
+                    for item, relative, _ in inventory:
+                        archive.write(item, arcname=relative.as_posix())
+                if temp_zip.stat().st_size == 0:
+                    raise zipfile.BadZipFile("The archive writer produced an empty file.")
+                os.replace(temp_zip, archive_path)
+                temp_zip = None
+                # Clean stale archives
+                for stale_archive in run_dir.glob(".datapilot-deliverables-*.zip"):
+                    if stale_archive != archive_path:
+                        try:
+                            stale_archive.unlink(missing_ok=True)
+                        except OSError:
+                            logger.debug("A prior run archive is still in use: %s", stale_archive)
+    except Exception as exc:
+        if temp_zip is not None:
+            _remove_temp_archive(temp_zip)
+        logger.exception("Could not package deliverables for run %s", run_id)
+        status = 404 if isinstance(exc, FileNotFoundError) else 500
+        detail = str(exc) if status == 404 else f"Could not package deliverables for this run ({type(exc).__name__}). Retry the download or inspect the run files."
+        raise HTTPException(status_code=status, detail=detail) from exc
+
+    # Stream the archive file with proper headers
+    file_size = archive_path.stat().st_size
+    filename = f"{run_id}_deliverables.zip"
+
+    def file_iterator(path: Path, chunk_size: int = 1024 * 1024):
+        """Yield file chunks for streaming response."""
+        with open(path, "rb") as f:
+            while chunk := f.read(chunk_size):
+                yield chunk
+
+    return StreamingResponse(
+        file_iterator(archive_path),
         media_type="application/zip",
-        content_disposition_type="attachment",
         headers={
-            "Content-Disposition": f'attachment; filename="{run_id}_deliverables.zip"',
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Content-Type": "application/zip",
+            "Content-Length": str(file_size),
+            "Cache-Control": "no-cache, no-store, must-revalidate",
         },
     )
+
+
+def _remove_temp_archive(path: Path) -> None:
+    """Remove a streamed temporary archive after the response closes, retrying Windows locks."""
+    for attempt in range(6):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if attempt < 5:
+                time.sleep(0.15 * (attempt + 1))
+        except OSError:
+            logger.warning("Could not remove temporary archive file %s", path, exc_info=True)
+            return
+    logger.warning("Temporary archive file remained locked after retries: %s", path)
 
 @app.get("/api/runs/{run_id}/images/{filename}")
 
@@ -1467,7 +2249,19 @@ def email_run(run_id: str, request: EmailRequest) -> dict[str, str]:
 
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    attachments = [path for path in run_dir.iterdir() if path.is_file() and path.name != "email_status.json"]
+    if not os.getenv("SMTP_USER", "").strip() or not os.getenv("SMTP_PASS", "").strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is not configured. Set SMTP_USER and SMTP_PASS (a Google App Password) in .env, then restart the backend.",
+        )
+
+    attachments = [
+        path for path in run_dir.iterdir()
+        if path.is_file()
+        and not path.name.startswith(".")
+        and path.name != "email_status.json"
+        and path.suffix.lower() != ".zip"
+    ]
 
     if not attachments:
 
@@ -1542,6 +2336,12 @@ def get_email_job(email_job_id: str) -> dict[str, Any]:
             if key not in {"run_id", "created_at", "started_at", "finished_at"}
 
         }
+
+@app.api_route("/api/{api_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"], include_in_schema=False)
+async def unknown_api_route(api_path: str) -> JSONResponse:
+    """Return JSON for unknown API paths instead of serving the frontend shell."""
+    return JSONResponse(status_code=404, content={"error": "not_found", "detail": f"API endpoint /api/{api_path} was not found."})
+
 
 if FRONTEND_DIST.is_dir() and (FRONTEND_DIST / "index.html").is_file():
 

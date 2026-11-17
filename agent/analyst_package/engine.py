@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair
 
 try:  # scipy is a declared dependency, but never let a stats failure kill the package
     from scipy import stats as sps
@@ -117,7 +118,7 @@ def _finite(x: Any) -> float | None:
 # --------------------------------------------------------------------------------------
 # Field detection
 # --------------------------------------------------------------------------------------
-_ID_RE = re.compile(r"(^|_)(id|key|uuid|guid|zip|zipcode|postal|postcode|code|sku|index|idx|no|num|number|hash|prefix|lat|lng|lon|latitude|longitude)$")
+_ID_RE = re.compile(r"(^|_)(id|key|uuid|guid|zip|zipcode|postal|postcode|code|sku|index|idx|no|num|number|hash|prefix|lat|lng|lon|latitude|longitude)$|.*(_id|_key|_uuid|row_id|record_id)$")
 _REVENUE_TOKENS = (
     "revenue", "gmv", "netsales", "grosssales", "sales", "turnover", "paymentvalue", "payment",
     "amount", "totalprice", "total", "spend", "income", "value", "price",
@@ -125,9 +126,9 @@ _REVENUE_TOKENS = (
 _MEAN_NAME = re.compile(r"(rate|ratio|pct|percent|percentage|score|rating|age|avg|average|mean|median|margin|discount|temperature|days|delay|duration|lag|satisfaction|weight|height|length|unit_?price)")
 _PRIMARY_DATE_GOOD = ("order", "purchase", "transaction", "sale", "invoice", "booking", "created", "event", "posted", "date", "time")
 _PRIMARY_DATE_BAD = ("ship", "deliver", "estimat", "birth", "updat", "modif", "due", "approv", "carrier", "limit", "return", "expir", "end", "dob", "refund")
-_DIM_GOOD = ("region", "state", "country", "category", "segment", "channel", "status", "type", "department", "brand", "city", "payment", "gender", "tier", "class", "product", "store", "market", "territory", "source", "group", "plan")
-_ENTITY_RE = re.compile(r"(customer|client|user|account|member|buyer|shopper)(_?unique)?_?(id|key|no|number|code)$")
-_ORDER_RE = re.compile(r"(order|invoice|transaction|txn|ticket|booking|receipt|basket)_?(id|key|no|number|code)$")
+_DIM_GOOD = ("region", "state", "country", "category", "segment", "channel", "status", "type", "department", "brand", "city", "payment", "gender", "tier", "class", "product", "store", "market", "territory", "source", "group", "plan", "service", "specialty", "provider", "payer", "portfolio", "fund", "instrument", "branch", "facility", "warehouse", "route", "carrier", "supplier", "vendor", "program", "diagnosis", "campaign")
+_ENTITY_RE = re.compile(r"(customer|client|user|account|member|buyer|shopper|patient|subscriber|employee|vendor|supplier|provider|household|policyholder)(_?unique)?_?(id|key|no|number|code)$")
+_ORDER_RE = re.compile(r"(order|invoice|transaction|txn|ticket|booking|receipt|basket|claim|encounter|subscription|shipment|case|loan|payment|application|visit|service)_?(id|key|no|number|code)$")
 
 
 def _is_numeric(s: pd.Series) -> bool:
@@ -246,9 +247,16 @@ def detect_fields(df: pd.DataFrame, hints: dict[str, Any] | None = None) -> tupl
             continue
         if _ID_RE.search(nm):
             f.id_cols.append(col)
-        elif _is_numeric(s) and pd.api.types.is_integer_dtype(s) and s.nunique(dropna=True) >= 0.98 * nn and nn > 50:
-            f.id_cols.append(col)
-        elif not _is_numeric(s) and s.nunique(dropna=True) >= 0.98 * nn and nn > 50 and snake(col).endswith(("id", "key")):
+        elif _is_numeric(s) and nn >= 15:
+            # Dynamic statistical uniqueness & integer sequence check
+            is_int = pd.api.types.is_integer_dtype(s) or (s.dropna() % 1 == 0).all()
+            uniq_ratio = s.nunique(dropna=True) / nn
+            if is_int and uniq_ratio >= 0.95:
+                s_clean = s.dropna().astype(float)
+                span = s_clean.max() - s_clean.min() + 1
+                if 0 < span <= len(s_clean) * 1.25 or s_clean.is_monotonic_increasing:
+                    f.id_cols.append(col)
+        elif not _is_numeric(s) and s.nunique(dropna=True) >= 0.95 * nn and nn >= 15 and snake(col).endswith(("id", "key", "code")):
             f.id_cols.append(col)
 
     f.entity = next((c for c in df.columns if _ENTITY_RE.search(snake(c))), None)
@@ -345,6 +353,7 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     g = d.groupby("_p")
     ts = pd.DataFrame({"value": g[f.metric].agg("sum" if f.metric_agg == "sum" else "mean")})
     ts["records"] = (g[f.order].nunique() if f.order else g[f.metric].size())
+    ts["records"] = ts["records"].fillna(0)
     ts["avg_per_record"] = ts["value"] / ts["records"] if f.metric_agg == "sum" else ts["value"]
     full = pd.period_range(ts.index.min(), ts.index.max(), freq=grain)
     ts = ts.reindex(full)
@@ -353,20 +362,42 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     ts.index.name = "period"
     # partial first / last period: compare observed day coverage with the calendar period
     ts["partial"] = False
+    ts["cutoff_reason"] = ""
     if grain == "M":
         last = ts.index[-1]
         if hi.day < last.days_in_month - 2:
             ts.loc[last, "partial"] = True
+            ts.loc[last, "cutoff_reason"] = "Last calendar month does not cover the full month."
         if lo.day > 3 and len(ts) > 1:
             ts.loc[ts.index[0], "partial"] = True
+            ts.loc[ts.index[0], "cutoff_reason"] = "First calendar month does not cover the full month."
     elif grain == "W":
         if (hi - ts.index[-1].start_time).days < 5:
             ts.loc[ts.index[-1], "partial"] = True
-    complete = ts[~ts["partial"]]
-    ts["mom_pct"] = complete["value"].pct_change().reindex(ts.index)
-    ts["ma3"] = complete["value"].rolling(3, min_periods=3).mean().reindex(ts.index)
+            ts.loc[ts.index[-1], "cutoff_reason"] = "Last observed week is incomplete."
+    volume_flags, volume_reasons = detect_boundary_cutoffs(ts.index.astype(str), ts["records"].tolist())
+    for period, flagged, reason in zip(ts.index, volume_flags, volume_reasons):
+        if flagged:
+            ts.loc[period, "partial"] = True
+            ts.loc[period, "cutoff_reason"] = "; ".join(filter(None, (str(ts.loc[period, "cutoff_reason"]), reason)))
+    ts["period_status"] = np.where(ts["partial"], "Incomplete / Cutoff Period", "Complete")
+    ts["excluded_from_growth"] = ts["partial"].astype(bool)
+    ts["excluded_from_anomaly"] = ts["partial"].astype(bool)
+    no_observations = ts["records"].le(0) | ts["value"].isna()
+    ts.loc[no_observations, "cutoff_reason"] = ts.loc[no_observations, "cutoff_reason"].astype(str).where(
+        ts.loc[no_observations, "cutoff_reason"].astype(str).str.len().gt(0), "No source rows were recorded in this period."
+    )
+    ts["period_status"] = np.where(ts["partial"], "Incomplete / Cutoff Period", np.where(no_observations, "No observations", "Complete"))
+    ts["excluded_from_growth"] = ts["partial"] | no_observations
+    ts["excluded_from_anomaly"] = ts["partial"] | no_observations
+    eligible = ~ts["excluded_from_growth"]
+    mom = ts["value"].pct_change(fill_method=None)
+    ts["mom_pct"] = mom.where(eligible & eligible.shift(1, fill_value=False))
+    ts["ma3"] = ts["value"].where(eligible).rolling(3, min_periods=3).mean()
     shift = 12 if grain == "M" else (52 if grain == "W" else 365)
-    ts["yoy_pct"] = ts["value"].pct_change(periods=shift).where(~ts["partial"])
+    yoy = ts["value"].pct_change(periods=shift, fill_method=None)
+    ts["yoy_pct"] = yoy.where(eligible & eligible.shift(shift, fill_value=False))
+    complete = ts[eligible]
     out.update(available=True, grain=grain, grain_name=gname, series=ts, first=lo, last=hi,
                n_periods=len(ts), n_complete=len(complete))
 
@@ -380,9 +411,9 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
         cur = complete["value"].iloc[-1]
         yo = complete["value"].iloc[-13]
         out["yoy"] = (cur / yo - 1) if yo else None
-    if grain == "M" and len(complete) >= 24 and f.metric_agg == "sum":
-        t12 = complete["value"].iloc[-12:].sum()
-        p12 = complete["value"].iloc[-24:-12].sum()
+    if grain == "M" and len(ts) >= 24 and not ts["partial"].iloc[-24:].any() and f.metric_agg == "sum":
+        t12 = ts["value"].iloc[-12:].sum()
+        p12 = ts["value"].iloc[-24:-12].sum()
         out["t12m"] = float(t12)
         out["t12m_growth"] = float(t12 / p12 - 1) if p12 else None
 
@@ -437,6 +468,8 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
         if mad > 0:
             z = 0.6745 * (resid - np.nanmedian(resid)) / mad
             for per, zz in z.items():
+                if bool(ts.loc[per, "excluded_from_anomaly"]):
+                    continue
                 if abs(zz) <= 3.5 or not roll[per] or abs(v[per] / roll[per] - 1) < 0.50:   # statistical AND practical significance
                     continue
                 if rel and recurring(per, zz > 0):
@@ -593,10 +626,334 @@ def correlations(df: pd.DataFrame, f: Fields, max_cols: int = 10) -> dict[str, A
                 except Exception:
                     p = None
             strength = "very strong" if abs(r) >= 0.9 else "strong" if abs(r) >= 0.7 else "moderate" if abs(r) >= 0.4 else "weak"
+            derived, reason = is_derived_pair(a, b, float(r))
             pairs.append({"x": a, "y": b, "pearson": float(r), "spearman": _finite(rs), "n": n, "p_value": p,
-                          "strength": strength, "possibly_derived": bool(abs(r) >= 0.98)})
+                          "strength": strength, "possibly_derived": derived,
+                          "eligible_for_test": not derived, "exclusion_reason": reason})
     pairs.sort(key=lambda p: -abs(p["pearson"]))
     return {"available": True, "columns": cols, "pearson": pear, "spearman": spear, "pairs": pairs}
+
+
+# --------------------------------------------------------------------------------------
+# Statistical hypothesis testing
+# --------------------------------------------------------------------------------------
+def hypothesis_tests(df: pd.DataFrame, f: Fields, dim: str) -> dict[str, Any]:
+    """Run statistical tests comparing metric across dimension segments.
+
+    Returns t-test (binary), ANOVA (multi-class numeric), Chi-Square (categorical),
+    Mann-Whitney U (non-parametric binary), with p-values and effect sizes.
+    """
+    if not f.metric or dim not in df.columns:
+        return {"available": False}
+
+    d = df[[dim, f.metric]].dropna()
+    if len(d) < 30:
+        return {"available": False, "reason": "insufficient sample size"}
+
+    # Determine test type based on metric and dimension cardinality
+    segments = d[dim].astype("string").fillna("(missing)").unique()
+    n_segments = len(segments)
+    metric_vals = d[f.metric].astype(float)
+
+    res: dict[str, Any] = {"dimension": dim, "metric": f.metric, "n_segments": n_segments, "tests": []}
+
+    # Binary numeric comparison: t-test + Mann-Whitney U
+    if n_segments == 2 and pd.api.types.is_numeric_dtype(metric_vals):
+        # Use the dimension column values directly for boolean indexing
+        dim_col = d[dim].astype("string").fillna("(missing)")
+        seg_vals = [d[dim_col == s][f.metric].dropna().astype(float).to_numpy() for s in segments]
+        if len(seg_vals[0]) >= 10 and len(seg_vals[1]) >= 10:
+            # Welch's t-test (unequal variance)
+            try:
+                t_stat, p_val = sps.ttest_ind(seg_vals[0], seg_vals[1], equal_var=False)
+                # Effect size: Cohen's d
+                pooled_sd = np.sqrt((np.var(seg_vals[0], ddof=1) + np.var(seg_vals[1], ddof=1)) / 2)
+                cohen_d = (np.mean(seg_vals[0]) - np.mean(seg_vals[1])) / pooled_sd if pooled_sd > 0 else 0
+                res["tests"].append({
+                    "test": "Welch's t-test",
+                    "comparison": f"{segments[0]} vs {segments[1]}",
+                    "statistic": float(t_stat),
+                    "p_value": float(p_val),
+                    "effect_size": float(cohen_d),
+                    "effect_size_name": "Cohen's d",
+                    "significant": p_val < 0.05,
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} difference in {f.metric} between {segments[0]} and {segments[1]} (p={p_val:.4f})"
+                })
+            except Exception:
+                pass
+
+            # Mann-Whitney U (non-parametric)
+            try:
+                u_stat, p_val = sps.mannwhitneyu(seg_vals[0], seg_vals[1], alternative='two-sided')
+                res["tests"].append({
+                    "test": "Mann-Whitney U",
+                    "comparison": f"{segments[0]} vs {segments[1]}",
+                    "statistic": float(u_stat),
+                    "p_value": float(p_val),
+                    "effect_size": None,
+                    "effect_size_name": "rank_biserial",
+                    "significant": p_val < 0.05,
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} difference in {f.metric} ranks (p={p_val:.4f})"
+                })
+            except Exception:
+                pass
+
+    # Multi-class numeric: ANOVA + Kruskal-Wallis
+    elif n_segments >= 3 and n_segments <= 10 and pd.api.types.is_numeric_dtype(metric_vals):
+        dim_col = d[dim].astype("string").fillna("(missing)")
+        groups = [d[dim_col == s][f.metric].dropna().astype(float).to_numpy() for s in segments]
+        groups = [g for g in groups if len(g) >= 5]
+        if len(groups) >= 3:
+            # One-way ANOVA
+            try:
+                f_stat, p_val = sps.f_oneway(*groups)
+                # Effect size: eta-squared
+                all_vals = np.concatenate(groups)
+                ss_between = sum(len(g) * (np.mean(g) - np.mean(all_vals))**2 for g in groups)
+                ss_total = np.sum((all_vals - np.mean(all_vals))**2)
+                eta2 = ss_between / ss_total if ss_total > 0 else 0
+                res["tests"].append({
+                    "test": "One-way ANOVA",
+                    "statistic": float(f_stat),
+                    "p_value": float(p_val),
+                    "effect_size": float(eta2),
+                    "effect_size_name": "eta_squared",
+                    "significant": p_val < 0.05,
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} differences in {f.metric} across {len(groups)} segments (p={p_val:.4f})"
+                })
+            except Exception:
+                pass
+
+            # Kruskal-Wallis (non-parametric)
+            try:
+                h_stat, p_val = sps.kruskal(*groups)
+                n_tot = sum(len(g) for g in groups)
+                eps2 = max(0.0, (h_stat - len(groups) + 1) / (n_tot - len(groups))) if n_tot > len(groups) else 0
+                size = "negligible" if eps2 < 0.01 else "small" if eps2 < 0.06 else "moderate" if eps2 < 0.14 else "large"
+                res["tests"].append({
+                    "test": "Kruskal-Wallis H",
+                    "statistic": float(h_stat),
+                    "p_value": float(p_val),
+                    "effect_size": float(eps2),
+                    "effect_size_name": "epsilon_squared",
+                    "effect": size,
+                    "significant": p_val < 0.05,
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} differences in {f.metric} ranks across {len(groups)} segments (p={p_val:.4f}, ε²={eps2:.3f})"
+                })
+            except Exception:
+                pass
+
+    # Categorical vs categorical: Chi-Square test of independence
+    elif not pd.api.types.is_numeric_dtype(metric_vals):
+        # Create contingency table: dim vs metric (binned if needed)
+        try:
+            metric_binned = pd.qcut(metric_vals, q=4, labels=["Q1", "Q2", "Q3", "Q4"]) if pd.api.types.is_numeric_dtype(metric_vals) else metric_vals.astype("string")
+            ct = pd.crosstab(d[dim].astype("string"), metric_binned)
+            if ct.shape[0] >= 2 and ct.shape[1] >= 2:
+                chi2, p_val, dof, expected = sps.chi2_contingency(ct)
+                # Effect size: Cramér's V
+                n = ct.sum().sum()
+                min_dim = min(ct.shape[0], ct.shape[1]) - 1
+                cramers_v = np.sqrt(chi2 / (n * min_dim)) if n > 0 and min_dim > 0 else 0
+                res["tests"].append({
+                    "test": "Chi-Square Test of Independence",
+                    "statistic": float(chi2),
+                    "p_value": float(p_val),
+                    "effect_size": float(cramers_v),
+                    "effect_size_name": "Cramér's V",
+                    "significant": p_val < 0.05,
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} association between {dim} and {f.metric} (p={p_val:.4f}, V={cramers_v:.3f})"
+                })
+        except Exception:
+            pass
+
+    if res["tests"]:
+        res["available"] = True
+        return res
+    return {"available": False, "reason": "no applicable test"}
+
+
+# --------------------------------------------------------------------------------------
+# Feature importance / driver analysis
+# --------------------------------------------------------------------------------------
+def feature_importance(df: pd.DataFrame, f: Fields, max_features: int = 20) -> dict[str, Any]:
+    """Compute feature importance using Random Forest (for regression) or Mutual Information.
+
+    Returns ranked features with importance scores and confidence intervals via permutation.
+    """
+    if not f.metric or f.metric not in df.columns:
+        return {"available": False}
+
+    # Prepare features
+    exclude_cols = {f.metric, f.date, f.order, f.entity} if f.date else {f.metric, f.order, f.entity}
+    feature_cols = [c for c in df.columns if c not in exclude_cols and not pd.api.types.is_datetime64_any_dtype(df[c])]
+
+    if len(feature_cols) < 2:
+        return {"available": False, "reason": "insufficient features"}
+
+    # Build feature matrix
+    X = df[feature_cols].copy()
+    y = df[f.metric].astype(float)
+
+    # Encode categorical features
+    for col in X.columns:
+        if not pd.api.types.is_numeric_dtype(X[col]):
+            X[col] = X[col].astype("category").cat.codes
+
+    X = X.fillna(X.median() if pd.api.types.is_numeric_dtype(X[col]) else 0)
+
+    # Remove zero-variance features
+    X = X.loc[:, X.var() > 0]
+    if X.shape[1] < 2:
+        return {"available": False, "reason": "no variance in features"}
+
+    # Limit sample size for speed
+    if len(X) > 50000:
+        idx = np.random.choice(len(X), 50000, replace=False)
+        X = X.iloc[idx]
+        y = y.iloc[idx]
+
+    res: dict[str, Any] = {"metric": f.metric, "features": []}
+
+    try:
+        from sklearn.ensemble import RandomForestRegressor
+        from sklearn.inspection import permutation_importance
+
+        rf = RandomForestRegressor(n_estimators=100, max_depth=8, random_state=42, n_jobs=-1)
+        rf.fit(X, y)
+
+        # Permutation importance with confidence intervals
+        perm = permutation_importance(rf, X, y, n_repeats=10, random_state=42, n_jobs=-1)
+
+        importances = pd.DataFrame({
+            "feature": X.columns,
+            "importance_mean": perm.importances_mean,
+            "importance_std": perm.importances_std,
+            "importance_ci_lower": perm.importances_mean - 1.96 * perm.importances_std / np.sqrt(10),
+            "importance_ci_upper": perm.importances_mean + 1.96 * perm.importances_std / np.sqrt(10),
+        }).sort_values("importance_mean", ascending=False).head(max_features)
+
+        for _, row in importances.iterrows():
+            res["features"].append({
+                "feature": row["feature"],
+                "importance": float(row["importance_mean"]),
+                "importance_std": float(row["importance_std"]),
+                "ci_lower": float(row["importance_ci_lower"]),
+                "ci_upper": float(row["importance_ci_upper"]),
+                "method": "permutation_importance_rf"
+            })
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # Mutual Information as fallback/alternative
+    try:
+        from sklearn.feature_selection import mutual_info_regression
+        mi = mutual_info_regression(X, y, random_state=42)
+        mi_df = pd.DataFrame({"feature": X.columns, "mi_score": mi}).sort_values("mi_score", ascending=False).head(max_features)
+        for _, row in mi_df.iterrows():
+            res["features"].append({
+                "feature": row["feature"],
+                "importance": float(row["mi_score"]),
+                "method": "mutual_info_regression"
+            })
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    return res if res["features"] else {"available": False, "reason": "no features computed"}
+
+
+# --------------------------------------------------------------------------------------
+# Time-series forecasting with confidence intervals
+# --------------------------------------------------------------------------------------
+def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict[str, Any]:
+    """Generate forecasts using Holt-Winters Exponential Smoothing or ARIMA with 95% CIs.
+
+    Falls back to linear trend if statsmodels unavailable.
+    """
+    if not ts.get("available") or not ts.get("series") is not None:
+        return {"available": False}
+
+    series = ts["series"]
+    if len(series) < 8:
+        return {"available": False, "reason": "insufficient history"}
+
+    # Use complete periods only
+    complete = series[~series["excluded_from_growth"]]
+    if len(complete) < 6:
+        return {"available": False, "reason": "insufficient complete periods"}
+
+    y = complete["value"].astype(float).to_numpy()
+    grain = ts.get("grain", "M")
+
+    res: dict[str, Any] = {"available": True, "grain": grain, "horizon": horizon, "method": "naive", "forecast": []}
+
+    # Try statsmodels Holt-Winters
+    try:
+        from statsmodels.tsa.holtwinters import ExponentialSmoothing
+        from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+        # Determine if seasonal
+        seasonal_periods = 12 if grain == "M" else (52 if grain == "W" else 0)
+
+        if len(y) >= 2 * seasonal_periods and seasonal_periods > 0:
+            # Holt-Winters with seasonality
+            model = ExponentialSmoothing(y, trend='add', seasonal='add', seasonal_periods=seasonal_periods)
+            fitted = model.fit()
+            forecast = fitted.forecast(horizon)
+            # Get prediction intervals
+            pred = fitted.get_prediction(start=len(y), end=len(y)+horizon-1)
+            ci = pred.conf_int(alpha=0.05)
+        else:
+            # Simple exponential smoothing with trend
+            model = ExponentialSmoothing(y, trend='add', seasonal=None)
+            fitted = model.fit()
+            forecast = fitted.forecast(horizon)
+            pred = fitted.get_prediction(start=len(y), end=len(y)+horizon-1)
+            ci = pred.conf_int(alpha=0.05)
+
+        # Build forecast with CIs
+        for i in range(horizon):
+            res["forecast"].append({
+                "period": f"Forecast +{i+1}{grain}",
+                "value": float(forecast[i]),
+                "ci_lower": float(ci.iloc[i, 0]),
+                "ci_upper": float(ci.iloc[i, 1]),
+                "method": "Holt-Winters"
+            })
+        res["method"] = "Holt-Winters"
+        res["model_params"] = {"trend": "add", "seasonal": "add" if seasonal_periods > 0 else None}
+
+    except ImportError:
+        # Fallback: linear trend with simple CI
+        x = np.arange(len(y))
+        lr = sps.linregress(x, y) if sps is not None else None
+        if lr is not None:
+            future_x = np.arange(len(y), len(y) + horizon)
+            forecast_vals = lr.slope * future_x + lr.intercept
+            # CI from prediction error
+            y_pred = lr.slope * x + lr.intercept
+            rmse = np.sqrt(np.mean((y - y_pred)**2))
+            se = rmse * np.sqrt(1 + 1/len(y) + (future_x - x.mean())**2 / np.sum((x - x.mean())**2))
+            for i in range(horizon):
+                res["forecast"].append({
+                    "period": f"Forecast +{i+1}{grain}",
+                    "value": float(forecast_vals[i]),
+                    "ci_lower": float(forecast_vals[i] - 1.96 * se[i]),
+                    "ci_upper": float(forecast_vals[i] + 1.96 * se[i]),
+                    "method": "linear_trend"
+                })
+            res["method"] = "linear_trend_with_CI"
+            res["r2"] = float(lr.rvalue**2)
+            res["trend_p_value"] = float(lr.pvalue)
+
+    except Exception:
+        pass
+
+    return res if res["forecast"] else {"available": False}
 
 
 # --------------------------------------------------------------------------------------
@@ -714,7 +1071,7 @@ def analyze(df: pd.DataFrame, hints: dict[str, Any] | None = None, *, sampled: b
     n = len(df)
     notes = list(f.notes)
     if sampled:
-        notes.append("The analysis table exceeded the in-memory analysis limit; the first rows were analysed. Totals are a lower bound.")
+        notes.append("The analysis table exceeded the in-memory analysis limit; a repeatable bounded sample was analysed. Detailed totals are sample estimates; pipeline totals remain full-table DuckDB results.")
     ml = label(f.metric) if f.metric else "Records"
     grain_txt = f"one row per {entity_label(f.order, False).lower() if f.order else 'record'}"
 
@@ -726,27 +1083,59 @@ def analyze(df: pd.DataFrame, hints: dict[str, Any] | None = None, *, sampled: b
     ts = build_timeseries(df, f)
     segs = []
     for dim in f.dims[:3]:
+        if classify_column_role(dim, df[dim].dropna().head(100).tolist(), str(df[dim].dtype)) == "lifecycle_status":
+            notes.append(f"Segment concentration/recommendations for {dim} were suppressed because it is a lifecycle status field.")
+            continue
         if f.metric:
             try:
                 segs.append(segment_table(df, f, dim))
             except Exception as exc:  # one bad dimension must not stop the package
                 notes.append(f"Segment analysis for {dim} was skipped ({type(exc).__name__}).")
+    eligible_dims = [
+        dim for dim in f.dims
+        if classify_column_role(dim, df[dim].dropna().head(100).tolist(), str(df[dim].dtype)) != "lifecycle_status"
+    ]
     cross = None
-    if f.metric and len(f.dims) >= 2:
-        ct = crosstab(df, f, f.dims[0], f.dims[1])
+    if f.metric and len(eligible_dims) >= 2:
+        ct = crosstab(df, f, eligible_dims[0], eligible_dims[1])
         if ct is not None and ct.size:
-            cross = {"d1": f.dims[0], "d2": f.dims[1], "table": ct}
+            cross = {"d1": eligible_dims[0], "d2": eligible_dims[1], "table": ct}
     dist = distribution(df, f)
     corr = correlations(df, f)
     cust = customer_analysis(df, f)
 
+    # ---- Statistical hypothesis tests -------------------------------------------------
+    hypothesis_test_results = []
+    if f.metric and f.dims:
+        for dim in eligible_dims[:2]:
+            ht = hypothesis_tests(df, f, dim)
+            if ht.get("available"):
+                hypothesis_test_results.extend(ht.get("tests", []))
+                notes.append(f"Statistical test on {dim}: {len(ht.get('tests', []))} test(s) run")
+
+    # ---- Feature importance / driver analysis -----------------------------------------
+    feature_importance_result = feature_importance(df, f)
+
+    # ---- Time-series forecasting ------------------------------------------------------
+    forecast_result = forecast_timeseries(ts, f)
+
     # ---- KPIs ----------------------------------------------------------------------
     kpis: list[dict[str, Any]] = []
-    records = int(df[f.order].nunique()) if f.order else n
+    # Distinct order count - use for grain-denominated KPIs
+    distinct_orders = int(df[f.order].nunique()) if f.order else n
+    total_rows = n
+
     rec_label = entity_label(f.order) if f.order else "Records"
-    kpis.append(_kpi("records", f"Total {rec_label}", records, f"{records:,}",
+    kpis.append(_kpi("records", f"Total {rec_label}", distinct_orders, f"{distinct_orders:,}",
                      f"Number of {'distinct ' + f.order if f.order else 'rows'} in the analysis table.",
                      f"COUNT(DISTINCT {f.order})" if f.order else "COUNT(*)", f.order or "(all rows)", "count", grain_txt))
+
+    # Also record total row count for reference
+    if f.order and total_rows != distinct_orders:
+        kpis.append(_kpi("total_rows", "Total Rows (incl. line items)", total_rows, f"{total_rows:,}",
+                         f"Total row count including multiple lines per {f.order}.",
+                         "COUNT(*)", f.order or "(all rows)", "count", grain_txt))
+
     total = None
     if f.metric:
         s = df[f.metric].dropna()
@@ -755,10 +1144,21 @@ def analyze(df: pd.DataFrame, hints: dict[str, Any] | None = None, *, sampled: b
         kpis.append(_kpi("metric_total", name, total, fmt_num(total),
                          f"{'Sum' if f.metric_agg == 'sum' else 'Mean'} of {f.metric} over all non-missing rows.",
                          f"{'SUM' if f.metric_agg == 'sum' else 'AVG'}({f.metric})", f.metric, "amount", grain_txt))
+        # Add total_gmv alias expected by report_builder
         if f.metric_agg == "sum":
-            avg = total / records if records else None
+            kpis.append(_kpi("total_gmv", f"Total {ml}", total, fmt_num(total),
+                             f"Sum of {f.metric} across all validated orders.",
+                             f"SUM({f.metric})", f.metric, "amount", grain_txt))
+        if f.metric_agg == "sum" and f.order:
+            # avg_order_value uses DISTINCT order count, not row count
+            avg_order_value = total / distinct_orders if distinct_orders else None
+            kpis.append(_kpi("avg_order_value", f"Average {ml} per Order", avg_order_value,
+                             fmt_num(avg_order_value), "Total measure divided by distinct order count.",
+                             f"SUM({f.metric}) / COUNT(DISTINCT {f.order})", f.metric, "amount"))
+        elif f.metric_agg == "sum":
+            avg = total / total_rows if total_rows else None
             kpis.append(_kpi("avg_per_record", f"Average {ml} per {entity_label(f.order, False) if f.order else 'Record'}", avg,
-                             fmt_num(avg), "Total measure divided by the number of records.", f"SUM({f.metric}) / {records:,}",
+                             fmt_num(avg), "Total measure divided by the number of records.", f"SUM({f.metric}) / {total_rows:,}",
                              f.metric, "amount"))
         kpis.append(_kpi("median", f"Median {ml}", float(s.median()), fmt_num(s.median()),
                          "Middle row-level value; robust to outliers.", f"MEDIAN({f.metric})", f.metric, "amount"))
@@ -780,10 +1180,29 @@ def analyze(df: pd.DataFrame, hints: dict[str, Any] | None = None, *, sampled: b
         cu = int(df[f.entity].nunique())
         kpis.append(_kpi("customers", f"Distinct {entity_label(f.entity)}", cu, f"{cu:,}", "Unique entities in the analysis table.",
                          f"COUNT(DISTINCT {f.entity})", f.entity, "count"))
+        # Add unique_customers alias expected by report_builder
+        kpis.append(_kpi("unique_customers", f"Distinct {entity_label(f.entity)}", cu, f"{cu:,}", "Unique entities in the analysis table.",
+                         f"COUNT(DISTINCT {f.entity})", f.entity, "count"))
         if cust.get("available"):
             kpis.append(_kpi("repeat_rate", "Repeat Customer Rate", cust["repeat_rate"], fmt_pct(cust["repeat_rate"]),
                              "Share of customers with two or more orders.", "customers with frequency >= 2 / all customers",
                              f"{f.entity}, {f.order or 'rows'}", "ratio"))
+
+    # Add orders KPI (distinct order count) expected by report_builder
+    if f.order:
+        kpis.append(_kpi("orders", f"Total {entity_label(f.order)}", distinct_orders, f"{distinct_orders:,}",
+                         f"Total distinct {f.order} successfully placed and validated.",
+                         f"COUNT(DISTINCT {f.order})", f.order, "count", grain_txt))
+        # Add cancel_rate placeholder if order status column exists
+        status_cols = [c for c in df.columns if "status" in str(c).casefold() or "state" in str(c).casefold()]
+        if status_cols:
+            status_col = status_cols[0]
+            canceled = df[status_col].astype(str).str.casefold().isin(["canceled", "cancelled", "unavailable", "returned", "refunded"])
+            cancel_rate = float(canceled.mean()) if len(df) else 0.0
+            kpis.append(_kpi("cancel_rate", "Cancel/Unavailable Rate", cancel_rate, fmt_pct(cancel_rate),
+                             f"Proportion of {f.order} marked as canceled/unavailable.", f"COUNT(*) FILTER (WHERE {status_col} IN ('canceled','cancelled','unavailable')) / COUNT(*)",
+                             status_col, "ratio"))
+
     if ts.get("available"):
         kpis.append(_kpi("period", "Data Coverage", f"{ts['first'].date()} to {ts['last'].date()}",
                          f"{ts['first']:%b %Y} - {ts['last']:%b %Y}",
@@ -807,11 +1226,72 @@ def analyze(df: pd.DataFrame, hints: dict[str, Any] | None = None, *, sampled: b
             top_name = str(t0.index[0])
             kpis.append(_kpi("top_segment", f"Top {label(s0['dim'])}", top_name, top_name,
                              f"Segment of {s0['dim']} with the highest {ml.lower()}.", f"argmax by {s0['dim']}", s0["dim"], "text"))
+            # Add aliases expected by report_builder
+            kpis.append(_kpi("top_category", top_name, top_name, top_name,
+                             f"Top {label(s0['dim'])} by {ml.lower()}.", f"argmax by {s0['dim']}", s0["dim"], "text"))
             if s0.get("top1_share") is not None:
                 kpis.append(_kpi("top_share", f"Top {label(s0['dim'])} Share", s0["top1_share"], fmt_pct(s0["top1_share"]),
                                  "Share of the measure contributed by the largest segment.", "segment total / grand total", s0["dim"], "ratio"))
+                # Add alias expected by report_builder
+                kpis.append(_kpi("top_category_share", f"Top {label(s0['dim'])} Share", s0["top1_share"], fmt_pct(s0["top1_share"]),
+                                 "Share of the measure contributed by the largest segment.", "segment total / grand total", s0["dim"], "ratio"))
                 kpis.append(_kpi("hhi", f"Concentration (HHI) - {label(s0['dim'])}", s0["hhi"], f"{s0['hhi']:.3f}",
                                  "Herfindahl index: 1/N = perfectly even, 1 = a single segment.", "SUM(share^2)", s0["dim"], "index"))
+            # Add top_category_gmv
+            top_gmv = float(t0.iloc[0]["measure_total"]) if "measure_total" in t0.columns else None
+            if top_gmv is not None:
+                kpis.append(_kpi("top_category_gmv", f"Top {label(s0['dim'])} GMV", top_gmv, fmt_num(top_gmv),
+                                 f"{ml} contribution of the top {label(s0['dim'])}.", "segment sum", s0["dim"], "amount"))
+            # Add bottom_category
+            if len(t0) > 1:
+                bottom_name = str(t0.index[-1])
+                kpis.append(_kpi("bottom_category", bottom_name, bottom_name, bottom_name,
+                                 f"Lowest {ml.lower()} {label(s0['dim'])}.", f"argmin by {s0['dim']}", s0["dim"], "text"))
+                bottom_gmv = float(t0.iloc[-1]["measure_total"]) if "measure_total" in t0.columns else None
+                if bottom_gmv is not None:
+                    kpis.append(_kpi("bottom_category_gmv", f"Bottom {label(s0['dim'])} GMV", bottom_gmv, fmt_num(bottom_gmv),
+                                     f"{ml} contribution of the lowest {label(s0['dim'])}.", "segment sum", s0["dim"], "amount"))
+                    kpis.append(_kpi("bottom_category_share", f"Bottom {label(s0['dim'])} Share",
+                                     float(t0.iloc[-1]["share"]) if "share" in t0.columns else 0.0,
+                                     fmt_pct(float(t0.iloc[-1]["share"]) if "share" in t0.columns else 0.0),
+                                     f"Share of the lowest {label(s0['dim'])}.", "segment sum / grand total", s0["dim"], "ratio"))
+            # Add top5_category_share
+            top5_share = float(t0.head(5)["share"].sum()) if "share" in t0.columns else 0.0
+            kpis.append(_kpi("top5_category_share", f"Top 5 {label(s0['dim'])} Share", top5_share, fmt_pct(top5_share),
+                             f"Cumulative share of top 5 {label(s0['dim'])}.", "sum of top 5 segment shares / grand total", s0["dim"], "ratio"))
+
+    # Add total_freight if freight column exists
+    freight_cols = [c for c in df.columns if "freight" in str(c).casefold() or "shipping" in str(c).casefold() or "delivery" in str(c).casefold()]
+    if freight_cols:
+        freight_col = freight_cols[0]
+        total_freight = float(pd.to_numeric(df[freight_col], errors="coerce").sum())
+        kpis.append(_kpi("total_freight", "Total Freight Value", total_freight, fmt_num(total_freight),
+                         f"Total shipping and logistics fees.", f"SUM({freight_col})", freight_col, "amount"))
+
+    # Add quarterly_baseline and quarterly_variance_pct from time series
+    if ts.get("available") and ts.get("t12m_growth") is not None:
+        # quarterly_baseline = average of last 4 quarters (12 months / 3)
+        # Approximate using t12m / 4
+        if ts.get("t12m") is not None:
+            kpis.append(_kpi("quarterly_baseline", "Quarterly Revenue Baseline", ts["t12m"] / 4, fmt_num(ts["t12m"] / 4),
+                             "Average quarterly revenue (trailing 12 months / 4).", "SUM(last 12M) / 4", f.date or "", "amount"))
+            kpis.append(_kpi("quarterly_variance_pct", "Quarterly Variance %", ts["t12m_growth"], fmt_pct(ts["t12m_growth"], signed=True),
+                             "Trailing 12-month growth as proxy for QoQ variance.", "(SUM(last 12M) / SUM(prior 12M)) - 1", f.date or "", "ratio"))
+
+    # Add top_state / top_state_share if state/region column exists
+    state_cols = [c for c in df.columns if "state" in str(c).casefold() or "province" in str(c).casefold() or "region" in str(c).casefold()]
+    if state_cols and f.metric and f.metric_agg == "sum":
+        state_col = state_cols[0]
+        state_totals = df.groupby(state_col)[f.metric].sum().sort_values(ascending=False)
+        if len(state_totals) > 0:
+            top_state = str(state_totals.index[0])
+            top_state_gmv = float(state_totals.iloc[0])
+            top_state_share = top_state_gmv / float(state_totals.sum()) if state_totals.sum() > 0 else 0.0
+            kpis.append(_kpi("top_state", "Top State/Region", top_state, top_state,
+                             f"State/region with highest {ml.lower()}.", f"argmax by {state_col}", state_col, "text"))
+            kpis.append(_kpi("top_state_share", "Top State/Region Share", top_state_share, fmt_pct(top_state_share),
+                             f"Share of total {ml.lower()} from top state/region.", "top state sum / grand total", state_col, "ratio"))
+
     miss_pct = float(df[f.metric].isna().mean()) if f.metric else None
     if miss_pct is not None:
         kpis.append(_kpi("metric_missing", f"{ml} Missing", miss_pct, fmt_pct(miss_pct, 2),
@@ -820,7 +1300,7 @@ def analyze(df: pd.DataFrame, hints: dict[str, Any] | None = None, *, sampled: b
     analysis = Analysis(
         fields=f, n_rows=n, n_cols=df.shape[1], sampled=sampled, kpis=kpis, timeseries=ts, segments=segs, cross=cross,
         dist=dist, corr=corr, customers=cust, missing=miss, insights=[], recommendations=[], notes=notes,
-        totals={"metric_total": total, "records": records},
+        totals={"metric_total": total, "records": distinct_orders},
     )
     analysis.insights = build_insights(analysis)
     analysis.recommendations = build_recommendations(analysis)
@@ -959,7 +1439,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         add("Customers", f"Repeat customer rate is {fmt_pct(cu['repeat_rate'])}",
             f"{cu['customers']:,} customers placed {cu['avg_orders_per_customer']:.2f} orders on average; the top 10% of customers account for "
             f"{fmt_pct(cu['top10pct_revenue_share'], 0) if cu.get('top10pct_revenue_share') is not None else 'n/a'} of value.",
-            "Low repeat rates make acquisition cost the main growth lever; high rates make retention the main lever.", "Customers",
+            "Use this repeat-purchase rate as the baseline for retention experiments. This dataset does not establish acquisition economics because campaign or marketing spend is not measured.", "Customers",
             82 if cu["repeat_rate"] < 0.2 else 60)
         seg = cu["segments"]
         if "At Risk" in seg.index and seg.loc["At Risk", "revenue_share"] >= 0.05:
@@ -1003,17 +1483,52 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
 
     if ts.get("available"):
         tr, mom, yoy, t12 = ts.get("trend"), ts.get("mom"), ts.get("yoy"), ts.get("t12m_growth")
-        declining = (t12 is not None and t12 < -0.05) or (yoy is not None and yoy < -0.05) or (tr and tr["significant"] and tr["direction"] == "down")
+        # Strict sign-consistency: separate long-term T12M from short-term MoM/YoY
+        t12_declining = t12 is not None and t12 < -0.05
+        yoy_declining = yoy is not None and yoy < -0.05
+        trend_declining = tr and tr["significant"] and tr["direction"] == "down"
+        declining = t12_declining or yoy_declining or trend_declining
+
         growing = (t12 is not None and t12 > 0.10) or (tr and tr["significant"] and tr["direction"] == "up" and (tr.get("pct_per_period") or 0) > 0.01)
+
         if declining:
-            ev = f"T12M {fmt_pct(t12, signed=True)}" if t12 is not None else f"YoY {fmt_pct(yoy, signed=True)}" if yoy is not None else "significant downward trend"
+            # Build evidence string that distinguishes long-term vs short-term
+            evidence_parts = []
+            if t12_declining:
+                evidence_parts.append(f"T12M {fmt_pct(t12, signed=True)}")
+            if yoy_declining:
+                evidence_parts.append(f"YoY {fmt_pct(yoy, signed=True)}")
+            if trend_declining and not t12_declining and not yoy_declining:
+                evidence_parts.append("significant downward trend (linear fit)")
+            ev = "; ".join(evidence_parts) if evidence_parts else "significant downward trend"
+
+            # Never say "falling" when T12M is positive - explicitly separate
+            if t12 is not None and t12 > 0 and (yoy_declining or (trend_declining and not t12_declining)):
+                rationale = f"{ml} shows a short-term dip ({ev}) but T12M remains positive ({fmt_pct(t12, signed=True)}). Investigate whether this is seasonal or a structural shift."
+            else:
+                rationale = f"{ml} is declining ({ev})."
+
             add(f"Diagnose the decline in {ml.lower()}",
                 f"Break the decline down by segment, product mix and channel to isolate where {ml.lower()} is being lost; compare the same mix year over year before setting targets.",
-                f"{ml} is falling ({ev}).", "High", "Medium", "Commercial analytics", f"{ml} (T12M)", "Trend")
+                rationale, "High", "Medium", "Commercial analytics", f"{ml} (T12M)", "Trend")
         elif growing:
+            # Build evidence string for growth too
+            evidence_parts = []
+            if t12 is not None and t12 > 0.10:
+                evidence_parts.append(f"T12M {fmt_pct(t12, signed=True)}")
+            if tr and tr["significant"] and tr["direction"] == "up" and (tr.get("pct_per_period") or 0) > 0.01:
+                evidence_parts.append(f"linear trend +{abs(tr.get('pct_per_period', 0))*100:.1f}% per period")
+            ev = "; ".join(evidence_parts) if evidence_parts else "significant upward trend"
+
+            # Note if short-term contradicts long-term
+            if mom is not None and mom < -0.05 and t12 is not None and t12 > 0:
+                rationale = f"{ml} is growing long-term ({ev}) but latest MoM is negative ({fmt_pct(mom, signed=True)}); verify sustainability."
+            else:
+                rationale = f"{ml} is rising ({ev})."
+
             add(f"Reinforce what is driving growth in {ml.lower()}",
                 "Identify which segments and periods contribute most of the growth and direct incremental budget and inventory to them.",
-                f"{ml} is rising ({fmt_pct(t12, signed=True) if t12 is not None else 'significant upward trend'}).", "Medium", "Low", "Commercial analytics", f"{ml} growth by segment", "Trend")
+                rationale, "Medium", "Low", "Commercial analytics", f"{ml} growth by segment", "Trend")
         if ts.get("anomalies"):
             per = ", ".join(x["period"] for x in ts["anomalies"][:3])
             add("Validate anomalous periods", f"Confirm with the business what happened in {per}; if the cause is a data issue, correct it at source.",
@@ -1060,7 +1575,9 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
 
     c = a.corr
     if c.get("available"):
-        p = next((p for p in c["pairs"] if abs(p["pearson"]) >= 0.5 and not p["possibly_derived"]), None)
+        lever_tokens = ("category", "product", "region", "state", "province", "country", "city", "payment", "seller", "freight", "shipping", "delivery", "sla", "service", "specialty", "provider", "payer", "portfolio", "fund", "instrument", "branch", "facility", "warehouse", "route", "carrier", "supplier", "vendor", "plan", "tier", "department", "channel", "campaign", "diagnosis", "program", "segment", "market", "territory")
+        p = next((p for p in c["pairs"] if abs(p["pearson"]) >= 0.5 and p.get("eligible_for_test")
+                  and any(token in compact(p["x"] + p["y"]) for token in lever_tokens)), None)
         if p:
             add(f"Test the link between {label(p['x'])} and {label(p['y'])}", "Design a controlled experiment or a regression with confounders before acting on this relationship.",
                 f"They correlate at r={p['pearson']:+.2f}; causality is unproven.", "Low", "Medium", "Analytics", "Experiment uplift", "Correlation")
@@ -1070,9 +1587,9 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
         add("Fix data capture for sparsely populated fields", "Make these fields mandatory or default-validated at the source system: " + ", ".join(bad["column"]) + ".",
             "Large missing shares limit what can be analysed.", "Medium", "Medium", "Data engineering / System owners", "Completeness %", "Quality")
 
-    add("Operationalise the KPI dashboard", "Schedule a monthly refresh of this analysis and review the KPI definitions with finance so everyone quotes the same numbers.",
-        "A repeatable, agreed set of metrics prevents conflicting reports.", "Low", "Low", "Analytics lead", "Dashboard adoption", "KPI_Summary")
-
+    # Keep action suggestions tied to operating levers with a measured field behind them.
+    lever_tokens = ("category", "product", "region", "state", "province", "country", "city", "payment", "seller", "freight", "shipping", "delivery", "sla", "service", "specialty", "provider", "payer", "portfolio", "fund", "instrument", "branch", "facility", "warehouse", "route", "carrier", "supplier", "vendor", "plan", "tier", "department", "channel", "campaign", "diagnosis", "program", "segment", "market", "territory")
+    recs = [r for r in recs if any(token in compact(" ".join(str(r.get(k, "")) for k in ("title", "action", "kpi_to_track", "evidence"))) for token in lever_tokens)]
     rank = {"High": 3, "Medium": 2, "Low": 1}
     recs.sort(key=lambda r: (-(rank[r["impact"]] * 2 - rank[r["effort"]]), r["title"]))
     for i, r in enumerate(recs, 1):

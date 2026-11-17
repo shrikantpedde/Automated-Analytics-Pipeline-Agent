@@ -162,7 +162,7 @@ def _sniff(head: bytes) -> str | None:
     return None
 
 
-def validate_csv(path: Path, max_report: int = 5) -> list[str]:
+def validate_csv(path: Path, max_report: int = 5, *, allow_header_only: bool = False) -> list[str]:
     path = Path(path)
     errs: list[str] = []
     if not path.is_file() or path.stat().st_size == 0:
@@ -220,7 +220,7 @@ def validate_csv(path: Path, max_report: int = 5) -> list[str]:
         errs.append(f"{path.name}: {n_ragged} ragged row(s); e.g. " + "; ".join(bad_rows)[:300])
     if mojibake:
         errs.append(f"{path.name}: {mojibake} row(s) show mojibake (UTF-8 decoded as cp1252 somewhere upstream)")
-    if n_rows == 0:
+    if n_rows == 0 and not allow_header_only:
         errs.append(f"{path.name}: header only, no data rows")
     return errs
 
@@ -318,7 +318,7 @@ def validate_html(path: Path) -> list[str]:
 
 
 def validate_ipynb(path: Path) -> list[str]:
-    """Validate Jupyter notebook file."""
+    """Validate Jupyter notebook file (syntax + execution)."""
     path = Path(path)
     if not path.is_file() or path.stat().st_size == 0:
         return [f"{path.name}: missing or empty"]
@@ -344,6 +344,23 @@ def validate_ipynb(path: Path) -> list[str]:
         return [f"{path.name}: not valid UTF-8 ({exc.reason})"]
     except json.JSONDecodeError as exc:
         return [f"{path.name}: invalid JSON ({exc})"]
+
+    # Execute notebook to verify it runs end-to-end (critical for deliverable quality)
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["jupyter", "nbconvert", "--to", "notebook", "--execute", "--inplace", "--output", "/dev/null", str(path)],
+            capture_output=True, text=True, timeout=300
+        )
+        if result.returncode != 0:
+            errs.append(f"{path.name}: execution failed: {result.stderr[:500]}")
+    except FileNotFoundError:
+        LOG.warning("jupyter nbconvert not available; skipping execution validation for %s", path.name)
+    except subprocess.TimeoutExpired:
+        errs.append(f"{path.name}: execution timed out (300s)")
+    except Exception as exc:
+        errs.append(f"{path.name}: execution error: {exc}")
+
     return errs
 
 
@@ -594,7 +611,14 @@ def package(output_dir: Path, zip_name: str = "deliverables.zip", require_parque
             errors.append(f"{name}: expected deliverable is missing")
             continue
         validator = validators.get(kind)
-        if validator:
+        if kind == "csv":
+            # Empty recommendations/findings/issues are valid when no evidence
+            # met the thresholds; the header still documents the schema.
+            errors += validate_csv(
+                p,
+                allow_header_only=name in {"recommendations.csv", "insights.csv", "data_issues_register.csv"},
+            )
+        elif validator:
             errors += validator(p)
         else:
             LOG.warning("no validator for %s (%s)", name, kind)

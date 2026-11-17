@@ -18,6 +18,18 @@ def available() -> bool:
 NAVY, BLUE, ORANGE, INK, MUTED = (0x1B, 0x36, 0x5D), (0x2A, 0x78, 0xD6), (0xEB, 0x68, 0x34), (0x1A, 0x20, 0x2C), (0x71, 0x80, 0x96)
 
 
+def title_case_metric(text: str) -> str:
+    """Title-case metric names properly, keeping acronyms uppercase."""
+    words = text.split()
+    result = []
+    for w in words:
+        if w.isupper() and len(w) > 1:
+            result.append(w)
+        else:
+            result.append(w.capitalize())
+    return " ".join(result)
+
+
 def build_deck(path: Path, ctx: PackageContext) -> Path:
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
@@ -110,8 +122,8 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     if ts.get("available"):
         ser = ts["series"]
         tr = ts.get("trend")
-        headline = f"{ml} " + (f"is trending {tr['direction']}" if tr and tr["significant"] else "shows no reliable trend")
-        s = slide(headline, ("Partial periods excluded from growth maths; " if ser["partial"].any() else "") + f"{ts['n_complete']} complete {ts['grain_name'].lower()}s")
+        headline = f"{title_case_metric(ml)} " + (f"is trending {tr['direction']}" if tr and tr["significant"] else "shows no reliable trend")
+        s = slide(headline, ("Partial periods excluded from growth maths; " if ser["partial"].any() else "") + f"{ts['n_complete']} complete {title_case_metric(ts['grain_name'].lower())}s")
         cd = CategoryChartData()
         cd.categories = [str(p) for p in ser.index]
         cd.add_series(ml, [float(v) if v == v else None for v in ser["value"]])
@@ -151,8 +163,8 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         sg = a.segments[0]
         t = sg["table"].iloc[:8]
         lead = str(t.index[0])
-        s = slide(f"{lead} leads {label(sg['dim'])}" + (f" with {fmt_pct(sg['top1_share'], 0)} of {ml.lower()}" if sg.get("top1_share") is not None else ""),
-                  f"{ml} by {label(sg['dim'])}, top {len(t)} of {sg['n_segments']}")
+        s = slide(f"{lead} leads {label(sg['dim'])}" + (f" with {fmt_pct(sg['top1_share'], 0)} of {title_case_metric(ml).lower()}" if sg.get("top1_share") is not None else ""),
+                  f"{title_case_metric(ml)} by {label(sg['dim'])}, top {len(t)} of {sg['n_segments']}")
         cd = CategoryChartData()
         cd.categories = [str(i) for i in t.index][::-1]
         cd.add_series(ml, [float(v) for v in t["value"]][::-1])

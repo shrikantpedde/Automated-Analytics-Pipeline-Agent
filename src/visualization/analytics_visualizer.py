@@ -162,6 +162,7 @@ def _require(df: pd.DataFrame, columns: list[str], name: str) -> pd.DataFrame:
 def _horizontal_bar(
     df: pd.DataFrame, label_col: str, title: str, subtitle: str, xlabel: str,
     total: float, path: Path, top_n: int,
+    stat_suffix: str = "",
 ) -> Path:
     data = df.sort_values("gmv", ascending=False).head(top_n).iloc[::-1]  # largest on top
     n = len(data)
@@ -181,7 +182,11 @@ def _horizontal_bar(
         ax.set_xlabel(xlabel)
         ax.set_ylabel("")
         ax.set_title(title, loc="left", pad=26)
-        ax.text(0, 1.02, subtitle, transform=ax.transAxes, fontsize=9.5, color=GREY, va="bottom")
+        # Add n= and stat info to subtitle
+        full_subtitle = subtitle
+        if stat_suffix:
+            full_subtitle += f"  {stat_suffix}"
+        ax.text(0, 1.02, full_subtitle, transform=ax.transAxes, fontsize=9.5, color=GREY, va="bottom")
         for bar, val in zip(bars, values):
             share = (val / total) if total else 0.0
             ax.text(
