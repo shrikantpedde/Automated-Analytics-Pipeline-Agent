@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import traceback
@@ -39,7 +40,7 @@ from .context import PackageContext
 from .dashboard_html import build_dashboard_html
 from .docs import (analysis_sql, build_assumptions, build_dictionary, deliverables_index, kpi_definitions, lineage_md, make_charts,
                    reconcile)
-from .engine import (Analysis, analyze, as_jsonable, detect_fields, impact_effort_lines, is_sensitive)
+from .engine import (Analysis, analyze, as_jsonable, compute_product_revenue, detect_fields, impact_effort_lines, is_sensitive)
 from .quality import audit_issues, cleaning_log, column_quality, issues_register, overall_score, table_scorecard
 from .excel_dashboard import build_excel_dashboard
 from .notebook import build_notebook
@@ -113,6 +114,7 @@ def _build_audit_context(
         semantic["primary_event_timestamp"] = source_profile.get("primary_event_timestamp") or semantic.get("primary_event_timestamp")
 
     table_audits = metric_doc.get("tables") or {}
+    dataset_reconciliation = metric_doc.get("dataset_reconciliation") or {}
     domain_metric_audit = metric_doc.get("domain_metric_audit") or {}
     table_audit = table_audits.get(fact_table, {}) if isinstance(table_audits, dict) else {}
     if not table_audit and isinstance(table_audits, dict):
@@ -182,9 +184,12 @@ def _build_audit_context(
         }
     if not total_ingested:
         total_ingested = int(len(frame))
+    row_reconciliation = dataset_reconciliation.get("row_counts") or {}
+    full_eligible_rows = int(row_reconciliation.get("eligible_rows", getattr(frame, "attrs", {}).get("source_row_count", len(frame))) or 0)
     eligibility = {
         "total_ingested_rows": total_ingested,
-        "eligible_rows_analyzed": int(len(frame)),
+        "eligible_rows_analyzed": full_eligible_rows,
+        "analysis_rows_loaded": int(len(frame)),
         "quarantined_rows": total_quarantined,
         "quarantined_by_reason": quarantined_by_reason,
         "tables": tables,
@@ -206,6 +211,8 @@ def _build_audit_context(
         "hard_blocks": hard_blocks,
         "soft_caveats": soft_caveats,
         "eligibility": eligibility,
+        "dataset_reconciliation": dataset_reconciliation,
+        "blocked_joins": metric_doc.get("blocked_joins") or [],
     }
     return semantic, audit
 
@@ -233,16 +240,20 @@ def _load_frame(path: Path) -> tuple[pd.DataFrame, bool]:
         conn = duckdb.connect(database=":memory:", config={"memory_limit": "1GB"})
         try:
             conn.execute(
-                f"CREATE VIEW _analysis_source AS SELECT * FROM read_csv_auto({path_sql}, sample_size=20000)"
+                f"CREATE VIEW _analysis_source AS SELECT * FROM read_csv_auto({path_sql}, sample_size=-1)"
             )
             source_rows = int(conn.execute("SELECT COUNT(*) FROM _analysis_source").fetchone()[0])
             described = conn.execute("DESCRIBE SELECT * FROM _analysis_source").fetchall()
             # Long comments/descriptions are inspected by the upstream quality profiler,
             # but loading every string into pandas adds cost without improving the KPI model.
+            # EXCEPTION: Keep Description when StockCode exists for product revenue analysis.
+            column_names = [str(column[0]) for column in described]
+            has_stock_code = any(re.search(r"(stockcode|itemcode|sku|productcode|itemid)", str(col[0]).casefold()) for col in described)
             analysis_columns = [
                 str(column[0]) for column in described
                 if classify_column_role(str(column[0]), dtype=str(column[1])) != "free_text"
-            ] or [str(column[0]) for column in described]
+                or (has_stock_code and "description" in str(column[0]).casefold())
+            ] or column_names
             row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
             sampled = source_rows > row_limit
             projection = ", ".join('"' + column.replace('"', '""') + '"' for column in analysis_columns)
@@ -260,10 +271,13 @@ def _load_frame(path: Path) -> tuple[pd.DataFrame, bool]:
         # Keep a memory bound even when DuckDB is unavailable or a particular CSV
         # dialect defeats inference. The primary large-file path still requires DuckDB.
         header = pd.read_csv(path, nrows=0)
+        column_names = [str(column) for column in header.columns]
+        has_stock_code = any(re.search(r"(stockcode|itemcode|sku|productcode|itemid)", str(col).casefold()) for col in column_names)
         analysis_columns = [
             str(column) for column in header.columns
             if classify_column_role(str(column)) != "free_text"
-        ] or list(header.columns)
+            or (has_stock_code and "description" in str(column).casefold())
+        ] or column_names
         row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
         df = pd.read_csv(path, low_memory=False, nrows=row_limit + 1, usecols=analysis_columns)
         source_rows = len(df)
@@ -392,6 +406,15 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
     """Preserve domain-specific tables or derive generic aggregations from the loaded data."""
     a, frame = ctx.analysis, ctx.frame
     written: list[str] = []
+
+    # Always write product_revenue.csv if product data is available
+    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
+        prod_path = run_dir / "product_revenue.csv"
+        prod_cols = ["StockCode", "Description", "Total Revenue", "Units Sold", "Order Count", "Revenue Share %", "Cumulative Pareto %"]
+        prod_data = ctx.product_revenue[[c for c in prod_cols if c in ctx.product_revenue.columns]]
+        _csv_safe(prod_data).to_csv(prod_path, index=False, encoding="utf-8")
+        written.append("product_revenue.csv")
+
     existing_outputs: dict[str, bool] = {}
     for filename in ("category_revenue.csv", "category_performance.csv"):
         path = run_dir / filename
@@ -401,11 +424,20 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
             existing_outputs[filename] = False
 
     if all(existing_outputs.values()):
-        return ["category_revenue.csv", "category_performance.csv"]
+        return list(dict.fromkeys(written + ["category_revenue.csv", "category_performance.csv"]))
 
+    has_product_perf = hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty
     dimension = next((name for name in a.fields.dims if name in frame.columns and name in ctx.safe_columns), None)
-    metric = a.fields.metric if a.fields.metric in frame.columns else None
-    if dimension:
+    is_geo_dim = bool(dimension and re.search(r"country|nation|state|region|city|geo", str(dimension).lower()))
+
+    if has_product_perf and (is_geo_dim or not dimension or "category" not in str(dimension).lower()):
+        # Use product revenue directly; keep minimal columns for clean output
+        prod_cols = ["StockCode", "Description", "Total Revenue", "Units Sold", "Order Count", "Revenue Share %", "Cumulative Pareto %"]
+        summary = ctx.product_revenue[[c for c in prod_cols if c in ctx.product_revenue.columns]].copy()
+        summary["measure_total"] = summary["Total Revenue"]
+        summary = summary.sort_values("measure_total", ascending=False, kind="stable").reset_index(drop=True)
+    elif dimension:
+        metric = a.fields.metric if a.fields.metric in frame.columns else None
         group_labels = frame[dimension].astype("string").fillna("(Missing)")
         working = frame.assign(_analysis_segment=group_labels)
         grouped = working.groupby("_analysis_segment", dropna=False, sort=False)
@@ -626,7 +658,15 @@ def build_analyst_package(
                     kpi["source_columns"] = ", ".join(definition.get("source_columns") or [])
                     kpi["definition"] = f"Verified derived measure; formula: {definition['exact_expression']}."
         cohort_payload = cohort_rfm or _read_json(run_dir / "cohort_rfm.json")
-        if analysis.customers.get("hard_block"):
+        full_rfm_available = (
+            isinstance(cohort_payload, dict)
+            and cohort_payload.get("status") in {"ok", "partial"}
+            and isinstance(cohort_payload.get("rfm"), dict)
+            and bool(cohort_payload["rfm"].get("segments"))
+        )
+        if full_rfm_available:
+            audit_context.pop("rfm_block", None)
+        elif analysis.customers.get("hard_block"):
             audit_context["rfm_block"] = analysis.customers.get("block_reason")
         elif not audit_context.get("metric_reportable", True) and analysis.fields.entity and analysis.fields.date:
             reason = "; ".join(item.get("message", "Metric verification failed.") for item in audit_context.get("hard_blocks", []))
@@ -634,13 +674,24 @@ def build_analyst_package(
         elif isinstance(cohort_payload, dict) and cohort_payload.get("status") == "blocked":
             audit_context["rfm_block"] = cohort_payload.get("reason") or cohort_payload.get("metric_block") or "RFM was blocked by verification."
         rfm_caveats = []
-        if analysis.customers.get("missing_entity_rows"):
-            rfm_caveats.append(
-                f"{int(analysis.customers['missing_entity_rows']):,} rows lack the entity identifier "
-                f"({float(analysis.customers.get('missing_entity_rate', 0)):.1%}); they are excluded from customer-level results."
-            )
         if isinstance(cohort_payload, dict):
             rfm_caveats.extend(str(item) for item in cohort_payload.get("caveats", []) or [])
+            dq = cohort_payload.get("data_quality") or {}
+            if dq.get("rows_missing_customer_id") and not cohort_payload.get("caveats"):
+                excluded_rows = int(dq.get("rows_missing_customer_id") or 0)
+                total_rows = int(dq.get("input_rows") or len(frame))
+                row_rate = float(dq.get("missing_customer_id_rate") or 0.0)
+                excluded_revenue = float(dq.get("revenue_missing_customer_id") or 0.0)
+                revenue_rate = dq.get("missing_customer_revenue_rate")
+                revenue_text = f"; excluded revenue was {excluded_revenue:,.2f} source-currency units ({float(revenue_rate):.1%} of total revenue)" if revenue_rate is not None else f"; excluded revenue was {excluded_revenue:,.2f} source-currency units"
+                rfm_caveats.append(f"Excluded {excluded_rows:,} of {total_rows:,} rows ({row_rate:.1%}) with missing customer IDs{revenue_text}. RFM includes identified customers only.")
+        if not rfm_caveats and analysis.customers.get("missing_entity_rows"):
+            missing_rows = int(analysis.customers["missing_entity_rows"])
+            missing_rate = float(analysis.customers.get("missing_entity_rate", 0))
+            missing_revenue = float(analysis.customers.get("missing_entity_metric") or 0)
+            revenue_rate = analysis.customers.get("missing_entity_metric_rate")
+            revenue_text = f"; excluded revenue was {missing_revenue:,.2f} source-currency units ({float(revenue_rate):.1%} of total revenue)" if revenue_rate is not None else f"; excluded revenue was {missing_revenue:,.2f} source-currency units"
+            rfm_caveats.append(f"Excluded {missing_rows:,} of {analysis.n_rows:,} rows ({missing_rate:.1%}) with missing customer IDs{revenue_text}. RFM includes identified customers only.")
         if rfm_caveats:
             audit_context["rfm_caveats"] = list(dict.fromkeys(rfm_caveats))
     except Exception as exc:  # the analysis itself failed: nothing else can be built
@@ -662,6 +713,7 @@ def build_analyst_package(
         chart_titles=dict(chart_titles or {}),
         cohort_rfm=dict(cohort_payload or {}),
         audit=audit_context,
+        product_revenue=compute_product_revenue(frame, analysis.fields, top_n=20),
     )
     if extra_insights:
         ctx.extra_insights = [{"id": f"PIP-{i:02d}", "category": "Pipeline", "title": str(t)[:80], "finding": str(t), "so_what": "Domain finding from the pipeline analysis.",

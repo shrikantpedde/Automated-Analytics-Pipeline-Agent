@@ -131,7 +131,12 @@ def column_quality(quality: dict[str, Any], profiles: dict[str, Any], today: dat
             flags = []
             distinct = int(c.get("distinct_count", 0) or 0)
             nn = n - int(c.get("null_count", 0) or 0)
-            if distinct <= 1 and nn:
+            # A column is only "constant" when it has a single value *after* cleaning.
+            # A text column whose distinct count was measured on the pre-cleaning frame
+            # (before imputation filled blanks) is not constant even if the stale
+            # distinct_count reads as 1.
+            is_text = str(typ).upper().startswith(("VARCHAR", "STRING", "TEXT"))
+            if distinct <= 1 and nn and not (is_text and int(c.get("null_count", 0) or 0) > 0):
                 flags.append("constant")
             if _num(c.get("null_percent")) >= 30:
                 flags.append("high_missing")

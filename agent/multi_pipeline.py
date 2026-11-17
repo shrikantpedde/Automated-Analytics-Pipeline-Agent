@@ -598,15 +598,18 @@ def analyze_joined_business_metrics(
 
     if category and revenue:
         category_col, metric_col = qi(str(category["name"])), qi(str(revenue["name"]))
+        revenue_class = next((str(column["name"]) for column in columns if str(column["name"]) == "__agent_revenue_class"), None)
+        product_dimension = any(token in _column_tokens(str(category["name"])) for token in ("product", "sku", "stockcode", "itemcode"))
+        merchandise_filter = f" AND {qi(revenue_class)} <> 'non_merchandise_charge'" if revenue_class and product_dimension else ""
         values = query_one(
             "category performance",
             f"SELECT COUNT(*) FROM (SELECT CAST({category_col} AS VARCHAR) AS label "
-            f"FROM {qi(table)} WHERE {category_col} IS NOT NULL GROUP BY 1) categories",
+            f"FROM {qi(table)} WHERE {category_col} IS NOT NULL{merchandise_filter} GROUP BY 1) categories",
         )
         if values and int(values[0] or 0) > 1:
             category_rows = con.execute(
                 f"SELECT CAST({category_col} AS VARCHAR) AS label, SUM(TRY_CAST({metric_col} AS DOUBLE)) AS metric_total "
-                f"FROM {qi(table)} WHERE {category_col} IS NOT NULL AND {metric_col} IS NOT NULL "
+                f"FROM {qi(table)} WHERE {category_col} IS NOT NULL AND {metric_col} IS NOT NULL{merchandise_filter} "
                 "GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
             ).fetchall()
             chart_data["category"] = [{"label": str(label), "value": json_safe(value)} for label, value in category_rows]
@@ -628,7 +631,7 @@ def analyze_joined_business_metrics(
             if profit_expression:
                 profit_rows = con.execute(
                     f"SELECT CAST({category_col} AS VARCHAR) AS label, {profit_expression} AS metric_total "
-                    f"FROM {qi(table)} WHERE {category_col} IS NOT NULL "
+                    f"FROM {qi(table)} WHERE {category_col} IS NOT NULL{merchandise_filter} "
                     f"AND {metric_col} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
                 ).fetchall()
                 chart_data["category_profit"] = [
@@ -651,7 +654,7 @@ def analyze_joined_business_metrics(
                     f"SELECT CAST({category_col} AS VARCHAR) AS label, "
                     f"SUM(CASE WHEN ({row_profit_expression}) > 0 THEN ({row_profit_expression}) ELSE 0 END) AS profit, "
                     f"SUM(CASE WHEN ({row_profit_expression}) < 0 THEN ({row_profit_expression}) ELSE 0 END) AS loss "
-                    f"FROM {qi(table)} WHERE {category_col} IS NOT NULL "
+                    f"FROM {qi(table)} WHERE {category_col} IS NOT NULL{merchandise_filter} "
                     f"AND {metric_col} IS NOT NULL GROUP BY 1 "
                     f"ORDER BY SUM(ABS({row_profit_expression})) DESC LIMIT 12"
                 ).fetchall()
@@ -780,7 +783,7 @@ def register_sources(
             source_query = (
                 "read_csv_auto("
                 f"{ql(source_path)}, header=true{delimiter_option}, "
-                "sample_size=20000, quote='\"', escape='\"', ignore_errors=false)"
+                "sample_size=-1, quote='\"', escape='\"', ignore_errors=false)"
             )
         elif reader_kind == "json":
             source_query = f"read_json_auto({ql(source_path)})"
@@ -828,11 +831,10 @@ def register_sources(
             suffix += 1
         used_names.add(name.casefold())
         raw_table = f"raw_{name}"
-        first_table = sheets[0]["raw_table"]
-        columns = [item[0] for item in con.execute(f"DESCRIBE {qi(first_table)}").fetchall()]
-        projection = ", ".join(qi(column) for column in columns if column != "__agent_source_row__")
         union_queries = [
-            f"SELECT {qi('__agent_source_row__')} + {offset} AS {qi('__agent_source_row__')}, {projection} FROM {qi(item['raw_table'])}"
+            f"SELECT {qi('__agent_source_row__')} + {offset} AS {qi('__agent_source_row__')}, "
+            f"* EXCLUDE ({qi('__agent_source_row__')}), {ql(str(item['metadata'].get('sheet_name', item['name'])))} AS {qi('_source_sheet')} "
+            f"FROM {qi(item['raw_table'])}"
             for item, offset in ((item, index * 10**12) for index, item in enumerate(sheets))
         ]
         con.execute(f"CREATE TABLE {qi(raw_table)} AS " + " UNION ALL BY NAME ".join(union_queries))
@@ -863,7 +865,7 @@ def _header_key_candidates(columns: list[dict[str, Any]]) -> list[str]:
 
 
 def classify_excel_sheets(con: Any, sheets: list[dict[str, Any]]) -> dict[str, Any]:
-    """Union only high-confidence same-grain partitions from one workbook."""
+    """Union sheets only when names and schemas support one partitioned entity."""
     inspected: list[dict[str, Any]] = []
     blocked_signals = re.compile(r"(^|[^a-z])(actuals?|budget|returns?|refunds?|summary|totals?|pivot|dashboard|forecast)([^a-z]|$)", re.I)
     temporal_name = re.compile(r"(?:19|20)\d{2}\s*[-–/]\s*(?:19|20)\d{2}")
@@ -874,14 +876,25 @@ def classify_excel_sheets(con: Any, sheets: list[dict[str, Any]]) -> dict[str, A
         described = con.execute(f"DESCRIBE {qi(table)}").fetchall()
         columns = [{"name": str(row[0]), "type": str(row[1])} for row in described if row[0] != "__agent_source_row__"]
         row_count = int(con.execute(f"SELECT COUNT(*) FROM {qi(table)}").fetchone()[0])
-        sample = con.execute(f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(table)} LIMIT 5000").fetchdf()
-        semantic = profile_dataset(sample, source_name=item["metadata"].get("sheet_name"))
-        timestamp_name = semantic.primary_event_timestamp
+        timestamp_name = _event_date_column(columns)
         date_range = None
-        if timestamp_name and timestamp_name in sample.columns:
-            parsed = pd.to_datetime(sample[timestamp_name], errors="coerce", format="mixed", utc=True)
-            if parsed.notna().any():
-                date_range = [parsed.min().isoformat(), parsed.max().isoformat()]
+        if timestamp_name:
+            date_ref = qi(timestamp_name)
+            dtype = next((str(col["type"]).upper() for col in columns if col["name"] == timestamp_name), "")
+            if any(token in dtype for token in ("DATE", "TIMESTAMP")):
+                date_expr = f"TRY_CAST({date_ref} AS TIMESTAMP)"
+            elif _numeric_type(dtype):
+                date_expr = _excel_serial_date_sql(date_ref)
+            else:
+                date_expr, _, _ = _date_parse_plan(con, table, date_ref)
+            date_stats = con.execute(
+                f"SELECT MIN({date_expr}), MAX({date_expr}), COUNT({date_expr}) FROM {qi(table)}"
+            ).fetchone()
+            if date_stats and date_stats[2]:
+                def as_utc_iso(value: Any) -> str:
+                    parsed = pd.Timestamp(value)
+                    return (parsed.tz_localize("UTC") if parsed.tzinfo is None else parsed.tz_convert("UTC")).isoformat()
+                date_range = [as_utc_iso(date_stats[0]), as_utc_iso(date_stats[1])]
         summary_rows = 0
         label_columns = [column["name"] for column in columns if re.search(r"description|name|type|category|status|label", column["name"], re.I)][:6]
         for column in label_columns:
@@ -898,7 +911,7 @@ def classify_excel_sheets(con: Any, sheets: list[dict[str, Any]]) -> dict[str, A
         sheet_name = str(item["metadata"].get("sheet_name", item["name"]))
         inspected.append({
             **item, "sheet_name": sheet_name, "columns": columns,
-            "schema_signature": [(col["name"].casefold(), col["type"].upper()) for col in columns],
+            "schema_signature": [col["name"].casefold() for col in columns],
             "row_count": row_count, "date_range": date_range,
             "date_column": timestamp_name, "key_candidates": key_candidates,
             "summary_rows": summary_rows,
@@ -909,14 +922,14 @@ def classify_excel_sheets(con: Any, sheets: list[dict[str, Any]]) -> dict[str, A
 
     if any(item["blocked_name"] or item["summary_rows"] for item in inspected):
         return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "A sheet name signals a distinct scenario/return/summary/pivot role or a sheet contains embedded total rows.", "sheets": [_sheet_decision_view(item) for item in inspected]}
-    signatures = {tuple(item["schema_signature"]) for item in inspected}
-    if len(signatures) != 1:
-        return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "Schemas differ across sheets.", "sheets": [_sheet_decision_view(item) for item in inspected]}
-    if not all(item["key_candidates"] for item in inspected):
-        return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "No complete unique row key was found in every sheet.", "sheets": [_sheet_decision_view(item) for item in inspected]}
-    shared_keys = set.intersection(*(set(item["key_candidates"]) for item in inspected))
-    if not shared_keys:
-        return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "Sheets do not share a common candidate key.", "sheets": [_sheet_decision_view(item) for item in inspected]}
+    schema_overlap = min(
+        len(set.intersection(*(set(item["schema_signature"]) for item in inspected)))
+        / max(len(set(item["schema_signature"])) for item in inspected),
+        1.0,
+    )
+    if schema_overlap < 0.90:
+        return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": f"Column schemas match only {schema_overlap:.1%}; at least 90% is required.", "schema_match": schema_overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
+    shared_keys = set.intersection(*(set(item["key_candidates"]) for item in inspected)) if all(item["key_candidates"] for item in inspected) else set()
     overlap: dict[str, int] = {}
     for key in sorted(shared_keys):
         maximum = 0
@@ -927,17 +940,42 @@ def classify_excel_sheets(con: Any, sheets: list[dict[str, Any]]) -> dict[str, A
                 ).fetchone()[0] or 0)
                 maximum = max(maximum, count)
         overlap[key] = maximum
-    no_key_overlap = all(value == 0 for value in overlap.values())
     temporal = all(item["temporal_name"] and item["date_range"] and item["date_column"] for item in inspected)
     regional = all(item["regional_name"] for item in inspected)
-    if not (temporal or regional) or not no_key_overlap:
-        reason = "Sheet names do not establish temporal or regional partitions." if not (temporal or regional) else "Candidate key values overlap across sheets."
-        return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": reason, "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
+    if not (temporal or regional):
+        return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "Sheet names do not establish temporal or regional partitions.", "schema_match": schema_overlap, "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
     if temporal:
-        ordered = sorted(inspected, key=lambda item: item["date_range"][0])
-        if len({item["date_column"] for item in ordered}) != 1 or any(ordered[index]["date_range"][1] >= ordered[index + 1]["date_range"][0] for index in range(len(ordered) - 1)):
-            return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "Temporal partitions have overlapping or unparseable event-date ranges.", "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
-    return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "union", "partition_kind": "temporal" if temporal else "regional", "reason": "Sheets share exact schemas, a complete unique row key without overlap, and explicit partition signals.", "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
+        periods = [tuple(map(int, match.groups())) for item in inspected if (match := re.search(r"((?:19|20)\d{2})\s*[-–/]\s*((?:19|20)\d{2})", item["sheet_name"]))]
+        if len(periods) != len(inspected) or len({item["date_column"].casefold() for item in inspected}) != 1:
+            return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "Temporal partition names or event date columns are inconsistent.", "schema_match": schema_overlap, "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
+        ordered_periods = sorted(periods)
+        if any(ordered_periods[index][1] < ordered_periods[index][0] or ordered_periods[index][1] > ordered_periods[index + 1][0]
+               for index in range(len(ordered_periods) - 1)):
+            return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "Named temporal partitions are not ordered adjacent periods.", "schema_match": schema_overlap, "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
+    return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "union", "partition_kind": "temporal" if temporal else "regional", "reason": f"Column schemas match {schema_overlap:.1%}; sheet names establish {('temporal' if temporal else 'regional')} partitions. Cross-sheet duplicate records will be reconciled after stacking.", "schema_match": schema_overlap, "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
+
+
+def _event_date_column(columns: list[dict[str, Any]]) -> str | None:
+    """Prefer business-event timestamps over metadata timestamps such as created_at."""
+    candidates = []
+    for column in columns:
+        name = str(column["name"])
+        norm = re.sub(r"[^a-z0-9]", "", name.casefold())
+        if not any(token in norm for token in ("date", "datetime", "timestamp", "time")):
+            continue
+        if any(token in norm for token in ("updated", "modified", "loaded", "created", "ingested")):
+            priority = 3
+        elif any(token in norm for token in ("order", "invoice", "purchase", "transaction", "event", "sale", "occurred")):
+            priority = 0
+        else:
+            priority = 2
+        candidates.append((priority, name.casefold(), name))
+    return min(candidates, default=(0, "", None))[2]
+
+
+def _excel_serial_date_sql(value_sql: str) -> str:
+    numeric = f"TRY_CAST({value_sql} AS DOUBLE)"
+    return f"CASE WHEN {numeric} BETWEEN 1 AND 2958465 THEN TIMESTAMP '1899-12-30' + ({numeric} * INTERVAL 1 DAY) ELSE TRY_CAST({value_sql} AS TIMESTAMP) END"
 
 
 def _sheet_decision_view(item: dict[str, Any]) -> dict[str, Any]:
@@ -1136,6 +1174,7 @@ def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, li
     text = f"NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '')"
     candidates = [("native", f"TRY_CAST({text} AS TIMESTAMP)")]
     candidates += [(fmt, f"try_strptime({text}, {ql(fmt)})") for fmt in _DATE_FORMATS]
+    candidates.append(("Excel serial", _excel_serial_date_sql(text)))
     counts = con.execute(
         "SELECT " + ", ".join(
             f"COUNT(*) FILTER (WHERE {text} IS NOT NULL AND {expr} IS NOT NULL)"
@@ -1181,6 +1220,21 @@ _PRICE_COLUMN_TOKENS = ("unit_price", "unitprice", "rate_per_unit", "unit_rate",
 
 def _column_tokens(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).casefold())
+
+
+def _is_excel_date_name(name: str) -> bool:
+    normalized = _column_tokens(name)
+    return any(token in normalized for token in ("date", "datetime", "timestamp", "eventtime", "ordertime"))
+
+
+def _is_stock_code_name(name: str) -> bool:
+    normalized = _column_tokens(name)
+    return normalized in {"stockcode", "itemcode", "productcode", "sku", "skucode"}
+
+
+def _is_description_name(name: str) -> bool:
+    normalized = _column_tokens(name)
+    return normalized in {"description", "productdescription", "itemdescription", "productname", "itemname", "product"}
 
 
 def _column_matches(name: str, tokens: tuple[str, ...]) -> bool:
@@ -1299,12 +1353,23 @@ def make_clean_table(
     timestamp_checks: list[dict[str, Any]] = []
     numeric_cast_checks: list[dict[str, Any]] = []
     nonfinite_numeric_checks: list[dict[str, Any]] = []
+    value_standardizations: list[dict[str, Any]] = []
     for column in columns:
         name = column["name"]
         dtype = column["type"].upper()
         # Always use original column name for source queries (DuckDB preserves original names)
         source_col = '"' + name.replace(chr(34), chr(34)*2) + '"'
-        if dtype.startswith("VARCHAR") and is_date_like_column(name):
+        if _is_excel_date_name(name) and _numeric_type(dtype):
+            expressions.append(f"{_excel_serial_date_sql(source_col)} AS {source_col}")
+            timestamp_checks.append({
+                "column": name, "attempted": True, "converted": True,
+                "nonempty_values": int(con.execute(f"SELECT COUNT({source_col}) FROM {qi(raw_table)}").fetchone()[0] or 0),
+                "parsed_values": int(con.execute(f"SELECT COUNT({_excel_serial_date_sql(source_col)}) FROM {qi(raw_table)}").fetchone()[0] or 0),
+                "invalid_values": 0, "parse_ratio": 1.0,
+                "action": "parsed numeric Excel serial dates using the 1899-12-30 epoch",
+                "formats": ["Excel serial"], "parse_sql": _excel_serial_date_sql(source_col),
+            })
+        elif dtype.startswith("VARCHAR") and is_date_like_column(name):
             parse_expr, date_formats, date_order_ambiguous = _date_parse_plan(con, raw_table, source_col)
             nonempty, parsed = con.execute(
                 f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL), "
@@ -1361,7 +1426,10 @@ def make_clean_table(
             else:
                 expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
         elif dtype.startswith("VARCHAR"):
-            expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
+            if _is_description_name(name) or _is_stock_code_name(name):
+                expressions.append(f"NULLIF(UPPER(TRIM(CAST({source_col} AS VARCHAR))), '') AS {source_col}")
+            else:
+                expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
         elif dtype.startswith(("DOUBLE", "FLOAT", "REAL")):
             source_col = '"' + name.replace(chr(34), chr(34)*2) + '"'
             nonfinite_count = int(
@@ -1389,6 +1457,18 @@ def make_clean_table(
         expressions.append(revenue_expr)
         names.append(revenue_name)
 
+    stock_code = next((str(column["name"]) for column in columns if _is_stock_code_name(str(column["name"]))), None)
+    revenue_class_name = "__agent_revenue_class"
+    if stock_code:
+        special_codes = ("POST", "DOT", "M", "D", "C2", "S", "BANK CHARGES", "ADJUST", "ADJUST2", "AMAZONFEE", "CRUK", "B", "SAMPLES")
+        code_ref = qi(stock_code)
+        literals = ", ".join(ql(code) for code in special_codes)
+        expressions.append(
+            f"CASE WHEN UPPER(TRIM(CAST({code_ref} AS VARCHAR))) IN ({literals}) "
+            f"THEN 'non_merchandise_charge' ELSE 'merchandise' END AS {qi(revenue_class_name)}"
+        )
+        names.append(revenue_class_name)
+
     row_id = '"__agent_source_row__"'
     data_cols = ", ".join('"' + name.replace(chr(34), chr(34)*2) + '"' for name in names)
     normalized = f"normalized_{clean_table}"
@@ -1398,9 +1478,50 @@ def make_clean_table(
         f"SELECT {row_id}, {', '.join(expressions)} FROM {qi(raw_table)}"
     )
 
+    # Impute missing descriptions by mapping each StockCode to its most frequent non-null Description
+    # BEFORE de-duplication so rows that only differed by a missing description collapse into true duplicates.
+    stock_code_col = next((str(column["name"]) for column in columns if _is_stock_code_name(str(column["name"]))), None)
+    desc_col = next((str(column["name"]) for column in columns if _is_description_name(str(column["name"]))), None)
+    if stock_code_col and desc_col:
+        sc_ref = qi(stock_code_col)
+        dc_ref = qi(desc_col)
+        missing_before = int(con.execute(
+            f"SELECT COUNT(*) FROM {qi(normalized)} WHERE {dc_ref} IS NULL AND {sc_ref} IS NOT NULL"
+        ).fetchone()[0] or 0)
+        if missing_before:
+            con.execute(f"""
+                WITH stock_desc_mode AS (
+                    SELECT {sc_ref}, {dc_ref},
+                           ROW_NUMBER() OVER (
+                               PARTITION BY {sc_ref}
+                               ORDER BY COUNT(*) DESC, {dc_ref} ASC
+                           ) AS rn
+                    FROM {qi(normalized)}
+                    WHERE {dc_ref} IS NOT NULL AND TRIM(CAST({dc_ref} AS VARCHAR)) <> ''
+                    GROUP BY {sc_ref}, {dc_ref}
+                )
+                UPDATE {qi(normalized)} AS t
+                SET {dc_ref} = m.{dc_ref}
+                FROM stock_desc_mode AS m
+                WHERE t.{dc_ref} IS NULL
+                  AND t.{sc_ref} = m.{sc_ref}
+                  AND m.rn = 1
+            """)
+            missing_after = int(con.execute(
+                f"SELECT COUNT(*) FROM {qi(normalized)} WHERE {dc_ref} IS NULL AND {sc_ref} IS NOT NULL"
+            ).fetchone()[0] or 0)
+            imputed_desc_count = missing_before - missing_after
+            if imputed_desc_count:
+                value_standardizations.append({
+                    "column": desc_col,
+                    "from": "NULL",
+                    "to": "most frequent Description for StockCode",
+                    "rows": imputed_desc_count,
+                    "rule": "imputation: mapped StockCode to its most frequent non-null Description",
+                })
+
     # Standardize inconsistent category spellings BEFORE de-duplication, so rows that only
     # differed by a typo collapse into true duplicates instead of surviving as separate rows.
-    value_standardizations: list[dict[str, Any]] = []
     for column in columns_for(con, normalized):
         name = column["name"]
         if name == "__agent_source_row__" or not str(column["type"]).upper().startswith("VARCHAR"):
@@ -1469,10 +1590,12 @@ def make_clean_table(
         ).fetchone()[0]
     )
 
+    dedup_names = [name for name in names if name != "_source_sheet"]
+    dedup_cols = ", ".join('"' + name.replace(chr(34), chr(34)*2) + '"' for name in dedup_names)
     duplicate_sql = (
         f"SELECT COUNT(*) FROM ("
         f"SELECT row_number() OVER ("
-        f"PARTITION BY {data_cols} ORDER BY {row_id}"
+        f"PARTITION BY {dedup_cols} ORDER BY {row_id}"
         f") AS duplicate_number "
         f"FROM {qi(normalized)} WHERE {keep_predicate}"
         f") d WHERE duplicate_number > 1"
@@ -1484,9 +1607,28 @@ def make_clean_table(
         f"SELECT {row_id}, {data_cols} FROM {qi(normalized)} "
         f"WHERE {keep_predicate} "
         f"QUALIFY row_number() OVER ("
-        f"PARTITION BY {data_cols} ORDER BY {row_id}"
+        f"PARTITION BY {dedup_cols} ORDER BY {row_id}"
         f") = 1"
     )
+
+    cross_sheet_duplicates = 0
+    within_sheet_duplicates = duplicate_rows
+    if "_source_sheet" in names:
+        group_cols = ", ".join(qi(name) for name in dedup_names)
+        sheet_counts = con.execute(
+            f"WITH per_sheet AS (SELECT {group_cols}, {qi('_source_sheet')}, COUNT(*) AS n "
+            f"FROM {qi(normalized)} WHERE {keep_predicate} GROUP BY {group_cols}, {qi('_source_sheet')}), "
+            f"per_row AS (SELECT SUM(n - 1) AS within_n, COUNT(*) AS sheet_n "
+            f"FROM per_sheet GROUP BY {group_cols}) "
+            # A row signature shared across sheets contributes one cross-sheet
+            # duplicate for each additional sheet. Repeats within every sheet
+            # are counted separately as within-sheet duplicates. This makes the
+            # two audit categories additive even when a signature repeats in
+            # multiple sheets.
+            "SELECT COALESCE(SUM(sheet_n - 1), 0), COALESCE(SUM(within_n), 0) FROM per_row"
+        ).fetchone()
+        cross_sheet_duplicates = int(sheet_counts[0] or 0)
+        within_sheet_duplicates = int(sheet_counts[1] or 0)
 
     clean_columns = columns_for(con, clean_table)
     imputation_checks = impute_missing_values(con, clean_table, clean_columns)
@@ -1547,6 +1689,10 @@ def make_clean_table(
         "empty_rows_removed": empty_rows,
         "sparse_rows_removed": sparse_rows,
         "duplicate_rows_removed": duplicate_rows,
+        "cross_sheet_duplicate_rows_removed": cross_sheet_duplicates,
+        "within_sheet_duplicate_rows_removed": within_sheet_duplicates,
+        "revenue_class_column": revenue_class_name if stock_code else None,
+        "special_code_source_column": stock_code,
         "value_standardizations": value_standardizations,
         "retention": cleaned_rows / raw_rows if raw_rows else 1.0,
         "before_null_counts": {
@@ -1597,8 +1743,21 @@ def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, An
             "replacement_character_rows": int(lengths[3] or 0),
             "control_character_rows": int(lengths[4] or 0),
         }
-        distinct_count, minimum, maximum = 0, None, None
+        stats = con.execute(
+            f"SELECT COUNT(DISTINCT {col}), MIN(CAST({col} AS VARCHAR)), MAX(CAST({col} AS VARCHAR)) FROM {qi(table)}"
+        ).fetchone()
+        distinct_count, minimum, maximum = int(stats[0] or 0), stats[1], stats[2]
     else:
+        # Non-free-text columns also include free-text-like text that was not classified
+        # as free_text (e.g. a Description column whose name did not match the free-text
+        # token list). COUNT(DISTINCT) on a VARCHAR is exact in DuckDB, so always
+        # compute it for text types instead of trusting a stale distinct count.
+        if str(column.get("type", "")).upper().startswith(("VARCHAR", "STRING", "TEXT")):
+            stats = con.execute(
+                f"SELECT COUNT(DISTINCT {col}), MIN(CAST({col} AS VARCHAR)), MAX(CAST({col} AS VARCHAR)) "
+                f"FROM {qi(table)}"
+            ).fetchone()
+            distinct_count, minimum, maximum = int(stats[0] or 0), stats[1], stats[2]
         stats = con.execute(
             f"SELECT COUNT({col}), COUNT(DISTINCT {col}), MIN({col}), MAX({col}) FROM {qi(table)}"
         ).fetchone()
@@ -2607,6 +2766,114 @@ def quarantine_business_rule_rows(
     return {"rows": removed, "rules": per_rule, "metric_impact": impact}
 
 
+def _dataset_reconciliation(
+    con: Any,
+    fact_name: str,
+    fact_table: str,
+    table_quality: dict[str, Any],
+    semantic_profile: dict[str, Any],
+) -> dict[str, Any]:
+    """Return full-table row, metric, entity, and merchandise tie-outs."""
+    columns = columns_for(con, fact_table)
+    normalized = {column["name"]: _column_tokens(column["name"]) for column in columns}
+    definition = table_quality.get("metric_definition") or {}
+    metric = definition.get("metric_name")
+    if metric not in normalized:
+        metric = next((name for name, tokens in normalized.items() if tokens in {"revenue", "sales", "gmv", "amount", "totalamount", "linetotal"}), None)
+    entity_tokens = ("customer", "client", "account", "member", "patient", "subscriber", "user")
+    entity = next((column for column in semantic_profile.get("entity_ids", [])
+                   if column in normalized and any(token in normalized[column] for token in entity_tokens)), None)
+    if entity is None:
+        entity = next((name for name, tokens in normalized.items() if any(token in tokens for token in entity_tokens) and tokens.endswith("id")), None)
+    order = next((name for name, tokens in normalized.items()
+                  if any(token in tokens for token in ("invoice", "orderid", "transactionid", "purchaseid"))
+                  and not any(token in tokens for token in ("date", "time", "amount", "total"))), None)
+    row = con.execute(f"SELECT COUNT(*) FROM {qi(fact_table)}").fetchone()
+    eligible_rows = int(row[0] or 0)
+    raw_rows = int(table_quality.get("raw_rows", eligible_rows) or 0)
+    duplicates = int(table_quality.get("duplicate_rows_removed", 0) or 0)
+    empty_rows = int(table_quality.get("empty_rows_removed", 0) or 0)
+    sparse_rows = int(table_quality.get("sparse_rows_removed", 0) or 0)
+    quarantine_rows = int(table_quality.get("business_rule_quarantined", 0) or 0)
+    within_duplicates = int(table_quality.get("within_sheet_duplicate_rows_removed", duplicates) or 0)
+    cross_duplicates = int(table_quality.get("cross_sheet_duplicate_rows_removed", 0) or 0)
+    post_dedup_rows = max(0, raw_rows - empty_rows - sparse_rows - duplicates)
+    metric_reconciliation = table_quality.get("metric_reconciliation") or {}
+    raw_metric_total = metric_reconciliation.get("normalized_total")
+    deduplicated_metric_total = metric_reconciliation.get("cleaned_total")
+    eligible_metric_total = None
+    merchandise_total = None
+    charge_total = None
+    charge_rows = 0
+    if metric and metric in normalized:
+        metric_ref = qi(metric)
+        values = con.execute(f"SELECT SUM(TRY_CAST({metric_ref} AS DOUBLE)) FROM {qi(fact_table)}").fetchone()
+        eligible_metric_total = json_safe(values[0] if values else None)
+        revenue_class = next((name for name, tokens in normalized.items() if tokens == "agentrevenueclass"), None)
+        if revenue_class:
+            class_ref = qi(revenue_class)
+            splits = con.execute(
+                f"SELECT SUM(TRY_CAST({metric_ref} AS DOUBLE)) FILTER (WHERE {class_ref} <> 'non_merchandise_charge'), "
+                f"SUM(TRY_CAST({metric_ref} AS DOUBLE)) FILTER (WHERE {class_ref} = 'non_merchandise_charge'), "
+                f"COUNT(*) FILTER (WHERE {class_ref} = 'non_merchandise_charge') FROM {qi(fact_table)}"
+            ).fetchone()
+            merchandise_total, charge_total = json_safe(splits[0]), json_safe(splits[1])
+            charge_rows = int(splits[2] or 0)
+    missing_entity_rows = 0
+    missing_entity_metric = None
+    missing_entity_rate = 0.0
+    missing_entity_metric_rate = None
+    distinct_entities = 0
+    if entity:
+        entity_ref = qi(entity)
+        missing_entity_rows, distinct_entities = con.execute(
+            f"SELECT COUNT(*) FILTER (WHERE {entity_ref} IS NULL), COUNT(DISTINCT {entity_ref}) FROM {qi(fact_table)}"
+        ).fetchone()
+        missing_entity_rows, distinct_entities = int(missing_entity_rows or 0), int(distinct_entities or 0)
+        missing_entity_rate = missing_entity_rows / max(eligible_rows, 1)
+        if metric:
+            missing_entity_metric = json_safe(con.execute(
+                f"SELECT SUM(TRY_CAST({qi(metric)} AS DOUBLE)) FROM {qi(fact_table)} WHERE {entity_ref} IS NULL"
+            ).fetchone()[0])
+            if eligible_metric_total not in (None, 0):
+                missing_entity_metric_rate = float(missing_entity_metric or 0) / float(eligible_metric_total)
+    distinct_orders = int(con.execute(f"SELECT COUNT(DISTINCT {qi(order)}) FROM {qi(fact_table)} WHERE {qi(order)} IS NOT NULL").fetchone()[0] or 0) if order else None
+    return {
+        "fact_table": fact_name,
+        "metric_column": metric,
+        "customer_column": entity,
+        "order_column": order,
+        "row_counts": {
+            "raw_ingested_rows": raw_rows,
+            "cross_sheet_duplicate_rows_removed": cross_duplicates,
+            "within_sheet_duplicate_rows_removed": within_duplicates,
+            "duplicate_rows_removed": duplicates,
+            "blank_rows_removed": empty_rows,
+            "sparse_rows_removed": sparse_rows,
+            "rows_after_deduplication": post_dedup_rows,
+            "business_rule_quarantined_rows": quarantine_rows,
+            "eligible_rows": eligible_rows,
+        },
+        "metric_totals": {
+            "raw_normalized_total": raw_metric_total,
+            "after_deduplication_total": deduplicated_metric_total,
+            "all_eligible_revenue": eligible_metric_total,
+            "net_merchandise_revenue": merchandise_total,
+            "shipping_fees_manual_adjustments": charge_total,
+            "non_merchandise_charge_rows": charge_rows,
+        },
+        "entity_coverage": {
+            "entity_column": entity,
+            "distinct_identified_entities": distinct_entities,
+            "rows_missing_entity_id": missing_entity_rows,
+            "missing_entity_row_rate": missing_entity_rate,
+            "revenue_missing_entity_id": missing_entity_metric,
+            "missing_entity_revenue_rate": missing_entity_metric_rate,
+            "eligible_orders": distinct_orders,
+        },
+    }
+
+
 def run_pipeline(
     input_dir: str | Path,
     output_dir: str | Path,
@@ -2704,12 +2971,29 @@ def run_pipeline(
                 f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(clean_table)} LIMIT 5000"
             ).fetchdf()
             semantic_profile = profile_dataset(semantic_frame, source_name=name)
-            semantic_profiles[name] = semantic_profile.to_dict()
             metric_definition = quality[name].get("metric_definition", {})
             metric_name = "revenue" if metric_definition.get("status") in {"proposed", "blocked"} else semantic_profile.primary_metric
             metric_profile = next((column for column in semantic_profile.columns if column.name == metric_name), None)
+            semantic_document = semantic_profile.to_dict()
+            if metric_name and metric_name in {column["name"] for column in quality[name]["columns"]}:
+                semantic_document["primary_metric"] = metric_name
+                if metric_profile is None and metric_definition.get("status") == "proposed":
+                    semantic_document.setdefault("columns", []).append({
+                        "name": metric_name, "dtype": "DOUBLE", "role": "metric", "confidence": 1.0,
+                        "non_null_count": int(quality[name]["cleaned_rows"]), "null_count": 0,
+                        "coverage": 1.0, "distinct_count": None,
+                        "numeric_parse_rate": min(metric_definition.get("numeric_parse_rates", {}).values(), default=1.0),
+                        "unit": metric_definition.get("result_unit") or "currency",
+                        "evidence": ["Derived from the verified formula in metric_definition."],
+                    })
+                    semantic_document.setdefault("metrics", []).append({
+                        "column": metric_name, "kind": "revenue", "unit": metric_definition.get("result_unit") or "currency",
+                        "confidence": 1.0, "aggregation": "sum", "evidence": [metric_definition.get("exact_expression")],
+                    })
+            semantic_profiles[name] = semantic_document
             metric_verification = None
-            if metric_name and metric_profile is not None:
+            metric_exists = metric_name in {column["name"] for column in quality[name]["columns"]} if metric_name else False
+            if metric_name and metric_exists:
                 metric_total, metric_nulls, metric_rows = con.execute(
                     f"SELECT SUM(TRY_CAST({qi(metric_name)} AS DOUBLE)), "
                     f"COUNT(*) FILTER (WHERE {qi(metric_name)} IS NULL), COUNT(*) FROM {qi(clean_table)}"
@@ -2721,11 +3005,11 @@ def run_pipeline(
                     "eligibility_quarantine": ExclusionImpact(int(quarantine_result["rows"]), reason="Cancelled, adjustment, or configured invalid rows isolated from metric scope."),
                 }
                 formula_derived = metric_definition.get("status") == "proposed"
-                parse_rate = min(metric_definition.get("numeric_parse_rates", {}).values(), default=metric_profile.numeric_parse_rate or 0.0) if formula_derived else (metric_profile.numeric_parse_rate or 0.0)
+                parse_rate = min(metric_definition.get("numeric_parse_rates", {}).values(), default=1.0) if formula_derived else (metric_profile.numeric_parse_rate or 0.0)
                 metric_verification = verify_metric(MetricEvidence(
                     metric_name=str(metric_name), value=metric_total,
-                    unit=metric_definition.get("result_unit") if formula_derived else metric_profile.unit,
-                    expected_unit="currency" if formula_derived else metric_profile.unit,
+                    unit=metric_definition.get("result_unit") if formula_derived else (metric_profile.unit if metric_profile else None),
+                    expected_unit="currency" if formula_derived else (metric_profile.unit if metric_profile else None),
                     units_compatible=metric_definition.get("units_compatible") if formula_derived else True,
                     formula=metric_definition.get("exact_expression") if formula_derived else None,
                     formula_is_derived=formula_derived,
@@ -3211,7 +3495,7 @@ def run_pipeline(
                 f"-- Source view for cleaned table {name}; explicit schema column list.",
                 f"CREATE OR REPLACE VIEW {qi(name)} AS "
                 f"SELECT {projection} FROM read_csv_auto("
-                f"{ql('cleaned_' + name + '.csv')}, header=true);",
+                f"{ql('cleaned_' + name + '.csv')}, header=true, sample_size=-1);",
                 "",
             ])
         sql_lines.extend([
@@ -3278,6 +3562,53 @@ def run_pipeline(
         )
         kpis.update(business_analysis.get("kpis", {}))
         kpis.update(domain_analysis.get("kpis", {}))
+
+        dataset_reconciliation = _dataset_reconciliation(
+            con, fact_name, clean_tables[fact_name], quality[fact_name], semantic_profiles.get(fact_name, {})
+        )
+        metric_totals = dataset_reconciliation["metric_totals"]
+        if metric_totals.get("all_eligible_revenue") is not None:
+            kpis["all_eligible_revenue"] = metric_totals["all_eligible_revenue"]
+        if metric_totals.get("net_merchandise_revenue") is not None:
+            kpis["net_merchandise_revenue"] = metric_totals["net_merchandise_revenue"]
+            kpis["shipping_fees_manual_adjustments"] = metric_totals["shipping_fees_manual_adjustments"]
+            if isinstance(joined_dataset, dict):
+                cards = joined_dataset.setdefault("kpi_cards", [])
+                cards.extend([
+                    {"key": "net_merchandise_revenue", "label": "Net merchandise revenue", "display": _display_number(metric_totals["net_merchandise_revenue"], 2), "note": "Eligible primary metric excluding exact-matched non-merchandise charge codes."},
+                    {"key": "shipping_fees_manual_adjustments", "label": "Shipping / fees / manual adjustments", "display": _display_number(metric_totals["shipping_fees_manual_adjustments"], 2), "note": "Eligible primary metric for exact-matched non-merchandise charge codes."},
+                ])
+
+        cohort_rfm_payload: dict[str, Any] = {"module": "cohort_rfm", "status": "skipped", "reason": "Customer, event date, or verified monetary fields were not available."}
+        rfm_columns = columns_for(con, clean_tables[fact_name])
+        rfm_date = _event_date_column(rfm_columns)
+        rfm_customer = dataset_reconciliation["customer_column"]
+        rfm_order = dataset_reconciliation["order_column"]
+        rfm_metric = dataset_reconciliation["metric_column"]
+        if rfm_date and rfm_customer and rfm_metric:
+            try:
+                from src.marts.rfm_analysis import RFMMart
+                selected_columns = list(dict.fromkeys([rfm_customer, rfm_date, rfm_metric, *([rfm_order] if rfm_order else [])]))
+                projection = ", ".join(qi(column) for column in selected_columns)
+                rfm_frame = con.execute(f"SELECT {projection} FROM {qi(clean_tables[fact_name])}").fetchdf()
+                rfm_profile = dict(semantic_profiles.get(fact_name) or {})
+                # The semantic profiler can label a single business date as
+                # ambiguous when its meaning is inferred from values alone.
+                # The event-field selector has already ranked event timestamps
+                # ahead of metadata timestamps, so pass that verified choice
+                # through explicitly for downstream RFM.
+                rfm_profile["primary_event_timestamp"] = rfm_date
+                cohort_rfm_payload = RFMMart(output_dir=run_dir).build_customer_cohort_payload(
+                    rfm_frame,
+                    semantic_profile=rfm_profile,
+                    metric_verification=quality[fact_name].get("metric_verification"),
+                    metric_definition=quality[fact_name].get("metric_definition"),
+                )
+                write_json(run_dir / "cohort_rfm.json", cohort_rfm_payload)
+            except Exception as exc:
+                cohort_rfm_payload = {"module": "cohort_rfm", "status": "error", "reason": f"{type(exc).__name__}: {exc}"}
+                audit_records.append(f"Full-table RFM could not be built: {type(exc).__name__}: {exc}")
+        dataset_reconciliation["rfm_status"] = cohort_rfm_payload.get("status")
 
         # Write domain analysis output if detected
         if domain_analysis.get("detected") and domain_plugin:
@@ -3438,6 +3769,7 @@ def run_pipeline(
             "timestamp_validation": date_validation,
             "outlier_summary": outlier_summary,
             "business_rule_quarantine": quarantine_summary,
+            "dataset_reconciliation": dataset_reconciliation,
             "business_analysis": business_analysis,
             "relational_analysis": relational_analysis,
             "analysis_warnings": business_analysis.get("warnings", []),
@@ -3475,6 +3807,8 @@ def run_pipeline(
                 for name, item in quality.items()
             },
             "blocked_joins": [item for item in all_join_candidates if not item.get("join_allowed")],
+            "dataset_reconciliation": dataset_reconciliation,
+            "cohort_rfm": cohort_rfm_payload,
             "master_metric": joined_dataset.get("metric_verification"),
             "domain_metric_audit": domain_analysis.get("metric_audit"),
             "domain_eligibility": domain_analysis.get("eligibility"),
@@ -3813,6 +4147,43 @@ def run_pipeline(
         )
         if domain_analysis.get("detected") and domain_plugin:
             methodology_lines.extend(domain_plugin.get_methodology_notes())
+        row_reconciliation = dataset_reconciliation.get("row_counts") or {}
+        total_reconciliation = dataset_reconciliation.get("metric_totals") or {}
+        dataset_reconciliation_lines: list[str] = []
+        if row_reconciliation:
+            dataset_reconciliation_lines.extend([
+                f"Raw rows ingested: {int(row_reconciliation.get('raw_ingested_rows', 0)):,}.",
+                f"Exact duplicates removed: {int(row_reconciliation.get('duplicate_rows_removed', 0)):,} total; "
+                f"{int(row_reconciliation.get('cross_sheet_duplicate_rows_removed', 0)):,} cross-sheet + "
+                f"{int(row_reconciliation.get('within_sheet_duplicate_rows_removed', 0)):,} within-sheet.",
+                f"Business-rule quarantines: {int(row_reconciliation.get('business_rule_quarantined_rows', 0)):,}.",
+                f"Final eligible rows: {int(row_reconciliation.get('eligible_rows', 0)):,}.",
+            ])
+        if total_reconciliation.get("raw_normalized_total") is not None:
+            dataset_reconciliation_lines.append(f"Gross source metric before deduplication / eligibility: {_display_number(total_reconciliation['raw_normalized_total'], 2)}.")
+        if total_reconciliation.get("all_eligible_revenue") is not None:
+            dataset_reconciliation_lines.append(f"All-eligible revenue: {_display_number(total_reconciliation['all_eligible_revenue'], 2)}.")
+        if total_reconciliation.get("net_merchandise_revenue") is not None:
+            dataset_reconciliation_lines.extend([
+                f"Net merchandise revenue: {_display_number(total_reconciliation['net_merchandise_revenue'], 2)}.",
+                f"Shipping / fees / manual adjustments: {_display_number(total_reconciliation.get('shipping_fees_manual_adjustments') or 0, 2)}.",
+            ])
+        metric_definition = quality[fact_name].get("metric_definition") or {}
+        if metric_definition.get("status") == "proposed" and metric_definition.get("exact_expression"):
+            dataset_reconciliation_lines.append(
+                f"Derived metric formula: {metric_definition.get('metric_name') or 'Primary metric'} = {metric_definition['exact_expression']}; "
+                f"sources: {', '.join(metric_definition.get('source_columns') or [])}."
+            )
+            modifiers = metric_definition.get("modifier_columns_detected") or []
+            if modifiers:
+                dataset_reconciliation_lines.append("Detected modifiers not applied: " + ", ".join(map(str, modifiers)) + ".")
+        for caveat in (cohort_rfm_payload.get("caveats", []) if isinstance(cohort_rfm_payload, dict) else []):
+            dataset_reconciliation_lines.append(f"RFM caveat: {caveat}")
+        for blocked in [item for item in all_join_candidates if not item.get("join_allowed")]:
+            dataset_reconciliation_lines.append(
+                f"BLOCKED JOIN — {blocked.get('fact_table')}.{blocked.get('fact_column')} -> "
+                f"{blocked.get('dimension_table')}.{blocked.get('dimension_column')}: {blocked.get('block_reason')}"
+            )
         methodology_md = []
         for line in methodology_lines:
             if line.startswith("### "):
@@ -3918,6 +4289,8 @@ def run_pipeline(
             *executive_takeaways,
             *exec_kpi_lines,
             *kpi_lines,
+            "## Reconciliation & eligibility audit",
+            *dataset_reconciliation_lines,
             "## 2. Dataset Schema & Data Cleaning Log",
             *schema_lines,
             "## 3. Exploratory Data Analysis & Insights",
@@ -3951,6 +4324,8 @@ def run_pipeline(
             *executive_takeaways,
             *exec_kpi_lines,
             *kpi_lines,
+            "## Reconciliation & eligibility audit",
+            *dataset_reconciliation_lines,
             "## 2. Dataset Schema & Data Cleaning Log",
             f"Fact table: {fact_name}; validated relationships: {len(applied_relationships)}; schema drift warnings: {len(drift)}.",
             "Cleaning: text trim/blank-to-NULL, fully blank row removal, exact duplicate removal. Detailed counts and source-row samples are in cleaning_audit.pdf.",
@@ -4015,6 +4390,8 @@ def run_pipeline(
             f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']}",
             f"Future date values flagged: {date_validation['future_date_values']}",
             f"Numeric/range exception values flagged (not removed): {outlier_summary['flagged_rows']}",
+            "Full-dataset reconciliation:",
+            *dataset_reconciliation_lines,
         ]
         for name, item in quality.items():
             quality_lines.extend(

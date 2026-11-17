@@ -344,7 +344,7 @@ def detect_fields(
     max_card = int(min(60, max(15, 0.05 * n)))
     scored: list[tuple[float, str]] = []
     for col in df.columns:
-        if col in f.id_cols or col in date_cols or col == f.metric or is_sensitive(col):
+        if col in f.id_cols or col in date_cols or col == f.metric or is_sensitive(col) or str(col).startswith("__agent_") or str(col) == "_source_sheet":
             continue
         s = df[col]
         nn = int(s.notna().sum())
@@ -517,10 +517,123 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------------------
+# Products
+# --------------------------------------------------------------------------------------
+def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int = 20) -> pd.DataFrame:
+    """Compute true Product / SKU performance breakdown for Top N products.
+
+    Columns: StockCode, Description, Total Revenue, Units Sold, Order Count, Revenue Share %, Cumulative Pareto %
+    """
+    cols = ["StockCode", "Description", "Total Revenue", "Units Sold", "Order Count", "Revenue Share %", "Cumulative Pareto %"]
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=cols)
+
+    def _tok(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(name).casefold())
+
+    stock_col = next((c for c in frame.columns if _tok(c) in {"stockcode", "itemcode", "productcode", "sku", "skucode", "productid"}), None)
+    desc_col = next((c for c in frame.columns if _tok(c) in {"description", "productdescription", "itemdescription", "productname", "itemname", "product"}), None)
+
+    if not stock_col and not desc_col:
+        return pd.DataFrame(columns=cols)
+
+    df = frame.copy()
+    revenue_class = next((c for c in df.columns if c == "__agent_revenue_class"), None)
+    if revenue_class:
+        df = df[df[revenue_class] != "non_merchandise_charge"]
+
+    group_col = stock_col or desc_col
+
+    # Clean description: uppercase and trimmed
+    if desc_col and desc_col in df.columns:
+        df[desc_col] = df[desc_col].astype("string").str.strip().str.upper()
+
+    # StockCode to Description mapping using mode
+    desc_map = {}
+    if stock_col and desc_col and stock_col in df.columns and desc_col in df.columns:
+        valid_desc = df[df[desc_col].notna() & (df[desc_col] != "") & (df[desc_col] != "<NA>")]
+        if not valid_desc.empty:
+            desc_map = valid_desc.groupby(stock_col)[desc_col].agg(lambda s: s.mode().iloc[0] if not s.empty else "(Unknown)").to_dict()
+
+    metric = getattr(fields, "metric", None) if fields else None
+    if not metric or metric not in df.columns:
+        metric = next((c for c in df.columns if _tok(c) in {"revenue", "totalamount", "linetotal", "sales", "gmv", "price"}), None)
+
+    qty_col = next((c for c in df.columns if any(tok in _tok(c) for tok in ("quantity", "qty", "units"))), None)
+    order_col = getattr(fields, "order", None) if fields else None
+    if not order_col or order_col not in df.columns:
+        order_col = next((c for c in df.columns if any(tok in _tok(c) for tok in ("invoice", "orderid", "ordernumber", "order"))), None)
+
+    agg_dict = {}
+    if metric:
+        df["_rev_val"] = pd.to_numeric(df[metric], errors="coerce").fillna(0.0)
+        agg_dict["Total Revenue"] = ("_rev_val", "sum")
+    else:
+        df["_rev_val"] = 1.0
+        agg_dict["Total Revenue"] = ("_rev_val", "sum")
+
+    if qty_col:
+        df["_qty_val"] = pd.to_numeric(df[qty_col], errors="coerce").fillna(0)
+        agg_dict["Units Sold"] = ("_qty_val", "sum")
+    else:
+        agg_dict["Units Sold"] = ("_rev_val", "count")
+
+    if order_col:
+        agg_dict["Order Count"] = (order_col, "nunique")
+    else:
+        agg_dict["Order Count"] = ("_rev_val", "count")
+
+    grouped = df.groupby(group_col, as_index=False).agg(**agg_dict)
+
+    if stock_col and desc_col:
+        grouped["StockCode"] = grouped[stock_col]
+        desc_series = pd.Series(desc_map)
+        # Map StockCode to Description using the desc_map; fill with StockCode as string if no mapping
+        mapped_desc = grouped[stock_col].map(desc_series)
+        grouped["Description"] = mapped_desc.fillna(grouped[stock_col].astype(str))
+        # Ensure Description is a proper string column
+        grouped["Description"] = grouped["Description"].astype(str)
+    elif stock_col:
+        grouped["StockCode"] = grouped[stock_col]
+        grouped["Description"] = grouped[stock_col].astype(str)
+    else:
+        grouped["StockCode"] = grouped[desc_col].astype(str)
+        grouped["Description"] = grouped[desc_col]
+
+    grouped["Total Revenue"] = grouped["Total Revenue"].round(2)
+    grouped = grouped.sort_values("Total Revenue", ascending=False).reset_index(drop=True)
+
+    tot_revenue = float(grouped["Total Revenue"].sum())
+    if tot_revenue > 0:
+        grouped["Revenue Share %"] = ((grouped["Total Revenue"] / tot_revenue) * 100).round(2)
+    else:
+        grouped["Revenue Share %"] = 0.0
+    grouped["Cumulative Pareto %"] = grouped["Revenue Share %"].cumsum().round(2)
+
+    out = grouped[cols].head(top_n).copy()
+    # Mirror the canonical metric name onto the generic aggregation schema so downstream
+    # category/grouping writers can sort on a stable column regardless of the source metric.
+    out["measure_total"] = out["Total Revenue"]
+    out["records"] = out["Order Count"]
+    out["measure_average"] = out["Total Revenue"]
+    out["segment"] = out["StockCode"]
+    out["dataset_dimension"] = "product"
+    out["metric"] = "Total Revenue"
+    return out
+
+
+# --------------------------------------------------------------------------------------
 # Segments
 # --------------------------------------------------------------------------------------
 def segment_table(df: pd.DataFrame, f: Fields, dim: str, top_n: int = 10) -> dict[str, Any]:
-    d = df[[dim, f.metric] + ([f.order] if f.order else [])].copy()
+    columns = [dim, f.metric] + ([f.order] if f.order else [])
+    revenue_class = "__agent_revenue_class"
+    product_dimension = any(token in compact(dim) for token in ("product", "sku", "stockcode", "itemcode"))
+    if product_dimension and revenue_class in df.columns:
+        columns.append(revenue_class)
+    d = df[list(dict.fromkeys(columns))].copy()
+    if product_dimension and revenue_class in d.columns:
+        d = d.loc[d[revenue_class].ne("non_merchandise_charge")].copy()
     d[dim] = d[dim].astype("string").fillna("(missing)")
     g = d.groupby(dim, observed=True)
     t = pd.DataFrame({"value": g[f.metric].agg("sum" if f.metric_agg == "sum" else "mean"),
@@ -1002,11 +1115,17 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
         return out
     missing_entity_rows = int(df[f.entity].isna().sum())
     missing_entity_rate = missing_entity_rows / max(1, len(df))
-    if missing_entity_rate > 0.05:
+    identified_entities = int(df[f.entity].nunique(dropna=True))
+    missing_entity_metric = float(pd.to_numeric(df.loc[df[f.entity].isna(), f.metric], errors="coerce").sum(min_count=1))
+    total_metric = float(pd.to_numeric(df[f.metric], errors="coerce").sum(min_count=1))
+    missing_entity_metric_rate = missing_entity_metric / total_metric if pd.notna(missing_entity_metric) and total_metric else None
+    if identified_entities < 100:
         out.update(hard_block=True, block_reason=(
-            f"Customer analysis is blocked because {missing_entity_rows:,} of {len(df):,} rows "
-            f"({missing_entity_rate:.1%}) are missing {f.entity}; the 5% entity-coverage threshold was exceeded."
-        ), missing_entity_rows=missing_entity_rows, missing_entity_rate=missing_entity_rate)
+            f"Customer analysis is blocked because only {identified_entities:,} distinct non-null {f.entity} values are available; "
+            "at least 100 are required for stable segmentation."
+        ), missing_entity_rows=missing_entity_rows, missing_entity_rate=missing_entity_rate,
+            identified_entities=identified_entities, missing_entity_metric=missing_entity_metric,
+            missing_entity_metric_rate=missing_entity_metric_rate)
         return out
     cols = [f.entity, f.date, f.metric] + ([f.order] if f.order else [])
     d = df[cols].dropna(subset=[f.entity, f.date])
@@ -1021,7 +1140,10 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     }).dropna()
     n = len(c)
     out.update(available=True, customers=int(n), snapshot=str(snap.date()),
-               missing_entity_rows=missing_entity_rows, missing_entity_rate=missing_entity_rate)
+               missing_entity_rows=missing_entity_rows, missing_entity_rate=missing_entity_rate,
+               identified_entities=identified_entities, missing_entity_metric=missing_entity_metric,
+               missing_entity_metric_rate=missing_entity_metric_rate,
+               total_metric=total_metric)
     out["repeat_rate"] = float((c["frequency"] >= 2).mean())
     ms = c["monetary"].sort_values(ascending=False)
     pos_total = float(ms[ms > 0].sum())
