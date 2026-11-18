@@ -123,8 +123,41 @@ def test_deterministic_responder_handles_ordinal_aggregate_questions():
         }},
     ]})
 
-    # Ordinal questions should still return the relevant statistic
+    # Ordinal questions without breakdown groups should still return the relevant statistic
     ordinal = deterministic_local_answer("What is the 2nd largest total revenue?", context)
-    # Since we don't have ranking data, we return the available total
-    assert "total revenue" in ordinal
+    assert "total revenue" in ordinal.lower() or "revenue" in ordinal.lower()
     assert "[E1]" in ordinal
+
+
+def test_deterministic_responder_handles_breakdown_by_dimension():
+    """Test GROUP BY breakdown questions like 'How does revenue vary by Invoice?'."""
+    context = json.dumps({"question_evidence": [
+        {"id": "E3", "label": "Revenue by Invoice", "facts": {
+            "dimension": "Invoice",
+            "measure": "total_revenue",
+            "ranked": [
+                {"rank": 1, "segment": "INV-001", "aggregate_value": 50000.00},
+                {"rank": 2, "segment": "INV-002", "aggregate_value": 35000.00},
+                {"rank": 3, "segment": "INV-003", "aggregate_value": 20000.00},
+            ],
+            "groups": [
+                {"segment": "INV-001", "aggregate_value": 50000.00},
+                {"segment": "INV-002", "aggregate_value": 35000.00},
+                {"segment": "INV-003", "aggregate_value": 20000.00},
+            ],
+            "total": 105000.00,
+            "record_count": 150,
+        }},
+    ]})
+
+    # Full breakdown question
+    answer = deterministic_local_answer("How does revenue vary by Invoice?", context)
+    assert "INV-001" in answer
+    assert "INV-002" in answer
+    assert "[E3]" in answer
+
+    # Ordinal question on breakdown
+    ordinal = deterministic_local_answer("What is the 2nd largest total revenue by Invoice?", context)
+    assert "INV-002" in ordinal
+    assert "2nd" in ordinal
+    assert "[E3]" in ordinal

@@ -120,7 +120,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     wl = wb.add_worksheet("Lists")
     wl.hide()
 
-    num = "#,##0" if (rows["val"].abs().max() if n_rows else 0) >= 1000 else "#,##0.00"
+    num = "#,##0.00"
     F = lambda **k: wb.add_format({"font_name": "Calibri", "font_size": 10, **k})  # noqa: E731
     f_title = F(bold=True, font_size=20, font_color=NAVY)
     f_sub = F(font_color=SLATE, italic=True)
@@ -404,7 +404,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         ch.add_series({"name": ml, "categories": ["Dashboard", t0, 1, t_end, 1], "values": ["Dashboard", t0, 2, t_end, 2],
                        "line": {"color": BLUE, "width": 2.5}, "marker": {"type": "circle", "size": 5, "fill": {"color": BLUE}, "border": {"color": "#FFFFFF"}}})
         ch.set_title({"name": f"{title_case_metric(ml)} by {title_case_metric(cube['grain'].lower())} (selected range)", "name_font": {"size": 12, "color": NAVY}})
-        ch.set_y_axis({"num_format": "#,##0" if num == "#,##0" else "#,##0.00", "major_gridlines": {"visible": True, "line": {"color": "#E2E8F0"}}})
+        ch.set_y_axis({"num_format": "#,##0.00", "major_gridlines": {"visible": True, "line": {"color": "#E2E8F0"}}})
         ch.set_x_axis({"num_font": {"rotation": -45}})
         ch.set_legend({"none": True})
         if hasattr(ch, "show_na_as_empty_cell"):
@@ -420,7 +420,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                        "fill": {"color": BLUE}, "gap": 40})
         ch.set_title({"name": f"{title_case_metric(ml)} by {dims[k]['label']}", "name_font": {"size": 12, "color": NAVY}})
         ch.set_y_axis({"reverse": True})
-        ch.set_x_axis({"num_format": "#,##0" if num == "#,##0" else "#,##0.00", "major_gridlines": {"visible": True, "line": {"color": "#E2E8F0"}}})
+        ch.set_x_axis({"num_format": "#,##0.00", "major_gridlines": {"visible": True, "line": {"color": "#E2E8F0"}}})
         ch.set_legend({"none": True})
         ch.set_size({"width": 600 if len(seg_ranges) > 1 else 1230, "height": 330})
         ws.insert_chart(seg_start_row, 1 + 6 * idx, ch)
@@ -483,19 +483,27 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     ws.merge_range(chart_row, 1, chart_row, 12, "ECOMMERCE DOMAIN ANALYSIS", f_sec)
     chart_row += 2
     category_frame = domain_frames.get("Categories")
-    if category_frame is not None and {"category", "gmv"}.issubset(category_frame.columns):
-        top_count = min(len(category_frame), 10)
-        if top_count:
-            ch = wb.add_chart({"type": "bar"})
-            ch.add_series({"name": "GMV", "categories": ["Categories", 3, 0, 2 + top_count, 0],
-                           "values": ["Categories", 3, category_frame.columns.get_loc("gmv"), 2 + top_count, category_frame.columns.get_loc("gmv")],
-                           "fill": {"color": BLUE}, "data_labels": {"value": True, "num_format": "R$ #,##0"}})
-            ch.set_title({"name": "Top product categories by GMV"})
-            ch.set_y_axis({"reverse": True})
-            ch.set_legend({"none": True})
-            ch.set_size({"width": 720, "height": 330})
-            ws.insert_chart(chart_row, 1, ch)
-            chart_row += 19
+    if category_frame is not None and not category_frame.empty:
+        cat_col = next((c for c in ("category", "product_category", "Description", "StockCode") if c in category_frame.columns), category_frame.columns[0])
+        val_col = next((c for c in ("gmv", "Total Revenue", "revenue", "Total", "price") if c in category_frame.columns), None)
+        if not val_col:
+            val_col = next((c for c in category_frame.columns if pd.api.types.is_numeric_dtype(category_frame[c])), None)
+        if val_col:
+            top_count = min(len(category_frame), 10)
+            if top_count:
+                cat_idx = category_frame.columns.get_loc(cat_col)
+                val_idx = category_frame.columns.get_loc(val_col)
+                ch = wb.add_chart({"type": "bar"})
+                ch.add_series({"name": str(val_col), "categories": ["Categories", 3, cat_idx, 2 + top_count, cat_idx],
+                               "values": ["Categories", 3, val_idx, 2 + top_count, val_idx],
+                               "fill": {"color": BLUE}, "data_labels": {"value": True, "num_format": "#,##0.00"}})
+                title_dim = "product categories" if "category" in str(cat_col).lower() else ("products" if any(k in str(cat_col).lower() for k in ("desc", "stock", "item")) else str(cat_col).title())
+                ch.set_title({"name": f"Top {title_dim} by {val_col}"})
+                ch.set_y_axis({"reverse": True})
+                ch.set_legend({"none": True})
+                ch.set_size({"width": 720, "height": 330})
+                ws.insert_chart(chart_row, 1, ch)
+                chart_row += 19
     delivery_frame = domain_frames.get("Delivery SLA")
     if delivery_frame is not None and {"delivery_status", "average_review_score"}.issubset(delivery_frame.columns):
         ch = wb.add_chart({"type": "column"})

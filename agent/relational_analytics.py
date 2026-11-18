@@ -218,10 +218,23 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
                 "ORDER BY aggregate_value DESC NULLS LAST LIMIT 10"
             ).fetchall()
             facts = [{"segment": _safe(row[0]), "aggregate_value": _safe(row[1]), "records": int(row[2])} for row in results]
+            # `total` is the sum across every group in the breakdown (not just the top 10 shown),
+            # and `record_count` is the number of rows contributing to this dimension. Both are
+            # needed so the answerer can state "X of Y" or rank an ordinal position honestly.
+            total_row = connection.execute(
+                f"SELECT SUM(TRY_CAST({_qi(measure)} AS DOUBLE)) AS total, COUNT(*)::BIGINT AS record_count "
+                f"FROM _qa_fact WHERE {dim_sql} IS NOT NULL AND TRY_CAST({_qi(measure)} AS DOUBLE) IS NOT NULL"
+            ).fetchone()
+            total_value = _safe(total_row[0]) if total_row else None
+            record_count = int(total_row[1]) if total_row else 0
             ranked = []
             for rank, group in enumerate(facts, start=1):
                 ranked.append({"rank": rank, "segment": group["segment"], "aggregate_value": group["aggregate_value"], "records": group["records"]})
-            evidence.append({"id": f"E{index}", "label": f"Top aggregate groups by {dimension}", "facts": {"dimension": dimension, "measure": measure or "record count", "groups": facts, "ranked": ranked}})
+            evidence.append({"id": f"E{index}", "label": f"Top aggregate groups by {dimension}", "facts": {
+                "dimension": dimension, "measure": measure or "record count",
+                "total": total_value, "record_count": record_count,
+                "groups": facts, "ranked": ranked,
+            }})
 
         if re.search(r"\b(missing|null|blank|empty|quality)\b", question_folded):
             requested = [column for column in columns if column["name"].casefold() in question_terms]

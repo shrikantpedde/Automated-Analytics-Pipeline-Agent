@@ -734,8 +734,12 @@ def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
 
 
 def discover_inputs(input_dir: Path) -> list[Path]:
-    if not input_dir.exists() or not input_dir.is_dir():
-        raise ValueError(f"Input folder does not exist: {input_dir}")
+    if not input_dir.exists():
+        raise ValueError(f"Input path does not exist: {input_dir}")
+    if input_dir.is_file():
+        if input_dir.suffix.lower() in SUPPORTED:
+            return [input_dir]
+        raise ValueError(f"Unsupported file format: {input_dir}")
 
     return sorted(
         path

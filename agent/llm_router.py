@@ -203,6 +203,88 @@ def _format_metric(value: Any) -> str | None:
     return f"{numeric:,.2f}"
 
 
+def _ordinal_number(text: str) -> int | None:
+    """Return the integer in the first '1st/2nd/3rd/4th' token, or None."""
+    match = re.search(r"\b(\d+)(?:st|nd|rd|th)\b", text)
+    return int(match.group(1)) if match else None
+
+
+def _ordinal_suffix(n: int) -> str:
+    if 11 <= n % 100 <= 13:
+        return "th"
+    return {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+
+
+def _breakdown_match_score(item: dict[str, Any], words: set[str]) -> tuple[int, int, str]:
+    """Score a group-evidence item against a breakdown question.
+
+    Returns (dimension_overlap, measure_overlap, dimension_name). Higher is a better match.
+    """
+    facts = item.get("facts", {}) if isinstance(item, dict) else {}
+    dimension = str(facts.get("dimension") or "")
+    measure = str(facts.get("measure") or "")
+    dim_words = set(re.sub(r"[^a-z0-9]+", " ", dimension.casefold()).split())
+    measure_words = set(re.sub(r"[^a-z0-9]+", " ", measure.casefold()).split())
+    return (len(words & dim_words), len(words & measure_words), dimension.casefold())
+
+
+def _matching_breakdown_item(evidence: list[dict[str, Any]], words: set[str], question_folded: str) -> dict[str, Any] | None:
+    """Pick the group-evidence item whose dimension matches the question's breakdown dimension."""
+    group_items = [
+        item for item in evidence
+        if isinstance(item, dict)
+        and isinstance(item.get("facts"), dict)
+        and isinstance(item["facts"].get("groups"), list) and item["facts"]["groups"]
+    ]
+    if not group_items:
+        return None
+    # Primary signal: the dimension named right after "by / per / across / within".
+    by_match = re.search(r"\b(?:by|per|across|within)\s+([a-z0-9_]+)", question_folded)
+    if by_match:
+        target = by_match.group(1).casefold()
+        for item in group_items:
+            dimension = str(item["facts"].get("dimension") or "")
+            dim_tokens = set(re.sub(r"[^a-z0-9]+", " ", dimension.casefold()).split())
+            if target in dim_tokens or dimension.casefold() == target:
+                return item
+    # Fallback: highest dimension + measure token overlap.
+    scored = sorted(group_items, key=lambda item: _breakdown_match_score(item, words), reverse=True)
+    if _breakdown_match_score(scored[0], words)[0] > 0:
+        return scored[0]
+    return None
+
+
+def _breakdown_sentence(item: dict[str, Any]) -> str:
+    """Build a ranked, cited summary of a dimension breakdown."""
+    facts = item["facts"]
+    dimension = str(facts.get("dimension") or "segment").replace("_", " ")
+    measure = str(facts.get("measure") or "value").replace("_", " ")
+    ranked = facts.get("ranked") or []
+    total = facts.get("total")
+    record_count = facts.get("record_count")
+    if not ranked:
+        return ""
+    ranking = ", ".join(
+        f"{entry['rank']}. {str(entry.get('segment') or '').replace('_', ' ').strip()} ({_format_metric(entry.get('aggregate_value'))})"
+        for entry in ranked[:5]
+    )
+    sentence = f"{dimension} breakdown of {measure}: {ranking} [{item['id']}]."
+    if total is not None:
+        extra = f" Combined {measure} across all {dimension} is {_format_metric(total)}"
+        if record_count:
+            extra += f" over {_format_metric(record_count)} rows"
+        sentence += f"{extra} [{item['id']}]."
+    return sentence
+
+
+def _is_breakdown_question(question: str) -> bool:
+    """True for questions that ask for a dimension breakdown or an ordinal rank."""
+    folded = question.casefold()
+    if re.search(r"\b(?:by|per|vary|varies|variation|across|within|group(?:ed)?|breakdown|distribution)\b", folded):
+        return True
+    return _ordinal_number(question) is not None
+
+
 def deterministic_local_answer(question: str, context_json: str) -> str:
     """Answer common questions from already computed DuckDB and summary evidence only."""
     try:
@@ -347,13 +429,37 @@ def deterministic_local_answer(question: str, context_json: str) -> str:
                     else:
                         parts.append(f"{segment} is the leading {dimension} by {measure} [{item['id']}].")
 
+    # ---- Breakdown / GROUP BY questions (e.g. "How does revenue vary by Invoice?") ----
+    if _is_breakdown_question(question):
+        bd_item = _matching_breakdown_item(evidence, words, folded)
+        if bd_item is not None:
+            ordinal_rank = _ordinal_number(question)
+            if ordinal_rank is not None:
+                # Ordinal question like "2nd largest total revenue by X"
+                ranked = bd_item["facts"].get("ranked") or bd_item["facts"].get("groups") or []
+                if ordinal_rank <= len(ranked):
+                    entry = ranked[ordinal_rank - 1]
+                    seg = str(entry.get("segment", entry.get("category", ""))).replace("_", " ").strip()
+                    val = _format_metric(entry.get("aggregate_value"))
+                    dim = str(bd_item["facts"].get("dimension") or "segment").replace("_", " ")
+                    meas = str(bd_item["facts"].get("measure") or "value").replace("_", " ")
+                    suffix = _ordinal_suffix(ordinal_rank)
+                    if val:
+                        parts.append(f"The {ordinal_rank}{suffix} {dim} by {meas} is {seg}, at {val} [{bd_item['id']}].")
+                    else:
+                        parts.append(f"The {ordinal_rank}{suffix} {dim} by {meas} is {seg} [{bd_item['id']}].")
+                else:
+                    parts.append(f"Only {len(ranked)} segments are available in the breakdown [{bd_item['id']}].")
+            else:
+                # Full breakdown sentence: "How does revenue vary by X?"
+                sentence = _breakdown_sentence(bd_item)
+                if sentence:
+                    parts.append(sentence)
+
     aggregate_items = [item for item in evidence if "field" in item["facts"]]
 
     # Detect aggregate types mentioned in the question (in order of appearance)
-    # Also handle ordinal modifiers (2nd, 3rd, etc.) that modify the statistic
-    ordinal_pattern = re.compile(r'\b(\d+)(?:st|nd|rd|th)\b')
-    ordinal_match = ordinal_pattern.search(folded)
-    ordinal = "2nd" if ordinal_match else ""
+    ordinal_rank = _ordinal_number(question)
 
     aggregate_token_to_stat = {
         "total": "total", "sum": "total", "average": "average", "mean": "average",
@@ -368,8 +474,8 @@ def deterministic_local_answer(question: str, context_json: str) -> str:
             if stat not in found_stats:
                 found_stats.append(stat)
 
-    # Handle aggregate questions (single or multi-part)
-    if found_stats:
+    # Handle aggregate questions (single or multi-part) — skip if breakdown already answered
+    if found_stats and not parts:
         aggregate_items.sort(key=lambda item: matching_measure(item), reverse=True)
         selected = next((item for item in aggregate_items if matching_measure(item)[0] > 0), None)
         if selected is None and aggregate_items:
@@ -378,17 +484,11 @@ def deterministic_local_answer(question: str, context_json: str) -> str:
             facts = selected["facts"]
             field = str(facts.get("field") or "metric").replace("_", " ")
 
-            # For multi-part questions, we try to find matches for each statistic
-            # The key insight: we look for aggregate items that match each requested stat type
             for stat in found_stats:
                 value_key = "maximum" if stat == "maximum" else "minimum" if stat == "minimum" else stat
                 display = _format_metric(facts.get(value_key))
                 if display:
-                    # Use ordinal phrasing if specified (e.g., "2nd largest")
-                    if ordinal:
-                        parts.append(f"The {ordinal} largest {stat} {field} is {display} [{selected['id']}].")
-                    else:
-                        parts.append(f"The {stat} {field} is {display} [{selected['id']}].")
+                    parts.append(f"The {stat} {field} is {display} [{selected['id']}].")
 
     if not parts:
         for item in evidence:
