@@ -17,7 +17,7 @@ from agent.semantic_profile import profile_dataset
 
 from .protocol import DomainPlugin
 from . import register_plugin
-from agent.sql_utils import qi, ql
+from agent.sql_utils import qi, ql, extract_currency_symbol
 from src.features import analyze_delivery_drivers, score_rfm_quantiles
 from src.analytics_guardrails import detect_boundary_cutoffs
 
@@ -98,7 +98,7 @@ def _category_gmv_share_for(pareto: Any, flag_column: str) -> float | None:
     return float(share)
 
 
-def _domain_kpi_cards(kpis: dict[str, Any]) -> list[dict[str, str]]:
+def _domain_kpi_cards(kpis: dict[str, Any], currency_sym: str = "") -> list[dict[str, str]]:
     """Build display-ready business KPIs from whichever Olist measures were computed."""
     specs = [
         ("olist_total_orders", "Total orders", "Eligible order-level records in the final dataset."),
@@ -138,7 +138,7 @@ def _domain_kpi_cards(kpis: dict[str, Any]) -> list[dict[str, str]]:
             continue
         number = float(value)
         if key in currency_keys:
-            display = f"R$ {number:,.2f}"
+            display = f"{currency_sym} {number:,.2f}" if currency_sym else f"{number:,.2f}"
         elif key in percentage_keys:
             display = f"{number:.1%}"
         elif key.endswith("_days"):
@@ -205,6 +205,8 @@ class OlistPlugin:
         orders = find_table(clean_tables, profiles, {"order_id", "order_purchase_timestamp"}, ("order",))
         if not orders:
             return self._empty_result()
+
+        currency_sym = extract_currency_symbol(semantic_profiles)
 
         items = find_table(clean_tables, profiles, {"order_id", "price"}, ("orderitem", "item"))
         customers = find_table(clean_tables, profiles, {"customer_id"}, ("customer",))
@@ -831,7 +833,7 @@ class OlistPlugin:
             run_dir / "delivery_feature_importance.csv", index=False, encoding="utf-8-sig"
         )
 
-        charts = self._charts(run_dir, frames)
+        charts = self._charts(run_dir, frames, currency_sym)
         charts.extend(self._save_diagnostic_charts(analysis_frame, driver_analysis, run_dir))
 
         dq_total_flagged = sum(int(item.get("flagged_count", 0) or 0) for item in dq_rows)
@@ -851,7 +853,8 @@ class OlistPlugin:
         if kpis.get("olist_repeat_customer_rate") is not None:
             insights.append(f"Repeat-customer rate is {kpis['olist_repeat_customer_rate']:.1%}; RFM recency is relative to the latest purchase in this dataset.")
         if kpis.get("olist_product_revenue") is not None:
-            insights.append(f"Unit economics split: product revenue is R$ {kpis['olist_product_revenue']:,.2f}; shipping revenue is R$ {kpis['olist_shipping_revenue']:,.2f}; freight-to-price is {kpis['olist_freight_to_price_ratio']:.1%}." if kpis.get("olist_freight_to_price_ratio") is not None else f"Product revenue is R$ {kpis['olist_product_revenue']:,.2f}; freight remains reported separately.")
+            currency_display = f"{currency_sym} " if currency_sym else ""
+            insights.append(f"Unit economics split: product revenue is {currency_display}{kpis['olist_product_revenue']:,.2f}; shipping revenue is {currency_display}{kpis['olist_shipping_revenue']:,.2f}; freight-to-price is {kpis['olist_freight_to_price_ratio']:.1%}." if kpis.get("olist_freight_to_price_ratio") is not None else f"Product revenue is {currency_display}{kpis['olist_product_revenue']:,.2f}; freight remains reported separately.")
         if kpis.get("olist_month_1_cohort_retention") is not None:
             insights.append(f"Average month-1 cohort retention across cohorts with a month-1 observation is {kpis['olist_month_1_cohort_retention']:.1%}.")
         if kpis.get("olist_reviewed_delivery_late_rate") is not None and kpis.get("olist_late_delivery_review_average") is not None and kpis.get("olist_on_time_delivery_review_average") is not None:
@@ -898,7 +901,8 @@ class OlistPlugin:
             category_total_gmv = float(pd.to_numeric(cat_df["gmv"], errors="coerce").sum())
             if category_total_gmv > 0:
                 top5_share = float(pd.to_numeric(cat_df.head(5)["gmv"], errors="coerce").sum()) / category_total_gmv
-                insights.append(f"Revenue concentration: Top 5 categories account for {top5_share:.1%} of category GMV. Primary revenue drivers: " + "; ".join([f"{c['category']} (R$ {c['gmv']:,.0f})" for c in top_categories]) + ".")
+                currency_display = f"{currency_sym} " if currency_sym else ""
+                insights.append(f"Revenue concentration: Top 5 categories account for {top5_share:.1%} of category GMV. Primary revenue drivers: " + "; ".join([f"{c['category']} ({currency_display}{c['gmv']:,.0f})" for c in top_categories]) + ".")
             category_pareto = frames.get("pareto")
             category_pareto_count = (
                 int(category_pareto["dimension"].astype(str).str.casefold().eq("category").sum())
@@ -1010,14 +1014,14 @@ class OlistPlugin:
                 "file": str(master.name),
                 "row_count": int(kpis.get("olist_total_orders") or 0),
                 "grain": "One row per order",
-                "kpi_cards": _domain_kpi_cards(kpis) + ([{"key": "metric_block", "label": "GMV blocked", "display": "Not reported", "note": price_block_reason}] if price_block_reason else []),
+                "kpi_cards": _domain_kpi_cards(kpis, currency_sym) + ([{"key": "metric_block", "label": "GMV blocked", "display": "Not reported", "note": price_block_reason}] if price_block_reason else []),
             },
         }
 
     def _empty_result(self) -> dict[str, Any]:
         return {"detected": False, "kpis": {}, "insights": [], "charts": [], "warnings": []}
 
-    def _charts(self, run_dir: Path, frames: dict[str, Any]) -> list[Path]:
+    def _charts(self, run_dir: Path, frames: dict[str, Any], currency_sym: str = "") -> list[Path]:
         """Generate enterprise-styled charts with Seaborn theme."""
         import matplotlib
         matplotlib.use("Agg")
@@ -1042,6 +1046,7 @@ class OlistPlugin:
         })
 
         result = []
+        currency_label = f"{currency_sym} " if currency_sym else ""
 
         def save(fig, name, caption=None):
             for axis in fig.axes:
@@ -1078,12 +1083,12 @@ class OlistPlugin:
                     if is_partial:
                         bar.set_hatch("//")
             peak = f.loc[f.gmv.idxmax()]
-            ax.set(title=f"GMV peaked at R$ {peak.gmv:,.0f} in {peak.revenue_month}", xlabel="Purchase Month", ylabel="GMV (BRL)")
+            ax.set(title=f"GMV peaked at {currency_label}{peak.gmv:,.0f} in {peak.revenue_month}", xlabel="Purchase Month", ylabel=f"GMV {currency_label}".strip())
             ax.tick_params(axis='x', rotation=35)
             ax.grid(axis='y', alpha=0.3, linewidth=0.5)
             for bar, val in zip(bars, f.gmv):
                 if val > 0:
-                    ax.text(bar.get_x() + bar.get_width()/2, val, f'R$ {val:,.0f}', ha='center', va='bottom', fontsize=8)
+                    ax.text(bar.get_x() + bar.get_width()/2, val, f'{currency_label}{val:,.0f}', ha='center', va='bottom', fontsize=8)
             save(fig, "monthly_revenue.png")
 
         # Delivery SLA analysis chart
@@ -1103,7 +1108,7 @@ class OlistPlugin:
 
         # Category revenue chart
         f = frames.get("category")
-        if f is not None and not f.empty:
+        if f is not None and not f.empty and len(f) > 1:
             all_gmv = float(f.gmv.sum())
             f = f.head(15).sort_values("gmv", ascending=True)
             fig, ax = plt.subplots(figsize=(10, max(5, 0.32*len(f))))
@@ -1111,11 +1116,11 @@ class OlistPlugin:
             if colors: colors[-1] = NAVY
             bars = ax.barh(f.category.astype(str), f.gmv, color=colors, edgecolor='none')
             top_share = (float(f.gmv.sum()) / all_gmv) if all_gmv else 0
-            ax.set(title=f"Top {len(f)} categories generate {top_share:.1%} of GMV", xlabel="GMV (BRL)", ylabel="Category")
+            ax.set(title=f"Top {len(f)} categories generate {top_share:.1%} of GMV", xlabel=f"GMV {currency_label}".strip(), ylabel="Category")
             ax.grid(axis='x', alpha=0.3, linewidth=0.5)
-            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'R$ {x:,.0f}'))
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'{currency_label}{x:,.0f}'))
             for i, (idx, row) in enumerate(f.iterrows()):
-                ax.text(row.gmv + 100, i, f'R$ {row.gmv:,.0f}', va='center', fontsize=8)
+                ax.text(row.gmv + 100, i, f'{currency_label}{row.gmv:,.0f}', va='center', fontsize=8)
             save(fig, "category_revenue.png")
 
         f = frames.get("category_performance")
@@ -1125,10 +1130,10 @@ class OlistPlugin:
             colors = [SLATE] * len(top)
             if colors: colors[-1] = NAVY
             bars = ax.barh(top.category.astype(str), top.gmv, color=colors, edgecolor="none")
-            ax.set(title="Top 10 translated categories by product revenue", xlabel="Product Revenue (BRL)", ylabel="Product Category")
-            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f"R$ {x:,.0f}"))
+            ax.set(title="Top 10 translated categories by product revenue", xlabel=f"Product Revenue {currency_label}".strip(), ylabel="Product Category")
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f"{currency_label}{x:,.0f}" if currency_label else f"{x:,.0f}"))
             for bar, value in zip(bars, top.gmv):
-                ax.text(bar.get_width(), bar.get_y() + bar.get_height()/2, f"R$ {value:,.0f}", va="center", fontsize=8)
+                ax.text(bar.get_width(), bar.get_y() + bar.get_height()/2, f"{currency_label}{value:,.0f}" if currency_label else f"{value:,.0f}", va="center", fontsize=8)
             save(fig, "category_performance_top10.png")
 
         f = frames.get("delivery_review")
@@ -1196,11 +1201,11 @@ class OlistPlugin:
             if colors: colors[-1] = NAVY
             bars = ax.barh(labels, f.freight_value, color=colors, edgecolor='none')
             top = f.iloc[-1]
-            ax.set(title=f"Top route {top.seller_state} → {top.customer_state}: R$ {top.freight_value:,.0f} freight", xlabel="Freight Value (BRL)", ylabel="State Route")
+            ax.set(title=f"Top route {top.seller_state} → {top.customer_state}: {currency_label}{top.freight_value:,.0f} freight", xlabel=f"Freight Value {currency_label}".strip(), ylabel="State Route")
             ax.grid(axis='x', alpha=0.3, linewidth=0.5)
-            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'R$ {x:,.0f}'))
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'{currency_label}{x:,.0f}' if currency_label else f'{x:,.0f}'))
             for i, (idx, row) in enumerate(f.iterrows()):
-                ax.text(row.freight_value + 2, i, f'R$ {row.freight_value:,.0f}', va='center', fontsize=8)
+                ax.text(row.freight_value + 2, i, f'{currency_label}{row.freight_value:,.0f}' if currency_label else f'{row.freight_value:,.0f}', va='center', fontsize=8)
             save(fig, "geographic_freight_delivery.png")
 
         # Review score vs delivery delay chart
@@ -1227,11 +1232,11 @@ class OlistPlugin:
             if colors: colors[-1] = NAVY
             bars = ax.barh(f.payment_type.astype(str), f.payment_value, color=colors, edgecolor='none')
             leader = f.iloc[-1]
-            ax.set(title=f"{leader.payment_type} leads payment value at R$ {leader.payment_value:,.0f}", xlabel="Payment Value (BRL)", ylabel="Payment Method")
+            ax.set(title=f"{leader.payment_type} leads payment value at {currency_label}{leader.payment_value:,.0f}", xlabel=f"Payment Value {currency_label}".strip(), ylabel="Payment Method")
             ax.grid(axis='x', alpha=0.3, linewidth=0.5)
-            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'R$ {x:,.0f}'))
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'{currency_label}{x:,.0f}' if currency_label else f'{x:,.0f}'))
             for i, (idx, row) in enumerate(f.iterrows()):
-                ax.text(row.payment_value + 5, i, f'R$ {row.payment_value:,.0f}', va='center', fontsize=8)
+                ax.text(row.payment_value + 5, i, f'{currency_label}{row.payment_value:,.0f}' if currency_label else f'{row.payment_value:,.0f}', va='center', fontsize=8)
             save(fig, "payment_method_breakdown.png")
 
         f = frames.get("pareto")
@@ -1245,11 +1250,11 @@ class OlistPlugin:
                 ax.set_xlim(0, max_val * 1.18)
                 bars = ax.barh(category.entity.astype(str), category.gmv, color=colors, edgecolor="none")
                 share = float(category.loc[category.top_20_percent_flag, "revenue_share_pct"].sum())
-                ax.set(title=f"Top 20% of categories contribute {share:.1f}% of GMV", xlabel="GMV (BRL)", ylabel="Category")
+                ax.set(title=f"Top 20% of categories contribute {share:.1f}% of GMV", xlabel=f"GMV {currency_label}".strip(), ylabel="Category")
                 ax.grid(axis='x', alpha=0.3, linewidth=0.5)
-                ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'R$ {x:,.0f}'))
+                ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'{currency_label}{x:,.0f}' if currency_label else f'{x:,.0f}'))
                 for bar, value in zip(bars, category.gmv):
-                    ax.text(bar.get_width() + max_val * 0.012, bar.get_y() + bar.get_height()/2, f"R$ {value:,.0f}", va="center", fontsize=8)
+                    ax.text(bar.get_width() + max_val * 0.012, bar.get_y() + bar.get_height()/2, f"{currency_label}{value:,.0f}" if currency_label else f"{value:,.0f}", va="center", fontsize=8)
                 save(fig, "category_pareto.png")
         return result
 
@@ -1258,7 +1263,7 @@ class OlistPlugin:
         from src.visualization import save_diagnostic_charts
         return save_diagnostic_charts(analysis_frame, driver_analysis, run_dir)
 
-    def get_executive_kpis(self, kpis: dict[str, Any]) -> list[str]:
+    def get_executive_kpis(self, kpis: dict[str, Any], currency_sym: str = "") -> list[str]:
         """Return executive KPI callout lines for reports (EXEC_KPI format)."""
         lines = []
         total_gmv = kpis.get("olist_gross_merchandise_value")
@@ -1267,13 +1272,14 @@ class OlistPlugin:
         sla_breach = kpis.get("olist_delivery_sla_breach_rate")
         repeat_rate = kpis.get("olist_repeat_customer_rate")
         review_corr = kpis.get("olist_review_score_delivery_delay_correlation")
+        currency_display = f"{currency_sym} " if currency_sym else ""
 
         if total_gmv is not None:
-            lines.append(f"EXEC_KPI | Total Revenue (GMV) | R$ {total_gmv:,.2f} | Gross Merchandise Value from Olist orders")
+            lines.append(f"EXEC_KPI | Total Revenue | {currency_display}{total_gmv:,.2f} | Gross Merchandise Value from Olist orders")
         if breakeven_orders:
             lines.append(f"EXEC_KPI | Eligible Orders | {breakeven_orders:,} | Orders counted for GMV calculation")
         if breakeven_gmv is not None:
-            lines.append(f"EXEC_KPI | Avg Order Value | R$ {breakeven_gmv:,.2f} | Revenue per eligible order")
+            lines.append(f"EXEC_KPI | Avg Order Value | {currency_display}{breakeven_gmv:,.2f} | Revenue per eligible order")
         if sla_breach is not None:
             lines.append(f"EXEC_KPI | Delivery SLA Breach | {sla_breach:.1%} | Orders delivered late vs estimated")
         if repeat_rate is not None:
@@ -1293,11 +1299,12 @@ class OlistPlugin:
             lines.append(f"EXEC_KPI | On-time vs late review gap | {kpis['olist_late_delivery_review_score_gap']:+.2f} stars | Descriptive order-level comparison")
         return lines
 
-    def get_executive_takeaways(self, kpis: dict[str, Any]) -> list[str]:
+    def get_executive_takeaways(self, kpis: dict[str, Any], currency_sym: str = "") -> list[str]:
         """Return executive summary takeaway lines."""
         takeaways = []
+        currency_display = f"{currency_sym} " if currency_sym else ""
         if kpis.get("olist_gross_merchandise_value") is not None:
-            takeaways.append(f"GMV is R$ {kpis['olist_gross_merchandise_value']:,.0f} across {kpis.get('olist_eligible_orders', 0):,} eligible orders; freight is excluded from GMV.")
+            takeaways.append(f"GMV is {currency_display}{kpis['olist_gross_merchandise_value']:,.0f} across {kpis.get('olist_eligible_orders', 0):,} eligible orders; freight is excluded from GMV.")
         if kpis.get("olist_delivery_sla_breach_rate") is not None:
             takeaways.append(f"{kpis['olist_delivery_sla_breach_rate']:.1%} of orders with delivery estimates arrived late.")
         if kpis.get("olist_repeat_customer_rate") is not None:

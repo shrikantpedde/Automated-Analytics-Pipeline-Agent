@@ -55,6 +55,7 @@ def _prepare_dashboard_data(
     kpis: dict[str, Any],
     cohort_data: dict[str, Any] | None = None,
     forecast_data: dict[str, Any] | None = None,
+    audit_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     date_col = None
     for col in df.columns:
@@ -160,6 +161,7 @@ def _prepare_dashboard_data(
         "segment_breakdown": segment_data,
         "cohort_matrix": cohort_matrix,
         "forecast_series": forecast_series,
+        "audit": _to_jsonable(audit_data or {}),
     }
 
 
@@ -258,6 +260,7 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
             <button class="tab-btn" data-tab="cohorts" onclick="switchTab('cohorts')">👥 Customer Cohorts</button>
             <button class="tab-btn" data-tab="forecast" onclick="switchTab('forecast')">🔮 Predictive Forecast</button>
             <button class="tab-btn" data-tab="data" onclick="switchTab('data')">📋 Data Explorer</button>
+            <button class="tab-btn" data-tab="audit" onclick="switchTab('audit')">🧾 Data Model / Audit</button>
         </div>
 
         <div class="tab-panel active" id="tab-overview">
@@ -301,6 +304,9 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
                 </div>
             </div>
         </div>
+        <div class="tab-panel" id="tab-audit">
+            <div class="chart-card"><div class="chart-title">Data Model / Audit</div><ul id="auditList"></ul></div>
+        </div>
     </main>
 
     <footer>
@@ -328,6 +334,37 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
             renderKPIs(DASHBOARD_DATA.kpis);
             renderAllCharts();
             renderDataTable();
+            renderAudit();
+        }
+
+        function renderAudit() {
+            const audit = DASHBOARD_DATA.audit || {};
+            const lines = [...(audit.audit_lines || audit.audit_summary || audit.lines || [])];
+            const reconciliation = audit.dataset_reconciliation || {};
+            const rowCounts = reconciliation.row_counts || {};
+            if (rowCounts.raw_ingested_rows !== undefined) {
+                lines.push(`Reconciliation: ${Number(rowCounts.raw_ingested_rows).toLocaleString()} raw rows; ${Number(rowCounts.cross_sheet_duplicate_rows_removed || 0).toLocaleString()} cross-sheet + ${Number(rowCounts.within_sheet_duplicate_rows_removed || 0).toLocaleString()} within-sheet duplicates; ${Number(rowCounts.business_rule_quarantined_rows || 0).toLocaleString()} quarantined; ${Number(rowCounts.eligible_rows || 0).toLocaleString()} eligible.`);
+            }
+            const metricTotals = reconciliation.metric_totals || {};
+            if (metricTotals.all_eligible_revenue !== undefined) lines.push(`All-eligible revenue: ${Number(metricTotals.all_eligible_revenue).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} source-currency units.`);
+            if (metricTotals.net_merchandise_revenue !== undefined) lines.push(`Net merchandise revenue: ${Number(metricTotals.net_merchandise_revenue).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}; shipping / fees / manual adjustments: ${Number(metricTotals.shipping_fees_manual_adjustments || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}.`);
+            for (const join of (audit.blocked_joins || [])) {
+                const source = `${join.fact_table || join.fromTable || '(source)'}.${join.fact_column || join.fromColumn || '?'}`;
+                const target = `${join.dimension_table || join.toTable || '(target)'}.${join.dimension_column || join.toColumn || '?'}`;
+                lines.push(`BLOCKED JOIN — ${source} -> ${target}: ${join.block_reason || join.reason || 'Join failed validation.'}`);
+            }
+            for (const caveat of (audit.rfm_caveats || [])) lines.push(`RFM caveat — ${caveat}`);
+            const list = document.getElementById('auditList');
+            for (const line of [...new Set(lines)]) {
+                const item = document.createElement('li');
+                item.textContent = String(line);
+                list.appendChild(item);
+            }
+            if (!list.children.length) {
+                const item = document.createElement('li');
+                item.textContent = 'No blocked joins or additional audit caveats were recorded.';
+                list.appendChild(item);
+            }
         }
 
         function renderKPIs(kpis) {
@@ -341,9 +378,14 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
                 {k: 'cancel_rate', l: 'Cancel Rate', f: 'pct'},
                 {k: 'top_category', l: 'Top Category', f: 'text'}
             ];
+            // De-duplicate: keep the first occurrence of each label so the same
+            // KPI (e.g. metric_total vs total_gmv aliases) never renders twice.
+            const seen = new Set();
             grid.innerHTML = items.map(item => {
                 let v = kpis[item.k];
                 if (v === undefined || v === null) return '';
+                if (seen.has(item.l)) return '';
+                seen.add(item.l);
                 if (item.f === 'curr') v = '$' + Number(v).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
                 else if (item.f === 'num') v = Number(v).toLocaleString();
                 else if (item.f === 'pct') v = (Number(v) * 100).toFixed(1) + '%';
@@ -374,6 +416,19 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
         function renderTopCategoriesChart() {
             const data = DASHBOARD_DATA.top_categories;
             if (!data || !data.length) return;
+            // A bar chart over a single category (e.g. the whole table when only
+            // one table exists) carries no information; swap to the product
+            // breakdown instead so the card still shows something useful.
+            if (data.length < 2 && DASHBOARD_DATA.top_products && DASHBOARD_DATA.top_products.length >= 2) {
+                const products = DASHBOARD_DATA.top_products;
+                const trace = {
+                    y: products.map(d => d.product).reverse(), x: products.map(d => d.value).reverse(),
+                    type: 'bar', orientation: 'h', marker: {color: '__SLATE_BLUE__'}
+                };
+                const layout = {title: 'Top Products by Revenue', xaxis: {title: 'Revenue ($)'}, margin: {t:40,b:40,l:140,r:30}};
+                Plotly.newPlot('chart-top-cats', [trace], layout, {responsive: true, displayModeBar: false});
+                return;
+            }
             const trace = {
                 y: data.map(d => d.category).reverse(), x: data.map(d => d.value).reverse(),
                 type: 'bar', orientation: 'h', marker: {color: '__SLATE_BLUE__'}
@@ -460,11 +515,12 @@ def generate_dashboard_html(
     kpis: dict[str, Any],
     cohort_data: dict[str, Any] | None = None,
     forecast_data: dict[str, Any] | None = None,
+    audit_data: dict[str, Any] | None = None,
 ) -> Path:
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    dashboard_data = _prepare_dashboard_data(df, kpis, cohort_data, forecast_data)
+    dashboard_data = _prepare_dashboard_data(df, kpis, cohort_data, forecast_data, audit_data)
     html = _build_html_template(dashboard_data)
 
     output_path.write_text(html, encoding="utf-8")

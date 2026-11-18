@@ -28,7 +28,7 @@ from .standardize import plan_value_standardization
 from .methodology import formula_methodology_lines, numeric_correlation_analysis
 from .relational_analytics import infer_currency_metadata, run_hive_analytics
 from .report_styling import pdf_report as styled_pdf_report, docx_report as styled_docx_report
-from .sql_utils import qi, ql
+from .sql_utils import qi, ql, extract_currency_symbol
 from .domains import detect_domain, DOMAIN_PLUGINS, register_plugin
 from src.cleaning import (
     detect_iqr_outliers, is_date_like_column, validate_schema_profiles,
@@ -160,27 +160,27 @@ def write_data_dictionary(path: Path, profiles: dict[str, Any], relationships: l
 _OLIST_KPI_LABELS = {
     "olist_total_orders": "Orders (all statuses)",
     "olist_eligible_orders": "Eligible orders (excluding canceled/unavailable)",
-    "olist_gross_merchandise_value": "GMV (BRL; item price, freight separate)",
-    "olist_average_order_value": "Average order value (BRL)",
+    "olist_gross_merchandise_value": "GMV (item price, freight separate)",
+    "olist_average_order_value": "Average order value",
     "olist_average_delivery_days": "Average purchase-to-delivery days",
     "olist_delivery_sla_breach_rate": "Delivery SLA breach rate",
     "olist_unique_customers": "Eligible unique customers",
     "olist_repeat_customers": "Repeat customers",
     "olist_repeat_customer_rate": "Repeat-customer rate",
     "olist_top_20pct_category_gmv_share": "Top 20% category GMV share",
-    "olist_historical_clv_proxy_mean": "Mean historical customer value (BRL; CLV proxy)",
+    "olist_historical_clv_proxy_mean": "Mean historical customer value (CLV proxy)",
     "olist_review_score_delivery_delay_correlation": "Review score / delivery-delay Pearson correlation",
 }
 
 
-def format_kpi_line(name: str, value: Any) -> str:
+def format_kpi_line(name: str, value: Any, currency_sym: str = "") -> str:
     label = _OLIST_KPI_LABELS.get(name, name.replace("_", " ").title())
     if value is None:
         rendered = "not available"
     elif name.endswith("_rate") or name.endswith("_pct") or name.endswith("_share") or name == "profit_margin_pct" or name == "yoy_growth_pct":
         rendered = f"{float(value):.1%}"
     elif name in {"olist_gross_merchandise_value", "olist_average_order_value", "olist_historical_clv_proxy_mean"}:
-        rendered = f"R$ {float(value):,.2f}"
+        rendered = f"{currency_sym} {float(value):,.2f}" if currency_sym else f"{float(value):,.2f}"
     elif "correlation" in name:
         rendered = f"{float(value):.3f}"
     elif name.endswith("_days"):
@@ -4194,15 +4194,16 @@ def run_pipeline(
                 methodology_md.append(line)
         (run_dir / "methodology.md").write_text("\n".join(methodology_md).strip() + "\n", encoding="utf-8")
 
-        kpi_lines = [f"KPI | {name} | {format_kpi_line(name, value)}" for name, value in kpis.items()]
+        currency_sym = extract_currency_symbol(semantic_profiles)
+        kpi_lines = [f"KPI | {name} | {format_kpi_line(name, value, currency_sym)}" for name, value in kpis.items()]
         # Executive KPI callout cards from domain plugin (if detected)
         exec_kpi_lines = []
         if domain_analysis.get("detected") and domain_plugin:
-            exec_kpi_lines = domain_plugin.get_executive_kpis(domain_analysis.get("kpis", {}))
+            exec_kpi_lines = domain_plugin.get_executive_kpis(domain_analysis.get("kpis", {}), currency_sym)
 
         executive_takeaways = []
         if domain_analysis.get("detected") and domain_plugin:
-            executive_takeaways = domain_plugin.get_executive_takeaways(domain_analysis.get("kpis", {}))
+            executive_takeaways = domain_plugin.get_executive_takeaways(domain_analysis.get("kpis", {}), currency_sym)
         if not executive_takeaways:
             executive_takeaways = [str(item) for item in business_analysis.get("findings", [])[:4]]
         executive_takeaways = ["- " + item for item in executive_takeaways[:4]]

@@ -84,10 +84,35 @@ def _parse_currency_text(series: pd.Series) -> pd.Series:
 
     return numeric
 
+def winsorize_series(series: pd.Series, iqr_multiplier: float = 5.0) -> tuple[pd.Series, dict[str, Any]]:
+    """Flag and capping for extreme outliers based on IQR."""
+    if not pd.api.types.is_numeric_dtype(series) or series.isna().all():
+        return series, {"flagged": 0}
+
+    q1 = series.quantile(0.25)
+    q3 = series.quantile(0.75)
+    iqr = q3 - q1
+    lower_bound = q1 - iqr_multiplier * iqr
+    upper_bound = q3 + iqr_multiplier * iqr
+
+    outliers = (series < lower_bound) | (series > upper_bound)
+    flagged_count = int(outliers.sum())
+
+    # We only flag, don't silently delete or cap unless requested.
+    # But for analysis stability, some modules might use a capped version.
+    return series, {
+        "flagged": flagged_count,
+        "lower_bound": lower_bound,
+        "upper_bound": upper_bound,
+        "iqr": iqr
+    }
+
 def clean_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     """Conservative, deterministic cleaning; never evaluates model-generated code."""
     clean = frame.copy(deep=True)
     actions: list[dict[str, Any]] = []
+    outlier_summary: list[dict[str, Any]] = []
+
     for col in clean.columns:
         series = clean[col]
         if pd.api.types.is_object_dtype(series) or isinstance(series.dtype, pd.StringDtype):
@@ -114,6 +139,11 @@ def clean_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[str, Any]]
                         actions.append({"operation": "convert_numeric", "column": col, "affected_cells": int(nonnull),
                                         "reason": f"At least 95% of nonmissing sample values parsed as numeric ({ratio:.1%}).",
                                         "new_missing_cells": lost})
+
+                        # Run outlier detection on converted numeric
+                        _, o_stats = winsorize_series(clean[col])
+                        if o_stats["flagged"] > 0:
+                            outlier_summary.append({"column": col, **o_stats})
                         continue
                     date_values = pd.to_datetime(values, errors="coerce", format="mixed", utc=True)
                     date_ratio = float(date_values.notna().sum() / nonnull)
@@ -123,6 +153,37 @@ def clean_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[str, Any]]
                         clean[col] = date_values
                         actions.append({"operation": "convert_datetime", "column": col, "affected_cells": int(nonnull),
                                         "reason": f"Date-like column; {date_ratio:.1%} parsed successfully.", "new_missing_cells": lost})
+        elif pd.api.types.is_numeric_dtype(series) and not _is_id(col):
+             # Outlier detection for native numeric columns
+             _, o_stats = winsorize_series(clean[col])
+             if o_stats["flagged"] > 0:
+                 outlier_summary.append({"column": col, **o_stats})
+
+    if outlier_summary:
+        actions.append({"operation": "detect_outliers", "summary": outlier_summary, "reason": "Flagged statistical anomalies > 5 IQR for business review."})
+
+    # Impute missing descriptions by mapping each StockCode to its most frequent non-null Description
+    stock_col = next((c for c in clean.columns if re.sub(r"[^a-z0-9]", "", c.lower()) in {"stockcode", "itemcode", "sku", "productcode"}), None)
+    desc_col = next((c for c in clean.columns if re.sub(r"[^a-z0-9]", "", c.lower()) in {"description", "productdescription", "itemdescription", "productname"}), None)
+    if stock_col and desc_col:
+        clean[desc_col] = clean[desc_col].astype("string").str.strip().str.upper()
+        clean[desc_col] = clean[desc_col].replace({"": pd.NA, "<NA>": pd.NA})
+        non_null_desc = clean[clean[desc_col].notna() & (clean[desc_col] != "")]
+        if not non_null_desc.empty:
+            modes = non_null_desc.groupby(stock_col)[desc_col].agg(lambda s: s.mode().iloc[0] if not s.empty else pd.NA)
+            missing_mask = clean[desc_col].isna()
+            missing_count = int(missing_mask.sum())
+            if missing_count:
+                clean.loc[missing_mask, desc_col] = clean.loc[missing_mask, stock_col].map(modes)
+                filled = missing_count - int(clean[desc_col].isna().sum())
+                if filled:
+                    actions.append({
+                        "operation": "impute_description",
+                        "column": desc_col,
+                        "affected_cells": filled,
+                        "reason": f"Imputed missing {desc_col} values from most frequent value per {stock_col}.",
+                    })
+
     empty_rows = int(clean.isna().all(axis=1).sum())
     if empty_rows:
         clean = clean.dropna(how="all").reset_index(drop=True)

@@ -189,7 +189,7 @@ def _build_analyst_package_from_legacy_run(input_dir: Path, out: Path, result: A
             f"{top_seg} contributes {top_share:.2%} of total.",
         ],
     )
-    if status.get("status") not in {"ok", "partial"}:
+    if status.get("status") not in {"ok", "partial", "completed"}:
         raise RuntimeError(f"analyst deliverables failed: {status.get('warnings', status.get('failed'))}")
     return status
 
@@ -617,8 +617,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         raise
     except Exception as exc:  # noqa: BLE001 - top-level reporting; traceback goes to the log, message to stderr
-        LOG.debug("traceback:\n%s", traceback.format_exc())
         print(f"\nFAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
         return 1
 
     print(f"\nOK  Analysis complete: {summary['output_dir']}")

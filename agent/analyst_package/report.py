@@ -24,9 +24,62 @@ def _unique_insights(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _headline(ctx: PackageContext) -> str:
-    if ctx.strategic_insights:
-        return str(ctx.strategic_insights[0].get("executive_headline") or "Strategic insight available.")
-    return "The dataset has been cleaned, profiled and analysed."
+    """Generate dynamic executive narrative based on computed KPIs and insights."""
+    a = ctx.analysis
+    f = a.fields
+
+    # Get authoritative totals from the full-table reconciliation context when available
+    dataset_recon = (ctx.audit or {}).get("dataset_reconciliation") or {}
+    metric_totals = dataset_recon.get("metric_totals") or {}
+    row_counts = dataset_recon.get("row_counts") or {}
+    entity_coverage = dataset_recon.get("entity_coverage") or {}
+
+    full_revenue = metric_totals.get("all_eligible_revenue")
+    full_orders = entity_coverage.get("eligible_orders")
+    full_customers = entity_coverage.get("distinct_identified_entities")
+    full_rows = row_counts.get("eligible_rows", ctx.source_row_count)
+
+    # Fallback to in-memory KPIs if full-table audit is missing
+    if full_revenue is None:
+        for k in a.kpis:
+            if k.get("key") in ("metric_total", "total_gmv", "Total Revenue"):
+                full_revenue = k.get("value")
+                break
+    if full_orders is None:
+        for k in a.kpis:
+            if k.get("key") in ("orders", "total_orders", "Total Orders"):
+                full_orders = k.get("value")
+                break
+    if full_customers is None:
+        full_customers = a.customers.get("total_unique") if isinstance(a.customers, dict) else None
+
+    parts = []
+    if full_revenue is not None:
+        val = full_revenue
+        if isinstance(val, (int, float)):
+            parts.append(f"£{val:,.2f} net revenue")
+        else:
+            parts.append(f"{val} net revenue")
+
+    if full_orders is not None:
+        parts.append(f"across {int(full_orders):,} orders")
+
+    if full_customers is not None:
+        parts.append(f"from {int(full_customers):,} unique customers")
+
+    # Data Quality Context
+    dq = ctx.overall_dq
+    dq_score = dq.get("after", 0.0)
+    dq_text = f"excellent data quality ({dq_score:.1f}/100)" if dq_score >= 90 else f"verified data quality ({dq_score:.1f}/100)"
+
+    # Coverage Context
+    if a.sampled:
+        coverage = f"analyzed via a deterministic sample of {a.n_rows:,} rows from {full_rows:,} eligible records"
+    else:
+        coverage = f"analyzed over {full_rows:,} eligible records"
+
+    headline = ", ".join(parts) if parts else "Dataset analysis complete"
+    return f"{headline} with {dq_text}, {coverage}."
 
 
 def _executive_decisions(ctx: PackageContext) -> list[dict[str, Any]]:
@@ -184,6 +237,21 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         krows.append(["Data Quality Score", f"{o['after']:.1f}/100 ({o['rag']})", f"Was {o['before']:.1f} prior to cleaning."])
     story.append(table(krows, [W * 0.28, W * 0.18, W * 0.54]))
 
+    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
+        story.append(Paragraph("Top Revenue-Generating Products", H2))
+        top_prods = ctx.product_revenue.head(10)
+        prows = [["SKU", "Description", "Revenue", "Units", "Orders", "Share %", "Pareto %"]]
+        for _, pr in top_prods.iterrows():
+            desc_val = str(pr.get("Description", ""))[:32]
+            rev_val = f"{float(pr.get('Total Revenue', 0)):,.2f}"
+            units_val = f"{int(pr.get('Units Sold', 0)):,}"
+            orders_val = f"{int(pr.get('Order Count', 0)):,}"
+            share_val = f"{float(pr.get('Revenue Share %', 0)):.2f}%"
+            pareto_val = f"{float(pr.get('Cumulative Pareto %', 0)):.2f}%"
+            prows.append([str(pr.get("StockCode", "")), desc_val, rev_val, units_val, orders_val, share_val, pareto_val])
+        story.append(table(prows, [W * 0.12, W * 0.38, W * 0.14, W * 0.10, W * 0.08, W * 0.09, W * 0.09]))
+        story.append(Spacer(1, 6))
+
     shown = [c for c in charts if c in set(ctx.chart_files) and (run_dir / c).is_file()]
     if shown:
         story.append(Paragraph("Visual Analytics", H2))
@@ -249,6 +317,15 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         o = ctx.overall_dq
         lines.append(f"- **Data Quality Score**: {o['after']:.1f}/100 ({o['rag']}) — Was {o['before']:.1f} prior to cleaning.")
     lines.append("")
+
+    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
+        lines.append("## Top Revenue-Generating Products")
+        lines.append("| StockCode | Description | Total Revenue | Units Sold | Order Count | Revenue Share % | Cumulative Pareto % |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for _, pr in ctx.product_revenue.head(15).iterrows():
+            lines.append(f"| {pr.get('StockCode', '')} | {pr.get('Description', '')} | £{float(pr.get('Total Revenue', 0)):,.2f} | {int(pr.get('Units Sold', 0)):,} | {int(pr.get('Order Count', 0)):,} | {float(pr.get('Revenue Share %', 0)):.2f}% | {float(pr.get('Cumulative Pareto %', 0)):.2f}% |")
+        lines.append("")
+
     lines.append("## 4. What we found")
     for insight in ctx.strategic_insights:
         lines.extend([
@@ -333,6 +410,12 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             docx_lines.append("## Causal Guardrails & Experiment Design")
             for guardrail in _causal_guardrails():
                 docx_lines.append(f"- {guardrail}")
+            docx_lines.append("")
+
+        if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
+            docx_lines.append("## Top Revenue-Generating Products")
+            for _, pr in ctx.product_revenue.head(10).iterrows():
+                docx_lines.append(f"- **{pr.get('StockCode', '')} - {pr.get('Description', '')}**: £{float(pr.get('Total Revenue', 0)):,.2f} ({float(pr.get('Revenue Share %', 0)):.2f}% share, {int(pr.get('Units Sold', 0)):,} units across {int(pr.get('Order Count', 0)):,} orders)")
             docx_lines.append("")
 
         docx_report(

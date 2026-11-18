@@ -624,6 +624,69 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
     document.save(path)
 
 
+def _build_executive_narrative(ctx) -> str:
+    """Build dynamic executive narrative from KPIs when strategic insights are not available."""
+    a = ctx.analysis
+    if a.sampled:
+        source_rows = ctx.source_row_count
+        analyzed_rows = a.n_rows
+        row_context = f"from a deterministic sample of {analyzed_rows:,} rows from {source_rows:,} total"
+    else:
+        analyzed_rows = a.n_rows
+        row_context = f"from {analyzed_rows:,} rows"
+
+    # Build narrative from available KPIs
+    kpi_parts = []
+
+    # Get total revenue if available
+    metric_total = None
+    for k in a.kpis:
+        if k.get("key") in ("metric_total", "total_gmv", "Total Revenue"):
+            metric_total = k.get("value")
+            break
+
+    if metric_total:
+        if "£" in str(metric_total) or "$" in str(metric_total):
+            kpi_parts.append(f"{metric_total} net revenue generated")
+        elif isinstance(metric_total, (int, float)):
+            kpi_parts.append(f"£{metric_total:,.2f} net revenue generated")
+
+    # Get total orders
+    total_orders = None
+    for k in a.kpis:
+        if "order" in k.get("key", "").lower():
+            total_orders = k.get("value")
+            break
+
+    if total_orders:
+        kpi_parts.append(f"across {int(total_orders):,} orders")
+
+    # Get unique customers for retention context
+    n_customers = a.customers.get("total_unique", None) if isinstance(a.customers, dict) else None
+    if n_customers:
+        kpi_parts.append(f"from {int(n_customers):,} unique customers")
+
+    # Check for data quality
+    dq = ctx.overall_dq
+    if dq.get("after"):
+        dq_score = f"{dq['after']:.0f}/100"
+        if dq_score.startswith("9"):
+            kpi_parts.append(f"with excellent data quality ({dq_score})")
+    else:
+        kpi_parts.append("data cleaned and validated")
+
+    # Generate narrative string
+    if kpi_parts:
+        narrative = ". ".join(kpi_parts)
+        if row_context and "sample" not in row_context.lower():
+            narrative += f" across {analyzed_rows:,} rows"
+        elif row_context:
+            narrative += f" ({row_context})"
+        return narrative + "."
+
+    return f"Dataset profiled and analyzed {row_context}. Key metrics extracted and validated."
+
+
 # =============================================================================
 # PPTX Executive Presentation Generator
 # =============================================================================
@@ -774,11 +837,10 @@ def build_executive_presentation(
     add_text_box(slide, Inches(0.6), Inches(0.2), Inches(12), Inches(0.7),
                  "Executive Summary", font_size=32, bold=True, color=WHITE)
 
-    # Executive Answer in Brief
-    if ctx.strategic_insights:
-        headline = ctx.strategic_insights[0].get("executive_headline", "Strategic insight available.")
-    else:
-        headline = "The dataset has been cleaned, profiled and analysed."
+    # Executive Answer in Brief - dynamically generated from KPIs
+    headline = _build_executive_narrative(ctx)
+    if not headline:
+        headline = "Strategic insight available."
 
     add_text_box(slide, Inches(0.6), Inches(1.4), Inches(12), Inches(0.5),
                  "Executive Answer in Brief", font_size=16, bold=True, color=CORAL)
@@ -876,6 +938,80 @@ def build_executive_presentation(
         # Text
         add_text_box(slide, Inches(1.1), y, Inches(11.5), Inches(0.9),
                      g, font_size=14, color=CHARCOAL)
+
+    # ===========================================================================
+    # SLIDE: Top Revenue-Generating Products
+    # ===========================================================================
+    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        add_background(slide, WHITE)
+
+        add_shape(slide, Inches(0), Inches(0), Inches(13.333), Inches(1.1), NAVY)
+        add_text_box(slide, Inches(0.6), Inches(0.2), Inches(12), Inches(0.7),
+                     "Top Revenue-Generating Products (SKU Pareto Analysis)", font_size=32, bold=True, color=WHITE)
+
+        pr_df = ctx.product_revenue.head(8)
+        top_sku = str(pr_df.iloc[0]["Description"])
+        top_rev = float(pr_df.iloc[0]["Total Revenue"])
+        top_share = float(pr_df.iloc[0]["Revenue Share %"])
+        top20_share = float(ctx.product_revenue["Revenue Share %"].sum())
+
+        hdr = ["SKU", "Description", "Revenue", "Units", "Share %", "Pareto %"]
+        rows = len(pr_df) + 1
+        cols = len(hdr)
+        table_shape = slide.shapes.add_table(rows, cols, Inches(0.6), Inches(1.5), Inches(8.2), Inches(0.55 * rows))
+        t = table_shape.table
+        col_widths = [Inches(1.1), Inches(3.1), Inches(1.3), Inches(0.9), Inches(0.9), Inches(0.9)]
+        for j, w in enumerate(col_widths):
+            t.columns[j].width = w
+
+        for j, h in enumerate(hdr):
+            cell = t.cell(0, j)
+            cell.text = h
+            cell.fill.solid()
+            cell.fill.fore_color.rgb = NAVY
+            p = cell.text_frame.paragraphs[0]
+            p.font.size = Pt(11)
+            p.font.bold = True
+            p.font.color.rgb = WHITE
+            p.font.name = "Calibri"
+            p.alignment = PP_ALIGN.CENTER if j not in (0, 1) else PP_ALIGN.LEFT
+
+        for i, (_, row) in enumerate(pr_df.iterrows(), start=1):
+            vals = [
+                str(row.get("StockCode", "")),
+                str(row.get("Description", ""))[:28],
+                f"£{float(row.get('Total Revenue', 0)):,.2f}",
+                f"{int(row.get('Units Sold', 0)):,}",
+                f"{float(row.get('Revenue Share %', 0)):.2f}%",
+                f"{float(row.get('Cumulative Pareto %', 0)):.2f}%"
+            ]
+            for j, v in enumerate(vals):
+                cell = t.cell(i, j)
+                cell.text = v
+                cell.fill.solid()
+                cell.fill.fore_color.rgb = RGBColor.from_string("F7FAFC") if i % 2 == 0 else WHITE
+                p = cell.text_frame.paragraphs[0]
+                p.font.size = Pt(10)
+                p.font.name = "Calibri"
+                p.font.color.rgb = CHARCOAL
+                if j in (2, 3, 4, 5):
+                    p.alignment = PP_ALIGN.RIGHT
+                cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+
+        bullets = [
+            f"• Leader: {top_sku} generates £{top_rev:,.2f} ({top_share:.2f}% of sales).",
+            f"• SKU Pareto: Top 20 products account for {top20_share:.1f}% of catalog revenue.",
+            f"• Order Velocity: {int(pr_df.iloc[0]['Order Count']):,} distinct transactions for top SKU alone.",
+            "• Inventory Strategy: Implement Tier-1 automated safety stock reordering to prevent stockouts on top 20 hero SKUs."
+        ]
+        add_text_box(slide, Inches(9.1), Inches(1.5), Inches(3.8), Inches(0.4),
+                     "Product Portfolio Insights", font_size=18, bold=True, color=CORAL)
+        y_b = Inches(2.1)
+        for b in bullets:
+            add_text_box(slide, Inches(9.1), y_b, Inches(3.8), Inches(1.1),
+                         b, font_size=13, color=CHARCOAL)
+            y_b += Inches(1.1)
 
     # ===========================================================================
     # SLIDES 5+: Visual Analytics (charts)

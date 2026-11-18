@@ -181,6 +181,9 @@ def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, 
 
     for t, q in quality.items():
         raw, clean = int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)
+        # Skip processing when no rows exist - avoids ZeroDivisionError in retention calc
+        if raw == 0:
+            continue
         add("Ingest", t, "(all)", "Load source", f"Loaded {raw:,} source rows into an isolated working copy; source files are never modified.", raw, raw, raw)
         add("Standardise", t, "(text columns)", "Trim whitespace; blank text -> NULL",
             "Leading/trailing spaces removed and empty strings converted to NULL so they count as missing, not as a value.", "all text cells", raw, raw)
@@ -208,7 +211,8 @@ def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, 
             add("Impute missing", t, c["column"], f"Fill NULL with {c['strategy']}",
                 f"{c['strategy']} = {c['value']}" + (f" (skewness {c['skewness']:.2f})" if c.get("skewness") is not None else ""),
                 int(c.get("missing_filled", 0) or 0), clean, clean, "Imputed values are model assumptions, not observations.")
-        add("Validate", t, "(all)", "Retention check", f"{clean:,} of {raw:,} rows retained ({clean / raw:.1%}).", raw - clean, raw, clean)
+        retention_pct = (clean / raw) if raw else 0.0
+        add("Validate", t, "(all)", "Retention check", f"{clean:,} of {raw:,} rows retained ({retention_pct:.1%}).", raw - clean, raw, clean)
     for r in applied_relationships or []:
         add("Join", f"{r['fromTable']} -> {r['toTable']}", f"{r['fromColumn']} = {r['toColumn']}", "LEFT JOIN many-to-one (fan-out checked)",
             f"Foreign-key coverage {float(r.get('fkValueCoverage', 1)):.1%}; unmatched facts are kept with NULL dimension values.", "n/a", None, None, "master_join_query.sql")

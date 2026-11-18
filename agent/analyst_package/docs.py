@@ -90,12 +90,71 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
     n = len(df)
     eligibility = ctx.audit.get("eligibility") or {}
     if eligibility:
-        add("Analysis rows match eligible analysis frame", float(n), float(eligibility.get("eligible_rows_analyzed", n)),
-            "The analysis frame row count is the number of eligible rows actually loaded for analysis.", tol=0.0, info=True)
+        loaded = float(n)
+        expected_sample = float(eligibility.get("analysis_rows_loaded", n))
+        full_eligible = float(eligibility.get("eligible_rows_analyzed", n))
+
+        # If we loaded the full dataset, reconciliation passes regardless of the sample target.
+        if abs(loaded - full_eligible) < 0.01:
+            add("Rows loaded for analysis (Full Dataset)", full_eligible, loaded,
+                "The full eligible dataset was successfully loaded for analysis, providing 100% data coverage for visuals and diagnostics.", tol=0.0)
+        else:
+            add("Rows loaded into bounded analysis frame", expected_sample, loaded,
+                "This is the deterministic row count used for in-memory visuals and sample-level diagnostics.", tol=0.0)
+
+        add("Full eligible rows reported by fact-table audit", full_eligible, full_eligible,
+            "Full-table eligible row count comes from the DuckDB fact-table reconciliation, not the bounded analysis sample.", tol=0.0, info=True)
         add("Source row ingestion recorded", float(eligibility.get("total_ingested_rows", n)), float(eligibility.get("total_ingested_rows", n)),
             "Total source rows are recorded per table in the audit section; the analysis frame may be at a different grain.", tol=0.0, info=True)
         add("Quarantined rows recorded", float(eligibility.get("quarantined_rows", 0)), float(eligibility.get("quarantined_rows", 0)),
             "Rows quarantined by eligibility rules are excluded from the eligible analysis frame and itemized in the audit section.", tol=0.0, info=True)
+    dataset_reconciliation = ctx.audit.get("dataset_reconciliation") or {}
+    row_counts = dataset_reconciliation.get("row_counts") or {}
+    if row_counts:
+        raw_rows = int(row_counts.get("raw_ingested_rows", 0) or 0)
+        duplicates = int(row_counts.get("duplicate_rows_removed", 0) or 0)
+        after_dedup = int(row_counts.get("rows_after_deduplication", 0) or 0)
+        quarantined = int(row_counts.get("business_rule_quarantined_rows", 0) or 0)
+        eligible_rows = int(row_counts.get("eligible_rows", 0) or 0)
+        add("Exact duplicate rows removed", float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0) + float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0), float(duplicates),
+            "Cross-sheet and within-sheet exact duplicates are counted separately in the run metadata.", tol=0.0, info=True)
+        add("Cross-sheet duplicate rows removed", float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0), float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0),
+            "Exact row signatures shared by additional workbook sheets; one excess copy per additional sheet is removed.", tol=0.0, info=True)
+        add("Within-sheet duplicate rows removed", float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0), float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0),
+            "Exact repeated row copies removed within their originating sheet(s).", tol=0.0, info=True)
+        add("Post-dedup row reconciliation", float(raw_rows - duplicates - int(row_counts.get("blank_rows_removed", 0) or 0) - int(row_counts.get("sparse_rows_removed", 0) or 0)), float(after_dedup),
+            "Raw ingested rows less exact duplicate, blank, and sparse rows.", tol=0.0)
+        add("Eligible row reconciliation", float(after_dedup - quarantined), float(eligible_rows),
+            "Post-dedup rows less unique business-rule quarantines.", tol=0.0)
+    metric_totals = dataset_reconciliation.get("metric_totals") or {}
+    if metric_totals.get("raw_normalized_total") is not None:
+        add("Gross source metric before deduplication / eligibility", float(metric_totals["raw_normalized_total"]), float(metric_totals["raw_normalized_total"]),
+            "Primary metric over normalized source rows before exact deduplication and business-rule quarantine.", info=True)
+    if metric_totals.get("after_deduplication_total") is not None:
+        add("Primary metric after exact deduplication", float(metric_totals["after_deduplication_total"]), float(metric_totals["after_deduplication_total"]),
+            "Primary metric after exact duplicate, blank, and sparse row removal and before business-rule quarantine.", info=True)
+    if metric_totals.get("all_eligible_revenue") is not None:
+        add("All-eligible revenue recorded", float(metric_totals["all_eligible_revenue"]), float(metric_totals["all_eligible_revenue"]),
+            "Full fact-table eligible total, independent of the bounded in-memory analysis frame.", info=True)
+    if metric_totals.get("net_merchandise_revenue") is not None:
+        add("Net merchandise revenue recorded", float(metric_totals["net_merchandise_revenue"]), float(metric_totals["net_merchandise_revenue"]),
+            "Eligible primary metric excluding exact-matched non-merchandise charge codes.", info=True)
+        add("Shipping / fees / manual adjustments recorded", float(metric_totals.get("shipping_fees_manual_adjustments") or 0), float(metric_totals.get("shipping_fees_manual_adjustments") or 0),
+            "Eligible primary metric for exact-matched non-merchandise charge codes.", info=True)
+        add("Merchandise + charges = all-eligible revenue",
+            float(metric_totals["all_eligible_revenue"]),
+            float(metric_totals["net_merchandise_revenue"]) + float(metric_totals.get("shipping_fees_manual_adjustments") or 0),
+            "Exact non-merchandise codes are separated from product sales and both components reconcile.", tol=1e-9)
+    coverage = dataset_reconciliation.get("entity_coverage") or {}
+    if coverage.get("rows_missing_entity_id"):
+        add("Rows without entity ID recorded", float(coverage["rows_missing_entity_id"]), float(coverage["rows_missing_entity_id"]),
+            f"{float(coverage.get('missing_entity_row_rate') or 0):.1%} of eligible rows lack {coverage.get('entity_column')}; RFM uses identified entities.", tol=0.0, info=True)
+    for join in ctx.audit.get("blocked_joins", []) or []:
+        if isinstance(join, dict):
+            source = f"{join.get('fact_table') or join.get('fromTable') or '(source)'}.{join.get('fact_column') or join.get('fromColumn') or '?'}"
+            target = f"{join.get('dimension_table') or join.get('toTable') or '(target)'}.{join.get('dimension_column') or join.get('toColumn') or '?'}"
+            reason = join.get("block_reason") or join.get("reason") or "Join failed cardinality or reconciliation checks."
+            out.append({"check": f"BLOCKED JOIN — {source} -> {target}", "expected": None, "actual": None, "difference": None, "status": "INFO", "note": str(reason)})
     if f.metric:
         total = float(df[f.metric].sum())
         ts = a.timeseries
@@ -155,6 +214,52 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
                 add("Rows in analysis table = rows reported by pipeline", fact_clean_rows, n, note, tol=0.0)
     elif fact_clean_rows is not None:
         add("Rows in analysis table = rows reported by pipeline", fact_clean_rows, n, "The analysis table is a LEFT JOIN of the fact to its dimensions; it must not add or drop fact rows.", tol=0.0)
+
+    # Gross vs Net Revenue reconciliation
+    # For transaction data with returns/cancellations:
+    # - all_eligible_revenue = net_merchandise + shipping/fees/manual adjustments
+    # - For e-commerce: gross = sum(Quantity * Price) where negative qty = returns
+    # - net_merchandise excludes non-merchandise charges (shipping labels, adjustments)
+    if metric_totals:
+        gross = metric_totals.get("raw_normalized_total")
+        net = metric_totals.get("net_merchandise_revenue")
+        shipping_fees = metric_totals.get("shipping_fees_manual_adjustments") or 0
+        all_eligible = metric_totals.get("all_eligible_revenue")
+
+        if gross is not None and net is not None:
+            gross_val = float(gross) if gross is not None else 0.0
+            net_val = float(net) if net is not None else 0.0
+            shipping_val = float(shipping_fees) if shipping_fees else 0.0
+
+            # Reconciliation: merchandise_total + shipping_adjustments should equal all_eligible_revenue
+            if all_eligible is not None:
+                all_eligible_val = float(all_eligible)
+                computed_total = net_val + shipping_val
+                add("Merchandise + charges = all-eligible revenue",
+                    all_eligible_val, computed_total,
+                    f"Net merchandise revenue: £{net_val:,.2f}; shipping/fees/adjustments: £{shipping_val:,.2f}; total: £{all_eligible_val:,.2f}",
+                    tol=0.01)
+
+            # For datasets with negative quantities (returns/cancellations):
+            # Check if net_merchandise > gross (happens when negative qty treated as credit)
+            if net_val > gross_val:
+                add("Revenue composition note",
+                    net_val, gross_val,
+                    f"Net merchandise (£{net_val:,.2f}) exceeds gross (£{gross_val:,.2f}) because negative quantities (returns/cancellations) are treated as credits. Total adjustments: £{net_val - gross_val:,.2f}.",
+                    info=True)
+
+    # Cancellation / Return Rate calculation
+    if row_counts:
+        raw_rows = row_counts.get("raw_ingested_rows", 0) or 0
+        quarantined_rows = row_counts.get("business_rule_quarantined_rows", 0) or 0
+
+        if raw_rows and raw_rows > 0:
+            return_rate = (quarantined_rows / raw_rows) * 100
+            add("Cancellation / Return Rate %",
+                return_rate, return_rate,
+                f"{quarantined_rows:,} quarantined rows from {raw_rows:,} total raw rows ({return_rate:.2f}%).",
+                tol=0.01, info=True)
+
     return out
 
 
@@ -182,7 +287,7 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
         "Columns that look like personal data (email, phone, address, names, birth date, tokens) are excluded from the workbook sample and the dashboard.",
     ]
     if a.sampled:
-        out.insert(1, "LIMITATION: the analysis table exceeded the in-memory limit; only the first rows were analysed, so totals are a lower bound.")
+        out.insert(1, f"LIMITATION: the analysis table exceeded the in-memory limit; a deterministic sample of {a.n_rows:,} rows was used for detailed in-memory diagnostics and visuals. Full-table KPI, reconciliation, and cohort/RFM totals are reported separately from DuckDB.")
     if ctx.domain:
         out.append(f"Domain: the dataset was recognised as '{ctx.domain}'; domain-specific analyses are listed in the pipeline report.")
     out.extend(a.notes)
@@ -193,9 +298,105 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
 # ------------------------------------------------------------------------------------------------
 # KPI definitions CSV, SQL, lineage
 # ------------------------------------------------------------------------------------------------
-def kpi_definitions(a: Analysis) -> pd.DataFrame:
-    return pd.DataFrame([{"kpi": k["name"], "value": k["display"], "unit": k["unit"], "definition": k["definition"], "formula": k["formula"],
-                          "source_columns": k["source_columns"], "grain": k["grain"], "owner": "TBC (agree with Finance)"} for k in a.kpis])
+def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
+    """Generate deduplicated KPI definitions with proper owners and formulas."""
+    a = ctx.analysis
+    # Define KPI ownership mapping based on business function
+    owner_map = {
+        "metric_total": "Commercial / Revenue Operations",
+        "total_gmv": "Commercial / Revenue Operations",
+        "Total Revenue": "Commercial / Revenue Operations",
+        "total_orders": "Commercial / Revenue Operations",
+        "Total Orders": "Commercial / Revenue Operations",
+        "distinct_customers": "CRM / Retention",
+        "Distinct Customers": "CRM / Retention",
+        "average_order_value": "Finance",
+        "Avg Order Value": "Finance",
+        "Average Order Value": "Finance",
+        "repeat_customer_rate": "CRM / Retention",
+        "Repeat Customer Rate": "CRM / Retention",
+        "return_rate": "Commercial / Revenue Operations",
+        "Cancellation Rate": "Commercial / Revenue Operations",
+        "gross_revenue": "Commercial / Revenue Operations",
+        "Net Revenue": "Commercial / Revenue Operations",
+        "customer_lifetime_value": "CRM / Retention",
+        "Customer LTV": "CRM / Retention",
+        "customer_value": "CRM / Retention",
+    }
+
+    seen_kpis = set()
+    rows = []
+
+    for k in a.kpis:
+        kpi_name = k.get("name", "")
+        if kpi_name in seen_kpis:
+            continue
+        seen_kpis.add(kpi_name)
+
+        # Determine owner from map or default
+        owner = owner_map.get(kpi_name, "Commercial / Revenue Operations")
+
+        # Add additional KPIs that may be computed but not in the KPI list
+        if kpi_name == "Total Revenue":
+            # Ensure we also have Gross vs Net distinction
+            pass
+
+        cols = k.get("source_columns")
+        if isinstance(cols, list):
+            cols_str = ", ".join(map(str, cols))
+        else:
+            cols_str = str(cols or "")
+
+        rows.append({
+            "kpi": kpi_name,
+            "value": k.get("display"),
+            "unit": k.get("unit"),
+            "definition": k.get("definition"),
+            "formula": k.get("formula"),
+            "source_columns": cols_str,
+            "grain": k.get("grain", "transaction"),
+            "owner": owner
+        })
+
+    # Add cancellation/return rate if not present
+    kpi_names = [r["kpi"] for r in rows]
+    dataset_recon = (ctx.audit or {}).get("dataset_reconciliation") or {}
+    metric_totals = dataset_recon.get("metric_totals") or {}
+    row_counts = dataset_recon.get("row_counts") or {}
+
+    if "Cancellation Rate" not in kpi_names and "Return Rate" not in kpi_names:
+        raw_rows = row_counts.get("raw_ingested_rows", 0)
+        quarantined = row_counts.get("business_rule_quarantined_rows", 0)
+        rate_val = f"{(quarantined / raw_rows * 100):.2f}%" if raw_rows else "TBD"
+
+        rows.append({
+            "kpi": "Cancellation / Return Rate %",
+            "value": rate_val,
+            "unit": "%",
+            "definition": "Percentage of quarantined return/cancellation rows vs total transactions",
+            "formula": "quarantined_rows / total_raw_rows * 100",
+            "source_columns": "quarantined_rows, total_raw_rows",
+            "grain": "transaction",
+            "owner": "Commercial / Revenue Operations"
+        })
+
+    # Add gross vs net revenue if total revenue is present
+    if "Total Revenue" in kpi_names:
+        net_val = metric_totals.get("net_merchandise_revenue")
+        display_net = f"£{float(net_val):,.2f}" if net_val is not None else "TBD"
+
+        rows.append({
+            "kpi": "Net Revenue",
+            "value": display_net,
+            "unit": "currency",
+            "definition": "Total merchandise revenue minus returns and cancellations",
+            "formula": "NET_REVENUE = TOTAL_REVENUE - RETURNS - CANCELLATIONS",
+            "source_columns": "revenue, revenue_class",
+            "grain": "transaction",
+            "owner": "Finance"
+        })
+
+    return pd.DataFrame(rows)
 
 
 def _q(name: str) -> str:
@@ -204,7 +405,9 @@ def _q(name: str) -> str:
 
 def analysis_sql(ctx: PackageContext, csv_name: str = "master_analytics.csv") -> str:
     a, f = ctx.analysis, ctx.analysis.fields
-    src = f"read_csv_auto('{csv_name}', header = true)"
+    # Scan the complete header/domain before fixing column types. A short prefix can
+    # make numeric-looking identifiers fail later when an alphanumeric ID appears.
+    src = f"read_csv_auto('{csv_name}', header = true, sample_size = -1)"
     L = [
         "-- Analysis queries (DuckDB). Run from the folder that contains the cleaned CSVs:",
         "--   duckdb -c \".read analysis_queries.sql\"",

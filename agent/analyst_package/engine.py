@@ -343,12 +343,18 @@ def detect_fields(
     # ---- dimensions -----------------------------------------------------------------
     max_card = int(min(60, max(15, 0.05 * n)))
     scored: list[tuple[float, str]] = []
+
+    # Domain-specific dimension boost from semantic profile if available
+    domain = semantic_profile.get("domain", "generic")
+    from .schema_profiler import DOMAIN_INDICATORS
+    domain_dims = DOMAIN_INDICATORS.get(domain, {}).get("dimensions", [])
+
     for col in df.columns:
         if col in f.id_cols or col in date_cols or col == f.metric or is_sensitive(col) or str(col).startswith("__agent_") or str(col) == "_source_sheet":
             continue
         s = df[col]
         nn = int(s.notna().sum())
-        if nn < 0.5 * n:
+        if nn < 0.3 * n: # Lowered from 0.5 to catch high-signal but sparse dimensions
             continue
         nu = int(s.nunique(dropna=True))
         textual = not _is_numeric(s)
@@ -358,8 +364,13 @@ def detect_fields(
             continue
         c = compact(col)
         score = 0.0
+
+        # Domain-specific dimension boost
+        if any(d in c for d in domain_dims):
+            score += 5.0
+
         score += 3.0 if any(tok in c for tok in _DIM_GOOD) else 0.0
-        score += 1.5 if 3 <= nu <= 25 else 0.0
+        score += 2.0 if 3 <= nu <= 25 else 0.0 # Slightly increased boost
         score += 1.0 * float(s.notna().mean())
         score -= 0.5 if "__" in col else 0.0   # dims joined from other tables rank a little lower than own columns
         score -= 0.02 * nu
@@ -1437,7 +1448,7 @@ def analyze(
                              f"Cumulative share of top 5 {label(s0['dim'])}.", "sum of top 5 segment shares / grand total", s0["dim"], "ratio"))
 
     # Add total_freight if freight column exists
-    freight_cols = [c for c in df.columns if "freight" in str(c).casefold() or "shipping" in str(c).casefold() or "delivery" in str(c).casefold()]
+    freight_cols = [c for c in df.columns if ("freight" in str(c).casefold() or "shipping" in str(c).casefold()) and _is_numeric(df[c])]
     if freight_cols:
         freight_col = freight_cols[0]
         total_freight = float(pd.to_numeric(df[freight_col], errors="coerce").sum())
@@ -1476,7 +1487,7 @@ def analyze(
     analysis = Analysis(
         fields=f, n_rows=n, n_cols=df.shape[1], sampled=sampled, kpis=kpis, timeseries=ts, segments=segs, cross=cross,
         dist=dist, corr=corr, customers=cust, missing=miss, insights=[], recommendations=[], notes=notes,
-        totals={"metric_total": total, "records": distinct_orders}, metric_block_reason=f.metric_block_reason,
+        totals={"metric_total": total, "records": total_rows, "distinct_orders": distinct_orders, "total_rows": total_rows}, metric_block_reason=f.metric_block_reason,
     )
     analysis.insights = build_insights(analysis)
     analysis.recommendations = build_recommendations(analysis)
@@ -1502,8 +1513,17 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
     if total is not None and f.metric:
         word = "totals" if f.metric_agg == "sum" else "averages"
         span = f" between {ts['first']:%d %b %Y} and {ts['last']:%d %b %Y}" if ts.get("available") else ""
+        records = a.totals.get("records")
+        distinct_orders = a.totals.get("distinct_orders")
+        n_rows = a.n_rows
+        if f.order and distinct_orders:
+            grain = f"{distinct_orders:,} distinct {label(f.order).lower()}s across {n_rows:,} transaction lines"
+        elif records:
+            grain = f"{records:,} records"
+        else:
+            grain = f"{n_rows:,} rows"
         add("Overview", f"{ml} {word} {fmt_num(total)}",
-            f"{ml} {word} {fmt_num(total)} across {a.totals['records']:,} records{span}.",
+            f"{ml} {word} {fmt_num(total)} across {grain}{span}.",
             "Establishes the baseline every other number in this pack is measured against.",
             "KPI_Summary", 100)
 

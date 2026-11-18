@@ -35,6 +35,7 @@ class PackageContext:
     relationships: list[dict[str, Any]] = field(default_factory=list)
     extra_insights: list[dict[str, Any]] = field(default_factory=list)   # pipeline/domain findings (e.g. Olist)
     strategic_insights: list[dict[str, Any]] = field(default_factory=list)
+    product_revenue: pd.DataFrame = field(default_factory=pd.DataFrame)
     chart_titles: dict[str, Any] = field(default_factory=dict)
     cohort_rfm: dict[str, Any] = field(default_factory=dict)
     chart_files: list[str] = field(default_factory=list)
@@ -67,6 +68,31 @@ class PackageContext:
 
         eligibility = audit.get("eligibility") or {}
         if eligibility:
+            reconciliation = audit.get("dataset_reconciliation") or {}
+            row_counts = reconciliation.get("row_counts") or {}
+            if row_counts:
+                duplicate_count = int(row_counts.get("duplicate_rows_removed", 0) or 0)
+                duplicate_detail = []
+                if row_counts.get("cross_sheet_duplicate_rows_removed"):
+                    duplicate_detail.append(f"{int(row_counts['cross_sheet_duplicate_rows_removed']):,} cross-sheet")
+                if row_counts.get("within_sheet_duplicate_rows_removed"):
+                    duplicate_detail.append(f"{int(row_counts['within_sheet_duplicate_rows_removed']):,} within-sheet")
+                duplicate_text = f"{duplicate_count:,} exact duplicates removed" + (f" ({' + '.join(duplicate_detail)})" if duplicate_detail else "")
+                lines.append(
+                    "Reconciliation: "
+                    f"{int(row_counts.get('raw_ingested_rows', 0)):,} raw rows; {duplicate_text}; "
+                    f"{int(row_counts.get('business_rule_quarantined_rows', 0)):,} business-rule quarantines; "
+                    f"{int(row_counts.get('eligible_rows', 0)):,} eligible rows."
+                )
+            metric_totals = reconciliation.get("metric_totals") or {}
+            if metric_totals.get("all_eligible_revenue") is not None:
+                lines.append(f"All-eligible revenue: {float(metric_totals['all_eligible_revenue']):,.2f} source-currency units.")
+            if metric_totals.get("net_merchandise_revenue") is not None:
+                lines.append(
+                    f"Net merchandise revenue: {float(metric_totals['net_merchandise_revenue']):,.2f}; "
+                    f"shipping / fees / manual adjustments: {float(metric_totals.get('shipping_fees_manual_adjustments') or 0):,.2f}; "
+                    f"combined eligible revenue: {float(metric_totals['all_eligible_revenue']):,.2f} source-currency units."
+                )
             lines.append(
                 "Row eligibility: "
                 f"{int(eligibility.get('total_ingested_rows', 0)):,} source rows ingested; "
@@ -97,6 +123,14 @@ class PackageContext:
             message = block.get("message") if isinstance(block, dict) else str(block)
             if message:
                 lines.append(f"HARD BLOCK — {message}")
+        for join in audit.get("blocked_joins", []) or []:
+            if not isinstance(join, dict):
+                lines.append(f"BLOCKED JOIN — {join}")
+                continue
+            source = f"{join.get('fact_table') or join.get('fromTable') or '(source)'}.{join.get('fact_column') or join.get('fromColumn') or '?'}"
+            target = f"{join.get('dimension_table') or join.get('toTable') or '(target)'}.{join.get('dimension_column') or join.get('toColumn') or '?'}"
+            reason = join.get("block_reason") or join.get("reason") or "Join failed cardinality or reconciliation checks."
+            lines.append(f"BLOCKED JOIN — {source} -> {target}: {reason}")
         for caveat in audit.get("soft_caveats", []) or []:
             message = caveat.get("message") if isinstance(caveat, dict) else str(caveat)
             if message:

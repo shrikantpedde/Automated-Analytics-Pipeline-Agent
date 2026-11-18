@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import html
 from pathlib import Path
 
 import openpyxl
@@ -74,6 +75,10 @@ def test_messy_multisheet_run_surfaces_formula_exclusions_and_caveats(tmp_path: 
     summary_values = [str(cell.value) for row in workbook["Executive_Summary"].iter_rows() for cell in row if cell.value is not None]
     assert any("SUM(Quantity * Unit Price)" in value for value in summary_values)
     assert any("rows quarantined" in value for value in summary_values)
+    reconciliation_checks = {str(row[0]) for row in workbook["Reconciliation"].iter_rows(values_only=True) if row and row[0] is not None}
+    assert "Gross source metric before deduplication / eligibility" in reconciliation_checks
+    assert "Net merchandise revenue recorded" in reconciliation_checks
+    assert "Shipping / fees / manual adjustments recorded" in reconciliation_checks
     interactive = openpyxl.load_workbook(run_dir / "excel_interactive_dashboard.xlsx", data_only=True, read_only=True)
     dashboard_values = [str(cell.value) for row in interactive["Dashboard"].iter_rows() for cell in row if cell.value is not None]
     assert any("SUM(Quantity * Unit Price)" in value for value in dashboard_values)
@@ -102,7 +107,16 @@ def test_hard_block_suppresses_only_metric_widgets_and_keeps_exact_reason(tmp_pa
     run_dir.mkdir()
     frame.to_csv(run_dir / "master_analytics.csv", index=False)
     (run_dir / "semantic_profile.json").write_text(json.dumps(semantic), encoding="utf-8")
-    (run_dir / "metric_verification.json").write_text(json.dumps({metric: verification}), encoding="utf-8")
+    blocked_join = {
+        "fact_table": "orders",
+        "fact_column": "customer_id",
+        "dimension_table": "customers",
+        "dimension_column": "customer_id",
+        "block_reason": "N:M cardinality would multiply order revenue; join was blocked.",
+    }
+    (run_dir / "metric_verification.json").write_text(
+        json.dumps({metric: verification, "blocked_joins": [blocked_join]}), encoding="utf-8"
+    )
 
     status = build_analyst_package(run_dir, run_id="phase3-hard-block", input_files=["source.csv"], analysis_csv="master_analytics.csv")
     assert status["status"] in {"completed", "partial"}
@@ -110,23 +124,31 @@ def test_hard_block_suppresses_only_metric_widgets_and_keeps_exact_reason(tmp_pa
     assert summary["fields"]["metric"] is None
     assert not any(kpi["key"] == "metric_total" for kpi in summary["kpis"])
     assert any(kpi["key"] == "records" for kpi in summary["kpis"])
-    dashboard = (run_dir / "interactive_dashboard.html").read_text(encoding="utf-8")
+    dashboard = html.unescape((run_dir / "interactive_dashboard.html").read_text(encoding="utf-8"))
     assert exact_reason in dashboard
+    assert "BLOCKED JOIN — orders.customer_id -> customers.customer_id" in dashboard
+    assert blocked_join["block_reason"] in dashboard
     xlsx = openpyxl.load_workbook(run_dir / "analysis_workbook.xlsx", data_only=True, read_only=True)
     values = [str(cell.value) for row in xlsx["Executive_Summary"].iter_rows() for cell in row if cell.value is not None]
     assert any(exact_reason in value for value in values)
+    reconciliation = "\n".join(str(cell.value) for row in xlsx["Reconciliation"].iter_rows() for cell in row if cell.value is not None)
+    assert "BLOCKED JOIN — orders.customer_id -> customers.customer_id" in reconciliation
+    assert blocked_join["block_reason"] in reconciliation
     xlsx.close()
 
 
-def test_rfm_entity_coverage_over_five_percent_hard_blocks_with_count():
+def test_rfm_uses_identified_customer_subset_and_reports_coverage_over_five_percent():
     rows = 120
     frame = pd.DataFrame({
-        "Customer ID": [None if index < 9 else f"C{index % 38:05d}" for index in range(rows)],
+        "Customer ID": [None if index < 9 else f"C{index:05d}" for index in range(rows)],
         "Order ID": [f"O{index:06d}" for index in range(rows)],
         "Order Date": pd.date_range("2024-02-01", periods=rows, freq="D"),
         "Net Revenue": [50.0 + (index % 23) for index in range(rows)],
     })
     result = RFMMart().build_customer_cohort_payload(frame)
-    assert result["status"] == "blocked"
+    assert result["status"] == "partial"
     assert result["data_quality"]["rows_missing_customer_id"] == 9
-    assert "9 of 120 rows (7.5%)" in result["reason"]
+    assert result["data_quality"]["distinct_identified_customers"] == 111
+    assert result["rfm"]["summary"]["customer_count"] == 111
+    assert any("9 of 120 rows (7.5%)" in caveat for caveat in result["caveats"])
+    assert any("excluded revenue was" in caveat for caveat in result["caveats"])

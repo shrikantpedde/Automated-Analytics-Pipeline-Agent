@@ -1,4 +1,45 @@
 import re
+from typing import Any
+
+def extract_currency_symbol(semantic_profiles: dict[str, Any] | None) -> str:
+    """Extract currency symbol from semantic profiles metrics."""
+    if not semantic_profiles:
+        return ""
+    profiles = semantic_profiles if isinstance(semantic_profiles, dict) else {}
+    symbols = {"USD": "$", "EUR": "€", "GBP": "£", "INR": "₹", "BRL": "R$", "KRW": "₩", "RUB": "₽", "JPY": "¥", "CNY": "¥"}
+
+    def _find_currency_from_patterns(columns):
+        for col in columns:
+            if isinstance(col, dict):
+                for pattern in (col.get("sample_patterns") or []):
+                    if isinstance(pattern, str) and pattern.startswith("currency:"):
+                        currency_code = pattern.split(":", 1)[1]
+                        return symbols.get(currency_code, currency_code)
+        return ""
+
+    for table_name, profile in profiles.items():
+        if isinstance(profile, dict):
+            metrics = profile.get("metrics", [])
+            for metric in metrics:
+                if isinstance(metric, dict):
+                    unit = metric.get("unit")
+                    if not isinstance(unit, str):
+                        continue
+                    if unit.startswith("currency:"):
+                        currency_code = unit.split(":", 1)[1]
+                        return symbols.get(currency_code, currency_code)
+                    if unit == "currency":
+                        columns = profile.get("columns", [])
+                        sym = _find_currency_from_patterns(columns)
+                        if sym:
+                            return sym
+
+            columns = profile.get("columns", [])
+            columns_sym = _find_currency_from_patterns(columns)
+            if columns_sym:
+                return columns_sym
+
+    return ""
 
 def qi(name: str) -> str:
     """Quote SQL identifier safely."""

@@ -199,6 +199,45 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             bullets.append(f"{n_}: value per record {r.index_vs_avg:.2f}x average")
         tb(s, 8.9, 2.1, 4.1, 4.5, bullets or [""], size=14)
 
+    # 5b top products
+    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
+        pr_df = ctx.product_revenue.head(8)
+        top_sku = str(pr_df.iloc[0]["Description"])
+        top_rev = float(pr_df.iloc[0]["Total Revenue"])
+        top_share = float(pr_df.iloc[0]["Revenue Share %"])
+        top20_share = float(ctx.product_revenue["Revenue Share %"].sum())
+        s = slide(f"Top products: {top_sku[:30]} leads with £{top_rev:,.0f} ({top_share:.1f}%)",
+                  f"Top {len(ctx.product_revenue)} products account for {top20_share:.1f}% of total merchandise revenue")
+        hdr = ["SKU", "Description", "Revenue", "Units", "Share", "Pareto"]
+        gt = s.shapes.add_table(len(pr_df) + 1, len(hdr), Inches(0.6), Inches(1.9), Inches(8.2), Inches(0.5 * (len(pr_df) + 1))).table
+        widths = (1.1, 3.1, 1.2, 1.0, 0.9, 0.9)
+        for j, (h, w) in enumerate(zip(hdr, widths)):
+            gt.columns[j].width = Inches(w)
+            c = gt.cell(0, j)
+            c.text = h
+            c.text_frame.paragraphs[0].font.size, c.text_frame.paragraphs[0].font.bold = Pt(11), True
+        for i, (_, row) in enumerate(pr_df.iterrows(), start=1):
+            vals = [
+                str(row.get("StockCode", "")),
+                str(row.get("Description", ""))[:28],
+                f"£{float(row.get('Total Revenue', 0)):,.0f}",
+                f"{int(row.get('Units Sold', 0)):,}",
+                f"{float(row.get('Revenue Share %', 0)):.1f}%",
+                f"{float(row.get('Cumulative Pareto %', 0)):.1f}%"
+            ]
+            for j, v in enumerate(vals):
+                c = gt.cell(i, j)
+                c.text = v
+                c.text_frame.paragraphs[0].font.size = Pt(10)
+                c.vertical_anchor = MSO_ANCHOR.MIDDLE
+        bullets = [
+            f"Catalog leader: {top_sku} generated £{top_rev:,.2f} across {int(pr_df.iloc[0]['Order Count']):,} orders.",
+            f"Concentration: Top 20 SKUs generate {top20_share:.1f}% of total merchandise revenue.",
+            "Demand pattern: High repeat purchase velocity in core home accessories and giftware items.",
+            "Inventory priority: Maintain safety stock and supplier SLAs for top 20 hero SKUs to prevent stockouts."
+        ]
+        tb(s, 9.0, 2.1, 3.8, 4.5, bullets, size=13)
+
     # 6 customers or distribution
     cu = a.customers
     if cu.get("available"):

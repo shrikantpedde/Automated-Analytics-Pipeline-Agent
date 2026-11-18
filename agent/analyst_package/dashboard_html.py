@@ -223,7 +223,18 @@ def _static_sections(ctx: PackageContext) -> dict[str, str]:
                        "median": d["median"], "mean": d["mean"]}
     # RFM
     cu = a.customers
-    if cu.get("available"):
+    cohort_payload = ctx.cohort_rfm or {}
+    cohort_rfm = cohort_payload.get("rfm") if isinstance(cohort_payload, dict) else None
+    if isinstance(cohort_rfm, dict) and cohort_rfm.get("segments"):
+        segments = cohort_rfm["segments"]
+        out["rfm"] = _table(
+            ["Segment", "Customers", "% customers", "% value", "Avg recency (days)", "Avg orders"],
+            [[html.escape(str(row.get("segment", ""))), f"{int(row.get('customer_count', 0)):,}",
+              f"{float(row.get('customer_share_pct') or 0):.1f}%", f"{float(row.get('revenue_share_pct') or 0):.1f}%",
+              f"{float(row.get('average_recency_days') or 0):.0f}", f"{float(row.get('average_frequency_orders') or 0):.2f}"]
+             for row in segments],
+        )
+    elif cu.get("available"):
         seg = cu["segments"]
         out["rfm"] = _table(["Segment", "Customers", "% customers", "% value", "Avg recency (days)", "Avg orders"],
                             [[html.escape(str(i)), f"{int(r.customers):,}", f"{r.customer_share:.1%}", f"{r.revenue_share:.1%}", f"{r.avg_recency_days:.0f}", f"{r.avg_orders:.2f}"] for i, r in seg.iterrows()])
@@ -728,7 +739,7 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         f"<div class='actions'>{dq_chip}{date_exclusion_chip}"
         f"<button type='button' onclick='window.print()'>Print</button></div></header>",
         ("<section class='audit-callout' aria-labelledby='audit-title' style='background:#fffaf0;border:1px solid #f6ad55;border-radius:10px;padding:14px 18px;margin:14px 0'>"
-         "<h2 id='audit-title' style='margin:0 0 8px'>Metric verification &amp; row eligibility</h2><ul style='margin:0;padding-left:22px'>"
+         "<h2 id='audit-title' style='margin:0 0 8px'>Data Model / Audit</h2><h3 style='margin:0 0 8px'>Metric verification &amp; row eligibility</h3><ul style='margin:0;padding-left:22px'>"
          + "".join(f"<li>{html.escape(line)}</li>" for line in ctx.audit_lines()) + "</ul></section>"
          if ctx.audit_lines() else ""),
         _bluf_html(ctx),

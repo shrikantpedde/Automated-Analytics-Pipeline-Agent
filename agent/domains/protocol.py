@@ -66,11 +66,11 @@ class DomainPlugin(Protocol):
         """
         ...
 
-    def get_executive_kpis(self, kpis: dict[str, Any]) -> list[str]:
+    def get_executive_kpis(self, kpis: dict[str, Any], currency_sym: str = "") -> list[str]:
         """Return executive KPI callout lines for reports (EXEC_KPI format)."""
         ...
 
-    def get_executive_takeaways(self, kpis: dict[str, Any]) -> list[str]:
+    def get_executive_takeaways(self, kpis: dict[str, Any], currency_sym: str = "") -> list[str]:
         """Return executive summary takeaway lines."""
         ...
 

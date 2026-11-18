@@ -198,7 +198,7 @@ def build_blocks(
     # 2. KPI Scorecard Grid
     cancel_rate = k.get("cancel_rate") or 0.0
     kpi_rows = [
-        ["Total Revenue (GMV)", brl(k.get("total_gmv")), "Total gross merchandise value; excludes freight, canceled and unavailable orders"],
+        ["Total Revenue", brl(k.get("total_gmv")), "Total gross merchandise value; excludes freight, canceled and unavailable orders"],
         ["Total Orders", fmt_int(k.get("orders")), "Total distinct purchase orders successfully placed and validated"],
         ["Average Order Value (AOV)", brl(k.get("avg_order_value")), "Total gross merchandise value divided by total orders"],
         ["Order Fulfillment Rate", fmt_pct(max(0.0, 1.0 - cancel_rate)), "Proportion of orders successfully fulfilled without cancellation"],

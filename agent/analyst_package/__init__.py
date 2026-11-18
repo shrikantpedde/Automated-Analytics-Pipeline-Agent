@@ -49,6 +49,9 @@ from .workbook import build_workbook
 from .status_schema import enforce_deterministic_sync, validate_and_write_status
 from agent.semantic_profile import profile_dataset
 from src.analytics_guardrails import classify_column_role
+from agent.insights import build_insights as build_strategic_insights
+from agent.config import Settings
+from .qa_gate import run_qa_audit
 
 log = logging.getLogger(__name__)
 __all__ = ["build_analyst_package", "impact_effort_lines"]
@@ -78,6 +81,21 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
 
 MAX_ANALYSIS_ROWS = 100_000
 MAX_ANALYSIS_CELLS = 5_000_000
+
+
+def _build_strategic_from_analysis(analysis: Analysis) -> list[dict[str, Any]]:
+    """Convert engine insights to strategic insights format for reports."""
+    strategic = []
+    for i, insight in enumerate(analysis.insights[:5]):
+        strategic.append({
+            "executive_headline": insight.get("title", f"Insight {i+1}"),
+            "observation": insight.get("finding", ""),
+            "financial_impact": "Quantified in analysis; no incremental assumption made.",
+            "actionable_recommendation": insight.get("so_what", "Review with business stakeholders."),
+            "statistical_proof": insight.get("evidence", "Deterministic analysis"),
+            "data_caveats": [insight.get("category", "")]
+        })
+    return strategic
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -226,66 +244,92 @@ def _csv_safe(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _load_frame(path: Path) -> tuple[pd.DataFrame, bool]:
+def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool]:
     """Read a bounded, repeatable analysis sample through DuckDB.
 
     Counting and sampling stay disk-backed, so a multi-gigabyte CSV never has to be
     materialized as a pandas frame. Full-table pipeline metrics are computed upstream
     in DuckDB; this in-memory frame is only for report visuals and detailed EDA.
-    """
-    try:
-        import duckdb
 
-        path_sql = "'" + str(path.resolve()).replace("'", "''") + "'"
-        conn = duckdb.connect(database=":memory:", config={"memory_limit": "1GB"})
-        try:
-            conn.execute(
-                f"CREATE VIEW _analysis_source AS SELECT * FROM read_csv_auto({path_sql}, sample_size=-1)"
-            )
-            source_rows = int(conn.execute("SELECT COUNT(*) FROM _analysis_source").fetchone()[0])
-            described = conn.execute("DESCRIBE SELECT * FROM _analysis_source").fetchall()
-            # Long comments/descriptions are inspected by the upstream quality profiler,
-            # but loading every string into pandas adds cost without improving the KPI model.
-            # EXCEPTION: Keep Description when StockCode exists for product revenue analysis.
+    When use_sample=False (default for KPI/product analysis), read from Parquet if available
+    which contains the full dataset.
+    """
+    run_dir = path.parent
+    parquet_path = run_dir / (path.stem + ".parquet")
+
+    def _get_analysis_columns(header: pd.DataFrame, described=None) -> list[str]:
+        """Get column list for analysis."""
+        if described is not None:
             column_names = [str(column[0]) for column in described]
             has_stock_code = any(re.search(r"(stockcode|itemcode|sku|productcode|itemid)", str(col[0]).casefold()) for col in described)
-            analysis_columns = [
+            return [
                 str(column[0]) for column in described
                 if classify_column_role(str(column[0]), dtype=str(column[1])) != "free_text"
                 or (has_stock_code and "description" in str(column[0]).casefold())
             ] or column_names
-            row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
-            sampled = source_rows > row_limit
+        else:
+            column_names = [str(column) for column in header.columns]
+            has_stock_code = any(re.search(r"(stockcode|itemcode|sku|productcode|itemid)", str(col).casefold()) for col in column_names)
+            return [
+                str(column) for column in header.columns
+                if classify_column_role(str(column)) != "free_text"
+                or (has_stock_code and "description" in str(column).casefold())
+            ] or column_names
+
+    # Path for reading from Parquet (full data for KPIs)
+    if not use_sample and parquet_path.exists():
+        import duckdb
+        conn = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+        try:
+            conn.execute(f"INSTALL parquet; LOAD parquet;")
+            conn.execute(f"CREATE VIEW _analysis_source AS SELECT * FROM read_parquet('{parquet_path}')")
+            source_rows = int(conn.execute("SELECT COUNT(*) FROM _analysis_source").fetchone()[0])
+            described = conn.execute("DESCRIBE SELECT * FROM _analysis_source").fetchall()
+            analysis_columns = _get_analysis_columns(None, described)
+
+            # Read all rows when use_sample=False (full data needed for KPIs)
             projection = ", ".join('"' + column.replace('"', '""') + '"' for column in analysis_columns)
-            if sampled:
-                query = (
-                    f"SELECT {projection} FROM _analysis_source USING SAMPLE reservoir({row_limit} ROWS) "
-                    "REPEATABLE (42)"
-                )
-            else:
-                query = f"SELECT {projection} FROM _analysis_source"
+            query = f"SELECT {projection} FROM _analysis_source"
             df = conn.execute(query).fetchdf()
-        finally:
             conn.close()
-    except Exception:
-        # Keep a memory bound even when DuckDB is unavailable or a particular CSV
-        # dialect defeats inference. The primary large-file path still requires DuckDB.
+            sampled = False
+            df.attrs["source_row_count"] = source_rows
+            df.attrs["sampled"] = sampled
+            return df, sampled
+        except Exception:
+            # Fall back to pandas reading - read all rows since we need full data
+            header = pd.read_csv(path, nrows=0)
+            analysis_columns = _get_analysis_columns(header)
+            df = pd.read_csv(path, low_memory=False, usecols=analysis_columns)
+            source_rows = len(df)
+            sampled = False
+            df.attrs["source_row_count"] = source_rows
+            df.attrs["sampled"] = sampled
+            return df, sampled
+    elif use_sample:
+        # Sample path - read from CSV with sampling when use_sample=True
         header = pd.read_csv(path, nrows=0)
-        column_names = [str(column) for column in header.columns]
-        has_stock_code = any(re.search(r"(stockcode|itemcode|sku|productcode|itemid)", str(col).casefold()) for col in column_names)
-        analysis_columns = [
-            str(column) for column in header.columns
-            if classify_column_role(str(column)) != "free_text"
-            or (has_stock_code and "description" in str(column).casefold())
-        ] or column_names
+        analysis_columns = _get_analysis_columns(header)
         row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
+        # First get the true source row count
+        source_rows = sum(1 for _ in open(path)) - 1  # subtract header
         df = pd.read_csv(path, low_memory=False, nrows=row_limit + 1, usecols=analysis_columns)
-        source_rows = len(df)
-        sampled = len(df) > row_limit
+        sampled = source_rows > row_limit
         if sampled:
             df = df.iloc[:row_limit].copy()
-    df.attrs["source_row_count"] = source_rows
-    return df, sampled
+        df.attrs["source_row_count"] = source_rows
+        df.attrs["sampled"] = sampled
+        return df, sampled
+    else:
+        # Full data path but no Parquet - read all rows from CSV
+        header = pd.read_csv(path, nrows=0)
+        analysis_columns = _get_analysis_columns(header)
+        df = pd.read_csv(path, low_memory=False, usecols=analysis_columns)
+        source_rows = len(df)
+        sampled = False
+        df.attrs["source_row_count"] = source_rows
+        df.attrs["sampled"] = sampled
+        return df, sampled
 
 
 def _quality_recommendations(ctx: PackageContext) -> None:
@@ -473,6 +517,8 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
         }])
 
     summary = summary.sort_values("measure_total", ascending=False, kind="stable").reset_index(drop=True)
+    # Rename internal column names to user-friendly names
+    summary = summary.rename(columns={"measure_total": "Total", "measure_average": "Average"})
     for filename in ("category_revenue.csv", "category_performance.csv"):
         if existing_outputs[filename]:
             written.append(filename)
@@ -630,20 +676,33 @@ def build_analyst_package(
         status.update(status="skipped", warnings=[f"{analysis_csv} not found; analyst package skipped."])
         return status
     try:
+        # Load sampled data for visualizations
         df, sampled = _load_frame(src)
         source_row_count = int(df.attrs.get("source_row_count", len(df)))
+
+        # Load full data from Parquet for product revenue and KPI reconciliation
+        parquet_path = run_dir / (src.stem + ".parquet")
+        df_full = None
+        if parquet_path.exists():
+            df_full, _ = _load_frame(src, use_sample=False)
+
         semantic_profile, audit_context = _build_audit_context(run_dir, df, quality, fact_table)
         semantic_for_engine = dict(semantic_profile)
         if not audit_context.get("has_verified_metric"):
             # Standalone package callers may provide no Phase 1/2 verification artifact.
             # Preserve the legacy adaptive fallback only for that unverified compatibility path.
             semantic_for_engine["primary_metric"] = None
+
+        # Use full data for analysis when available (for correct product revenue/KPIs)
+        df_for_analysis = df_full if (df_full is not None and len(df_full) > 100000) else df
+        # Sampled should reflect the actual data being analyzed, not the initially loaded df
+        sampled_for_analysis = df_for_analysis.attrs.get("sampled", False)
         analysis: Analysis = analyze(
-            df, hints, sampled=sampled, semantic_profile=semantic_for_engine,
+            df_for_analysis, hints, sampled=sampled_for_analysis, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
         )
         frame = detect_fields(
-            df, hints, semantic_profile=semantic_for_engine,
+            df_for_analysis, hints, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
         )[1]  # same parsed frame the analysis used
         if not audit_context.get("has_verified_metric") and analysis.fields.metric:
@@ -713,11 +772,85 @@ def build_analyst_package(
         chart_titles=dict(chart_titles or {}),
         cohort_rfm=dict(cohort_payload or {}),
         audit=audit_context,
-        product_revenue=compute_product_revenue(frame, analysis.fields, top_n=20),
+        # Use full data for product revenue when available (df_full has correct totals)
+        product_revenue=compute_product_revenue(df_full if df_full is not None else frame, analysis.fields, top_n=20),
     )
+
+    # Build strategic insights from analysis if not provided
+    if not ctx.strategic_insights:
+        try:
+            settings = Settings()
+            # Prepare quality dict for build_insights
+            quality_dict = {
+                "rows": len(frame),
+                "columns": frame.shape[1],
+                "missing_pct": float(frame.isna().mean().mean() * 100) if len(frame) > 0 else 0.0,
+            }
+            # Get semantic profile from audit context
+            semantic_profile = audit_context.get("semantic_profile", {})
+            metric_verification = audit_context.get("metric_verification", {})
+            # Get diagnostics from analysis
+            diagnostics = {
+                "trend": analysis.timeseries.get("trend", {}),
+                "pareto_concentration": [{"dimension": s.get("dim"), "top_contributors": [{"group": str(s["table"].index[0]), "share_of_positive_target_pct": float(s.get("top1_share", 0) * 100)}] if s.get("top1_share") else [], "group_count": s.get("n_segments"), "groups_for_80_pct": s.get("n_for_80pct")} for s in analysis.segments if s.get("top1_share")],
+                "target_metric": {"column": analysis.fields.metric},
+                "metric_verification": metric_verification,
+                "metric_block": {"reason": analysis.metric_block_reason} if analysis.metric_block_reason else None,
+            }
+            # Business context from domain
+            business_context = f"Domain: {domain or 'General'}. Dataset has {len(frame):,} rows and {frame.shape[1]} columns."
+            insights_result = build_strategic_insights(
+                frame=frame,
+                quality=quality_dict,
+                settings=settings,
+                diagnostics=diagnostics,
+                cohort_rfm=cohort_payload,
+                business_context=business_context,
+                semantic_profile=semantic_profile,
+                metric_verification=metric_verification,
+            )
+            ctx.strategic_insights = insights_result.get("strategic_insights", [])
+            ctx.chart_titles = insights_result.get("chart_titles", ctx.chart_titles)
+        except Exception as e:
+            log.warning("Failed to build strategic insights: %s", e)
+            # Fall back to deterministic insights from engine
+            ctx.strategic_insights = _build_strategic_from_analysis(analysis)
+
     if extra_insights:
         ctx.extra_insights = [{"id": f"PIP-{i:02d}", "category": "Pipeline", "title": str(t)[:80], "finding": str(t), "so_what": "Domain finding from the pipeline analysis.",
                                "evidence": "business_report", "priority": 40, "confidence": "High"} for i, t in enumerate(extra_insights[:8], 1)]
+
+    # Reconciliation assertion for product revenue totals
+    def _verify_revenue_reconciliation() -> None:
+        """Assert that report totals match full DuckDB/Parquet totals."""
+        if df_full is None:
+            return  # No full data available to reconcile against
+        try:
+            # Get the total revenue from full data
+            metric_col = analysis.fields.metric
+            if metric_col and metric_col in df_full.columns:
+                report_total = float(ctx.product_revenue["Total Revenue"].sum()) if not ctx.product_revenue.empty else 0.0
+                # The product breakdown is a Top-N by SKU, so its sum is only a share of the
+                # merchandise total. Compare against the fact-table merchandise total, which
+                # is the authoritative full-table figure (non-merchandise charges excluded).
+                dataset_recon = (audit_context or {}).get("dataset_reconciliation") or {}
+                metric_totals = dataset_recon.get("metric_totals") or {}
+                fact_merch = metric_totals.get("net_merchandise_revenue")
+                if fact_merch is not None:
+                    fact_total = float(fact_merch)
+                    share = (report_total / fact_total * 100.0) if fact_total else 0.0
+                    if report_total > fact_total + 0.01:
+                        status["warnings"].append(
+                            f"Product revenue mismatch: report shows ${report_total:,.2f} vs "
+                            f"fact-table merchandise total ${fact_total:,.2f} (diff: ${report_total - fact_total:,.2f})"
+                        )
+                    else:
+                        status.setdefault("product_revenue_share", share)
+        except Exception as e:
+            log.warning("Revenue reconciliation check failed: %s", e)
+
+    # Run reconciliation check before generating deliverables
+    _verify_revenue_reconciliation()
 
     status_lock = threading.RLock()
 
@@ -768,7 +901,7 @@ def build_analyst_package(
     rec_columns = ["priority", "id", "title", "action", "rationale", "impact", "effort", "owner", "kpi_to_track", "evidence"]
     ins = pd.DataFrame(ctx.insights + ctx.extra_insights)
     insight_columns = ["id", "category", "title", "finding", "so_what", "evidence", "confidence"]
-    kpi_frame = kpi_definitions(analysis)
+    kpi_frame = kpi_definitions(ctx)
     csv_outputs: list[tuple[str, pd.DataFrame, list[str]]] = [
         ("recommendations.csv", recs[rec_columns] if not recs.empty else pd.DataFrame(columns=rec_columns), rec_columns),
         ("insights.csv", ins[insight_columns] if not ins.empty else pd.DataFrame(columns=insight_columns), insight_columns),
@@ -879,6 +1012,14 @@ def build_analyst_package(
     (run_dir / "00_README_deliverables_index.md").write_text(deliverables_index(ctx, present), encoding="utf-8")
     status["files"].append("00_README_deliverables_index.md")
 
+    # Run QA gate before final validation
+    qa_result = guard("QA Audit", lambda: run_qa_audit(run_dir, frame, ctx))
+    if qa_result:
+        status["files"].append("qa_audit_report.json")
+        if qa_result.get("overall") == "FAIL":
+            status["warnings"].append("QA Gate FAILED: " + "; ".join(qa_result.get("summary", [])))
+            # Don't fail the whole package on QA failure, just warn
+
     # Build final status dict for strict validation
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     # Ensure analyst_package_status.json is in files list before validation
@@ -896,6 +1037,7 @@ def build_analyst_package(
         "seconds": round(time.time() - started, 2),
         "generated_at": generated_at,
         "recommendations": ctx.recommendations,  # Add recommendations for test_recommendations_are_data_driven_not_boilerplate
+        "qa_audit": qa_result,
     }
 
     # Run existing verification

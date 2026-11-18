@@ -1,0 +1,379 @@
+"""Automated pre-delivery quality assurance gate for DataPilot AI."""
+import json
+import re
+from pathlib import Path
+from typing import Any
+import pandas as pd
+
+
+def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[str, Any]:
+    """
+    Runs a mandatory automated pre-delivery quality audit.
+
+    Returns audit dict with 4 checks:
+    1. Formula Integrity - No #REF!, #VALUE!, #DIV/0! in Excel outputs
+    2. Reconciliation - Headline KPIs match full DuckDB totals
+    3. Non-Empty Visuals & Tables - All charts and tables have data
+    4. Narrative Check - No placeholder text ("TBC", "lorem", etc.) in reports
+
+    Returns overall PASS/FAIL and detailed results.
+    """
+    audit = {
+        "overall": "PASS",
+        "checks": {
+            "formula_integrity": {"status": "PASS", "details": []},
+            "reconciliation": {"status": "PASS", "details": []},
+            "visuals_tables": {"status": "PASS", "details": []},
+            "narrative": {"status": "PASS", "details": []},
+        },
+        "summary": []
+    }
+
+    all_pass = True
+
+    # 1. Formula Integrity Check
+    try:
+        formula_issues = _check_formula_integrity(run_dir)
+        if formula_issues:
+            audit["checks"]["formula_integrity"]["status"] = "FAIL"
+            audit["checks"]["formula_integrity"]["details"] = formula_issues
+            all_pass = False
+        else:
+            audit["checks"]["formula_integrity"]["details"] = ["No formula errors found in Excel outputs"]
+    except Exception as e:
+        audit["checks"]["formula_integrity"]["status"] = "ERROR"
+        audit["checks"]["formula_integrity"]["details"] = [f"Formula check failed: {e}"]
+        all_pass = False
+
+    # 2. Full-Data Reconciliation
+    try:
+        recon_issues = _check_reconciliation(run_dir, fact_table, context)
+        if recon_issues:
+            audit["checks"]["reconciliation"]["status"] = "FAIL"
+            audit["checks"]["reconciliation"]["details"] = recon_issues
+            all_pass = False
+        else:
+            audit["checks"]["reconciliation"]["details"] = ["All KPIs reconcile with full-table totals"]
+    except Exception as e:
+        audit["checks"]["reconciliation"]["status"] = "ERROR"
+        audit["checks"]["reconciliation"]["details"] = [f"Reconciliation check failed: {e}"]
+        all_pass = False
+
+    # 3. Non-Empty Visuals & Tables
+    try:
+        visual_issues = _check_visuals_tables(run_dir)
+        if visual_issues:
+            audit["checks"]["visuals_tables"]["status"] = "FAIL"
+            audit["checks"]["visuals_tables"]["details"] = visual_issues
+            all_pass = False
+        else:
+            audit["checks"]["visuals_tables"]["details"] = ["All charts and tables contain data"]
+    except Exception as e:
+        audit["checks"]["visuals_tables"]["status"] = "ERROR"
+        audit["checks"]["visuals_tables"]["details"] = [f"Visual check failed: {e}"]
+        all_pass = False
+
+    # 4. Executive Narrative Check
+    try:
+        narrative_issues = _check_narrative(run_dir)
+        if narrative_issues:
+            audit["checks"]["narrative"]["status"] = "FAIL"
+            audit["checks"]["narrative"]["details"] = narrative_issues
+            all_pass = False
+        else:
+            audit["checks"]["narrative"]["details"] = ["No placeholder text found in reports"]
+    except Exception as e:
+        audit["checks"]["narrative"]["status"] = "ERROR"
+        audit["checks"]["narrative"]["details"] = [f"Narrative check failed: {e}"]
+        all_pass = False
+
+    audit["overall"] = "PASS" if all_pass else "FAIL"
+
+    # Build summary
+    for check_name, check_data in audit["checks"].items():
+        audit["summary"].append(f"{check_name}: {check_data['status']}")
+
+    # Write audit report
+    audit_file = run_dir / "qa_audit_report.json"
+    audit_file.write_text(json.dumps(audit, indent=2))
+
+    return audit
+
+
+def _check_formula_integrity(run_dir: Path) -> list[str]:
+    """Check Excel files for formula errors (#REF!, #VALUE!, #DIV/0!, #N/A, #NAME?, #NULL!, #NUM!)."""
+    issues = []
+    error_patterns = ["#REF!", "#VALUE!", "#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!"]
+
+    excel_files = list(run_dir.glob("*.xlsx")) + list(run_dir.glob("*.xls"))
+
+    for excel_file in excel_files:
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(excel_file, data_only=False)
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                for row in ws.iter_rows():
+                    for cell in row:
+                        if cell.value and isinstance(cell.value, str):
+                            for err in error_patterns:
+                                if err in cell.value:
+                                    issues.append(f"{excel_file.name}/{sheet_name}/{cell.coordinate}: Found formula error '{err}'")
+        except ImportError:
+            issues.append("openpyxl not available for formula checking")
+            break
+        except Exception as e:
+            issues.append(f"Error checking {excel_file.name}: {e}")
+
+    return issues
+
+
+def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> list[str]:
+    """Verify headline KPIs match full DuckDB totals."""
+    issues = []
+
+    # Load analysis_summary.json for reported KPIs
+    summary_path = run_dir / "analysis_summary.json"
+    if not summary_path.exists():
+        return ["analysis_summary.json not found for reconciliation"]
+
+    import json
+    with open(summary_path) as f:
+        summary = json.load(f)
+
+    kpis = summary.get("kpis", [])
+
+    # Get metric column and aggregation from context
+    metric_col = None
+    metric_agg = "sum"
+    order_col = None
+    if hasattr(context, 'analysis') and context.analysis:
+        metric_col = context.analysis.fields.metric
+        metric_agg = getattr(context.analysis.fields, 'metric_agg', 'sum')
+        order_col = getattr(context.analysis.fields, 'order', None)
+
+    if metric_col and metric_col in fact_table.columns:
+        # Compute full table metric based on aggregation
+        series = pd.to_numeric(fact_table[metric_col], errors="coerce")
+        full_sum = float(series.sum())
+        full_mean = float(series.mean())
+        full_median = float(series.median())
+        p90 = float(series.quantile(0.9))
+
+        for kpi in kpis:
+            # Only compare KPIs that match the aggregation type
+            kpi_def = kpi.get("definition", "").lower()
+            kpi_name = kpi.get("name", "").lower()
+            kpi_key = kpi.get("key", "").lower()
+            # Check key for count-type KPIs first (more reliable than name)
+            is_count_kpi = "count" in kpi_def or "distinct" in kpi_def or "number of" in kpi_name or kpi_key in ("records", "orders", "total_rows", "customers", "unique_customers", "repeat_rate")
+            is_avg_kpi = "mean" in kpi_def or "average" in kpi_def or "avg" in kpi_name or kpi_key in ("avg_per_record", "average", "mean")
+            is_median_kpi = "median" in kpi_def or "median" in kpi_name or kpi_key == "median"
+            is_p90_kpi = "90th" in kpi_name or "90th" in kpi_def or kpi_key in ("p90", "p90_value")
+            is_missing_kpi = "missing" in kpi_name or kpi_key in ("metric_missing", "missing_share")
+            # A KPI whose name/definition/key names a non-sum statistic must be
+            # compared against that statistic. "Total" in the name (e.g. "Average
+            # Totalcharges per Record") must not override an explicit mean/median/
+            # p90/missing classification.
+            is_sum_kpi = ("sum" in kpi_def or "total" in kpi_name) and not is_count_kpi and not is_avg_kpi and not is_median_kpi and not is_p90_kpi and not is_missing_kpi
+
+            # Determine which full-table statistic this KPI should match.
+            # A KPI is compared against the statistic its own definition names, not
+            # against the pipeline's primary aggregation (which may be 'sum' for a
+            # dataset whose headline KPIs include mean/median/p90).
+            full_total = None
+            if is_sum_kpi or (kpi.get("key") in ("metric_total", "total_gmv", "Total Revenue")):
+                full_total = full_sum
+            elif is_avg_kpi or (metric_agg in ("mean", "average") and not is_sum_kpi and not is_median_kpi and not is_p90_kpi):
+                full_total = full_mean
+            elif is_median_kpi or (metric_agg == "median" and not is_sum_kpi and not is_avg_kpi and not is_p90_kpi):
+                full_total = full_median
+            elif is_p90_kpi:
+                full_total = p90
+            elif is_missing_kpi:
+                full_total = float(series.isna().mean())
+
+            if full_total is None:
+                continue
+            reported = kpi.get("value")
+            if reported is not None:
+                reported_val = float(reported)
+                # Allow 0.1% tolerance
+                diff_pct = abs(reported_val - full_total) / max(abs(full_total), 1)
+                if diff_pct > 0.001:
+                    issues.append(f"KPI {kpi.get('key')}: reported {reported_val:,.2f} vs full table {full_total:,.2f} ({diff_pct:.2%} diff)")
+
+    # Check row count reconciliation - compare COUNT(DISTINCT order_id) with reported records/orders
+    if order_col and order_col in fact_table.columns:
+        distinct_orders = fact_table[order_col].nunique()
+        total_rows = len(fact_table)
+
+        for kpi in kpis:
+            if kpi.get("key") in ("records", "orders"):
+                reported = kpi.get("value")
+                if reported is not None:
+                    reported_val = float(reported)
+                    # Allow 0.1% tolerance
+                    diff_pct = abs(reported_val - distinct_orders) / max(abs(distinct_orders), 1)
+                    if diff_pct > 0.001:
+                        issues.append(f"KPI {kpi.get('key')}: reported {reported_val:,.0f} vs full table distinct {order_col} {distinct_orders:,.0f} ({diff_pct:.2%} diff)")
+            elif kpi.get("key") in ("total_rows",):
+                reported = kpi.get("value")
+                if reported is not None:
+                    reported_val = float(reported)
+                    diff_pct = abs(reported_val - total_rows) / max(abs(total_rows), 1)
+                    if diff_pct > 0.001:
+                        issues.append(f"KPI {kpi.get('key')}: reported {reported_val:,.0f} vs full table rows {total_rows:,.0f} ({diff_pct:.2%} diff)")
+
+    # Check product revenue if available
+    product_rev_path = run_dir / "product_revenue.csv"
+    if product_rev_path.exists():
+        try:
+            prod_df = pd.read_csv(product_rev_path)
+            if "Total Revenue" in prod_df.columns:
+                prod_total = float(prod_df["Total Revenue"].sum())
+                # Compare with summary if available
+                for kpi in kpis:
+                    if kpi.get("key") == "total_gmv":
+                        reported = float(kpi.get("value", 0))
+                        # Product revenue is subset (merchandise only), so should be <= total
+                        if prod_total > reported * 1.01:
+                            issues.append(f"Product revenue sum {prod_total:,.2f} exceeds total GMV {reported:,.2f}")
+        except Exception:
+            pass
+
+    return issues
+
+
+def _check_visuals_tables(run_dir: Path) -> list[str]:
+    """Check that all expected charts and tables have data."""
+    issues = []
+
+    # Required PNG charts
+    required_charts = [
+        "category_pareto.png",
+        "chart_correlation.png",
+        "chart_data_quality.png",
+        "chart_distribution.png",
+        "chart_trend.png"
+    ]
+
+    for chart in required_charts:
+        chart_path = run_dir / chart
+        if not chart_path.exists():
+            issues.append(f"Missing required chart: {chart}")
+        elif chart_path.stat().st_size == 0:
+            issues.append(f"Empty chart file: {chart}")
+        else:
+            # Try to verify it's a valid image
+            try:
+                from PIL import Image
+                with Image.open(chart_path) as img:
+                    img.verify()
+            except Exception:
+                issues.append(f"Invalid/corrupt chart: {chart}")
+
+    # Check segment charts exist
+    segment_charts = list(run_dir.glob("chart_segment_*.png"))
+    if not segment_charts:
+        issues.append("No segment charts found (chart_segment_*.png)")
+
+    # Required CSV tables
+    required_csvs = [
+        "category_revenue.csv",
+        "category_performance.csv",
+        "recommendations.csv",
+        "insights.csv",
+        "kpi_definitions.csv",
+        "data_quality_scorecard.csv",
+        "column_quality.csv",
+        "cleaning_log.csv",
+        "data_issues_register.csv",
+        "data_dictionary.csv",
+        "reconciliation_report.csv",
+        "advanced_metrics.csv",
+    ]
+
+    for csv_file in required_csvs:
+        csv_path = run_dir / csv_file
+        if not csv_path.exists():
+            issues.append(f"Missing required CSV: {csv_file}")
+        else:
+            try:
+                df = pd.read_csv(csv_path)
+                if df.empty:
+                    issues.append(f"Empty CSV table: {csv_file}")
+                elif df.dropna(how="all").empty:
+                    issues.append(f"CSV has only NaN rows: {csv_file}")
+            except Exception as e:
+                issues.append(f"Unreadable CSV {csv_file}: {e}")
+
+    return issues
+
+
+def _check_narrative(run_dir: Path) -> list[str]:
+    """Scan reports for placeholder text."""
+    issues = []
+
+    # Placeholder patterns to detect
+    # More specific patterns that avoid false positives in code (e.g., df[DATE], monthly["partial"])
+    placeholders = [
+        r"\bTBC\b", r"\bTODO\b", r"\bFIXME\b", r"\bXXX\b",
+        r"\blorem\s+ipsum\b", r"\bplaceholder\b", r"\bcoming\s+soon\b",
+        r"\binsert\s+text\b", r"\badd\s+content\b", r"\bwrite\s+here\b",
+        r"\[\s*[A-Z_]+\s*\]",  # [PLACEHOLDER] style - uppercase/underscore words in brackets
+        r"\{\s*[A-Z_]+\s*\}",  # {PLACEHOLDER} style - uppercase/underscore words in braces
+        r"__[A-Z_]+__",        # __PLACEHOLDER__ style - uppercase/underscore with double underscore
+    ]
+
+    # Files to check - exclude notebook since it contains code with variable names
+    report_files = [
+        "executive_insight_report.md",
+        "business_report.docx",
+        "assumptions_and_limitations.md",
+        "00_README_deliverables_index.md",
+        "analysis_summary.json",
+    ]
+
+    # Also check all markdown files
+    for md_file in run_dir.glob("*.md"):
+        report_files.append(md_file.name)
+
+    seen = set()
+    for fname in report_files:
+        fpath = run_dir / fname
+        if not fpath.exists():
+            continue
+
+        try:
+            if fname.endswith(".docx"):
+                import zipfile
+                with zipfile.ZipFile(fpath) as z:
+                    content = z.read("word/document.xml").decode("utf-8")
+            elif fname.endswith(".json"):
+                with open(fpath) as f:
+                    content = json.dumps(json.load(f))
+            else:
+                content = fpath.read_text(encoding="utf-8", errors="ignore")
+
+            for pattern in placeholders:
+                matches = list(re.finditer(pattern, content, re.IGNORECASE))
+                for match in matches:
+                    # Get context
+                    start = max(0, match.start() - 50)
+                    end = min(len(content), match.end() + 50)
+                    context = content[start:end].replace("\n", " ")
+                    key = f"{fname}:{match.group()}:{context[:80]}"
+                    if key not in seen:
+                        seen.add(key)
+                        issues.append(f"{fname}: Found placeholder '{match.group()}' near '...{context}...'")
+        except Exception as e:
+            issues.append(f"Error scanning {fname}: {e}")
+
+    return issues
+
+
+# Backward compatibility
+def run_qa_gate(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[str, Any]:
+    """Alias for run_qa_audit."""
+    return run_qa_audit(run_dir, fact_table, context)

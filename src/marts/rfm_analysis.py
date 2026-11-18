@@ -189,7 +189,10 @@ class RFMMart:
             if column in {customer_column, date_column}:
                 continue
             tokens = self._column_tokens(column)
-            if not (tokens & entity_tokens) or not (tokens & identifier_tokens):
+            # "Invoice" and "Transaction" are complete business identifier
+            # names in many line-item datasets even when they omit an `_id`
+            # suffix. Their repeat count still identifies transaction grain.
+            if not (tokens & entity_tokens) or not ((tokens & identifier_tokens) or (tokens & {"invoice", "transaction", "receipt", "txn"})):
                 continue
             non_null = frame[column].dropna()
             if non_null.empty or non_null.nunique(dropna=True) < 2:
@@ -499,7 +502,7 @@ class RFMMart:
                 orders_df[monetary_column].map(_parse_number).astype("float64")
                 if monetary_column in orders_df.columns else None
             )
-            unit = metric_metadata.get("unit") or metric_candidate.get("unit")
+            unit = metric_metadata.get("unit") or metric_candidate.get("unit") or metric_definition.get("result_unit")
             currency_verified = bool(unit == "currency" or str(unit or "").startswith("currency:"))
             if selection.get("reportable") is False:
                 result["status"] = "blocked"
@@ -552,15 +555,28 @@ class RFMMart:
             customer_values = orders_df[customer_column]
             missing_customer_rows = int(customer_values.isna().sum())
             missing_customer_rate = missing_customer_rows / max(1, len(orders_df))
+            identified_customers = int(customer_values.nunique(dropna=True))
+            missing_customer_revenue_raw = monetary_values.loc[customer_values.isna()].sum(min_count=1) if monetary_values is not None else None
+            total_revenue_raw = monetary_values.sum(min_count=1) if monetary_values is not None else None
+            missing_customer_revenue = float(missing_customer_revenue_raw) if missing_customer_revenue_raw is not None and np.isfinite(missing_customer_revenue_raw) else None
+            total_revenue = float(total_revenue_raw) if total_revenue_raw is not None and np.isfinite(total_revenue_raw) else None
+            missing_customer_revenue_rate = (
+                float(missing_customer_revenue / total_revenue)
+                if missing_customer_revenue is not None and total_revenue not in (None, 0.0) else None
+            )
             result["data_quality"].update({
                 "rows_missing_customer_id": missing_customer_rows,
                 "missing_customer_id_rate": round(missing_customer_rate, 6),
+                "distinct_identified_customers": identified_customers,
+                "revenue_missing_customer_id": missing_customer_revenue,
+                "missing_customer_revenue_rate": round(missing_customer_revenue_rate, 6) if missing_customer_revenue_rate is not None else None,
+                "total_revenue": total_revenue,
                 "monetary_unit": unit,
                 "metric_formula": metric_definition.get("exact_expression"),
             })
-            if missing_customer_rate > 0.05:
+            if identified_customers < 100:
                 result["status"] = "blocked"
-                result["reason"] = f"RFM is blocked because {missing_customer_rows:,} of {len(orders_df):,} rows ({missing_customer_rate:.1%}) are missing the required entity ID; the 5% eligibility threshold was exceeded."
+                result["reason"] = f"RFM is blocked because only {identified_customers:,} distinct non-null customer IDs are available; at least 100 are required for stable segmentation."
                 result["metric_block"] = result["reason"]
                 return result
             valid_customer_date = customer_values.notna() & date_values.notna()
@@ -622,13 +638,13 @@ class RFMMart:
                 (r <= 2) & (rfm["frequency"] <= 1) & (m <= 3),
                 (r >= 4) & (f >= 2) & (m >= 2),
             ]
-            segments = ["Champions", "Loyal", "At-Risk", "Churned", "Potential Loyalists"]
-            rfm["segment"] = np.select(conditions, segments, default="Potential Loyalists")
+            segments = ["Champions", "Loyal", "At Risk", "Hibernating", "New/Promising"]
+            rfm["segment"] = np.select(conditions, segments, default="New/Promising")
 
             total_monetary = float(rfm["monetary"].sum())
             total_orders = int(rfm["frequency"].sum())
             segment_rows = []
-            for segment in ("Champions", "Loyal", "Potential Loyalists", "At-Risk", "Churned"):
+            for segment in ("Champions", "Loyal", "At Risk", "Hibernating", "New/Promising"):
                 subset = rfm.loc[rfm["segment"] == segment]
                 segment_customers = int(len(subset))
                 segment_monetary = float(subset["monetary"].sum())
@@ -666,6 +682,11 @@ class RFMMart:
                     "valid_customer_date_rows": valid_rows,
                     "valid_monetary_rows": valid_monetary_rows,
                     "rows_missing_customer_id": int(customer_values.isna().sum()),
+                    "missing_customer_id_rate": round(missing_customer_rate, 6),
+                    "distinct_identified_customers": identified_customers,
+                    "revenue_missing_customer_id": missing_customer_revenue,
+                    "missing_customer_revenue_rate": round(missing_customer_revenue_rate, 6) if missing_customer_revenue_rate is not None else None,
+                    "total_revenue": total_revenue,
                     "rows_with_invalid_date_for_customer": int((customer_values.notna() & date_values.isna()).sum()),
                     "rows_with_missing_or_invalid_monetary_value": int((valid_customer_date & ~monetary_valid).sum()),
                     "rfm_customers": int(rfm_total),
@@ -676,9 +697,9 @@ class RFMMart:
                     "segmentation_rules": {
                         "Champions": "R >= 4, F >= 4, M >= 4",
                         "Loyal": "R >= 3, F >= 4, M >= 3 after Champions",
-                        "At-Risk": "R <= 2 and more than one distinct order or M >= 4",
-                        "Churned": "R <= 2, at most one distinct order, and M <= 3",
-                        "Potential Loyalists": "All remaining customers",
+                        "At Risk": "R <= 2 and more than one distinct order or M >= 4",
+                        "Hibernating": "R <= 2, at most one distinct order, and M <= 3",
+                        "New/Promising": "All remaining customers not assigned to Champions, Loyal, At Risk, or Hibernating",
                     },
                     "recency_reference_date": latest_date.isoformat(),
                     "summary": {
@@ -699,11 +720,27 @@ class RFMMart:
             })
             if valid_rows < len(orders_df) or valid_monetary_rows < valid_rows:
                 result["status"] = "partial"
-                result["caveats"] = [
-                    f"Excluded {missing_customer_rows:,} rows with missing customer IDs.",
-                    f"Excluded {int((customer_values.notna() & date_values.isna()).sum()):,} rows with invalid event dates for identified entities.",
-                    f"Excluded {int((valid_customer_date & ~monetary_valid).sum()):,} rows with missing or invalid primary metric values.",
-                ]
+                caveats = []
+                if missing_customer_rows:
+                    revenue_note = (
+                        f"; excluded revenue was {missing_customer_revenue:,.2f} source-currency units "
+                        f"({missing_customer_revenue_rate:.1%} of total revenue)"
+                        if missing_customer_revenue_rate is not None else
+                        f"; excluded revenue was {missing_customer_revenue:,.2f} source-currency units"
+                        if missing_customer_revenue is not None else "; excluded revenue amount is unavailable because no finite metric values were observed"
+                    )
+                    caveats.append(
+                        f"Excluded {missing_customer_rows:,} of {len(orders_df):,} rows ({missing_customer_rate:.1%}) "
+                        f"with missing customer IDs{revenue_note}. RFM includes all {identified_customers:,} "
+                        "distinct identified customers."
+                    )
+                invalid_dates = int((customer_values.notna() & date_values.isna()).sum())
+                invalid_metrics = int((valid_customer_date & ~monetary_valid).sum())
+                if invalid_dates:
+                    caveats.append(f"Excluded {invalid_dates:,} rows with invalid event dates for identified entities.")
+                if invalid_metrics:
+                    caveats.append(f"Excluded {invalid_metrics:,} rows with missing or invalid primary metric values.")
+                result["caveats"] = caveats
             logger.info(
                 "Customer/cohort analysis completed: %s RFM customers, %s cohorts, Month-1 retention %s",
                 rfm_total,

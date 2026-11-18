@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import traceback
 from datetime import datetime
 from decimal import Decimal
@@ -53,6 +54,7 @@ class AnalystPackageStatus(BaseModel):
     verification_timestamp: str | None = Field(default=None)
     sync_verification: dict[str, Any] | None = Field(default=None)
     recommendations: list[dict[str, Any]] = Field(default_factory=list)
+    qa_audit: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("status")
     @classmethod
@@ -157,10 +159,21 @@ def run_deterministic_sync_check(
     # 1. Load source frame from master_analytics.csv
     try:
         conn = duckdb.connect(database=":memory:")
-        conn.execute(f"CREATE VIEW analysis AS SELECT * FROM read_csv_auto('{run_dir}/master_analytics.csv', header = true)")
+        conn.execute(f"CREATE VIEW analysis AS SELECT * FROM read_csv_auto('{run_dir}/master_analytics.csv', header = true, sample_size = -1)")
     except Exception as exc:
         results["passed"] = False
         results["mismatches"].append({"check": "source_load", "error": str(exc)})
+        return results
+
+    # 1b. Subsequent queries in analysis_queries.sql reference files by bare
+    #     name (e.g. master_analytics.csv), so resolve them against run_dir.
+    #     Save and restore cwd so concurrent/parent callers are unaffected.
+    saved_cwd = os.getcwd()
+    try:
+        os.chdir(str(run_dir))
+    except OSError as exc:
+        results["passed"] = False
+        results["mismatches"].append({"check": "cwd", "error": str(exc)})
         return results
 
     # 2. Parse and execute each query from analysis_queries.sql
@@ -275,6 +288,10 @@ def run_deterministic_sync_check(
             results["mismatches"].append({"check": "notebook_cross_check", "error": str(exc)})
 
     conn.close()
+    try:
+        os.chdir(str(Path.cwd()))
+    except OSError:
+        pass
     return results
 
 

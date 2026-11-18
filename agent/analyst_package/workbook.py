@@ -212,7 +212,8 @@ def _cover(wb: Workbook, ctx: PackageContext, index: list[tuple[str, str, str]])
     a = ctx.analysis
     info = [
         ("Run ID", ctx.run_id), ("Generated", ctx.generated_at), ("Source files", ", ".join(Path(p).name for p in ctx.input_files)[:300] or "n/a"),
-        ("Fact table", ctx.fact_table or "n/a"), ("Rows analysed", f"{a.n_rows:,}" + (" (limited - see Assumptions)" if a.sampled else "")),
+        ("Fact table", ctx.fact_table or "n/a"),
+        ("Rows analysed", f"{a.n_rows:,} ({ctx.source_row_count:,} source rows, {100 if not a.sampled else round(a.n_rows / ctx.source_row_count * 100, 1)}% analysed)" + (" (limited - see Assumptions)" if a.sampled else " (100% full dataset)")),
         ("Primary measure", f"{label(a.fields.metric)} ({'sum' if a.fields.metric_agg == 'sum' else 'average'})" if a.fields.metric else "none detected"),
         ("Time axis", a.fields.date or "none detected"), ("Pipeline gate", ctx.gate_status),
         ("Data-quality score", (f"{ctx.overall_dq.get('after'):.1f} / 100 ({ctx.overall_dq.get('rag')}); {ctx.overall_dq.get('before'):.1f} before cleaning"
@@ -329,9 +330,43 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
 def _kpis(wb: Workbook, ctx: PackageContext) -> None:
     ws = wb.create_sheet("KPI_Summary")
     _tab(ws, NAVY)
-    r = _title(ws, "KPI Summary & Definitions", "Every KPI with its definition, formula and source column - agree these with Finance before circulating.")
-    df = pd.DataFrame([{"KPI": k["name"], "Value": k["display"], "Definition": k["definition"], "Formula": k["formula"],
-                        "Source columns": k["source_columns"], "Grain": k["grain"]} for k in ctx.analysis.kpis])
+    r = _title(ws, "KPI Summary & Definitions", "Verified KPIs, full-dataset reconciliation, and customer-coverage caveats.")
+    rows = []
+    seen = set()
+    for k in ctx.analysis.kpis:
+        name = k["name"]
+        # The KPI generator can emit the same headline metric under several keys
+        # (e.g. metric_total + total_gmv, customers + unique_customers). The
+        # workbook is a single card per metric: keep the first definition and
+        # drop exact duplicates so no KPI appears twice.
+        dedup_key = (name, k.get("formula"))
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        rows.append({"KPI": name, "Value": k["display"], "Definition": k["definition"], "Formula": k["formula"],
+                     "Source columns": k["source_columns"], "Grain": k["grain"]})
+    reconciliation = ctx.audit.get("dataset_reconciliation") or {}
+    totals = reconciliation.get("metric_totals") or {}
+    counts = reconciliation.get("row_counts") or {}
+    if counts:
+        rows.append({"KPI": "Raw ingested rows", "Value": f"{int(counts.get('raw_ingested_rows', 0)):,}", "Definition": "Rows read from all classified input sheets before deduplication and eligibility quarantine.", "Formula": "COUNT(*) at ingestion", "Source columns": "All source rows", "Grain": "Source row"})
+        rows.append({"KPI": "Exact duplicate rows removed", "Value": f"{int(counts.get('duplicate_rows_removed', 0)):,}", "Definition": "Cross-sheet plus within-sheet exact duplicate excess rows removed.", "Formula": f"{int(counts.get('cross_sheet_duplicate_rows_removed', 0)):,} cross-sheet + {int(counts.get('within_sheet_duplicate_rows_removed', 0)):,} within-sheet", "Source columns": "All business columns", "Grain": "Exact row"})
+        rows.append({"KPI": "Business-rule quarantines", "Value": f"{int(counts.get('business_rule_quarantined_rows', 0)):,}", "Definition": "Unique rows excluded for configured cancellation, adjustment, or invalid-value rules.", "Formula": "COUNT(*) in quarantine audit", "Source columns": "Eligibility audit", "Grain": "Source row"})
+        rows.append({"KPI": "Eligible rows analyzed", "Value": f"{int(counts.get('eligible_rows', 0)):,}", "Definition": "Full fact-table rows after deduplication and business-rule quarantine.", "Formula": "raw - duplicates - blank/sparse - quarantines", "Source columns": "Fact table", "Grain": "Fact row"})
+    for key, label, definition, formula in (
+        ("all_eligible_revenue", "All-eligible revenue", "Primary verified metric over all eligible fact rows, including tagged non-merchandise charges.", "SUM(primary metric) over eligible rows"),
+        ("net_merchandise_revenue", "Net merchandise revenue", "Eligible metric excluding exact-matched non-merchandise accounting and fee codes.", "SUM(primary metric) where revenue class is not non_merchandise_charge"),
+        ("shipping_fees_manual_adjustments", "Shipping / fees / manual adjustments", "Eligible metric for exact-matched non-merchandise accounting and fee codes.", "SUM(primary metric) where revenue class is non_merchandise_charge"),
+    ):
+        if totals.get(key) is not None:
+            rows.append({"KPI": label, "Value": f"{float(totals[key]):,.2f}", "Definition": definition, "Formula": formula, "Source columns": reconciliation.get("metric_column") or "Primary verified metric", "Grain": "Eligible fact row"})
+    coverage = reconciliation.get("entity_coverage") or {}
+    if coverage.get("rows_missing_entity_id"):
+        revenue_value = float(coverage.get("revenue_missing_entity_id") or 0.0)
+        revenue_rate = coverage.get("missing_entity_revenue_rate")
+        revenue_note = f"{revenue_value:,.2f} source-currency units ({float(revenue_rate):.1%} of total revenue)" if revenue_rate is not None else f"{revenue_value:,.2f} source-currency units"
+        rows.append({"KPI": "RFM customer-ID coverage caveat", "Value": f"{int(coverage['rows_missing_entity_id']):,} rows ({float(coverage.get('missing_entity_row_rate') or 0):.1%}); {revenue_note} excluded", "Definition": "RFM uses identified entities only; the missing-ID rows and their revenue are excluded from customer-level segments, not from all-eligible revenue.", "Formula": "Customer ID IS NOT NULL for RFM", "Source columns": coverage.get("entity_column") or "Entity ID", "Grain": "Eligible fact row"})
+    df = pd.DataFrame(rows)
     _write_df(ws, df, r, wrap_cols={"Definition", "Formula", "Source columns", "Grain"}, max_width=55)
     for i in range(len(df)):
         ws.row_dimensions[r + 1 + i].height = 30
@@ -441,6 +476,63 @@ def _segments(wb: Workbook, ctx: PackageContext, used: set[str]) -> list[str]:
     return names
 
 
+def _top_products(wb: Workbook, ctx: PackageContext) -> str | None:
+    if not hasattr(ctx, "product_revenue") or ctx.product_revenue is None or ctx.product_revenue.empty:
+        return None
+    ws = wb.create_sheet("Top_Products")
+    _tab(ws, BLUE)
+    r = _title(
+        ws,
+        "Top 20 Revenue-Generating Products",
+        "Product/SKU performance breakdown covering Total Revenue, Units Sold, Order Count, Revenue Share %, and Cumulative Pareto %."
+    )
+    df = ctx.product_revenue.copy()
+    first, last = _write_df(
+        ws, df, r, 1,
+        pct_cols={"Revenue Share %", "Cumulative Pareto %"},
+        int_cols={"Units Sold", "Order Count"},
+        max_width=45
+    )
+    if "Total Revenue" in df.columns:
+        rev_idx = df.columns.get_loc("Total Revenue") + 1
+        rev_letter = get_column_letter(rev_idx)
+        for row in range(first, last + 1):
+            ws.cell(row=row, column=rev_idx).number_format = "#,##0.00"
+        ws.conditional_formatting.add(
+            f"{rev_letter}{first}:{rev_letter}{last}",
+            DataBarRule(start_type="num", start_value=0, end_type="max", color=BLUE)
+        )
+    for col_name in ("Revenue Share %", "Cumulative Pareto %"):
+        if col_name in df.columns:
+            c_idx = df.columns.get_loc(col_name) + 1
+            for row in range(first, last + 1):
+                val = ws.cell(row=row, column=c_idx).value
+                if isinstance(val, (int, float)):
+                    ws.cell(row=row, column=c_idx).number_format = '0.00"%"'
+
+    if "Total Revenue" in df.columns and "Description" in df.columns:
+        top_plot = min(first + 9, last)
+        rev_idx = df.columns.get_loc("Total Revenue") + 1
+        desc_idx = df.columns.get_loc("Description") + 1
+        ch = BarChart()
+        ch.type = "bar"
+        ch.title = "Top 10 Products by Total Revenue"
+        ch.height, ch.width = 9, 18
+        ch.add_data(Reference(ws, min_col=rev_idx, min_row=r, max_row=top_plot), titles_from_data=True)
+        ch.set_categories(Reference(ws, min_col=desc_idx, min_row=first, max_row=top_plot))
+        ch.series[0].graphicalProperties.solidFill = BLUE
+        ch.legend = None
+        ch.y_axis.number_format = "#,##0"
+        ch.x_axis.scaling.orientation = "maxMin"
+        ch.x_axis.delete = False
+        ch.y_axis.delete = False
+        ws.add_chart(ch, f"I{r}")
+
+    _freeze(ws, f"C{r + 1}")
+    _print_setup(ws)
+    return "Top_Products"
+
+
 def _crosstab(wb: Workbook, ctx: PackageContext) -> None:
     c = ctx.analysis.cross
     if not c:
@@ -525,6 +617,33 @@ def _distribution(wb: Workbook, ctx: PackageContext) -> None:
 
 
 def _customers(wb: Workbook, ctx: PackageContext) -> None:
+    cohort = ctx.cohort_rfm or {}
+    cohort_rfm = cohort.get("rfm") if isinstance(cohort, dict) else None
+    if isinstance(cohort_rfm, dict) and cohort_rfm.get("segments"):
+        ws = wb.create_sheet("Customers")
+        _tab(ws, BLUE)
+        summary = cohort_rfm.get("summary") or {}
+        dq = cohort.get("data_quality") or {}
+        r = _title(ws, "Customer analytics - full-table RFM segments",
+                   f"{int(summary.get('customer_count', 0)):,} identified customers from the full eligible dataset; {int(dq.get('rows_missing_customer_id', 0)):,} rows lack Customer ID.")
+        coverage_lines = ctx.audit.get("rfm_caveats") or []
+        for caveat in coverage_lines:
+            _put(ws, r, 1, caveat, wrap=True, color="9C4221")
+            ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=8)
+            ws.row_dimensions[r].height = _text_height(caveat, 105)
+            r += 1
+        r += 1
+        rows = [("Identified customers", summary.get("customer_count")), ("Orders", summary.get("order_count")),
+                ("RFM monetary total", summary.get("monetary_total")), ("Average order value", summary.get("average_order_value"))]
+        frame = pd.DataFrame(rows, columns=["Metric", "Value"])
+        f0, l0 = _write_df(ws, frame, r, 1)
+        rr = l0 + 2
+        _put(ws, rr, 1, "RFM segments", bold=True, size=12, color=NAVY)
+        segment_frame = pd.DataFrame(cohort_rfm["segments"])
+        first, last = _write_df(ws, segment_frame, rr + 1, 1, wrap_cols={"segment"}, max_width=40)
+        _freeze(ws, f"A{rr + 2}")
+        _print_setup(ws)
+        return
     c = ctx.analysis.customers
     if not c.get("available"):
         return
@@ -726,6 +845,9 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
     _kpis(wb, ctx)
     _trend(wb, ctx)
     seg_names = _segments(wb, ctx, used)
+    prod_sheet = _top_products(wb, ctx)
+    if prod_sheet:
+        used.add(prod_sheet)
     _crosstab(wb, ctx)
     _correlation(wb, ctx)
     _distribution(wb, ctx)
@@ -755,6 +877,8 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
     }
     for name in seg_names:
         desc[name] = "Breakdown of the primary measure by this dimension (Pareto, index vs average, significance test)."
+    if prod_sheet:
+        desc[prod_sheet] = "Top 20 revenue-generating products (SKU, description, units, orders, revenue share and cumulative Pareto)."
     _cover(wb, ctx, [(sheet, desc.get(sheet, ""), "") for sheet in wb.sheetnames])
     wb.properties.title = f"DataPilot AI analysis workbook - {ctx.run_id}"
     wb.properties.creator = "DataPilot AI"

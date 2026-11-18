@@ -233,12 +233,32 @@ def _impact_scenarios(facts: dict[str, Any]) -> list[dict[str, Any]]:
     return scenarios[:5]
 
 
+def _get_currency_symbol(semantic_profile: dict[str, Any] | None) -> str:
+    """Extract currency symbol from semantic profile metrics."""
+    if not semantic_profile:
+        return ""
+    metrics = semantic_profile.get("metrics", [])
+    for metric in metrics:
+        if isinstance(metric, dict):
+            unit = metric.get("unit", "")
+            if unit == "currency":
+                return ""
+            if unit.startswith("currency:"):
+                currency_code = unit.split(":", 1)[1]
+                symbols = {"USD": "$", "EUR": "€", "GBP": "£", "INR": "₹", "BRL": "R$", "KRW": "₩", "RUB": "₽", "JPY": "¥", "CNY": "¥"}
+                return symbols.get(currency_code, currency_code)
+    return ""
+
+
 def _build_deterministic_insights(facts: dict[str, Any], proofs: dict[str, Any]) -> list[dict[str, Any]]:
     cohort = facts.get("cohort_rfm") or {}
     rfm = cohort.get("rfm") or {}
     segments = rfm.get("segments") or []
     scenarios = {item["scenario_id"]: item for item in facts.get("strategic_impact_scenarios", [])}
+    semantic_profile = facts.get("semantic_profile") or {}
     results: list[dict[str, Any]] = []
+
+    currency_sym = _get_currency_symbol(semantic_profile)
 
     at_risk = next((s for s in segments if s.get("segment") in ("At Risk", "At-Risk")), None)
     at_risk_scenario = scenarios.get("at_risk_recovery_1pct")
@@ -249,13 +269,17 @@ def _build_deterministic_insights(facts: dict[str, Any], proofs: dict[str, Any])
     if at_risk and at_risk_scenario:
         recency = _round_val(at_risk.get("average_recency_days"))
         freq = _round_val(at_risk.get("average_frequency_orders"))
+        cust_cnt = int(at_risk.get("customer_count", 0))
+        monetary = at_risk.get("monetary_total", 0)
+        est_amount = at_risk_scenario.get("estimated_amount", 0)
+        base_amount = at_risk_scenario.get("base_amount", 0)
         results.append({
-            "executive_headline": f"At-Risk customer segment accounts for {at_risk['revenue_share_pct']:.2f}% of total monetary value across {int(at_risk['customer_count']):,} accounts.",
-            "observation": f"Measured 100% on SQL data: {int(at_risk['customer_count']):,} At-Risk customers hold R$ {at_risk['monetary_total']:,.2f} total GMV with average recency of {recency:,.1f} days and frequency of {freq:,.1f} orders.",
-            "financial_impact": f"R$ {at_risk_scenario['estimated_amount']:,.2f} calculated loss exposure (1.00% conservative reactivation scenario on R$ {at_risk_scenario['base_amount']:,.2f} baseline).",
+            "executive_headline": f"At-Risk customer segment accounts for {at_risk['revenue_share_pct']:.2f}% of total monetary value across {cust_cnt:,} accounts.",
+            "observation": f"Measured 100% on SQL data: {cust_cnt:,} At-Risk customers hold {currency_sym} {monetary:,.2f} total GMV with average recency of {recency:,.1f} days and frequency of {freq:,.1f} orders.",
+            "financial_impact": f"{currency_sym} {est_amount:,.2f} calculated loss exposure (1.00% conservative reactivation scenario on {currency_sym} {base_amount:,.2f} baseline).",
             "actionable_recommendation": "Deploy targeted re-engagement offers exclusively to high-monetary At-Risk accounts with randomized holdout groups.",
             "statistical_proof": corr_proof,
-            "data_caveats": [f"Sample size: {int(at_risk['customer_count']):,} accounts. Reactivation rate is a 1% sensitivity assumption."],
+            "data_caveats": [f"Sample size: {cust_cnt:,} accounts. Reactivation rate is a 1% sensitivity assumption."],
         })
 
     ttest_data = proofs.get("welch_ttest_delivery")

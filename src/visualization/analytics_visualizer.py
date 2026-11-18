@@ -231,7 +231,7 @@ def plot_state_revenue(df: pd.DataFrame, out_dir: Path, top_n: int = 10) -> Char
         data, "customer_state",
         title=f"Top {min(top_n, len(data))} Customer States by Gross Merchandise Value",
         subtitle="Share of total GMV in parentheses. Canceled and unavailable orders excluded.",
-        xlabel="Gross merchandise value (BRL)", total=total,
+        xlabel="Gross merchandise value", total=total,
         path=Path(out_dir) / "state_revenue.png", top_n=top_n,
     )
     top = data.sort_values("gmv", ascending=False).iloc[0]
@@ -267,7 +267,7 @@ def plot_monthly_revenue(df: pd.DataFrame, out_dir: Path) -> ChartResult:
         ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda y, _p: _mpl(fmt_brl(y))))
         ax.yaxis.set_major_locator(mticker.MaxNLocator(nbins=6))
         ax.set_xlabel("Purchase month")
-        ax.set_ylabel("Gross merchandise value (BRL)")
+        ax.set_ylabel("Gross merchandise value")
         ax.set_title("Monthly Gross Merchandise Value", loc="left", pad=26)
         ax.text(0, 1.02, "Canceled and unavailable orders excluded. First and last months of an extract may be partial.",
                 transform=ax.transAxes, fontsize=9.5, color=GREY, va="bottom")

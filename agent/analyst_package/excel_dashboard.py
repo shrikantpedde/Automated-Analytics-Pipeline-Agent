@@ -184,25 +184,79 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     c_from, c_to = "Dashboard!$C$5", "Dashboard!$F$5"
     c_dims = [f"Dashboard!${col}$6" for col in ("C", "F", "I", "L")]
     wl.write_string(0, 6, "Helper")
-    helpers = {
-        "startNo": f"=IFERROR(MATCH({c_from},periods_list,0),1)" if has_time else "=1",
-        "endNo": f"=IFERROR(MATCH({c_to},periods_list,0),{n_p})" if has_time else "=1",
-        **{f"crit{k + 1}": f'=IF(OR({c_dims[k]}="All",{c_dims[k]}=""),"*",{_esc(c_dims[k])})' if dims[k] else '="*"' for k in range(4)},
-        "winLen": "=MAX(0,endNo-startNo+1)",
-        "priorStart": "=startNo-winLen",
-        "priorEnd": "=startNo-1",
+
+    # Helper cell addresses (H2..H10 on the Lists sheet).
+    # We use DIRECT absolute references everywhere in formulas instead of named
+    # ranges so that standard Excel (all versions) never raises #NAME?.
+    # Row index (1-based in Excel): H2=startNo, H3=endNo, H4=crit1 .. H7=crit4,
+    #                                H8=winLen,  H9=priorStart, H10=priorEnd
+    H = lambda row: f"Lists!$H${row}"   # noqa: E731  — absolute ref helper
+    REF = {
+        "startNo":    H(2),
+        "endNo":      H(3),
+        "crit1":      H(4),
+        "crit2":      H(5),
+        "crit3":      H(6),
+        "crit4":      H(7),
+        "winLen":     H(8),
+        "priorStart": H(9),
+        "priorEnd":   H(10),
     }
-    cached = {"startNo": 1, "endNo": n_p if has_time else 1, **{f"crit{k}": "*" for k in range(1, 5)}, "winLen": n_p if has_time else 1, "priorStart": 1 - (n_p if has_time else 1), "priorEnd": 0}
-    for i, (nm, formula) in enumerate(helpers.items(), start=1):
+
+    # Write helper formulas using only direct-cell refs (no cross-name deps).
+    helpers_ordered = [
+        ("startNo",    f"=IFERROR(MATCH({c_from},Lists!$A$2:Lists!$A${n_p + 1},0),1)" if has_time else "=1"),
+        ("endNo",      f"=IFERROR(MATCH({c_to},Lists!$A$2:Lists!$A${n_p + 1},0),{n_p})" if has_time else "=1"),
+        ("crit1",      f'=IF(OR({c_dims[0]}="All",{c_dims[0]}=""),"*",{_esc(c_dims[0])})' if dims[0] else '="*"'),
+        ("crit2",      f'=IF(OR({c_dims[1]}="All",{c_dims[1]}=""),"*",{_esc(c_dims[1])})' if dims[1] else '="*"'),
+        ("crit3",      f'=IF(OR({c_dims[2]}="All",{c_dims[2]}=""),"*",{_esc(c_dims[2])})' if dims[2] else '="*"'),
+        ("crit4",      f'=IF(OR({c_dims[3]}="All",{c_dims[3]}=""),"*",{_esc(c_dims[3])})' if dims[3] else '="*"'),
+        # winLen / priorStart / priorEnd use direct cell refs — no circular name deps
+        ("winLen",     f"=MAX(0,{H(3)}-{H(2)}+1)"),
+        ("priorStart", f"={H(2)}-{H(8)}"),
+        ("priorEnd",   f"={H(2)}-1"),
+    ]
+    cached = {
+        "startNo": 1, "endNo": n_p if has_time else 1,
+        **{f"crit{k}": "*" for k in range(1, 5)},
+        "winLen": n_p if has_time else 1,
+        "priorStart": 1 - (n_p if has_time else 1), "priorEnd": 0,
+    }
+    for i, (nm, formula) in enumerate(helpers_ordered, start=1):
         wl.write_string(i, 6, nm)
         wl.write_formula(i, 7, formula, None, cached[nm])
+        # still register names so external tools / VBA can reference them
         wb.define_name(nm, f"=Lists!$H${i + 1}")
 
     # ---------------------------------------------------------------- formulas ------------------------------------------
+    # All formula helpers use DIRECT absolute cell references for the data ranges
+    # and helper values, avoiding every named-range lookup that can cause #NAME?.
+    # Data column refs — direct absolute ranges (no named ranges in formula text)
+    # `last` is already computed above (max(n_rows, 1) + 1)
+    COL = {
+        "d_p":   f"Data!$A$2:$A${last}",
+        "d_d1":  f"Data!$C$2:$C${last}",
+        "d_d2":  f"Data!$D$2:$D${last}",
+        "d_val": f"Data!$E$2:$E${last}",
+        "d_n":   f"Data!$F$2:$F${last}",
+        "d_nn":  f"Data!$G$2:$G${last}",
+        "d_d3":  f"Data!$H$2:$H${last}",
+        "d_d4":  f"Data!$I$2:$I${last}",
+    }
+
     def S(col: str, start: str = "startNo", end: str = "endNo", filters: dict[int, str] | None = None) -> str:
+        """Build a SUMIFS formula using direct cell references throughout."""
         filters = filters or {}
-        criteria = "".join(f",d_d{k + 1},{filters.get(k, f'crit{k + 1}')}" for k in range(4))
-        return f'SUMIFS({col},d_p,">="&{start},d_p,"<="&{end}{criteria})'
+        # resolve start/end: if it's a known name, swap to direct ref; else keep literal
+        s_ref = REF.get(start, start)
+        e_ref = REF.get(end, end)
+        col_ref = COL.get(col, col)
+        dp_ref = COL["d_p"]
+        criteria = "".join(
+            f",{COL.get(f'd_d{k + 1}', f'd_d{k+1}')},{filters.get(k, REF[f'crit{k + 1}'])}"
+            for k in range(4)
+        )
+        return f'SUMIFS({col_ref},{dp_ref},">="&{s_ref},{dp_ref},"<="&{e_ref}{criteria})'
 
     def head(start: str = "startNo", end: str = "endNo", filters: dict[int, str] | None = None) -> str:
         if is_sum:
@@ -240,7 +294,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         ws.write_string(4, 4, "To period", f_lbl)
         ws.write_string(4, 5, periods[-1], f_inp)
         ws.data_validation(4, 5, 4, 5, {"validate": "list", "source": "=periods_list"})
-        ws.write_formula(4, 7, '=IF(endNo<startNo,"\'To\' is before \'From\' - totals show 0","")', f_warn, "")
+        # Direct cell refs — avoids #NAME? in older Excel
+        ws.write_formula(4, 7, f'=IF({REF["endNo"]}<{REF["startNo"]},"\'To\' is before \'From\' - totals show 0","")', f_warn, "")
     for k, (rowi, coli) in enumerate(((5, 2), (5, 5), (5, 8), (5, 11))):
         if dims[k]:
             ws.write_string(rowi, coli - 1, dims[k]["label"], f_lbl)
@@ -258,13 +313,15 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     ws.set_row(10, 26)
     cur = head()
     prior = head("priorStart", "priorEnd")
-    change_f = f'=IF(OR(winLen<1,priorStart<1),"n/a",IFERROR({cur}/{prior}-1,"n/a"))' if is_sum else f'=IF(OR(winLen<1,priorStart<1),"n/a",IFERROR({cur}-{prior},"n/a"))'
+    # Use direct cell refs in change_f to avoid #NAME?
+    _wl, _ps = REF["winLen"], REF["priorStart"]
+    change_f = f'=IF(OR({_wl}<1,{_ps}<1),"n/a",IFERROR({cur}/{prior}-1,"n/a"))' if is_sum else f'=IF(OR({_wl}<1,{_ps}<1),"n/a",IFERROR({cur}-{prior},"n/a"))'
     cards = [
         (f"{ml} ({'total' if is_sum else 'average'})", f"={cur}", headline_all, f_kv, "for the selected period and segments"),
         (ent, f"={S('d_n')}", tot_n, f_kvi, "records in the selection"),
         (f"Average {ml.lower()} per {ent[:-1].lower() if ent.endswith('s') else 'record'}" if is_sum else "Rows with a value",
          f"=IFERROR({S('d_val')}/{S('d_n')},0)" if is_sum else f"={S('d_nn')}", (tot_val / tot_n if tot_n else 0.0) if is_sum else tot_nn, f_kv if is_sum else f_kvi, "selection"),
-        ("Periods selected", "=winLen" if has_time else "=1", n_p if has_time else 1, f_kvi, cube["grain"].lower() + "s" if has_time else "no date column"),
+        ("Periods selected", f"={REF['winLen']}" if has_time else "=1", n_p if has_time else 1, f_kvi, cube["grain"].lower() + "s" if has_time else "no date column"),
         ("Change vs previous window" if is_sum else "Difference vs previous window", change_f, "n/a", f_kvp if is_sum else f_kv, "same-length window just before 'From'"),
         ("Share of full dataset" if is_sum else "vs overall average", f"=IFERROR({cur}/{headline_all if headline_all else 1},0)" if is_sum else f"=IFERROR({cur}/{headline_all if headline_all else 1}-1,0)",
          1.0 if is_sum else 0.0, f_kvg if is_sum else f_kvp, "selection / all data" if is_sum else "selection vs all data"),
@@ -307,7 +364,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
             inner = (S("d_val", str(no), str(no)) if is_sum
                      else f'IFERROR({S("d_val", str(no), str(no))}/{S("d_nn", str(no), str(no))},NA())')
             val = float(per_tot["val"].get(no, 0.0)) if is_sum else (float(per_tot["val"].get(no, 0.0)) / per_tot["nn"].get(no, 1) if per_tot["nn"].get(no, 0) else 0.0)
-            ws.write_formula(r, 2, f"=IF(AND({no}>=startNo,{no}<=endNo),{inner},NA())", f_tn, val)
+            ws.write_formula(r, 2, f"=IF(AND({no}>={REF['startNo']},{no}<={REF['endNo']}),{inner},NA())", f_tn, val)
             status_series = a.timeseries["series"]["period_status"] if has_time else None
             status_text = str(status_series.iloc[i]) if status_series is not None else ("Incomplete / Cutoff Period" if partial[i] else "Complete")
             ws.write_string(r, 3, status_text, f_td)
