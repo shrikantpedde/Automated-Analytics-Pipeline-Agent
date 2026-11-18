@@ -197,10 +197,16 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
         categorical_columns.sort(key=dimension_score)
         asks_for_breakdown = bool(re.search(r"\b(?:by|per|group(?:ed)?|breakdown|across|within)\b", question_folded))
         asks_for_leaders = bool(re.search(r"\b(?:top|highest|lowest|leading|most|least)\b", question_folded))
+        # A rank question ("3rd total revenue") needs the full ranked breakdown so the
+        # answer can state what the 3rd value actually is instead of fabricating one.
+        asks_for_rank = bool(re.search(r"\b\d+(?:st|nd|rd|th)\b", question_folded))
         requested_dimensions = [column for column in categorical_columns if dimension_score(column)[0] < 0]
-        dimensions = (requested_dimensions or categorical_columns)[:2] if asks_for_breakdown else (
-            requested_dimensions[:2] if asks_for_leaders else []
-        )
+        if asks_for_rank or asks_for_breakdown:
+            dimensions = (requested_dimensions or categorical_columns)[:2]
+        elif asks_for_leaders:
+            dimensions = requested_dimensions[:2]
+        else:
+            dimensions = []
         for index, column in enumerate(dimensions, start=2 + len(measures)):
             dimension = column["name"]
             dim_sql = _qi(dimension)
@@ -212,7 +218,10 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
                 "ORDER BY aggregate_value DESC NULLS LAST LIMIT 10"
             ).fetchall()
             facts = [{"segment": _safe(row[0]), "aggregate_value": _safe(row[1]), "records": int(row[2])} for row in results]
-            evidence.append({"id": f"E{index}", "label": f"Top aggregate groups by {dimension}", "facts": {"dimension": dimension, "measure": measure or "record count", "groups": facts}})
+            ranked = []
+            for rank, group in enumerate(facts, start=1):
+                ranked.append({"rank": rank, "segment": group["segment"], "aggregate_value": group["aggregate_value"], "records": group["records"]})
+            evidence.append({"id": f"E{index}", "label": f"Top aggregate groups by {dimension}", "facts": {"dimension": dimension, "measure": measure or "record count", "groups": facts, "ranked": ranked}})
 
         if re.search(r"\b(missing|null|blank|empty|quality)\b", question_folded):
             requested = [column for column in columns if column["name"].casefold() in question_terms]

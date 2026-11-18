@@ -162,8 +162,23 @@ def build_blocks(
     if strategic_insights:
         blocks.append(Heading("BLUF Executive Memo", 1))
         for insight in strategic_insights:
-            blocks.append(Heading(str(insight.get("executive_headline") or "Executive finding"), 2))
-            blocks.extend(Para(f"{name}: {value}", kind="note") for name, value in strategic_memo_fields(dict(insight)))
+            headline = str(insight.get("executive_headline") or "Executive finding")
+            if headline:
+                blocks.append(Heading(headline, 2))
+            fields = strategic_memo_fields(dict(insight))
+            for name, value in fields:
+                if name in ("Executive Headline",):
+                    continue
+                if name == "Actionable Recommendation":
+                    blocks.append(Para(f"*Action*: {value}", kind="note"))
+                elif name == "Financial Impact":
+                    blocks.append(Para(f"*Impact*: {value}", kind="note"))
+                elif name == "Statistical Proof":
+                    blocks.append(Para(f"*Evidence*: {value}", kind="note"))
+                elif name == "Data Caveats":
+                    blocks.append(Para(f"*Caveats*: {value}", kind="note"))
+                elif name == "Observation":
+                    blocks.append(Para(value, kind="note"))
 
     # 1. BLUF (Bottom Line Up Front) - 5-bullet executive summary
     bluf: list[str] = []

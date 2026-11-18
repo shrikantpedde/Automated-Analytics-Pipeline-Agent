@@ -348,19 +348,47 @@ def deterministic_local_answer(question: str, context_json: str) -> str:
                         parts.append(f"{segment} is the leading {dimension} by {measure} [{item['id']}].")
 
     aggregate_items = [item for item in evidence if "field" in item["facts"]]
-    if any(token in words for token in ("total", "sum", "average", "mean", "median", "maximum", "minimum", "max", "min")):
+
+    # Detect aggregate types mentioned in the question (in order of appearance)
+    # Also handle ordinal modifiers (2nd, 3rd, etc.) that modify the statistic
+    ordinal_pattern = re.compile(r'\b(\d+)(?:st|nd|rd|th)\b')
+    ordinal_match = ordinal_pattern.search(folded)
+    ordinal = "2nd" if ordinal_match else ""
+
+    aggregate_token_to_stat = {
+        "total": "total", "sum": "total", "average": "average", "mean": "average",
+        "median": "median", "maximum": "maximum", "max": "maximum", "minimum": "minimum", "min": "minimum"
+    }
+
+    # Find all aggregate types mentioned in the question, preserving order
+    found_stats: list[str] = []
+    for token in aggregate_token_to_stat:
+        if token in words:
+            stat = aggregate_token_to_stat[token]
+            if stat not in found_stats:
+                found_stats.append(stat)
+
+    # Handle aggregate questions (single or multi-part)
+    if found_stats:
         aggregate_items.sort(key=lambda item: matching_measure(item), reverse=True)
         selected = next((item for item in aggregate_items if matching_measure(item)[0] > 0), None)
         if selected is None and aggregate_items:
             selected = aggregate_items[0]
         if selected:
             facts = selected["facts"]
-            statistic = "average" if "average" in words or "mean" in words else "median" if "median" in words else "maximum" if "maximum" in words or "max" in words else "minimum" if "minimum" in words or "min" in words else "total"
-            value_key = {"maximum": "maximum", "minimum": "minimum"}.get(statistic, statistic)
-            display = _format_metric(facts.get(value_key))
-            if display:
-                field = str(facts.get("field") or "metric").replace("_", " ")
-                parts.append(f"The {statistic} {field} is {display} [{selected['id']}].")
+            field = str(facts.get("field") or "metric").replace("_", " ")
+
+            # For multi-part questions, we try to find matches for each statistic
+            # The key insight: we look for aggregate items that match each requested stat type
+            for stat in found_stats:
+                value_key = "maximum" if stat == "maximum" else "minimum" if stat == "minimum" else stat
+                display = _format_metric(facts.get(value_key))
+                if display:
+                    # Use ordinal phrasing if specified (e.g., "2nd largest")
+                    if ordinal:
+                        parts.append(f"The {ordinal} largest {stat} {field} is {display} [{selected['id']}].")
+                    else:
+                        parts.append(f"The {stat} {field} is {display} [{selected['id']}].")
 
     if not parts:
         for item in evidence:

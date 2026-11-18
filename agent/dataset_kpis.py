@@ -162,8 +162,15 @@ def build_dataset_kpi_cards(
                 note += f"; unit {unit}"
             if exact:
                 note += f"; derived formula {exact}"
-            cards.append({"key": "verified_primary_metric", "label": f"{operation.title()} {label}" if operation == "AVG" else f"Total {label}",
-                          "display": _number(value, 2), "note": note})
+            card_label = f"{operation.title()} {label}" if operation == "AVG" else f"Total {label}"
+            # Skip if creating a "Total X" card (operation == "SUM"), as the caller already
+            # created a metric_total card with the same label when semantic_profile.primary_metric
+            # matches our primary_metric
+            if semantic_profile.get("primary_metric") == primary_metric and operation == "SUM":
+                pass  # Skip - metric_total already created by caller for this metric
+            else:
+                cards.append({"key": "verified_primary_metric", "label": card_label,
+                              "display": _number(value, 2), "note": note})
     elif primary_metric and not metric_selection.get("reportable"):
         cards.append({"key": "metric_block", "label": "Primary metric blocked", "display": "Not reported",
                       "note": metric_selection.get("block_reason") or "The verified primary metric failed a hard verification check."})

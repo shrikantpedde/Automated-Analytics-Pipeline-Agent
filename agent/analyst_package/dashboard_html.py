@@ -481,6 +481,10 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--border);color
 .confidence-low{color:var(--bad);font-weight:600}
 
 .causal-guardrails{background:var(--surface-1);border:1px solid var(--border);border-left:4px solid var(--series-2);border-radius:10px;padding:18px 20px;margin:0 0 18px;box-shadow:var(--shadow)}
+.audit-callout{background:var(--surface-1);border:1px solid var(--border);border-left:4px solid var(--warn);border-radius:10px;padding:14px 18px;margin:14px 0;color:var(--text)}
+.audit-callout h2,.audit-callout h3{color:var(--text);margin:0 0 8px}
+.audit-callout ul{margin:0;padding-left:22px}
+.audit-callout li{color:var(--text-2);font-size:12.5px;line-height:1.55}
 .guardrails-list{list-style:none;padding:0;margin:0;display:grid;gap:8px}
 .guardrails-list li{font-size:12px;color:var(--text-2);padding-left:18px;position:relative}
 .guardrails-list li::before{content:'▸';position:absolute;left:0;color:var(--series-2);font-weight:600}
@@ -708,7 +712,7 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     all_time_value = (values.sum(min_count=1) if f.metric and f.metric_agg == "sum" else values.mean() if f.metric else len(ctx.frame))
     meta = {
         "title": f"{metric_label} Dashboard - {ctx.run_id}", "metric": metric_label, "agg": f.metric_agg if f.metric else "sum",
-        "all_time_value": _clean_num(float(all_time_value)) if pd.notna(all_time_value) else None,
+        "all_time_value": _clean_num(float(all_time_value)) if all_time_value is not None and np.isfinite(all_time_value) else 0.0,
         "all_time_rows": int(len(ctx.frame)), "analysis_rows": int(len(ctx.frame)), "sampled": bool(a.sampled),
         "rows_label": "Orders" if (f.order and cube["order_unique"]) else "Rows", "row_unit": "order" if (f.order and cube["order_unique"]) else "row",
         "distinct_orders": int(ctx.frame[f.order].nunique()) if f.order else None, "order_label": order_label,
@@ -738,8 +742,8 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         f"<div class='sub'>Run {html.escape(ctx.run_id)} · {html.escape(period)} · {html.escape(scope)} · generated {html.escape(ctx.generated_at)}</div></div>",
         f"<div class='actions'>{dq_chip}{date_exclusion_chip}"
         f"<button type='button' onclick='window.print()'>Print</button></div></header>",
-        ("<section class='audit-callout' aria-labelledby='audit-title' style='background:#fffaf0;border:1px solid #f6ad55;border-radius:10px;padding:14px 18px;margin:14px 0'>"
-         "<h2 id='audit-title' style='margin:0 0 8px'>Data Model / Audit</h2><h3 style='margin:0 0 8px'>Metric verification &amp; row eligibility</h3><ul style='margin:0;padding-left:22px'>"
+        ("<section class='audit-callout' aria-labelledby='audit-title'>"
+         "<h2 id='audit-title'>Data Model / Audit</h2><h3>Metric verification &amp; row eligibility</h3><ul>"
          + "".join(f"<li>{html.escape(line)}</li>" for line in ctx.audit_lines()) + "</ul></section>"
          if ctx.audit_lines() else ""),
         _bluf_html(ctx),

@@ -231,6 +231,11 @@ const formatColumnHeader = (value: string) => value.split(/[\s_-]+/).filter(Bool
   return token.charAt(0).toUpperCase() + token.slice(1);
 }).join(" ");
 
+const isGenericColumnHeader = (header: string): boolean => {
+  if (!header) return false;
+  return /^column_\d+$/i.test(header) || /^Column\s*\d+$/i.test(header);
+};
+
 function renderInsightHighlights(value: string): ReactNode {
   return value.split(/((?:R\$\s*|[$€£]\s*)?-?\d[\d,]*(?:\.\d+)?%?)/g).map((part, index) =>
     /\d/.test(part) ? <strong key={index}>{part}</strong> : part,
@@ -700,11 +705,16 @@ export default function App() {
   const joinCount = Array.isArray(run?.quality?.applied_relationships) ? run!.quality.applied_relationships.length : 0;
   const datasetKpiCards = useMemo(() => {
     const availability = run?.quality?.business_analysis as { metric_availability?: Record<string, { available?: boolean }> } | undefined;
+    const seenLabels = new Set<string>();
     const cards = (run?.joined_dataset?.kpi_cards ?? []).filter((card) => {
       if (card.key === "joined_rows" || !card.display) return false;
       const label = `${card.key} ${card.label}`.toLowerCase();
       if (/profit margin|profit_margin/.test(label) && availability?.metric_availability?.profit_margin_pct?.available === false) return false;
       if (/profit/.test(label) && !/margin/.test(label) && availability?.metric_availability?.profit?.available === false) return false;
+      // Deduplicate by normalized label (case-insensitive, ignoring whitespace/currency suffixes like 20,349,660.90)
+      const normalized = card.label.toLowerCase().replace(/[\s,]+/g, " ").replace(/\s*(?:million|m|bn|billion|b|trillion|t|crore|cr|\£|\$|\€|₹)?$/i, "").trim();
+      if (seenLabels.has(normalized)) return false;
+      seenLabels.add(normalized);
       return true;
     });
     return cards.slice(0, joinCount > 0 ? 3 : 4);
@@ -783,19 +793,6 @@ export default function App() {
             <strong>{run ? (run.joined_dataset?.file?.replace(".csv", "") || "retail_demo") : "workspace"}</strong>
             <span className="crumb-sep">/</span>
             <span>{run ? run.run_id : "no active run"}</span>
-          </div>
-
-          <div
-            className="topbar-search"
-            role="search"
-            tabIndex={0}
-            onClick={() => setShowSearchModal(true)}
-            onKeyDown={(e) => { if (e.key === "Enter") setShowSearchModal(true); }}
-            title="Search runs, tables, deliverables (Ctrl+K)"
-          >
-            <Search size={13} />
-            <span>Search runs, tables, deliverables…</span>
-            <kbd>Ctrl K</kbd>
           </div>
 
           <div className="topbar-right">
@@ -1651,7 +1648,9 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
     if (/profit/.test(normalized)) return metricAvailability.profit?.available === false;
     return false;
   };
-  const joinedKpis = (run.joined_dataset?.kpi_cards || []).filter((item) => item.key !== "joined_rows" && item.display && !isUnavailableProfitMetric(item.label) && !kpis.some((kpi) => kpi.label.toLowerCase() === item.label.toLowerCase())).slice(0, 2);
+  // Helper to normalize KPI label for deduplication (case-insensitive, ignoring currency suffixes)
+  const normalizeKpiLabel = (label: string) => label.toLowerCase().replace(/[\s,]+/g, " ").replace(/\s*(?:million|m|bn|billion|b|trillion|t|crore|cr|\£|\$|\€|₹)?$/i, "").trim();
+  const joinedKpis = (run.joined_dataset?.kpi_cards || []).filter((item) => item.key !== "joined_rows" && item.display && !isUnavailableProfitMetric(item.label) && !kpis.some((kpi) => normalizeKpiLabel(kpi.label) === normalizeKpiLabel(item.label))).slice(0, 2);
   joinedKpis.forEach((item) => kpis.push({ label: item.label, value: formatJoinedKpiDisplay(item, data?.currency), subtitle: item.note || "Dataset metric" }));
   summaryKpis.forEach((item) => {
     if (kpis.length >= 6) return;
@@ -2150,17 +2149,17 @@ function PreviewPanel({
             <table aria-label={preview.filename}>
               <thead>
                 <tr>
-                  {preview.columns.map((column) => <th key={column}>{formatColumnHeader(column)}</th>)}
+                  {preview.columns.filter((col) => !isGenericColumnHeader(col)).map((column) => <th key={column}>{formatColumnHeader(column)}</th>)}
                 </tr>
               </thead>
               <tbody>
                 {preview.rows.map((row, index) => (
                   <tr key={(shownPage - 1) * pageSize + index}>
-                    {preview.columns.map((column) => {
+                    {preview.columns.filter((col) => !isGenericColumnHeader(col)).map((column) => {
                       const value = row[column];
                       return (
                         <td key={column} title={value ?? ""}>
-                          {value == null || value === "" ? <i>null</i> : formatPreviewValue(value)}
+                          {value == null || value === "" ? "" : formatPreviewValue(value)}
                         </td>
                       );
                     })}
@@ -2509,18 +2508,18 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         <Notice tone="error" message={error} />
       ) : data?.preview_type === "table" || data?.columns ? (
         <div className="output-table-wrap">
-          <p>{data.sheet_name ? "Sheet: " + data.sheet_name + " · " : ""}{n(data.total_rows || 0)} rows · {(data.columns || []).length} columns</p>
+          <p>{data.sheet_name ? "Sheet: " + data.sheet_name + " · " : ""}{n(data.total_rows || 0)} rows · {n((data.columns || []).filter((col) => !isGenericColumnHeader(col)).length)} columns</p>
           <div className="table-wrap">
             <table>
               <thead>
-                <tr>{(data.columns || []).map((column) => <th key={column}>{column}</th>)}</tr>
+                <tr>{(data.columns || []).filter((column) => !isGenericColumnHeader(column)).map((column) => <th key={column}>{column}</th>)}</tr>
               </thead>
               <tbody>
                 {(data.rows || []).map((row, index) => (
                   <tr key={index}>
-                    {(data.columns || []).map((column) => {
+                    {(data.columns || []).filter((column) => !isGenericColumnHeader(column)).map((column) => {
                       const value = row[column];
-                      return <td key={column} title={value || ""}>{value ? formatPreviewValue(value) : <i>null</i>}</td>;
+                      return <td key={column} title={value ?? ""}>{value == null || value === "" ? "" : formatPreviewValue(value)}</td>;
                     })}
                   </tr>
                 ))}

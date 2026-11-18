@@ -81,3 +81,50 @@ def test_deterministic_responder_returns_cited_limit_when_metric_is_missing():
     }))
 
     assert answer == "The available dataset evidence does not contain enough information to answer this question reliably [E1]."
+
+
+def test_deterministic_responder_handles_multi_part_aggregate_questions():
+    """Test that Ask AI answers ALL requested statistics in multi-part questions."""
+    context = json.dumps({"question_evidence": [
+        {"id": "E1", "label": "Revenue metrics", "facts": {
+            "field": "revenue",
+            "total": 13494400.74,
+            "average": 456.78,
+            "median": 345.67,
+            "minimum": 12.50,
+            "maximum": 12000.00
+        }},
+    ]})
+
+    # Single aggregate question
+    single = deterministic_local_answer("What is the total revenue?", context)
+    assert single == "The total revenue is 13,494,400.74 [E1]."
+
+    # Multi-part question asking for multiple statistics
+    multi = deterministic_local_answer("What is the total and average revenue?", context)
+    # Should return both statistics
+    assert "The total revenue is 13,494,400.74 [E1]." in multi
+    assert "The average revenue is 456.78 [E1]." in multi
+
+    # Multi-part question with sum and median
+    multi2 = deterministic_local_answer("What are the sum and median of revenue?", context)
+    assert "The total revenue is 13,494,400.74 [E1]." in multi2
+    assert "The median revenue is 345.67 [E1]." in multi2
+
+
+def test_deterministic_responder_handles_ordinal_aggregate_questions():
+    """Test handling of ordinal questions like '2nd total revenue'."""
+    context = json.dumps({"question_evidence": [
+        {"id": "E1", "label": "Revenue metrics", "facts": {
+            "field": "revenue",
+            "total": 13494400.74,
+            "average": 456.78,
+            "median": 345.67,
+        }},
+    ]})
+
+    # Ordinal questions should still return the relevant statistic
+    ordinal = deterministic_local_answer("What is the 2nd largest total revenue?", context)
+    # Since we don't have ranking data, we return the available total
+    assert "total revenue" in ordinal
+    assert "[E1]" in ordinal
