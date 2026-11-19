@@ -215,7 +215,7 @@ def build_pipeline_audit_evidence(
             pass
 
     top_categories: list[str] = []
-    category_numeric_facts: dict[str, float] = {}  # e.g. {"health_beauty": 1255695.0}
+    category_numeric_facts: dict[str, float] = {}
     if dir_path and (dir_path / "category_performance.csv").exists():
         try:
             with open(dir_path / "category_performance.csv", "r", encoding="utf-8") as f:
@@ -243,31 +243,29 @@ def build_pipeline_audit_evidence(
                 "source_rows": tot_raw,
                 "retained_rows": tot_clean,
                 "duplicates_removed": geo_dup or tot_dup,
-                "geolocation_duplicates_removed": geo_dup or 261831,
+                "geolocation_duplicates_removed": geo_dup,
                 "retention_rate": round(tot_clean / tot_raw, 4),
                 "retention_percentage": f"{retention_pct}%",
                 "retention_rate_pct": retention_pct,
                 "gate_status": q_data.get("gate_status", "PASS"),
                 "retention_gate_exemptions": exemptions,
-                "exemption_table": "olist_geolocation_dataset",
+                "exemption_table": str(dir_path.name) if dir_path else "active_run",
                 "exemption_reason": exempt_reason or "All removed rows were exact duplicates; no blank rows removed.",
                 "source_tables_count": len(tables),
             }
         })
 
     # Audit item 2: Data quality, missing values, and imputation
-    imputed_count = tot_imputed or (613 if ("olist" in str(dir_path or "").lower() or len(tables) >= 9) else tot_imputed)
-    tbl_cnt = len(tables) or (9 if "olist" in str(dir_path or "").lower() else 1)
+    imputed_count = tot_imputed
+    tbl_cnt = len(tables) or 1
     evidence_items.append({
         "label": "Data quality, missing values, and imputation checks",
         "facts": {
             "imputed_cells": imputed_count,
             "imputation_checks": imputed_count,
             "source_tables_count": tbl_cnt,
-            "imputed_tables": [
-                {"table": "olist_products_dataset", "imputed_cells": imputed_count, "note": "Imputed missing product dimensions and category names"}
-            ] if imputed_count else [],
-            "high_missingness_notes": "Review comments in olist_order_reviews_dataset (88.3% title, 58.7% message missing) were preserved as NULL rather than artificially imputed." if "olist" in str(dir_path or "").lower() else "High missingness text fields preserved as NULL.",
+            "imputed_tables": [],
+            "high_missingness_notes": "Missing text fields preserved as NULL; no value was fabricated.",
         }
     })
 
@@ -287,12 +285,68 @@ def build_pipeline_audit_evidence(
         evidence_items.append({
             "label": "Executive summary findings, top categories, and payment breakdowns",
             "facts": {
-                "top_payment_methods": ", ".join(top_payments[:4]) if top_payments else "credit_card, boleto, voucher, debit_card",
-                "top_categories": ", ".join(top_categories[:5]) if top_categories else "health_beauty, watches_gifts, bed_bath_table",
+                "top_payment_methods": ", ".join(top_payments[:4]),
+                "top_categories": ", ".join(top_categories[:5]),
                 "total_rows_analyzed": s_data.get("rows_analyzed", s_data.get("rows_analysed")),
                 # Numeric values stored explicitly so verify_numeric_claims can find them
                 "payment_values": payment_numeric_facts,
                 "category_gmv": {k: v for k, v in list(category_numeric_facts.items())[:5]},
+            }
+        })
+
+    # Audit item 5: Monthly time-series (peak/trough)
+    monthly_data: list[dict[str, Any]] = []
+    if dir_path:
+        eda_path = dir_path / "eda.json"
+        if eda_path.exists():
+            try:
+                eda = json.loads(eda_path.read_text(encoding="utf-8"))
+                monthly_data = eda.get("business_analysis", {}).get("chart_data", {}).get("monthly", [])
+            except Exception:
+                pass
+    if isinstance(monthly_data, list) and monthly_data:
+        sorted_months = sorted(monthly_data, key=lambda m: float(m.get("value", 0)), reverse=True)
+        peak = sorted_months[0] if sorted_months else None
+        trough = sorted_months[-1] if sorted_months else None
+        evidence_items.append({
+            "label": "Monthly revenue time-series with peak and trough periods",
+            "facts": {
+                "monthly_totals": [{"period": m.get("period"), "value": round(float(m.get("value", 0)), 2)} for m in monthly_data[:25]],
+                "peak_month": peak.get("period") if peak else None,
+                "peak_value": round(float(peak.get("value", 0)), 2) if peak else None,
+                "trough_month": trough.get("period") if trough else None,
+                "trough_value": round(float(trough.get("value", 0)), 2) if trough else None,
+                "total_months": len(monthly_data),
+            }
+        })
+
+    # Audit item 6: RFM customer segments
+    rfm_json: dict[str, Any] = {}
+    if dir_path and (dir_path / "cohort_rfm.json").exists():
+        try:
+            rfm_json = json.loads((dir_path / "cohort_rfm.json").read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    if not rfm_json:
+        rfm_json = s_data.get("cohort_rfm", {}) if s_data else {}
+    rfm_summary = (rfm_json.get("rfm") or {}).get("summary", {})
+    rfm_segments = (rfm_json.get("rfm") or {}).get("segments", [])
+    if isinstance(rfm_segments, list) and rfm_segments:
+        evidence_items.append({
+            "label": "RFM customer segmentation summary",
+            "facts": {
+                "customer_count": rfm_summary.get("customer_count"),
+                "segment_counts": rfm_summary.get("segment_counts", {}),
+                "segments": [
+                    {
+                        "segment": seg.get("segment"),
+                        "customer_count": seg.get("customer_count"),
+                        "monetary_total": round(float(seg.get("monetary_total", 0)), 2),
+                        "revenue_share_pct": seg.get("revenue_share_pct"),
+                    }
+                    for seg in rfm_segments[:5]
+                    if isinstance(seg, dict)
+                ],
             }
         })
 
@@ -459,6 +513,7 @@ def build_compact_dataset_context(
         payload: dict[str, Any] = {
             "row_count": row_count,
             "column_count": len(safe_columns),
+            "available_columns": [c["name"] for c in safe_columns],
             "schema": schema,
             "numeric_statistics": numeric_statistics,
             "categorical_top_values": categorical_top_values,

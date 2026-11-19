@@ -588,7 +588,8 @@ def answer_dataset_question(
     Rules:
     1. Every numeric claim in your answer must exactly match a value in the evidence (2% tolerance allowed)
     2. Cite evidence IDs in square brackets like [E1, E2] for every claim
-    3. Return JSON only: {"answer": "...", "citations": ["E1", "E2"], "model": "..."}"""
+    3. Never compute ratios or multiples in your head if they are not explicitly provided in the evidence; report the exact verified figures directly.
+    4. Return JSON only: {"answer": "...", "citations": ["E1", "E2"], "model": "..."}"""
 
     provider_name = settings.llm_provider
     if provider_name == "disabled":

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from agent import api
 from agent.config import Settings
 from agent import llm
+from agent import llm_router
 from agent.llm import LLMUpstreamError
 
 
@@ -25,6 +26,67 @@ def test_ask_api_requires_an_active_run():
     assert payload["citations"] == []
     assert payload["error"]["code"] == "no_active_run"
     assert "analyze a dataset" in payload["error"]["message"]
+
+
+def test_ask_api_isolates_context_to_requested_run(tmp_path: Path, monkeypatch):
+    active_run = "run_20261119_100000"
+    sibling_run = "run_20261119_100001"
+    active_dir = tmp_path / active_run
+    sibling_dir = tmp_path / sibling_run
+    active_dir.mkdir()
+    sibling_dir.mkdir()
+    (active_dir / "master_analytics.parquet").write_bytes(b"active")
+    (sibling_dir / "master_analytics.parquet").write_bytes(b"sibling")
+    (sibling_dir / "analysis_summary.json").write_text(
+        json.dumps({"rows_analyzed": 999, "insight": "sibling-only leak"}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+
+    def evidence_for_run(parquet_path: Path, _question: str):
+        if parquet_path.resolve().parent == active_dir.resolve():
+            return {
+                "row_count": 11,
+                "evidence": [{"id": "E1", "label": "Active run evidence", "facts": {"row_count": 11}}],
+            }
+        return {
+            "row_count": 999,
+            "evidence": [{"id": "E1", "label": "Sibling run evidence", "facts": {"row_count": 999}}],
+        }
+
+    monkeypatch.setattr(api, "build_question_evidence", evidence_for_run)
+    monkeypatch.setattr(api, "_cached_ask_dataset_context", lambda *_args: {"context": {
+        "active_run_id": active_run,
+        "available_columns": ["active_column"],
+        "schema": [["active_column", "VARCHAR", 0]],
+    }})
+    monkeypatch.setattr(api, "build_pipeline_audit_evidence", lambda run_dir, **_kwargs: [
+        {"label": "Active audit", "facts": {"source_rows": 11}},
+    ] if run_dir.resolve() == active_dir.resolve() else [
+        {"label": "Sibling audit", "facts": {"source_rows": 999}},
+    ])
+
+    captured_context = {}
+
+    async def route_only_active(_question, context_json, _settings):
+        captured_context.update(json.loads(context_json))
+        return {"answer": "The active run contains 11 rows [E1].", "provider": "groq", "model": "test"}
+
+    monkeypatch.setattr(api, "route_dataset_chat", route_only_active)
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+
+    response = api.ask_dataset(api.AskRequest(question="How many rows?", run_id=active_run))
+
+    assert response["run_id"] == active_run
+    assert response["evidence"][0]["facts"]["row_count"] == 11
+    assert "sibling-only leak" not in json.dumps(captured_context)
+    assert "999" not in json.dumps(captured_context)
+    assert captured_context["active_run_id"] == active_run
 
 
 def test_ask_api_explains_missing_llm_configuration(tmp_path: Path, monkeypatch):
@@ -297,6 +359,63 @@ def test_ask_api_reuses_evidence_for_normalized_question(tmp_path: Path, monkeyp
 
     assert first["answer"] == second["answer"] == "There are 3 rows [E1]."
     assert calls == 1
+
+
+@pytest.mark.parametrize("question", [
+    "Which month had the highest revenue?",
+    "How many At-Risk customers are there?",
+    "What is the total profit margin?",
+    "Based on this dataset, what are the top 3 data-backed actions to grow revenue and reduce risk?",
+])
+def test_ask_api_routes_groq_questions_with_full_verified_evidence(tmp_path: Path, monkeypatch, question):
+    run_id = "run_20261118_222001"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    (run_dir / "master_analytics.parquet").write_bytes(b"parquet fixture")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+    monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
+        "row_count": 1,
+        "columns": [{"name": "revenue", "type": "DOUBLE"}],
+        "evidence": [{"id": "E1", "label": "Question evidence", "facts": {"row_count": 1}}],
+    })
+    monkeypatch.setattr(api, "_cached_ask_dataset_context", lambda *_args: {"context": {
+        "available_columns": ["purchase_month", "revenue", "customer_id"],
+        "schema": [["purchase_month", "VARCHAR", 0], ["revenue", "DOUBLE", 0], ["customer_id", "VARCHAR", 0]],
+    }})
+    monkeypatch.setattr(api, "build_pipeline_audit_evidence", lambda *_args, **_kwargs: [
+        {"label": "Monthly revenue time-series", "facts": {"monthly_totals": [{"period": "2025-01", "value": 20}], "peak_month": "2025-01"}},
+        {"label": "RFM customer segmentation summary", "facts": {"segment_counts": {"At-Risk": 12}}},
+        {"label": "Top category and payment breakdowns", "facts": {"top_categories": "books", "top_payment_methods": "credit_card"}},
+        {"label": "Pipeline audit reconciliation", "facts": {"source_rows": 10, "retained_rows": 8}},
+    ])
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+    seen_contexts = []
+
+    async def fake_groq(_question, context_json, _settings, model=None):
+        seen_contexts.append(json.loads(context_json))
+        return "The supplied evidence addresses the question [E1].", model or "openai/gpt-oss-20b"
+
+    async def fail_ollama(*_args, **_kwargs):
+        pytest.fail("Ollama should not run when Groq succeeds")
+
+    monkeypatch.setattr(llm_router, "_groq_answer", fake_groq)
+    monkeypatch.setattr(llm_router, "_ollama_answer", fail_ollama)
+
+    result = api.ask_dataset(api.AskRequest(question=question, run_id=run_id))
+
+    assert result["provider"] == "groq"
+    assert seen_contexts[0]["available_columns"] == ["purchase_month", "revenue", "customer_id"]
+    labels = {item["label"] for item in seen_contexts[0]["question_evidence"]}
+    assert {
+        "Monthly revenue time-series",
+        "RFM customer segmentation summary",
+        "Top category and payment breakdowns",
+        "Pipeline audit reconciliation",
+    } <= labels
 
 
 def test_ask_starters_prioritize_business_fields_and_skip_identifiers():

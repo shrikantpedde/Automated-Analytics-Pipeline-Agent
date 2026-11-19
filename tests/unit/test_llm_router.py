@@ -4,9 +4,10 @@ import asyncio
 import json
 
 import httpx
+import pytest
 
 from agent.config import Settings
-from agent.llm_router import GROQ_MODEL_FALLBACKS, deterministic_local_answer, route_dataset_chat
+from agent.llm_router import ChatProviderError, GROQ_MODEL_FALLBACKS, deterministic_local_answer, route_dataset_chat
 
 
 def _http_error(status_code: int) -> httpx.HTTPStatusError:
@@ -35,7 +36,44 @@ def test_groq_advances_through_configured_model_fallbacks_on_404(monkeypatch):
     assert result["model"] == "qwen/qwen3.8-27b"
 
 
-def test_groq_rate_limit_skips_other_groq_models_then_uses_ollama(monkeypatch):
+@pytest.mark.parametrize("question", [
+    "Which month had the highest revenue?",
+    "How many At-Risk customers are there?",
+    "What is the total profit margin?",
+    "Based on this dataset, what are the top 3 data-backed actions to grow revenue and reduce risk?",
+])
+def test_groq_answers_dataset_questions_with_full_context(monkeypatch, question):
+    import agent.llm_router as router
+
+    settings = Settings(groq_api_key="configured")
+    context = json.dumps({
+        "available_columns": ["purchase_month", "revenue", "customer_id"],
+        "question_evidence": [
+            {"id": "E1", "label": "Monthly time-series", "facts": {"peak_month": "2025-01"}},
+            {"id": "E2", "label": "RFM segments", "facts": {"segment_counts": {"At-Risk": 12}}},
+            {"id": "E3", "label": "Pipeline audit reconciliation", "facts": {"retained_rows": 100}},
+        ],
+    })
+    calls = []
+
+    async def fake_groq(groq_question, groq_context, _settings, model=None):
+        calls.append((groq_question, json.loads(groq_context)))
+        return "The supplied evidence answers the question [E1].", model
+
+    async def fail_ollama(*_args, **_kwargs):
+        pytest.fail("Ollama should not run when Groq succeeds")
+
+    monkeypatch.setattr(router, "_groq_answer", fake_groq)
+    monkeypatch.setattr(router, "_ollama_answer", fail_ollama)
+    monkeypatch.setattr(router, "deterministic_local_answer", lambda *_args: pytest.fail("Local fallback should not run"))
+
+    result = asyncio.run(route_dataset_chat(question, context, settings))
+
+    assert result["provider"] == "groq"
+    assert calls == [(question, json.loads(context))]
+
+
+def test_groq_rate_limit_retries_then_uses_next_model(monkeypatch):
     import agent.llm_router as router
 
     settings = Settings(groq_api_key="configured")
@@ -54,9 +92,30 @@ def test_groq_rate_limit_skips_other_groq_models_then_uses_ollama(monkeypatch):
     monkeypatch.setattr(router, "_ollama_answer", ollama)
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings))
 
-    assert groq_attempts == [GROQ_MODEL_FALLBACKS[0]]
+    assert groq_attempts == [
+        model
+        for model in GROQ_MODEL_FALLBACKS
+        for _ in range(2)
+    ]
     assert ollama_calls == [True]
     assert result["provider"] == "ollama"
+
+
+def test_router_surfaces_unanswerable_question_when_offline_fallback_returns_none(monkeypatch):
+    import agent.llm_router as router
+
+    async def unavailable_groq(*_args, **_kwargs):
+        raise RuntimeError("Groq is unavailable")
+
+    async def unavailable_ollama(*_args, **_kwargs):
+        raise RuntimeError("Ollama is unavailable")
+
+    monkeypatch.setattr(router, "_groq_answer", unavailable_groq)
+    monkeypatch.setattr(router, "_ollama_answer", unavailable_ollama)
+    monkeypatch.setattr(router, "deterministic_local_answer", lambda *_args: None)
+
+    with pytest.raises(ChatProviderError):
+        asyncio.run(route_dataset_chat("What is the churn rate?", "{}", Settings(groq_api_key="")))
 
 
 def test_deterministic_responder_answers_from_computed_evidence():
@@ -75,12 +134,30 @@ def test_deterministic_responder_answers_from_computed_evidence():
     assert payment == "credit card is the leading payment type by payment value, at 250.50 [E2]."
 
 
-def test_deterministic_responder_returns_cited_limit_when_metric_is_missing():
+def test_deterministic_responder_returns_none_when_metric_is_missing():
     answer = deterministic_local_answer("What is the churn rate?", json.dumps({
         "question_evidence": [{"id": "E1", "label": "Dataset size", "facts": {"row_count": 4}}],
     }))
 
-    assert answer == "The available dataset evidence does not contain enough information to answer this question reliably [E1]."
+    assert answer is None
+
+
+def test_deterministic_responder_bypasses_strategy_questions():
+    question = "Based on this dataset, what are the top 3 data-backed actions to grow revenue and reduce risk?"
+    context = json.dumps({
+        "available_columns": ["revenue", "_agent_revenue_class"],
+        "question_evidence": [
+            {"id": "E1", "label": "Revenue metrics", "facts": {"field": "revenue", "total": 1000}},
+            {"id": "E2", "label": "Agent revenue class", "facts": {
+                "dimension": "_agent_revenue_class",
+                "measure": "total_revenue",
+                "ranked": [{"rank": 1, "segment": "High", "aggregate_value": 800}],
+                "groups": [{"segment": "High", "aggregate_value": 800}],
+            }},
+        ],
+    })
+
+    assert deterministic_local_answer(question, context) is None
 
 
 def test_deterministic_responder_handles_multi_part_aggregate_questions():
@@ -113,20 +190,62 @@ def test_deterministic_responder_handles_multi_part_aggregate_questions():
 
 
 def test_deterministic_responder_handles_ordinal_aggregate_questions():
-    """Test handling of ordinal questions like '2nd total revenue'."""
+    """Test handling of ordinal questions without explicit breakdown dimensions."""
     context = json.dumps({"question_evidence": [
         {"id": "E1", "label": "Revenue metrics", "facts": {
             "field": "revenue",
-            "total": 13494400.74,
-            "average": 456.78,
-            "median": 345.67,
+            "total": 20349660.90,
+            "average": 20.23,
+            "median": 10.08,
+        }},
+        {"id": "E2", "label": "Agent revenue class breakdown", "facts": {
+            "dimension": "_agent_revenue_class",
+            "measure": "total_revenue",
+            "ranked": [
+                {"rank": 1, "segment": "High", "aggregate_value": 15000000.00},
+                {"rank": 2, "segment": "Medium", "aggregate_value": 4000000.00},
+                {"rank": 3, "segment": "Low", "aggregate_value": 1349660.90},
+            ],
+            "groups": [
+                {"segment": "High", "aggregate_value": 15000000.00},
+                {"segment": "Medium", "aggregate_value": 4000000.00},
+                {"segment": "Low", "aggregate_value": 1349660.90},
+            ],
         }},
     ]})
 
-    # Ordinal questions without breakdown groups should still return the relevant statistic
+    # Ordinal aggregate question WITHOUT dimension must NOT match _agent_revenue_class
+    # Instead, it clearly states that there is only one revenue metric in the dataset
+    answer = deterministic_local_answer("What are the 3rd total and average revenue?", context)
+    assert "Low" not in answer
+    assert "_agent_revenue_class" not in answer
+    assert "only one revenue metric" in answer.lower()
+    assert "Total: 20,349,660.90" in answer
+    assert "Average: 20.23" in answer
+    assert "3rd" in answer
+    assert "[E1]" in answer
+
+    # Ordinal question '2nd largest total revenue' also clearly states single metric
     ordinal = deterministic_local_answer("What is the 2nd largest total revenue?", context)
-    assert "total revenue" in ordinal.lower() or "revenue" in ordinal.lower()
+    assert "only one revenue metric" in ordinal.lower()
+    assert "2nd" in ordinal
     assert "[E1]" in ordinal
+
+    # Word ordinal 'third' also handled
+    word_ord = deterministic_local_answer("What is the third total revenue?", context)
+    assert "only one revenue metric" in word_ord.lower()
+    assert "3rd" in word_ord
+    assert "[E1]" in word_ord
+
+    # 'nth' ordinal also handled
+    nth_ord = deterministic_local_answer("What is the nth total revenue?", context)
+    assert "only one revenue metric" in nth_ord.lower()
+    assert "nth" in nth_ord
+    assert "[E1]" in nth_ord
+
+    # Ordinal with non-matching metric routes to the LLM.
+    missing_ord = deterministic_local_answer("What is the 3rd total unknown_metric?", context)
+    assert missing_ord is None
 
 
 def test_deterministic_responder_handles_breakdown_by_dimension():
@@ -161,3 +280,81 @@ def test_deterministic_responder_handles_breakdown_by_dimension():
     assert "INV-002" in ordinal
     assert "2nd" in ordinal
     assert "[E3]" in ordinal
+
+
+def test_deterministic_responder_bypasses_missing_column_questions():
+    """Questions about columns not in the dataset should not be hijacked."""
+    context = json.dumps({"question_evidence": [
+        {"id": "E1", "label": "Revenue metrics", "facts": {
+            "field": "revenue",
+            "total": 13494400.74,
+            "average": 456.78,
+        }},
+    ], "schema": [["revenue", "DOUBLE", 0], ["Quantity", "INTEGER", 0], ["Price", "DOUBLE", 0]]})
+
+    answer = deterministic_local_answer("What is the total profit margin and marketing spend?", context)
+    assert answer is None
+
+    # A simple total revenue question should still work (not bypassed)
+    normal = deterministic_local_answer("What is the total revenue?", context)
+    assert "13,494,400.74" in normal
+
+
+def test_deterministic_responder_bypasses_monthly_peak_questions():
+    """Monthly peak/trend questions should route to LLM, not return generic aggregate."""
+    context = json.dumps({"question_evidence": [
+        {"id": "E1", "label": "Revenue metrics", "facts": {
+            "field": "revenue",
+            "total": 13494400.74,
+        }},
+    ]})
+
+    for question in [
+        "Which month had the peak revenue?",
+        "What is the seasonal trend in revenue?",
+        "What was the monthly revenue trend?",
+    ]:
+        answer = deterministic_local_answer(question, context)
+        assert answer is None, f"Should bypass for: {question}"
+
+
+def test_deterministic_responder_bypasses_rfm_segment_questions():
+    """RFM and segment questions should route to LLM."""
+    context = json.dumps({"question_evidence": [
+        {"id": "E1", "label": "Revenue metrics", "facts": {
+            "field": "revenue",
+            "total": 13494400.74,
+        }},
+    ]})
+
+    for question in [
+        "How many customers are in the at-risk segment?",
+        "What is the RFM breakdown of customers?",
+        "How many Champions are there in the customer cohort?",
+    ]:
+        answer = deterministic_local_answer(question, context)
+        assert answer is None, f"Should bypass for: {question}"
+
+
+def test_deterministic_responder_ignores_internal_agent_columns():
+    """Internal _agent_ columns should not be used for answers unless explicitly named."""
+    context = json.dumps({"question_evidence": [
+        {"id": "E1", "label": "Revenue class", "facts": {
+            "field": "_agent_revenue_class",
+            "total": 999.99,
+        }},
+    ], "schema": [["revenue", "DOUBLE", 0]]})
+
+    # Question about revenue should NOT match _agent_revenue_class
+    answer = deterministic_local_answer("What is the total revenue?", context)
+    assert answer is None
+
+    # Explicitly naming the internal column SHOULD match
+    context_explicit = json.dumps({"question_evidence": [
+        {"id": "E1", "label": "Revenue class", "facts": {
+            "field": "_agent_revenue_class",
+            "total": 999.99,
+        }},
+    ]})
+    answer2 = deterministic_local_answer("What is the total _agent_revenue_class?", context_explicit)
+    assert "999.99" in answer2

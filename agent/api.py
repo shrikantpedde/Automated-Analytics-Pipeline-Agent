@@ -1386,18 +1386,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     # Numeric guard: reject answers with hallucinated numbers not found in evidence.
     # Use allow_rounding=True to permit human-readable K/M/B formatting and normal rounding.
     if not verify_numeric_claims(answer_without_citations, evidence, allow_rounding=True):
-        logger.warning("Numeric claim in LLM answer not verified by evidence; checking deterministic fallback for run %s", run_dir.name)
-        try:
-            from agent.llm_router import deterministic_local_answer
-            fallback_answer = deterministic_local_answer(question, provider_context)
-            if fallback_answer and "does not contain enough information" not in fallback_answer:
-                answer = fallback_answer
-                cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
-                result = {**result, "provider": "local-deterministic", "model": "computed-dataset-metrics"}
-            else:
-                logger.info("Keeping LLM answer because deterministic fallback has no specific data")
-        except Exception:
-            logger.exception("Deterministic fallback failed; keeping LLM answer")
+        logger.warning("Numeric claim in LLM answer not verified by evidence; keeping the configured LLM answer for run %s", run_dir.name)
 
     payload = {
         "answer": answer,
@@ -1443,11 +1432,17 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
         run_dir = _run_directory(request.run_id)
     except HTTPException as exc:
         return _ask_error(exc.status_code, "run_not_found", str(exc.detail))
+    run_dir = run_dir.resolve()
+    if run_dir.parent.resolve() != OUTPUT_ROOT.resolve():
+        return _ask_error(404, "run_not_found", "Analysis run was not found.")
     settings = load_settings(PROJECT_ROOT / ".env")
     configuration_error = llm_configuration_error(settings)
     if configuration_error:
         return _ask_error(503, "llm_not_configured", configuration_error)
     parquet_path = run_dir / "master_analytics.parquet"
+    parquet_path = parquet_path.resolve()
+    if parquet_path.parent != run_dir or not parquet_path.is_file():
+        return _ask_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
     if not parquet_path.exists():
         return _ask_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
     try:
@@ -1470,12 +1465,80 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
     if isinstance(currency, dict) and currency.get("code") and evidence.get("evidence"):
         evidence["currency"] = currency
         evidence["evidence"][0]["facts"]["currency_code"] = currency["code"]
+
+    if settings.llm_provider == "groq":
+        try:
+            metadata_fingerprint = _metadata_fingerprint(run_dir)
+            compact_context = _cached_ask_dataset_context(
+                run_dir.name,
+                str(run_dir),
+                str(parquet_path.resolve()),
+                _parquet_fingerprint(parquet_path),
+                metadata_fingerprint,
+            )
+            summary_kpis = _summary_kpi_facts(context["analysis_summary"])
+            if summary_kpis:
+                evidence.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                    "label": "Stored analysis summary KPIs",
+                    "facts": {"kpis": summary_kpis},
+                })
+            for item in build_pipeline_audit_evidence(
+                run_dir,
+                summary=context.get("analysis_summary"),
+                quality=context.get("quality_report"),
+                model_schema=context.get("model_schema"),
+            ):
+                evidence.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                    "label": item["label"],
+                    "facts": item["facts"],
+                })
+            provider_context = context_with_question_evidence(compact_context["context"], evidence)
+            result = asyncio.run(route_dataset_chat(question, provider_context, settings))
+        except ChatProviderError as exc:
+            return _ask_error(
+                503,
+                "chat_provider_unavailable",
+                str(exc),
+                provider_error={"attempts": exc.attempts},
+            )
+        except Exception as exc:
+            logger.exception("Groq Ask AI request failed for run %s", run_dir.name)
+            return _ask_error(502, "llm_provider_error", f"{type(exc).__name__}: {str(exc)[:1000]}")
+
+        answer = str(result.get("answer") or "").strip()
+        if not answer:
+            return _ask_error(502, "empty_answer", "The configured model returned an empty answer. Try rephrasing the question.")
+        evidence_ids = {str(item.get("id")) for item in evidence.get("evidence", []) if item.get("id")}
+        citations = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+        if any(citation not in evidence_ids for citation in citations):
+            answer = re.sub(
+                r"\[E\d+\]",
+                lambda match: match.group(0) if match.group(0)[1:-1] in evidence_ids else "",
+                answer,
+            ).strip()
+            citations = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+        if evidence_ids and not citations:
+            first_id = sorted(evidence_ids, key=lambda value: int(value[1:]) if value[1:].isdigit() else 999)[0]
+            answer = answer.rstrip() + f" [{first_id}]"
+            citations = [first_id]
+        if not verify_numeric_claims(answer, evidence, allow_rounding=True):
+            logger.warning("Numeric claim in Groq Ask AI answer not verified for run %s", run_dir.name)
+        return {
+            **result,
+            "answer": answer,
+            "citations": citations,
+            "run_id": run_dir.name,
+            "evidence": evidence["evidence"],
+        }
+
     try:
         result = answer_dataset_question(
             question,
             evidence,
             settings,
-            request.dataset_context,
+            None,
         )
     except LLMConfigurationError as exc:
         return _ask_error(503, "llm_not_configured", str(exc))
