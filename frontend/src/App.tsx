@@ -158,6 +158,75 @@ type DashboardData = {
   } | null;
 };
 
+type DashboardPayloadRecord = Record<string, string | number | boolean | null>;
+type DashboardPayload = {
+  metadata: {
+    generated_at: string;
+    dataset_version: string;
+    row_count_raw: number;
+    row_count_clean: number;
+    data_source: string;
+    kpi_definitions: Array<{ key: string; label: string; definition: string }>;
+    caveats: string[];
+  };
+  filters: {
+    date_field: string | null;
+    dimensions: Array<{ key: string; label: string; values: string[] }>;
+    years?: string[];
+  };
+  kpis: Array<{
+    key: string;
+    label: string;
+    metric_key: string | null;
+    aggregation: "sum" | "mean" | "count";
+    value: number | null;
+    baseline: number | null;
+    variance_pct: number | null;
+  }>;
+  charts: Array<{
+    key: string;
+    title: string;
+    dimension: string | null;
+    labels: string[];
+    values: number[];
+    total_value: number;
+    kind?: "trend" | "breakdown" | "performers" | "distribution" | "correlation";
+    metric_key?: string | null;
+    period_grain?: "D" | "W" | "M" | "Q" | "Y";
+    series?: Array<{ key: string; label: string; values: number[] }>;
+    stats?: { min?: number | null; p25?: number | null; median?: number | null; p75?: number | null; max?: number | null; count?: number };
+    matrix_columns?: string[];
+    matrix_pairs?: Array<{ x: string; y: string; value: number }>;
+  }>;
+  records: DashboardPayloadRecord[];
+};
+
+function isDashboardPayload(value: unknown): value is DashboardPayload {
+  if (!value || typeof value !== "object") return false;
+  const payload = value as Record<string, unknown>;
+  const keys = Object.keys(payload).sort();
+  if (keys.join(",") !== "charts,filters,kpis,metadata,records") return false;
+  const metadata = payload.metadata;
+  const filters = payload.filters;
+  return Boolean(
+    metadata && typeof metadata === "object"
+    && filters && typeof filters === "object"
+    && Array.isArray(payload.kpis)
+    && Array.isArray(payload.charts)
+    && Array.isArray(payload.records)
+    && typeof (metadata as Record<string, unknown>).generated_at === "string"
+    && typeof (metadata as Record<string, unknown>).dataset_version === "string"
+    && typeof (metadata as Record<string, unknown>).row_count_raw === "number"
+    && typeof (metadata as Record<string, unknown>).row_count_clean === "number"
+    && typeof (metadata as Record<string, unknown>).data_source === "string"
+    && Array.isArray((metadata as Record<string, unknown>).kpi_definitions)
+    && Array.isArray((metadata as Record<string, unknown>).caveats)
+    && ((filters as Record<string, unknown>).date_field === null || typeof (filters as Record<string, unknown>).date_field === "string")
+    && Array.isArray((filters as Record<string, unknown>).dimensions)
+    && payload.records.every((record) => Boolean(record) && typeof record === "object" && !Array.isArray(record)),
+  );
+}
+
 type EmailState = {
   state: "idle" | "sending" | "sent" | "error";
   message: string;
@@ -295,6 +364,8 @@ export default function App() {
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
   const [dashboardBusy, setDashboardBusy] = useState(false);
   const [dashboardError, setDashboardError] = useState("");
+  const [dashboardPayload, setDashboardPayload] = useState<DashboardPayload | null>(null);
+  const [dashboardPayloadError, setDashboardPayloadError] = useState("");
   const [askOpen, setAskOpen] = useState(false);
   const [chartGroup, setChartGroup] = useState<ChartGroup>("All");
   const [showAllCharts, setShowAllCharts] = useState(false);
@@ -324,7 +395,9 @@ export default function App() {
   useEffect(() => {
     if (!run) {
       setDashboardData(null);
+      setDashboardPayload(null);
       setDashboardError("");
+      setDashboardPayloadError("");
       return;
     }
     let cancelled = false;
@@ -336,6 +409,19 @@ export default function App() {
         if (!cancelled) setDashboardError(failure instanceof Error ? failure.message : "Dashboard metrics could not be loaded.");
       })
       .finally(() => { if (!cancelled) setDashboardBusy(false); });
+    api<unknown>(`/api/runs/${encodeURIComponent(run.run_id)}/files/dashboard_payload.json`)
+      .then((value) => {
+        if (cancelled) return;
+        if (!isDashboardPayload(value)) throw new Error("The dashboard payload did not match the supported schema.");
+        setDashboardPayload(value);
+        setDashboardPayloadError("");
+      })
+      .catch((failure) => {
+        if (!cancelled) {
+          setDashboardPayload(null);
+          setDashboardPayloadError(failure instanceof Error ? failure.message : "The structured dashboard payload could not be loaded.");
+        }
+      });
     return () => { cancelled = true; };
   }, [run?.run_id]);
 
@@ -1040,7 +1126,7 @@ export default function App() {
                   <KpiCard
                     key={card.key}
                     label={card.label.toUpperCase()}
-                    value={formatJoinedKpiDisplay(card, run.currency)}
+                    value={formatJoinedKpiDisplay(card)}
                     note={card.note || "from the final dataset"}
                     accent={["amber", "blue", "cyan", "purple"][index % 4]}
                   />
@@ -1273,7 +1359,7 @@ export default function App() {
 
               {/* ── VIEW: Dashboard ── */}
               {view === "dashboard" && (
-                <DashboardPanel run={run} data={dashboardData} busy={dashboardBusy} error={dashboardError} />
+                <DashboardPanel run={run} data={dashboardData} payload={dashboardPayload} payloadError={dashboardPayloadError} busy={dashboardBusy} error={dashboardError} />
               )}
 
               {/* ── VIEW: Deliverables & Email ── */}
@@ -1568,40 +1654,27 @@ function formatPreviewValue(value: string | null | undefined): string {
   }).format(parsed);
 }
 
-function formatAnalyticValue(value: number, unit = "", currency?: { code: string; locale?: string } | null) {
+function formatAnalyticValue(value: number, unit = "") {
   if (!Number.isFinite(value)) return "Not available";
   const normalizedUnit = unit.toLowerCase();
   if (normalizedUnit.includes("currency") || /^[a-z]{3}$/.test(normalizedUnit) || normalizedUnit === "dollar") {
-    const explicitCode = normalizedUnit === "dollar" ? "USD" : normalizedUnit.toUpperCase();
-    const currencyCode = currency?.code || (normalizedUnit === "currency" ? "" : explicitCode);
-    if (currencyCode) {
-      try {
-        return new Intl.NumberFormat(currency?.locale || "en-US", {
-          style: "currency", currency: currencyCode, notation: "compact", maximumFractionDigits: 1,
-        }).format(value);
-      } catch {
-        return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
-      }
-    }
-    return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+    return new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
   }
   if (normalizedUnit.includes("percent") || normalizedUnit === "%") return `${value.toFixed(1)}%`;
   if (normalizedUnit === "ratio") return `${(value * 100).toFixed(1)}%`;
   return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
 }
 
-function formatJoinedKpiDisplay(item: JoinedKpi, currency?: { code: string; locale?: string } | null): string {
+function formatJoinedKpiDisplay(item: JoinedKpi): string {
   const display = String(item.display || "").trim();
   const financial = /revenue|gmv|sales|amount|payment|price|freight|profit|cost|metric_total|average.*order/i.test(`${item.key} ${item.label} ${item.note || ""}`);
-  if (!currency?.code || !financial || /[^\d,.+\-\s]/.test(display)) return display;
+  if (!financial || /[^\d,.+\-\s]/.test(display)) return display;
   const value = Number(display.replaceAll(",", ""));
   if (!Number.isFinite(value)) return display;
-  return new Intl.NumberFormat(currency.locale || "en-US", {
-    style: "currency", currency: currency.code, maximumFractionDigits: 2,
-  }).format(value);
+  return new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 }
 
-function DashboardChartFrame({ title, subtitle, children, hide }: { title: string; subtitle: string; children: ReactNode; hide?: boolean }) {
+function DashboardChartFrame({ title, subtitle, children, hide }: { title: string; subtitle: string; children?: ReactNode; hide?: boolean }) {
   if (hide) return null;
   return (
     <Card className="panel dashboard-chart-card">
@@ -1621,7 +1694,14 @@ function DashboardChartImage({ src, alt }: { src: string; alt: string }) {
   );
 }
 
-function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardData | null; busy: boolean; error: string }) {
+function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
+  run: Run;
+  data: DashboardData | null;
+  payload: DashboardPayload | null;
+  payloadError: string;
+  busy: boolean;
+  error: string;
+}) {
   const summary = data?.summary || {};
   const metricRows = data?.metrics.rows || [];
   const relationalAnalysis = data?.relational_analysis;
@@ -1651,7 +1731,7 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
   // Helper to normalize KPI label for deduplication (case-insensitive, ignoring currency suffixes)
   const normalizeKpiLabel = (label: string) => label.toLowerCase().replace(/[\s,]+/g, " ").replace(/\s*(?:million|m|bn|billion|b|trillion|t|crore|cr|\£|\$|\€|₹)?$/i, "").trim();
   const joinedKpis = (run.joined_dataset?.kpi_cards || []).filter((item) => item.key !== "joined_rows" && item.display && !isUnavailableProfitMetric(item.label) && !kpis.some((kpi) => normalizeKpiLabel(kpi.label) === normalizeKpiLabel(item.label))).slice(0, 2);
-  joinedKpis.forEach((item) => kpis.push({ label: item.label, value: formatJoinedKpiDisplay(item, data?.currency), subtitle: item.note || "Dataset metric" }));
+  joinedKpis.forEach((item) => kpis.push({ label: item.label, value: formatJoinedKpiDisplay(item), subtitle: item.note || "Dataset metric" }));
   summaryKpis.forEach((item) => {
     if (kpis.length >= 6) return;
     const label = String(item.name || item.label || item.metric || "").trim();
@@ -1659,7 +1739,7 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
     if (!label || value === null || kpis.some((kpi) => kpi.label.toLowerCase() === label.toLowerCase())) return;
     const delta = String(item.delta || item.change || "").trim();
     if (isUnavailableProfitMetric(label)) return;
-    kpis.push({ label, value: formatAnalyticValue(value, String(item.unit || ""), data?.currency), subtitle: String(item.subtitle || item.note || "Executive metric"), trend: /\bnan\b/i.test(delta) || /(?<![\d.])0(?:\.0+)?(?![\d])/.test(delta) ? undefined : delta || undefined });
+    kpis.push({ label, value: formatAnalyticValue(value, String(item.unit || "")), subtitle: String(item.subtitle || item.note || "Executive metric"), trend: /\bnan\b/i.test(delta) || /(?<![\d.])0(?:\.0+)?(?![\d])/.test(delta) ? undefined : delta || undefined });
   });
 
   const trendGroups = new Map<string, DashboardMetric[]>();
@@ -1669,6 +1749,7 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
   });
   const trendMetric = [...trendGroups.entries()].sort((a, b) => b[1].length - a[1].length)[0];
   const trendUnit = String(trendMetric?.[1][0]?.unit || "");
+  const relationalTrend = relationalQueries.find((query) => query.id === "monthly_trend");
   const trendBuckets = new Map<string, number[]>();
   (trendMetric?.[1] || []).forEach((row) => {
     const period = String(row.period);
@@ -1679,11 +1760,21 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
     period,
     value: values.reduce((sum, value) => sum + value, 0) / values.length,
   }));
+  const relationalTrendData = (relationalTrend?.rows || []).map((row) => ({
+    period: String(row.period || ""),
+    value: finiteNumber(row.total ?? row.value),
+  })).filter((row): row is { period: string; value: number } => Boolean(row.period) && row.value !== null);
+  const visibleTrendData = trendData.length ? trendData : relationalTrendData;
 
   const dimensionMetric = metricRows.find((row) => (row.segment || row.dimension) && finiteNumber(row.value) !== null);
-  const dimensionName = dimensionMetric ? String(dimensionMetric.metric || "") : "";
+  const relationalBreakdown = relationalQueries.find((query) => query.id === "segment_breakdown");
+  const relationalDimensionName = relationalBreakdown?.title.match(/\bby\s+(.+)$/i)?.[1] || "";
+  const dimensionName = dimensionMetric
+    ? String(dimensionMetric.dimension || (dimensionMetric.segment ? "Segment" : ""))
+    : relationalDimensionName;
   const dimensionRows = dimensionName
-    ? metricRows.filter((row) => String(row.metric || "") === dimensionName && (row.segment || row.dimension) && finiteNumber(row.value) !== null)
+    ? metricRows.filter((row) => (row.segment || row.dimension) && finiteNumber(row.value) !== null
+      && (!dimensionMetric?.metric || String(row.metric || "") === String(dimensionMetric.metric)))
     : [];
   const groupedSegments = new Map<string, number[]>();
   dimensionRows.forEach((row) => {
@@ -1691,16 +1782,32 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
     const value = finiteNumber(row.value);
     if (value !== null) groupedSegments.set(label, [...(groupedSegments.get(label) || []), value]);
   });
-  const breakdownData = [...groupedSegments.entries()].map(([name, values]) => ({ name, value: values.reduce((sum, item) => sum + item, 0) / values.length }))
+  const metricBreakdown = [...groupedSegments.entries()].map(([name, values]) => ({ name, value: values.reduce((sum, item) => sum + item, 0) / values.length }))
     .sort((a, b) => b.value - a.value).slice(0, 8);
+  const queryBreakdown = (relationalBreakdown?.rows || []).map((row) => ({
+    name: String(row.segment ?? row.dimension ?? ""),
+    value: finiteNumber(row.total ?? row.aggregate_value ?? row.value),
+  })).filter((row): row is { name: string; value: number } => Boolean(row.name) && row.value !== null);
+  const breakdownData = metricBreakdown.length ? metricBreakdown : queryBreakdown;
   const tableBreakdown = Object.entries(run.quality?.tables || {}).map(([name, table]) => ({
     name: prettify(name), value: finiteNumber(table.retention) === null ? 0 : Number((Number(table.retention) * 100).toFixed(1)),
   })).filter((item) => item.value > 0).sort((a, b) => b.value - a.value).slice(0, 8);
   const distributionMetric = metricRows.filter((row) => /^(min|q1|median|mean|q3|max|p\d+)$/i.test(String(row.statistic || "")) && finiteNumber(row.value) !== null);
   const distributionUnit = String(distributionMetric[0]?.unit || "");
-  const distributionData = distributionMetric.slice(0, 8).map((row) => ({ name: prettify(String(row.statistic)), value: Number(row.value) }));
+  const relationalMeasureSummary = relationalQueries.find((query) => query.id === "measure_summary")?.rows[0];
+  const profileDistribution = distributionMetric.slice(0, 8).map((row) => ({ name: prettify(String(row.statistic)), value: Number(row.value) }));
+  const relationalDistribution = (["minimum", "median", "maximum"] as const)
+    .map((key) => ({ name: prettify(key), value: finiteNumber(relationalMeasureSummary?.[key]) }))
+    .filter((row): row is { name: string; value: number } => row.value !== null);
+  const distributionData = profileDistribution.length ? profileDistribution : relationalDistribution;
   const exceptionRows = metricRows.filter((row) => /correlat|outlier|anomal/i.test(`${row.analysis_type || ""} ${row.metric || ""} ${row.statistic || ""}`) && finiteNumber(row.value) !== null && finiteNumber(row.value) !== 0);
-  const exceptionData = exceptionRows.slice(0, 8).map((row) => ({ name: prettify(String(row.metric || row.statistic || row.analysis_type)), value: Number(row.value) }));
+  const relationalCorrelations = relationalQueries.find((query) => query.id === "measure_correlations");
+  const profileExceptions = exceptionRows.slice(0, 8).map((row) => ({ name: prettify(String(row.metric || row.statistic || row.analysis_type)), value: Number(row.value) }));
+  const queryCorrelations = (relationalCorrelations?.rows || []).map((row) => ({
+    name: `${String(row.x || "Measure")} × ${String(row.y || "Measure")}`,
+    value: finiteNumber(row.correlation),
+  })).filter((row): row is { name: string; value: number } => row.value !== null);
+  const exceptionData = profileExceptions.length ? profileExceptions : queryCorrelations;
   const topPerformers = breakdownData.length ? breakdownData.slice(0, 5) : tableBreakdown.slice(0, 5);
 
   const objectTexts = (value: unknown): Array<{ finding: string; recommendation?: string }> => {
@@ -1726,7 +1833,8 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
     ...(run.quality?.quality_warnings || []).map((finding) => ({ finding })),
   ];
   const seenInsights = new Set<string>();
-  const insights = rawInsights.filter(({ finding }) => {
+  const insights = rawInsights.filter(({ finding, recommendation }) => {
+    if (/_agent_[a-z0-9_]+/i.test(finding) || /_agent_[a-z0-9_]+/i.test(recommendation || "")) return false;
     const key = finding.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     if (!key || /\bnan\b/i.test(finding) || /(?<![\d.])0(?:\.0+)?(?![\d])/.test(finding) || seenInsights.has(key)) return false;
     seenInsights.add(key);
@@ -1743,18 +1851,22 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
   const chartGrid = <CartesianGrid stroke="var(--border-subtle)" strokeDasharray="3 5" vertical={false} />;
   const chartTooltip = { contentStyle: { background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 10, color: "var(--text-primary)" } };
 
-  // Generated chart PNGs available in the run directory (chart_trend.png, chart_distribution.png, etc.)
-  const availableCharts = new Set(run.files.filter((file) => file.extension === ".png").map((file) => file.name));
+  // Generated chart PNGs are discoverable from the run's deliverables list.
+  const availableCharts = new Map(run.files
+    .filter((file) => file.extension.toLowerCase() === ".png")
+    .map((file) => [file.name.toLowerCase(), file.name]));
+  const findChart = (...names: string[]) => names
+    .map((name) => availableCharts.get(name.toLowerCase()))
+    .find((name): name is string => Boolean(name));
   const chartImage = (name: string) => imageUrl(run.run_id, name);
 
-  // A card is "backed by a generated chart" when the PNG exists. Those cards render the
-  // real matplotlib chart instead of the Recharts approximation when Recharts has no data.
-  const hasTrendChart = availableCharts.has("chart_trend.png");
-  const hasDistributionChart = availableCharts.has("chart_distribution.png");
-  const hasCorrelationChart = availableCharts.has("chart_correlation.png");
-  const segmentChart = [...availableCharts].find((name) => /^chart_segment_\d+_.+\.png$/.test(name));
-  const hasParetoChart = availableCharts.has("category_pareto.png");
-
+  const trendChart = findChart("chart_trend.png", "revenue_trend.png");
+  const distributionChart = findChart("chart_distribution.png", "distribution.png");
+  const correlationChart = findChart("chart_correlation.png", "correlation.png");
+  const topPerformersChart = findChart("top_performers.png", "chart_top_performers.png");
+  const segmentChart = [...availableCharts.values()].find((name) => /^chart_segment_\d+_.+\.png$/i.test(name));
+  const paretoChart = findChart("category_pareto.png");
+  const categoryChart = segmentChart || paretoChart;
   return (
     <section className="executive-dashboard" aria-label="Executive analytics dashboard">
       <div className="dashboard-heading">
@@ -1762,13 +1874,15 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
         <div className="dashboard-live-status"><span className="live-status-dot" />{busy ? "Refreshing metrics" : "Analysis complete"}</div>
       </div>
       {error && <Notice tone="error" message={error} />}
-      <div className="executive-kpi-strip">
+      {payload && <InteractivePayloadDashboard payload={payload} />}
+      {!payload && <div className="executive-kpi-strip">
         {kpis.map((kpi) => <Card className="executive-kpi-card" key={kpi.label}>
           <span className="executive-kpi-label">{kpi.label}</span><strong title={kpi.value}>{kpi.value}</strong>
           <span className="executive-kpi-subtitle">{kpi.subtitle}</span>
           {kpi.trend && <span className="executive-kpi-trend"><ArrowUpRight size={13} />{kpi.trend}</span>}
         </Card>)}
-      </div>
+      </div>}
+      {!payload && payloadError && <p className="dashboard-payload-status" role="status">Interactive payload unavailable for this run: {payloadError}</p>}
       {relationalAnalysis?.executed && relationalQueries.length > 0 && (
         <section className="relational-query-section" aria-label="DuckDB query results">
           <div className="dashboard-section-title">
@@ -1796,37 +1910,500 @@ function DashboardPanel({ run, data, busy, error }: { run: Run; data: DashboardD
           </div>
         </section>
       )}
+      {!payload && <div className="dashboard-legacy-charts">
       <div className="dashboard-charts-top">
-        <DashboardChartFrame title="Trend over time" subtitle={trendMetric?.[0] || "Time-based measures"}>
-          {trendData.length > 1 ? <ResponsiveContainer width="100%" height={280}><LineChart data={trendData} margin={{ top: 12, right: 18, bottom: 4, left: 4 }}>
-            {chartGrid}<XAxis dataKey="period" tick={chartTick} angle={-25} textAnchor="end" height={58} interval="preserveStartEnd" axisLine={{ stroke: "var(--border-subtle)" }} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), trendUnit, data?.currency)} />
-            <Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), trendUnit, data?.currency), trendMetric?.[0] || "Value"]} /><Line type="monotone" dataKey="value" stroke="var(--accent-primary)" strokeWidth={3} dot={{ r: 3, fill: "var(--accent-primary)" }} activeDot={{ r: 6 }} />
-          </LineChart></ResponsiveContainer> : hasTrendChart ? <DashboardChartImage src={chartImage("chart_trend.png")} alt="Trend over time" /> : <DashboardEmptyChart busy={busy} text="Time series measures will appear here when available." />}
+        <DashboardChartFrame title="Trend over time" subtitle={trendMetric?.[0] || relationalTrend?.title || "Time-based measures"}>
+          {visibleTrendData.length > 1 ? <ResponsiveContainer width="100%" height={280}><LineChart data={visibleTrendData} margin={{ top: 12, right: 18, bottom: 4, left: 4 }}>
+            {chartGrid}<XAxis dataKey="period" tick={chartTick} angle={-25} textAnchor="end" height={58} interval="preserveStartEnd" axisLine={{ stroke: "var(--border-subtle)" }} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), trendUnit)} />
+            <Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), trendUnit), trendMetric?.[0] || "Value"]} /><Line type="monotone" dataKey="value" stroke="var(--accent-primary)" strokeWidth={3} dot={{ r: 3, fill: "var(--accent-primary)" }} activeDot={{ r: 6 }} />
+          </LineChart></ResponsiveContainer> : trendChart ? <DashboardChartImage src={chartImage(trendChart)} alt="Trend over time" /> : <DashboardEmptyChart busy={busy} text="Time series measures will appear here when available." />}
         </DashboardChartFrame>
         <DashboardChartFrame title="Category & segment breakdown" subtitle={dimensionName ? `By ${prettify(dimensionName)}` : "Quality retention by source table"}>
           {(breakdownData.length ? breakdownData : tableBreakdown).length ? <ResponsiveContainer width="100%" height={280}><BarChart data={breakdownData.length ? breakdownData : tableBreakdown} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>
-            {chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || ""), data?.currency) : `${value}%`} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} />
-            <Tooltip {...chartTooltip} formatter={(value) => [dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || ""), data?.currency) : `${Number(value).toFixed(1)}%`, "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} />
-          </BarChart></ResponsiveContainer> : segmentChart || hasParetoChart ? <DashboardChartImage src={chartImage(segmentChart || "category_pareto.png")} alt="Category breakdown" /> : <DashboardEmptyChart busy={busy} text="No category breakdown is available for this run." />}
+            {chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || "")) : `${value}%`} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} />
+            <Tooltip {...chartTooltip} formatter={(value) => [dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || "")) : `${Number(value).toFixed(1)}%`, "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} />
+          </BarChart></ResponsiveContainer> : categoryChart ? <DashboardChartImage src={chartImage(categoryChart)} alt="Category breakdown" /> : <DashboardEmptyChart busy={busy} text="No category breakdown is available for this run." />}
         </DashboardChartFrame>
       </div>
       <div className="dashboard-charts-bottom">
         <DashboardChartFrame title="Distribution" subtitle="Observed summary statistics">
-          {distributionData.length ? <ResponsiveContainer width="100%" height={250}><BarChart data={distributionData} margin={{ top: 10, right: 18, bottom: 52, left: 8 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} angle={-25} textAnchor="end" height={64} interval="preserveStartEnd" axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), distributionUnit, data?.currency)} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), distributionUnit, data?.currency), "Value"]} /><Bar dataKey="value" fill="var(--accent-purple)" radius={[6, 6, 0, 0]}>{distributionData.map((item) => <Cell key={item.name} fill="var(--accent-purple)" />)}</Bar></BarChart></ResponsiveContainer> : hasDistributionChart ? <DashboardChartImage src={chartImage("chart_distribution.png")} alt="Distribution" /> : <DashboardEmptyChart busy={busy} text="Distribution statistics were not emitted for this run." />}
+          {distributionData.length ? <ResponsiveContainer width="100%" height={250}><BarChart data={distributionData} margin={{ top: 10, right: 18, bottom: 52, left: 8 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} angle={-25} textAnchor="end" height={64} interval="preserveStartEnd" axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), distributionUnit)} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), distributionUnit), "Value"]} /><Bar dataKey="value" fill="var(--accent-purple)" radius={[6, 6, 0, 0]}>{distributionData.map((item) => <Cell key={item.name} fill="var(--accent-purple)" />)}</Bar></BarChart></ResponsiveContainer> : distributionChart ? <DashboardChartImage src={chartImage(distributionChart)} alt="Distribution" /> : <DashboardEmptyChart busy={busy} text="Distribution statistics were not emitted for this run." />}
         </DashboardChartFrame>
         <DashboardChartFrame title="Correlation & outliers" subtitle="Exceptions flagged in the analysis">
-          {exceptionData.length ? <ResponsiveContainer width="100%" height={230}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer> : hasCorrelationChart ? <DashboardChartImage src={chartImage("chart_correlation.png")} alt="Correlation & outliers" /> : <DashboardEmptyChart busy={busy} text="No correlation or outlier measures were flagged." />}
+          {exceptionData.length ? <ResponsiveContainer width="100%" height={230}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer> : correlationChart ? <DashboardChartImage src={chartImage(correlationChart)} alt="Correlation & outliers" /> : <DashboardEmptyChart busy={busy} text="No correlation or outlier measures were flagged." />}
         </DashboardChartFrame>
-        <DashboardChartFrame title="Top performers" subtitle="Leading measured segments or retained tables" hide={topPerformers.length === 0 && !segmentChart && !hasParetoChart}>
-          {topPerformers.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={topPerformers} layout="vertical" margin={{ top: 10, right: 18, bottom: 8, left: 18 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), breakdownData.length ? String(dimensionMetric?.unit || "") : "%", data?.currency), "Value"]} /><Bar dataKey="value" fill="var(--accent-primary)" radius={[0, 6, 6, 0]} /></BarChart></ResponsiveContainer> : segmentChart || hasParetoChart ? <DashboardChartImage src={chartImage(segmentChart || "category_pareto.png")} alt="Top performers" /> : <DashboardEmptyChart busy={busy} text="No comparable segments are available yet." />}
+        <DashboardChartFrame title="Top performers" subtitle="Leading measured segments or retained tables" hide={topPerformers.length === 0 && !segmentChart && !paretoChart && !topPerformersChart}>
+          {topPerformers.length ? <ResponsiveContainer width="100%" height={230}><BarChart data={topPerformers} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer> : topPerformersChart ? <DashboardChartImage src={chartImage(topPerformersChart)} alt="Top performers" /> : categoryChart ? <DashboardChartImage src={chartImage(categoryChart)} alt="Top performers" /> : <DashboardEmptyChart busy={busy} text="No top performers were emitted for this run." />}
         </DashboardChartFrame>
       </div>
+      </div>}
       <section className="dashboard-insights-section">
         <div className="dashboard-section-title"><div><span className="eyebrow">DECISION SUPPORT</span><h2>Actionable insights</h2></div><span>{insights.length} validated findings</span></div>
         {insights.length ? <div className="dashboard-insight-grid">{insights.map((item) => <article className={`dashboard-insight-card insight-${item.tag.toLowerCase()}`} key={`${item.tag}-${item.finding}`}>
           <span className="dashboard-insight-tag">[{item.tag}]</span><p className="dashboard-insight-finding">{item.finding}</p>{item.recommendation && <p className="dashboard-insight-action"><strong>Measured follow-up</strong>{item.recommendation}</p>}
         </article>)}</div> : <div className="dashboard-insights-empty">No validated risk, opportunity, performance, or anomaly findings are available for this run.</div>}
       </section>
+    </section>
+  );
+}
+
+function InteractivePayloadDashboard({ payload }: { payload: DashboardPayload }) {
+  const [dimensionFilters, setDimensionFilters] = useState<Record<string, string>>({});
+  const [yearFilter, setYearFilter] = useState("");
+  const [dateStart, setDateStart] = useState("");
+  const [dateEnd, setDateEnd] = useState("");
+  const [page, setPage] = useState(0);
+  const dateField = payload.filters.date_field;
+  const primaryMetric = payload.kpis.find((item) => item.key === "primary_metric") || payload.kpis[0];
+  const years = payload.filters.years?.length
+    ? payload.filters.years
+    : [...new Set(payload.records.map((record) => String(record[dateField || ""] ?? "").slice(0, 4)).filter((year) => /^\d{4}$/.test(year)))].sort();
+  const filterMatches = useCallback((record: DashboardPayloadRecord, excludeDimension?: string) =>
+    Object.entries(dimensionFilters).every(([dimension, selected]) =>
+      dimension === excludeDimension || !selected || String(record[dimension] ?? "(missing)") === selected),
+  [dimensionFilters]);
+  const dateMatches = useCallback((record: DashboardPayloadRecord) => {
+    if (!dateField) return true;
+    if (!yearFilter && !dateStart && !dateEnd) return true;
+    const dateValue = String(record[dateField] ?? "").slice(0, 10);
+    if (!dateValue) return false;
+    const year = dateValue.slice(0, 4);
+    return (!yearFilter || year === yearFilter)
+      && (!dateStart || dateValue >= dateStart)
+      && (!dateEnd || dateValue <= dateEnd);
+  }, [dateEnd, dateField, dateStart, yearFilter]);
+  const filteredRows = useMemo(() => payload.records.filter((record) =>
+    filterMatches(record) && dateMatches(record)), [dateMatches, filterMatches, payload.records]);
+  const activeFilters = Boolean(yearFilter || dateStart || dateEnd || Object.values(dimensionFilters).some(Boolean));
+  const rowsForChart = useCallback((dimension?: string) => payload.records.filter((record) =>
+    filterMatches(record, dimension) && dateMatches(record)), [dateMatches, filterMatches, payload.records]);
+  const formatValue = (value: number | null | undefined) => {
+    if (value === null || value === undefined || !Number.isFinite(value)) return "Not available";
+    return new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
+  };
+  const toggleDimension = (dimension: string, value: string) => {
+    setDimensionFilters((current) => ({ ...current, [dimension]: current[dimension] === value ? "" : value }));
+    setPage(0);
+  };
+  const periodKey = (value: string, grain: DashboardPayload["charts"][number]["period_grain"] = "M") => {
+    const date = value.slice(0, 10);
+    if (grain === "Y") return date.slice(0, 4);
+    if (grain === "Q") {
+      const month = Number(date.slice(5, 7));
+      return `${date.slice(0, 4)}-Q${Math.ceil(month / 3)}`;
+    }
+    if (grain === "D" || grain === "W") return date;
+    return date.slice(0, 7);
+  };
+  const metricValue = (rows: DashboardPayloadRecord[], metricKey: string | null | undefined, aggregation: "sum" | "mean" | "count" = "sum") => {
+    if (!metricKey || aggregation === "count") return rows.length;
+    const values = rows.map((row) => row[metricKey]).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+    if (!values.length) return null;
+    const total = values.reduce((sum, value) => sum + value, 0);
+    return aggregation === "mean" ? total / values.length : total;
+  };
+  const getChartKind = (chart: DashboardPayload["charts"][number]) =>
+    chart.kind || (chart.key.includes("trend") ? "trend"
+      : chart.key.includes("distribution") ? "distribution"
+        : chart.key.includes("correlation") ? "correlation"
+          : chart.key.includes("performer") ? "performers" : "breakdown");
+  const rowsToGroups = (rows: DashboardPayloadRecord[], dimension: string, metric: DashboardPayload["kpis"][number] | undefined) => {
+    const grouped = new Map<string, DashboardPayloadRecord[]>();
+    rows.forEach((record) => {
+      const name = String(record[dimension] ?? "(missing)");
+      grouped.set(name, [...(grouped.get(name) || []), record]);
+    });
+    return [...grouped.entries()].map(([label, groupRows]) => ({
+      label,
+      value: metric ? metricValue(groupRows, metric.metric_key, metric.aggregation) ?? 0 : groupRows.length,
+    }));
+  };
+  const chartHasContext = (chart: DashboardPayload["charts"][number]) =>
+    yearFilter !== "" || dateStart !== "" || dateEnd !== ""
+    || Object.entries(dimensionFilters).some(([dimension, value]) => Boolean(value) && dimension !== chart.dimension);
+  const groupedChartValues = (chart: DashboardPayload["charts"][number]) => {
+    if (!chart.dimension) return [];
+    if (!chartHasContext(chart)) {
+      return chart.labels.map((label, index) => ({ label, value: chart.values[index] ?? 0 }));
+    }
+    const values = rowsToGroups(rowsForChart(chart.dimension), chart.dimension, primaryMetric);
+    if (getChartKind(chart) === "performers") {
+      const top = [...values].sort((a, b) => b.value - a.value || a.label.localeCompare(b.label)).slice(0, 5);
+      const included = new Set(top.map((item) => item.label));
+      const bottom = [...values].sort((a, b) => a.value - b.value || a.label.localeCompare(b.label))
+        .filter((item) => !included.has(item.label)).slice(0, 5);
+      return [...top, ...bottom];
+    }
+    return values.sort((a, b) => b.value - a.value || a.label.localeCompare(b.label)).slice(0, 12);
+  };
+  const chartTitle = (chart: DashboardPayload["charts"][number]) => {
+    const kind = getChartKind(chart);
+    const metricLabel = primaryMetric?.label || "Measure";
+    if (kind === "breakdown" && chart.dimension) {
+      const values = groupedChartValues(chart);
+      const total = chartHasContext(chart)
+        ? metricValue(rowsForChart(chart.dimension), chart.metric_key || primaryMetric?.metric_key, primaryMetric?.aggregation)
+        : chart.total_value;
+      const dimension = payload.filters.dimensions.find((item) => item.key === chart.dimension)?.label || prettify(chart.dimension);
+      const share = total ? (values[0]?.value || 0) / total * 100 : 0;
+      return values.length ? `${values[0].label} contributes ${share.toFixed(1)}% of ${metricLabel} by ${dimension}` : `${metricLabel} by ${dimension}`;
+    }
+    if (kind === "trend" && activeFilters) {
+      return `${metricLabel} trend${yearFilter ? ` in ${yearFilter}` : " for selected filters"}`;
+    }
+    return chart.title;
+  };
+  const trendSeriesFor = (chart: DashboardPayload["charts"][number]) => {
+    const stored = chart.series?.length ? chart.series : chart.metric_key
+      ? [{ key: chart.metric_key, label: primaryMetric?.label || "Measure", values: chart.values }]
+      : [];
+    if (!activeFilters) {
+      return { labels: chart.labels, series: stored.map((item) => ({ ...item, values: item.values })) };
+    }
+    const grouped = new Map<string, DashboardPayloadRecord[]>();
+    rowsForChart().forEach((record) => {
+      const date = String(record[dateField || ""] ?? "");
+      const period = periodKey(date, chart.period_grain);
+      if (period) grouped.set(period, [...(grouped.get(period) || []), record]);
+    });
+    const labels = [...grouped.keys()].sort();
+    const series = stored.map((item) => ({
+      ...item,
+      values: labels.map((period) => {
+        const rows = grouped.get(period) || [];
+        return metricValue(rows, item.key, item.key === primaryMetric?.metric_key ? primaryMetric.aggregation : "sum") ?? 0;
+      }),
+    }));
+    return { labels, series };
+  };
+  const distributionFor = (chart: DashboardPayload["charts"][number]) => {
+    const currentRows = chartHasContext(chart) ? rowsForChart() : [];
+    if (!chartHasContext(chart)) {
+      return {
+        labels: chart.labels,
+        values: chart.values,
+        stats: chart.stats || {},
+      };
+    }
+    const values = currentRows.map((row) => row[chart.metric_key || ""])
+      .filter((value): value is number => typeof value === "number" && Number.isFinite(value)).sort((a, b) => a - b);
+    if (!values.length) return { labels: [], values: [], stats: {} };
+    const quantile = (ratio: number) => {
+      const index = (values.length - 1) * ratio;
+      const lower = Math.floor(index);
+      const fraction = index - lower;
+      return values[lower] + (values[Math.min(lower + 1, values.length - 1)] - values[lower]) * fraction;
+    };
+    const low = values[0];
+    const high = values[values.length - 1];
+    const bins = 20;
+    const width = high > low ? (high - low) / bins : 1;
+    const counts = Array.from({ length: bins }, () => 0);
+    values.forEach((value) => { counts[Math.min(bins - 1, Math.max(0, Math.floor((value - low) / width)))] += 1; });
+    return {
+      labels: counts.map((_, index) => `${(low + index * width).toPrecision(3)}–${(low + (index + 1) * width).toPrecision(3)}`),
+      values: counts,
+      stats: { min: low, p25: quantile(0.25), median: quantile(0.5), p75: quantile(0.75), max: high, count: values.length },
+    };
+  };
+  const correlationsFor = (chart: DashboardPayload["charts"][number]) => {
+    if (!chartHasContext(chart)) {
+      return chart.matrix_pairs?.length
+        ? chart.matrix_pairs
+        : chart.labels.map((label, index) => {
+          const [x, y] = label.split(" × ");
+          return { x, y, value: chart.values[index] ?? 0 };
+        });
+    }
+    const rows = rowsForChart();
+    const columns = chart.matrix_columns || [];
+    const pairs: Array<{ x: string; y: string; value: number }> = [];
+    for (let left = 0; left < columns.length; left += 1) {
+      for (let right = left + 1; right < columns.length; right += 1) {
+        const x = columns[left];
+        const y = columns[right];
+        const paired = rows.map((row) => [row[x], row[y]] as const)
+          .filter((pair): pair is readonly [number, number] => typeof pair[0] === "number" && Number.isFinite(pair[0])
+            && typeof pair[1] === "number" && Number.isFinite(pair[1]));
+        if (paired.length < 2) continue;
+        const meanX = paired.reduce((sum, pair) => sum + pair[0], 0) / paired.length;
+        const meanY = paired.reduce((sum, pair) => sum + pair[1], 0) / paired.length;
+        const covariance = paired.reduce((sum, pair) => sum + (pair[0] - meanX) * (pair[1] - meanY), 0);
+        const varianceX = paired.reduce((sum, pair) => sum + (pair[0] - meanX) ** 2, 0);
+        const varianceY = paired.reduce((sum, pair) => sum + (pair[1] - meanY) ** 2, 0);
+        const denominator = Math.sqrt(varianceX * varianceY);
+        if (denominator) pairs.push({ x, y, value: covariance / denominator });
+      }
+    }
+    return pairs;
+  };
+  const currentPeriodRows = useMemo(() => {
+    if (!dateField) return [];
+    const grain = payload.charts.find((chart) => getChartKind(chart) === "trend")?.period_grain;
+    const grouped = new Map<string, DashboardPayloadRecord[]>();
+    filteredRows.forEach((record) => {
+      const period = periodKey(String(record[dateField] ?? ""), grain);
+      if (period) grouped.set(period, [...(grouped.get(period) || []), record]);
+    });
+    return [...grouped.entries()].sort(([a], [b]) => a.localeCompare(b));
+  }, [dateField, filteredRows, payload.charts]);
+  const latestPeriodRows = currentPeriodRows[currentPeriodRows.length - 1]?.[1];
+  const previousPeriodRows = currentPeriodRows[currentPeriodRows.length - 2]?.[1];
+  const kpiValues = payload.kpis.map((kpi) => {
+    const current = !activeFilters ? kpi.value
+      : kpi.key === "latest_period" ? (latestPeriodRows ? metricValue(latestPeriodRows, kpi.metric_key, kpi.aggregation) : null)
+        : metricValue(filteredRows, kpi.metric_key, kpi.aggregation);
+    const baseline = !activeFilters ? kpi.baseline
+      : kpi.key === "latest_period" ? (previousPeriodRows ? metricValue(previousPeriodRows, kpi.metric_key, kpi.aggregation) : null)
+        : kpi.key === "primary_metric" ? null : kpi.baseline;
+    const variance = current !== null && baseline !== null && baseline !== 0 ? current / baseline - 1 : null;
+    return { ...kpi, current, baseline, variance };
+  });
+  const pageSize = 25;
+  const pageCount = Math.max(1, Math.ceil(filteredRows.length / pageSize));
+  const columns = Object.keys(filteredRows[0] || payload.records[0] || {}).slice(0, 12);
+  const pageRows = filteredRows.slice(page * pageSize, (page + 1) * pageSize);
+  const resetFilters = () => {
+    setDimensionFilters({});
+    setYearFilter("");
+    setDateStart("");
+    setDateEnd("");
+    setPage(0);
+  };
+  const downloadCsv = () => {
+    const quote = (value: unknown) => {
+      let text = String(value ?? "");
+      if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+      return `"${text.replaceAll('"', '""')}"`;
+    };
+    const csv = `\uFEFF${[columns.map(quote).join(","), ...filteredRows.map((row) => columns.map((column) => quote(row[column])).join(","))].join("\r\n")}`;
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "filtered_dashboard.csv";
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const renderTrend = (chart: DashboardPayload["charts"][number]) => {
+    const trend = trendSeriesFor(chart);
+    const values = trend.series.flatMap((series) => series.values).filter(Number.isFinite);
+    if (!trend.labels.length || !values.length) {
+      return <p className="dashboard-chart-empty">No date-based measure is available for this run.</p>;
+    }
+    const min = Math.min(0, ...values);
+    const max = Math.max(0, ...values);
+    const range = max - min || 1;
+    const x = (index: number) => 54 + (trend.labels.length === 1 ? 280 : index * 560 / (trend.labels.length - 1));
+    const y = (value: number) => 225 - (value - min) / range * 180;
+    const colors = ["#0072B2", "#D55E00", "#009E73", "#CC79A7"];
+    return <>
+      <svg viewBox="0 0 640 280" role="img" aria-label={chart.title}>
+        {[0, 1, 2, 3].map((step) => <line key={step} x1="48" x2="620" y1={45 + step * 60} y2={45 + step * 60} stroke="var(--border-subtle)" strokeDasharray="3 5" />)}
+        {trend.series.map((series, seriesIndex) => {
+          const color = colors[seriesIndex % colors.length];
+          const points = series.values.map((value, index) => `${x(index)},${y(value)}`);
+          return <g key={series.key}>
+            {seriesIndex === 0 && <path d={`M ${x(0)} 225 L ${points.join(" L ")} L ${x(trend.labels.length - 1)} 225 Z`} fill={color} opacity=".10" />}
+            <path d={`M ${points.join(" L ")}`} fill="none" stroke={color} strokeWidth="3" strokeLinejoin="round" />
+            {series.values.map((value, index) => {
+              const label = trend.labels[index];
+              return <g key={`${series.key}-${label}`} role="button" tabIndex={0}
+                aria-pressed={yearFilter === periodKey(label, chart.period_grain).slice(0, 4)}
+                onClick={() => { const year = periodKey(label, chart.period_grain).slice(0, 4); if (/^\d{4}$/.test(year)) { setYearFilter(yearFilter === year ? "" : year); setPage(0); } }}
+                onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); const year = periodKey(label, chart.period_grain).slice(0, 4); if (/^\d{4}$/.test(year)) { setYearFilter(yearFilter === year ? "" : year); setPage(0); } } }}>
+                <title>{`${series.label} · ${label}: ${formatValue(value)}`}</title>
+                <circle cx={x(index)} cy={y(value)} r="5" fill={color} stroke="var(--bg-card)" strokeWidth="2" />
+              </g>;
+            })}
+          </g>;
+        })}
+        {trend.labels.map((label, index) => {
+          const grain = chart.period_grain;
+          const tick = grain === "Y" ? label.slice(0, 4) : grain === "Q" ? periodKey(label, grain) : grain === "D" || grain === "W" ? label.slice(0, 10) : label.slice(0, 7);
+          return <text key={label} x={x(index)} y="254" textAnchor="middle">{tick}</text>;
+        })}
+      </svg>
+      <div className="payload-chart-legend">{trend.series.map((series, index) => <span key={series.key}><i style={{ background: colors[index % colors.length] }} />{series.label}</span>)}</div>
+    </>;
+  };
+
+  const renderBars = (chart: DashboardPayload["charts"][number]) => {
+    const values = groupedChartValues(chart);
+    if (!values.length || !chart.dimension) {
+      return <p className="dashboard-chart-empty">No categorical dimension is available for this breakdown.</p>;
+    }
+    const total = chartHasContext(chart)
+      ? metricValue(rowsForChart(chart.dimension), chart.metric_key || primaryMetric?.metric_key, primaryMetric?.aggregation) ?? 0
+      : chart.total_value;
+    const low = Math.min(0, ...values.map((item) => item.value));
+    const high = Math.max(0, ...values.map((item) => item.value));
+    const range = high - low || 1;
+    const zero = 230 + (-low / range) * 280;
+    const barHeight = 24;
+    const kind = getChartKind(chart);
+    return <svg viewBox={`0 0 680 ${values.length * 38 + 18}`} role="img" aria-label={chart.title}>
+      <line x1={zero} x2={zero} y1="4" y2={values.length * 38 + 8} stroke="var(--border-strong)" />
+      {values.map((item, index) => {
+        const width = Math.max(2, Math.abs(item.value) / range * 280);
+        const isBottom = kind === "performers" && index >= Math.min(5, values.length);
+        const color = item.value < 0 || isBottom ? "#D55E00" : "#0072B2";
+        const x = item.value < 0 ? zero - width : zero;
+        const selected = dimensionFilters[chart.dimension!] === item.label;
+        const share = total ? item.value / total * 100 : 0;
+        const tooltip = `${item.label}: ${formatValue(item.value)} · ${share.toFixed(1)}% share`;
+        return <g key={item.label} role="button" tabIndex={0} aria-pressed={selected}
+          onClick={() => toggleDimension(chart.dimension!, item.label)}
+          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggleDimension(chart.dimension!, item.label); } }}>
+          <title>{tooltip}</title>
+          <text x="0" y={index * 38 + 19}>{item.label.slice(0, 25)}</text>
+          <rect x={x} y={index * 38 + 4} width={width} height={barHeight} rx="4" fill={color} opacity={selected ? 1 : .86} />
+          <text x="525" y={index * 38 + 19}>{formatValue(item.value)}</text>
+          <text x="620" y={index * 38 + 19} textAnchor="end">{share.toFixed(1)}%</text>
+        </g>;
+      })}
+    </svg>;
+  };
+
+  const renderDistribution = (chart: DashboardPayload["charts"][number]) => {
+    const distribution = distributionFor(chart);
+    if (!distribution.values.length) return <p className="dashboard-chart-empty">No profiled numeric measure is available for this run.</p>;
+    const maxCount = Math.max(1, ...distribution.values);
+    const stats = distribution.stats;
+    const min = stats.min ?? 0;
+    const max = stats.max ?? min;
+    const range = max - min || 1;
+    const x = (value: number) => 48 + ((value - min) / range) * 560;
+    const barWidth = 560 / distribution.values.length;
+    return <>
+      <svg viewBox="0 0 640 260" role="img" aria-label={chart.title}>
+        {[0, 1, 2, 3].map((step) => <line key={step} x1="44" x2="612" y1={24 + step * 45} y2={24 + step * 45} stroke="var(--border-subtle)" strokeDasharray="3 5" />)}
+        {distribution.values.map((count, index) => {
+          const height = count / maxCount * 165;
+          const label = distribution.labels[index] || `Bin ${index + 1}`;
+          return <g key={`${label}-${index}`}><title>{`${label}: ${count.toLocaleString()} observations`}</title>
+            <rect x={48 + index * barWidth} y={205 - height} width={Math.max(1, barWidth - 1)} height={height} fill="#56B4E9" /></g>;
+        })}
+        {(["p25", "median", "p75"] as const).map((key, index) => {
+          const value = stats[key];
+          if (typeof value !== "number" || !Number.isFinite(value)) return null;
+          const marker = x(value);
+          return <g key={key}><title>{`${key === "median" ? "Median" : key.toUpperCase()}: ${formatValue(value)}`}</title>
+            <line x1={marker} x2={marker} y1="28" y2="207" stroke={["#0072B2", "#D55E00", "#009E73"][index]} strokeWidth="2" strokeDasharray="5 4" />
+          </g>;
+        })}
+        <text x="48" y="235">{formatValue(min)}</text><text x="608" y="235" textAnchor="end">{formatValue(max)}</text>
+      </svg>
+      <div className="payload-quantiles">{(["min", "p25", "median", "p75", "max"] as const).map((key) =>
+        <span key={key}>{key === "median" ? "Median" : key.toUpperCase()} <strong>{formatValue(stats[key])}</strong></span>)}</div>
+    </>;
+  };
+
+  const renderCorrelation = (chart: DashboardPayload["charts"][number]) => {
+    const columns = chart.matrix_columns || [];
+    const pairs = correlationsFor(chart);
+    if (columns.length < 2 || !pairs.length) {
+      return <p className="dashboard-chart-empty">At least two profiled numeric measures are needed for a correlation heatmap.</p>;
+    }
+    const matrix = new Map(pairs.flatMap((pair) => [
+      [`${pair.x}|${pair.y}`, pair.value] as const,
+      [`${pair.y}|${pair.x}`, pair.value] as const,
+    ]));
+    columns.forEach((column) => matrix.set(`${column}|${column}`, 1));
+    const cell = 42;
+    const xOffset = 126;
+    const yOffset = 38;
+    const colorFor = (value: number) => value >= 0
+      ? `rgba(0, 114, 178, ${Math.max(.15, Math.abs(value))})`
+      : `rgba(213, 94, 0, ${Math.max(.15, Math.abs(value))})`;
+    return <svg viewBox={`0 0 ${xOffset + columns.length * cell + 10} ${yOffset + columns.length * cell + 10}`} role="img" aria-label={chart.title}>
+      {columns.map((column, index) => <g key={column}>
+        <text x={xOffset - 8} y={yOffset + index * cell + cell / 2 + 4} textAnchor="end">{prettify(column).slice(0, 16)}</text>
+        <text transform={`translate(${xOffset + index * cell + cell / 2},${yOffset - 5}) rotate(-45)`} textAnchor="start">{prettify(column).slice(0, 16)}</text>
+      </g>)}
+      {columns.flatMap((row, rowIndex) => columns.map((column, columnIndex) => {
+        const value = matrix.get(`${row}|${column}`);
+        if (value === undefined) return null;
+        return <g key={`${row}-${column}`}><title>{`${prettify(row)} × ${prettify(column)}: ${value.toFixed(3)}`}</title>
+          <rect x={xOffset + columnIndex * cell} y={yOffset + rowIndex * cell} width={cell - 2} height={cell - 2} rx="3" fill={colorFor(value)} />
+          <text x={xOffset + columnIndex * cell + (cell - 2) / 2} y={yOffset + rowIndex * cell + cell / 2 + 4} textAnchor="middle" style={{ fill: Math.abs(value) > .65 ? "#fff" : "var(--text-primary)" }}>{value.toFixed(2)}</text>
+        </g>;
+      }))}
+    </svg>;
+  };
+
+  return (
+    <section className="interactive-payload-dashboard" aria-label="Interactive filtered dashboard">
+      <div className="dashboard-section-title">
+        <div><span className="eyebrow">FILTERED DECISION VIEW</span><h2>Clean data · live calculations · presentation</h2></div>
+        <span>n = {filteredRows.length.toLocaleString()} of {payload.metadata.row_count_clean.toLocaleString()}</span>
+      </div>
+      <div className="interactive-dashboard-controls" role="group" aria-label="Global dashboard filters">
+        {payload.filters.dimensions.map((dimension) => (
+          <label key={dimension.key}>{dimension.label}
+            <select value={dimensionFilters[dimension.key] || ""} onChange={(event) => {
+              setDimensionFilters((current) => ({ ...current, [dimension.key]: event.target.value }));
+              setPage(0);
+            }}>
+              <option value="">All</option>
+              {dimension.values.map((value) => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </label>
+        ))}
+        {dateField && years.length > 0 && <label>Year
+          <select value={yearFilter} onChange={(event) => { setYearFilter(event.target.value); setPage(0); }}>
+            <option value="">All</option>{years.map((year) => <option key={year} value={year}>{year}</option>)}
+          </select>
+        </label>}
+        {dateField && <>
+          <label>Date from<input type="date" value={dateStart} onChange={(event) => { setDateStart(event.target.value); setPage(0); }} /></label>
+          <label>Date to<input type="date" value={dateEnd} onChange={(event) => { setDateEnd(event.target.value); setPage(0); }} /></label>
+        </>}
+        <button type="button" className="button-secondary" onClick={resetFilters}>Reset All Filters</button>
+        <button type="button" className="button-secondary" onClick={downloadCsv}>Download Filtered CSV</button>
+        <button type="button" className="button-secondary" onClick={() => window.print()}>Print / Save PDF</button>
+      </div>
+      {filteredRows.length === 0 ? <div className="dashboard-chart-empty" role="status">No data available for selected filters</div> : <>
+        <div className="payload-kpi-grid">
+          {kpiValues.map((kpi) => <Card className="payload-kpi-card" key={kpi.key}>
+            <span>{kpi.label}</span><strong>{formatValue(kpi.current)}</strong>
+            <small>Baseline: {formatValue(kpi.baseline)} · Variance: {kpi.variance === null ? "Not available" : `${(kpi.variance * 100).toFixed(1)}%`}</small>
+          </Card>)}
+        </div>
+        <div className="payload-chart-grid">
+          {payload.charts.map((chart) => {
+            const kind = getChartKind(chart);
+            return <Card className={`payload-chart-card payload-chart-${kind}`} key={chart.key}>
+              <h3>{chartTitle(chart)}</h3>
+              {kind === "trend" ? renderTrend(chart)
+                : kind === "distribution" ? renderDistribution(chart)
+                  : kind === "correlation" ? renderCorrelation(chart)
+                    : renderBars(chart)}
+            </Card>;
+          })}
+        </div>
+        <Card className="payload-records-card">
+          <div className="payload-records-heading"><div><h3>Filtered clean records</h3><span>{filteredRows.length.toLocaleString()} rows · page {page + 1} of {pageCount}</span></div>
+            <div className="payload-pagination">
+              <button type="button" disabled={page === 0} onClick={() => setPage(0)}>First</button>
+              <button type="button" disabled={page === 0} onClick={() => setPage((current) => Math.max(0, current - 1))}>Previous</button>
+              <button type="button" disabled={page >= pageCount - 1} onClick={() => setPage((current) => Math.min(pageCount - 1, current + 1))}>Next</button>
+              <button type="button" disabled={page >= pageCount - 1} onClick={() => setPage(pageCount - 1)}>Last</button>
+            </div>
+          </div>
+          <div className="payload-records-table-wrap"><table><thead><tr>{columns.map((column) => <th key={column}>{column.replaceAll("_", " ")}</th>)}</tr></thead>
+            <tbody>{pageRows.map((row, rowIndex) => <tr key={`${page}-${rowIndex}`}>{columns.map((column) => <td key={column} title={String(row[column] ?? "")}>{String(row[column] ?? "—")}</td>)}</tr>)}</tbody>
+          </table></div>
+        </Card>
+      </>}
+      <Card className="payload-governance">
+        <h3>Governance &amp; Reconciliation</h3>
+        <p><strong>Last refresh (UTC):</strong> {payload.metadata.generated_at}</p>
+        <p><strong>Data source:</strong> {payload.metadata.data_source}</p>
+        <p><strong>Sample size:</strong> n = {payload.metadata.row_count_clean.toLocaleString()} cleaned rows ({payload.metadata.row_count_raw.toLocaleString()} raw rows)</p>
+        <div><strong>KPI definitions</strong><ul>{payload.metadata.kpi_definitions.map((item) => <li key={item.key}>{item.label}: {item.definition}</li>)}</ul></div>
+        <div><strong>Known caveats</strong><ul>{(payload.metadata.caveats.length ? payload.metadata.caveats : ["None recorded."]).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>
+      </Card>
     </section>
   );
 }
@@ -1888,6 +2465,38 @@ function DataModelBox({
   const rels = schema?.relationships || (Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : []);
 
   if (tables.length > 0) {
+    if (tables.length === 1 && rels.length === 0) {
+      const table = tables[0];
+      return (
+        <div className="data-model-canvas single-table-canvas">
+          <div className="model-fact-box">
+            <div className="fact-header">
+              <span className="fact-title">{table.name}</span>
+              <span className="fact-pill">TABLE · {n(table.rows || run.rows_kept)} rows</span>
+            </div>
+            <div className="fact-body">
+              {table.columns && table.columns.length > 0 ? (
+                table.columns.slice(0, 4).map((col, idx) => (
+                  <div key={col.name} className={"fact-field " + (idx === 0 ? "fact-pk" : "fact-fk")}>
+                    {idx === 0 ? <Key size={10} className="key-icon" /> : <ArrowUpRight size={10} />}
+                    <span>{col.name}</span>
+                  </div>
+                ))
+              ) : (
+                <div className="fact-field fact-pk">
+                  <Key size={10} className="key-icon" />
+                  <span>record_id</span>
+                </div>
+              )}
+              <div className="fact-footer-cols">
+                {table.columns ? table.columns.slice(4, 7).map((column) => column.name).join(" · ") : "measures · analytics"}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     const factTable = tables.find((t) => t.role === "fact") || tables[0];
     const dimTables = tables.filter((t) => t.name !== factTable?.name);
 
@@ -2202,6 +2811,8 @@ function PreviewPanel({
 // ── Model Panel ───────────────────────────────────────────────────────────────
 function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; busy: boolean }) {
   const tables = (schema?.tables || []).filter((table) => table.name !== "final_analytics_dataset");
+  const relationships = schema?.relationships || (Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : []);
+  const hasSingleTable = tables.length === 1 && relationships.length === 0;
   const [activeTableName, setActiveTableName] = useState("");
   const activeTable = tables.find((table) => table.name === activeTableName) || tables[0];
   const diagram = apiUrl("/api/runs/" + encodeURIComponent(run.run_id) + "/model-diagram");
@@ -2219,6 +2830,8 @@ function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; bu
         <div className="schema-image">
           {busy ? (
             <p className="loading"><LoaderCircle size={16} className="spin" />Loading schema...</p>
+          ) : hasSingleTable ? (
+            <DataModelBox run={run} schema={schema} goModel={() => undefined} />
           ) : hasDiagram ? (
             <a href={diagram} target="_blank" rel="noreferrer" title="Open full resolution diagram">
               <img src={diagram} alt="Data model diagram" />

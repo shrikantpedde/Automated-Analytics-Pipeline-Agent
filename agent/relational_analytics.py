@@ -15,7 +15,9 @@ _NUMERIC_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYI
 _PRIMARY_MEASURE_TERMS = ("revenue", "gmv", "sales", "amount", "payment", "price", "total")
 _MEASURE_TERMS = (*_PRIMARY_MEASURE_TERMS, "freight", "quantity", "qty", "profit", "cost", "review", "score", "delivery", "delay", "discount", "margin")
 _DIMENSION_TERMS = ("category", "segment", "region", "state", "province", "country", "market", "territory", "department", "product_type")
-_SENSITIVE_DIMENSION_TERMS = ("email", "phone", "address", "first_name", "last_name", "customer_name", "full_name", "comment", "review_text", "description", "password", "token")
+_SENSITIVE_DIMENSION_TERMS = ("email", "phone", "address", "first_name", "last_name", "customer_name", "full_name", "comment", "review_text", "description", "password", "token", "ssn", "passport", "birth", "latitude", "longitude", "geolocation")
+_TARGET_FLAG_TERMS = ("churn", "attrition", "target", "default", "survived", "outcome", "status", "flag", "label")
+_MAX_CATEGORICAL_CARDINALITY = 50
 _CURRENCY_LOCALES = {"BRL": "pt-BR", "USD": "en-US", "EUR": "de-DE", "GBP": "en-GB", "CAD": "en-CA", "AUD": "en-AU", "JPY": "ja-JP", "INR": "en-IN", "MXN": "es-MX"}
 
 
@@ -64,6 +66,22 @@ def _is_identifier(name: str) -> bool:
 def _is_numeric_type(dtype: str) -> bool:
     base_type = dtype.upper().split("(", maxsplit=1)[0].split(" ", maxsplit=1)[0]
     return base_type in _NUMERIC_TYPES
+
+
+def _normalized_words(value: str) -> str:
+    value = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+
+
+def _question_mentions_column(question: str, column_name: str) -> bool:
+    name = _normalized_words(column_name)
+    if not name:
+        return False
+    question_words = set(_normalized_words(question).split())
+    name_words = name.split()
+    if len(name_words) > 1:
+        return all(word in question_words for word in name_words)
+    return bool(re.search(rf"\b{re.escape(name)}\b", _normalized_words(question)))
 
 
 def _parquet_files(path: Path) -> list[Path]:
@@ -127,7 +145,34 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
         connection.execute(f"CREATE VIEW _qa_fact AS SELECT * FROM {reader_sql}")
         schema_rows = connection.execute("DESCRIBE SELECT * FROM _qa_fact").fetchall()
         columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in schema_rows]
+        available_columns = {column["name"] for column in columns}
         row_count = int(connection.execute("SELECT COUNT(*) FROM _qa_fact").fetchone()[0])
+        categorical_candidates = [
+            column for column in columns
+            if (
+                column["type"].startswith(("VARCHAR", "ENUM", "CHAR", "TEXT", "BOOL"))
+                or _is_numeric_type(column["type"])
+            )
+            and not _is_identifier(column["name"])
+            and not any(term in column["name"].casefold() for term in _SENSITIVE_DIMENSION_TERMS)
+        ]
+        distinct_counts: dict[str, int] = {}
+        for offset in range(0, len(categorical_candidates), 256):
+            batch = categorical_candidates[offset:offset + 256]
+            expressions = [
+                f"COUNT(DISTINCT {_qi(column['name'])})::BIGINT AS {_qi(f'distinct_{index}')}"
+                for index, column in enumerate(batch)
+            ]
+            if expressions:
+                counts = connection.execute("SELECT " + ", ".join(expressions) + " FROM _qa_fact").fetchone()
+                distinct_counts.update({
+                    column["name"]: int(counts[index] or 0)
+                    for index, column in enumerate(batch)
+                })
+        categorical_columns = [
+            column for column in categorical_candidates
+            if 1 < distinct_counts.get(column["name"], _MAX_CATEGORICAL_CARDINALITY + 1) <= _MAX_CATEGORICAL_CARDINALITY
+        ]
         size_facts: dict[str, Any] = {"row_count": row_count, "column_count": len(columns), "parquet_file_count": len(files)}
         order_field = _field(columns, ("orderid", "orderkey", "orderidentifier"))
         if order_field:
@@ -180,17 +225,14 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
             evidence.append({"id": f"E{index}", "label": f"Aggregate summary for {name}", "facts": _safe(facts)})
 
         categorical_columns = [
-            column for column in columns
-            if column["type"].startswith(("VARCHAR", "ENUM", "CHAR", "TEXT"))
-            and not _is_identifier(column["name"])
-            and not any(term in column["name"].casefold() for term in _SENSITIVE_DIMENSION_TERMS)
+            column for column in categorical_candidates
+            if distinct_counts.get(column["name"], _MAX_CATEGORICAL_CARDINALITY + 1) <= _MAX_CATEGORICAL_CARDINALITY
         ]
-        dimension_terms = (*_DIMENSION_TERMS, "type", "status", "method", "channel", "brand", "product")
+        dimension_terms = (*_DIMENSION_TERMS, "gender", "contract", "internet_service", "payment_method", "type", "status", "method", "channel", "brand", "product")
 
         def dimension_score(column: dict[str, str]) -> tuple[int, int, str]:
-            normalized = re.sub(r"[^a-z0-9]+", " ", column["name"].casefold()).strip()
-            parts = set(normalized.split())
-            matched = len(parts & question_terms)
+            normalized = _normalized_words(column["name"])
+            matched = 1 if _question_mentions_column(question, column["name"]) else 0
             priority = next((index for index, term in enumerate(dimension_terms) if term in normalized.replace(" ", "")), len(dimension_terms))
             return (-matched, priority, column["name"].casefold())
 
@@ -207,8 +249,10 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
             dimensions = requested_dimensions[:2]
         else:
             dimensions = []
+        prebuilt_groups: set[str] = set()
         for index, column in enumerate(dimensions, start=2 + len(measures)):
             dimension = column["name"]
+            prebuilt_groups.add(dimension)
             dim_sql = _qi(dimension)
             measure = measures[0]["name"] if measures else None
             aggregate_sql = f"SUM(TRY_CAST({_qi(measure)} AS DOUBLE))" if measure else "COUNT(*)::BIGINT"
@@ -221,9 +265,14 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
             # `total` is the sum across every group in the breakdown (not just the top 10 shown),
             # and `record_count` is the number of rows contributing to this dimension. Both are
             # needed so the answerer can state "X of Y" or rank an ordinal position honestly.
+            total_aggregate = f"SUM(TRY_CAST({_qi(measure)} AS DOUBLE))" if measure else "COUNT(*)::BIGINT"
+            total_filter = (
+                f"WHERE {dim_sql} IS NOT NULL AND TRY_CAST({_qi(measure)} AS DOUBLE) IS NOT NULL"
+                if measure else f"WHERE {dim_sql} IS NOT NULL"
+            )
             total_row = connection.execute(
-                f"SELECT SUM(TRY_CAST({_qi(measure)} AS DOUBLE)) AS total, COUNT(*)::BIGINT AS record_count "
-                f"FROM _qa_fact WHERE {dim_sql} IS NOT NULL AND TRY_CAST({_qi(measure)} AS DOUBLE) IS NOT NULL"
+                f"SELECT {total_aggregate} AS total, COUNT(*)::BIGINT AS record_count "
+                f"FROM _qa_fact {total_filter}"
             ).fetchone()
             total_value = _safe(total_row[0]) if total_row else None
             record_count = int(total_row[1]) if total_row else 0
@@ -235,6 +284,228 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
                 "total": total_value, "record_count": record_count,
                 "groups": facts, "ranked": ranked,
             }})
+
+        category_distributions: list[dict[str, Any]] = []
+        all_category_values: dict[str, list[str]] = {}
+        for column in categorical_columns[:15]:
+            name = column["name"]
+            field = _qi(name)
+            rows = connection.execute(
+                f"SELECT CAST({field} AS VARCHAR), COUNT(*)::BIGINT FROM _qa_fact "
+                f"GROUP BY {field} ORDER BY 2 DESC, 1 NULLS LAST"
+            ).fetchall()
+            all_category_values[name] = [str(row[0]) for row in rows if row[0] is not None]
+            category_distributions.append({
+                "column": name,
+                "values": [
+                    {
+                        "value": _safe(value),
+                        "count": int(count),
+                        "percent_of_rows": round(100.0 * int(count) / row_count, 4) if row_count else 0.0,
+                    }
+                    for value, count in rows[:10]
+                ],
+            })
+        if category_distributions:
+            evidence.append({
+                "id": f"E{len(evidence) + 1}",
+                "label": "Categorical value counts and percentages",
+                "facts": {"columns": category_distributions},
+            })
+
+        target_flags = [
+            column for column in categorical_candidates
+            if 1 < distinct_counts.get(column["name"], _MAX_CATEGORICAL_CARDINALITY + 1) <= 5
+            and (
+                column["type"].startswith("BOOL")
+                or any(term in _normalized_words(column["name"]).replace(" ", "") for term in _TARGET_FLAG_TERMS)
+            )
+        ]
+        target_flags = [
+            column for column in target_flags
+            if _question_mentions_column(question, column["name"])
+            or any(
+                term in _normalized_words(column["name"]).replace(" ", "")
+                and re.search(rf"\b{term}\w*\b", question_folded)
+                for term in _TARGET_FLAG_TERMS
+            )
+        ]
+        asks_for_target_rate = bool(re.search(r"\b(?:rate|churn|attrition|default|surviv(?:al|ed)|outcome|target)\b", question_folded))
+        if not target_flags and asks_for_target_rate:
+            target_flags = [column for column in categorical_candidates
+                            if column["type"].startswith("BOOL")
+                            and 1 < distinct_counts.get(column["name"], _MAX_CATEGORICAL_CARDINALITY + 1) <= 5]
+
+        target_dimensions = [
+            column for column in categorical_columns
+            if _question_mentions_column(question, column["name"])
+            and column["name"] not in {target["name"] for target in target_flags}
+        ]
+        if asks_for_breakdown or asks_for_leaders:
+            target_dimensions = (target_dimensions or categorical_columns)[:5]
+        else:
+            target_dimensions = target_dimensions[:5]
+
+        def positive_value(target_name: str, values: list[str]) -> str | None:
+            normalized_values = {_normalized_words(value): value for value in values}
+            target_name_words = set(_normalized_words(target_name).split())
+            preferred = ["yes", "true", "1", "y", "positive"]
+            if any(
+                term in "".join(target_name_words)
+                for term in ("churn", "attrition", "default", "outcome", "target", "flag", "label")
+            ):
+                preferred = ["yes", "true", "1", "y", "positive", "churn", "churned", "attrition", "attrited", "default", "defaulted"]
+            if "survived" in target_name_words:
+                preferred = ["yes", "true", "1", "y", "positive", "survived"]
+            for candidate in preferred:
+                if candidate in normalized_values:
+                    return normalized_values[candidate]
+            return None
+
+        for target in target_flags:
+            target_name = target["name"]
+            target_sql = _qi(target_name)
+            if target_dimensions:
+                for dimension in target_dimensions:
+                    dimension_name = dimension["name"]
+                    dimension_sql = _qi(dimension_name)
+                    rows = connection.execute(
+                        f"SELECT CAST({dimension_sql} AS VARCHAR), CAST({target_sql} AS VARCHAR), COUNT(*)::BIGINT "
+                        f"FROM _qa_fact WHERE {dimension_sql} IS NOT NULL AND {target_sql} IS NOT NULL "
+                        f"GROUP BY 1, 2 ORDER BY 1, 3 DESC"
+                    ).fetchall()
+                    by_dimension: dict[str, dict[str, Any]] = {}
+                    for segment, value, count in rows:
+                        segment_key = str(segment)
+                        group = by_dimension.setdefault(segment_key, {"segment": _safe(segment), "records": 0, "target_counts": []})
+                        group["records"] += int(count)
+                        group["target_counts"].append({"value": _safe(value), "count": int(count)})
+                    for group in by_dimension.values():
+                        group["target_counts"] = [
+                            {
+                                **outcome,
+                                "rate_pct": round(100.0 * outcome["count"] / group["records"], 4) if group["records"] else 0.0,
+                            }
+                            for outcome in group["target_counts"]
+                        ]
+                        positive = positive_value(target_name, [str(item["value"]) for item in group["target_counts"]])
+                        if positive is not None:
+                            outcome = next(item for item in group["target_counts"] if item["value"] == positive)
+                            group.update({
+                                "positive_value": positive,
+                                "positive_count": outcome["count"],
+                                "target_rate_pct": outcome["rate_pct"],
+                            })
+                    grouped = sorted(
+                        by_dimension.values(),
+                        key=lambda item: (
+                            -float(item.get("target_rate_pct", -1)),
+                            -int(item["records"]),
+                            str(item["segment"]).casefold(),
+                        ),
+                    )
+                    evidence.append({
+                        "id": f"E{len(evidence) + 1}",
+                        "label": f"{target_name} target-rate breakdown by {dimension_name}",
+                        "facts": {
+                            "target": target_name,
+                            "dimension": dimension_name,
+                            "rate_definition": "Each target value's count divided by non-null target rows in its dimension group.",
+                            "groups": grouped[:50],
+                        },
+                    })
+            else:
+                rows = connection.execute(
+                    f"SELECT CAST({target_sql} AS VARCHAR), COUNT(*)::BIGINT FROM _qa_fact "
+                    f"WHERE {target_sql} IS NOT NULL GROUP BY {target_sql} ORDER BY 2 DESC"
+                ).fetchall()
+                total_target_rows = sum(int(row[1]) for row in rows)
+                values = [str(row[0]) for row in rows]
+                positive = positive_value(target_name, values)
+                outcomes = [
+                    {
+                        "value": _safe(value),
+                        "count": int(count),
+                        "rate_pct": round(100.0 * int(count) / total_target_rows, 4) if total_target_rows else 0.0,
+                    }
+                    for value, count in rows
+                ]
+                evidence.append({
+                    "id": f"E{len(evidence) + 1}",
+                    "label": f"{target_name} target-rate summary",
+                    "facts": {
+                        "target": target_name,
+                        "record_count": total_target_rows,
+                        "positive_value": positive,
+                        "values": outcomes,
+                    },
+                })
+
+        distribution_requested = bool(re.search(r"\b(?:distribution|frequency|frequencies|count|counts)\b", question_folded))
+        if asks_for_breakdown or distribution_requested:
+            for column in columns:
+                name = column["name"]
+                if (
+                    name not in available_columns
+                    or not _question_mentions_column(question, name)
+                    or name in prebuilt_groups
+                    or any(item["column"] == name for item in category_distributions)
+                    or any(item.get("facts", {}).get("dimension") == name for item in evidence if "target-rate breakdown" in item.get("label", ""))
+                ):
+                    continue
+                field = _qi(name)
+                rows = connection.execute(
+                    f"SELECT CAST({field} AS VARCHAR), COUNT(*)::BIGINT FROM _qa_fact "
+                    f"WHERE {field} IS NOT NULL GROUP BY {field} ORDER BY 2 DESC, 1 LIMIT 10"
+                ).fetchall()
+                evidence.append({
+                    "id": f"E{len(evidence) + 1}",
+                    "label": f"Fallback exact count breakdown for {name}",
+                    "facts": {
+                        "column": name,
+                        "groups": [
+                            {
+                                "value": _safe(value),
+                                "count": int(count),
+                                "percent_of_rows": round(100.0 * int(count) / row_count, 4) if row_count else 0.0,
+                            }
+                            for value, count in rows
+                        ],
+                    },
+                })
+
+        category_value_matches: list[tuple[str, str]] = []
+        normalized_question = _normalized_words(question)
+        for name, values in all_category_values.items():
+            for value in values:
+                normalized_value = _normalized_words(value)
+                if (
+                    len(normalized_value) >= 2
+                    and re.search(rf"\b{re.escape(normalized_value)}\b", normalized_question)
+                ):
+                    category_value_matches.append((name, value))
+        for name, value in category_value_matches[:3]:
+            if any(
+                item["column"] == name and any(group["value"] == value for group in item["values"])
+                for item in category_distributions
+            ):
+                continue
+            field = _qi(name)
+            count_row = connection.execute(
+                f"SELECT COUNT(*)::BIGINT FROM _qa_fact WHERE CAST({field} AS VARCHAR) = ?",
+                [value],
+            ).fetchone()
+            count = int(count_row[0] or 0) if count_row else 0
+            evidence.append({
+                "id": f"E{len(evidence) + 1}",
+                "label": f"Fallback exact value count for {name}",
+                "facts": {
+                    "column": name,
+                    "value": value,
+                    "count": count,
+                    "percent_of_rows": round(100.0 * count / row_count, 4) if row_count else 0.0,
+                },
+            })
 
         if re.search(r"\b(missing|null|blank|empty|quality)\b", question_folded):
             requested = [column for column in columns if column["name"].casefold() in question_terms]

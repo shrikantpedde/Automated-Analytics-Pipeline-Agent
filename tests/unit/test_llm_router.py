@@ -7,7 +7,14 @@ import httpx
 import pytest
 
 from agent.config import Settings
-from agent.llm_router import ChatProviderError, GROQ_MODEL_FALLBACKS, deterministic_local_answer, route_dataset_chat
+from agent.llm import verify_numeric_claims
+from agent.llm_router import (
+    ChatProviderError,
+    GROQ_MODEL_FALLBACKS,
+    deterministic_local_answer,
+    generate_readonly_sql,
+    route_dataset_chat,
+)
 
 
 def _http_error(status_code: int) -> httpx.HTTPStatusError:
@@ -116,6 +123,59 @@ def test_router_surfaces_unanswerable_question_when_offline_fallback_returns_non
 
     with pytest.raises(ChatProviderError):
         asyncio.run(route_dataset_chat("What is the churn rate?", "{}", Settings(groq_api_key="")))
+
+
+def test_readonly_sql_generation_passes_schema_and_repair_error_to_groq(monkeypatch):
+    import agent.llm_router as router
+
+    calls = []
+
+    async def fake_sql(_question, context_json, _settings, *, model, repair_error=None, previous_sql=None):
+        calls.append((json.loads(context_json), repair_error, previous_sql, model))
+        return "SELECT COUNT(*) FROM active_dataset", model
+
+    monkeypatch.setattr(router, "_groq_sql", fake_sql)
+    result = asyncio.run(generate_readonly_sql(
+        "How many orders in Germany?",
+        json.dumps({
+            "run_id": "run_20261119_120000",
+            "table_name": "active_dataset",
+            "columns": [{"name": "Country", "type": "VARCHAR"}],
+            "categorical_samples": {"Country": ["Germany"]},
+        }),
+        Settings(groq_api_key="configured"),
+        repair_error='Binder Error: column "Counrty" not found',
+        previous_sql='SELECT COUNT(*) FROM active_dataset WHERE "Counrty" = \'Germany\'',
+    ))
+
+    assert result["sql"] == "SELECT COUNT(*) FROM active_dataset"
+    assert calls[0][0]["run_id"] == "run_20261119_120000"
+    assert calls[0][0]["categorical_samples"]["Country"] == ["Germany"]
+    assert calls[0][1].startswith("Binder Error")
+    assert "Counrty" in calls[0][2]
+
+
+def test_groq_only_route_uses_deterministic_fallback_without_ollama(monkeypatch):
+    import agent.llm_router as router
+
+    async def unavailable_ollama(*_args, **_kwargs):
+        pytest.fail("The /api/ask Groq route must not use Ollama")
+
+    monkeypatch.setattr(router, "_ollama_answer", unavailable_ollama)
+    monkeypatch.setattr(
+        router,
+        "deterministic_local_answer",
+        lambda *_args: "There are 4 rows [E1].",
+    )
+    result = asyncio.run(route_dataset_chat(
+        "How many rows?",
+        json.dumps({"question_evidence": [{"id": "E1", "facts": {"row_count": 4}}]}),
+        Settings(groq_api_key=""),
+        allow_ollama=False,
+    ))
+
+    assert result["provider"] == "local-deterministic"
+    assert result["answer"] == "There are 4 rows [E1]."
 
 
 def test_deterministic_responder_answers_from_computed_evidence():
@@ -280,6 +340,42 @@ def test_deterministic_responder_handles_breakdown_by_dimension():
     assert "INV-002" in ordinal
     assert "2nd" in ordinal
     assert "[E3]" in ordinal
+
+
+def test_deterministic_responder_summarizes_live_entity_distribution():
+    context = json.dumps({
+        "schema": [["revenue", "DOUBLE", 0], ["Invoice", "VARCHAR", 0]],
+        "question_evidence": [{
+            "id": "E4",
+            "label": "Live DuckDB analytical query result",
+            "facts": {"rows": [{
+                "measure": "revenue",
+                "dimension": "Invoice",
+                "entity_count": 6,
+                "minimum_entity_total": 10.0,
+                "first_quartile_entity_total": 22.5,
+                "median_entity_total": 35.0,
+                "average_entity_total": 35.0,
+                "third_quartile_entity_total": 47.5,
+                "maximum_entity_total": 60.0,
+                "standard_deviation_entity_total": 18.71,
+                "top_5_entities": json.dumps([
+                    {"entity": "INV-006", "total": 60.0},
+                    {"entity": "INV-005", "total": 50.0},
+                ]),
+            }]},
+        }],
+    })
+
+    answer = deterministic_local_answer("How does revenue vary by Invoice?", context)
+
+    assert answer is not None
+    assert "entity count 6" in answer
+    assert "first quartile entity total 22.50" in answer
+    assert "standard deviation entity total 18.71" in answer
+    assert "INV-006 (60)" in answer
+    assert "[E4]" in answer
+    assert verify_numeric_claims(answer, json.loads(context), allow_rounding=True)
 
 
 def test_deterministic_responder_bypasses_missing_column_questions():

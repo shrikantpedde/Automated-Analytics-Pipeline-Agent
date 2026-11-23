@@ -4,6 +4,8 @@ import csv
 
 import asyncio
 
+import copy
+
 import hashlib
 
 import json
@@ -51,13 +53,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 
-from agent.config import load_settings
+from agent.config import Settings, load_settings
 
 from agent.emailer import parse_recipients, submit_email
 
 from agent.llm import LLMConfigurationError, LLMUpstreamError, answer_dataset_question, llm_configuration_error, verify_numeric_claims
-from agent.chat_context import build_compact_dataset_context, build_pipeline_audit_evidence, context_with_question_evidence
-from agent.llm_router import CHAT_RESPONSE_CACHE, ChatProviderError, route_dataset_chat
+from agent.chat_context import (
+    build_variation_summary_sql,
+    build_compact_dataset_context,
+    build_pipeline_audit_evidence,
+    context_with_question_evidence,
+    execute_read_only_analytical_query,
+    filter_internal_agent_columns,
+    validate_read_only_analytical_sql,
+)
+from agent.llm_router import CHAT_RESPONSE_CACHE, ChatProviderError, generate_readonly_sql, route_dataset_chat
 
 from agent.multi_pipeline import run_pipeline
 
@@ -243,9 +253,14 @@ def _parquet_fingerprint(path: Path) -> str:
 
 
 @lru_cache(maxsize=32)
-def _cached_ask_run_context(run_id: str, run_dir_name: str, fingerprint: str) -> dict[str, Any]:
+def _cached_ask_run_context(
+    workspace: str,
+    run_id: str,
+    run_dir_name: str,
+    fingerprint: str,
+) -> dict[str, Any]:
     """Keep parsed run metadata/schema hot while its files remain unchanged."""
-    del run_id, fingerprint
+    del workspace, run_id, fingerprint
     run_dir = Path(run_dir_name)
     return {
         "analysis_summary": _read_json(run_dir / "analysis_summary.json", {}) or {},
@@ -270,20 +285,23 @@ def _cached_question_evidence(
 
 @lru_cache(maxsize=32)
 def _cached_ask_dataset_context(
+    workspace: str,
     run_id: str,
     run_dir_name: str,
     parquet_path: str,
     parquet_fingerprint: str,
     metadata_fingerprint: str,
+    include_internal_columns: bool = False,
 ) -> dict[str, Any]:
     """Cache a compact schema/statistics/sample context while a run is unchanged."""
     del parquet_fingerprint
-    metadata = _cached_ask_run_context(run_id, run_dir_name, metadata_fingerprint)
+    metadata = _cached_ask_run_context(workspace, run_id, run_dir_name, metadata_fingerprint)
     return build_compact_dataset_context(
         parquet_path,
         profile=metadata["profile"],
         summary=metadata["analysis_summary"],
         model_schema=metadata["model_schema"],
+        include_internal_columns=include_internal_columns,
     )
 
 
@@ -309,6 +327,289 @@ def _summary_kpi_facts(summary: dict[str, Any]) -> list[dict[str, Any]]:
             if name and isinstance(value, (int, float)) and not isinstance(value, bool):
                 values.append({"name": str(name), "value": value, "unit": raw.get("unit")})
     return values
+
+
+_ASK_SQL_SIGNAL = re.compile(
+    r"\b(?:how\s+many|number\s+of|where|with|whose|that|from|in|for|among|above|below|over|under|"
+    r"greater\s+than|less\s+than|at\s+least|at\s+most|between|equal(?:s)?|"
+    r"by|per|across|within|group(?:ed)?|breakdown|distribution|"
+    r"rate|rates|percent|percentage|share|conditional|percentile|quantile|quartile|"
+    r"count|sum|total|average|avg|mean|median|min(?:imum)?|max(?:imum)?|"
+    r"customer(?:s)?|cohort(?:s)?|categor(?:y|ies)|correlation|correlate|compare|compared|comparison|difference|versus|"
+    r"segment|segments|filter|filtered|condition|conditions|top|bottom|highest|lowest|"
+    r"anomal(?:y|ies))\b",
+    re.IGNORECASE,
+)
+
+_ASK_EXECUTIVE_INTENT = re.compile(
+    r"\b(?:executive\s+summary|summar(?:y|ies|ize|ise|izing|ising|ization|isation)|overview|insights?|"
+    r"recommend(?:ation|ations|ed|ing)?|strateg(?:y|ies)|general\s+takeaways?)\b",
+    re.IGNORECASE,
+)
+_ASK_EXECUTIVE_QUERY_DETAIL = re.compile(
+    r"\b(?:how\s+many|number\s+of|where|whose|above|below|over|under|greater\s+than|less\s+than|"
+    r"at\s+least|at\s+most|between|equal(?:s)?|by|per|across|within|group(?:ed)?|breakdown|"
+    r"distribution|rate|rates|percent|percentage|share|conditional|percentile|quantile|quartile|"
+    r"count|sum|total|average|avg|mean|median|min(?:imum)?|max(?:imum)?|correlation|correlate|"
+    r"compare|compared|comparison|difference|versus|segment(?:s)?|filter(?:ed)?|condition(?:s)?|"
+    r"cohort(?:s)?|categor(?:y|ies)|customer(?:s)?|region|state|country|product|channel|"
+    r"top|bottom|highest|lowest)\b",
+    re.IGNORECASE,
+)
+
+
+def _ask_requires_dynamic_sql(
+    question: str,
+    columns: list[dict[str, str]] | None = None,
+    categorical_samples: dict[str, list[Any]] | None = None,
+    evidence: dict[str, Any] | None = None,
+) -> bool:
+    """Use live SQL for explicit data fields, filters, aggregations, and comparisons."""
+    if "_agent_" in question.casefold():
+        return True
+    normalized_question = " ".join(re.findall(r"[a-z0-9]+", question.casefold()))
+    mentioned_values = [str(column.get("name", "")) for column in columns or []]
+    category_values = [
+        str(value)
+        for values in (categorical_samples or {}).values()
+        for value in values
+    ]
+    if _ASK_EXECUTIVE_INTENT.search(question):
+        has_cached_evidence = any(
+            isinstance(item, dict)
+            and re.fullmatch(r"E(?:[1-9]|10)", str(item.get("id", "")))
+            for item in (evidence or {}).get("evidence", [])
+        )
+        mentions_sampled_value = False
+        for value in category_values:
+            normalized_value = " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+            if normalized_value and re.search(rf"\b{re.escape(normalized_value)}\b", normalized_question):
+                mentions_sampled_value = True
+                break
+        if (
+            has_cached_evidence
+            and not _ASK_EXECUTIVE_QUERY_DETAIL.search(question)
+            and not mentions_sampled_value
+        ):
+            return False
+    if _ASK_SQL_SIGNAL.search(question):
+        return True
+    mentioned_values.extend(category_values)
+    for value in mentioned_values:
+        normalized_name = " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+        if normalized_name and re.search(rf"\b{re.escape(normalized_name)}\b", normalized_question):
+            return True
+    return False
+
+
+def _ask_dataset_path(run_dir: Path) -> Path | None:
+    """Find a cleaned analytics source in this run, without crossing its directory."""
+    root = run_dir.resolve()
+    candidates = [
+        run_dir / "master_analytics.parquet",
+        run_dir / "cleaned.parquet",
+        *sorted(run_dir.rglob("fact_*.parquet"), key=lambda path: path.as_posix().casefold()),
+    ]
+    csv_candidates = [
+        *sorted(run_dir.rglob("*cleaned*.csv"), key=lambda path: path.as_posix().casefold()),
+        run_dir / "master_analytics.csv",
+        run_dir / "final_analytics_dataset.csv",
+    ]
+    for candidate in (*candidates, *csv_candidates):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if root in resolved.parents and resolved.suffix.casefold() in {".parquet", ".csv"}:
+            return resolved
+    return None
+
+
+def _ask_result_fallback(query_result: dict[str, Any], evidence_id: str) -> str:
+    """Give a direct, evidence-cited answer if synthesis defers despite a live result."""
+    rows = query_result.get("rows", [])
+    if not rows:
+        return f"The live DuckDB query found no matching rows [{evidence_id}]."
+    row = rows[0]
+    if not isinstance(row, dict) or not row:
+        return f"The live DuckDB query returned a result for this question [{evidence_id}]."
+
+    values = []
+    for name, value in row.items():
+        label = re.sub(r"[_\s]+", " ", str(name)).strip()
+        if isinstance(value, bool):
+            display = "yes" if value else "no"
+        elif isinstance(value, (int, float)):
+            if re.search(r"(?:rate|pct|percent)", label, re.IGNORECASE):
+                display = f"{float(value):,.2f}%"
+            else:
+                display = f"{value:,.2f}" if isinstance(value, float) and not value.is_integer() else f"{value:,.0f}"
+        else:
+            display = str(value)
+        values.append(f"{label}: {display}")
+    return f"The live DuckDB query returned {', '.join(values)} [{evidence_id}]."
+
+
+_ASK_QUERY_DEFERRAL = re.compile(
+    r"\b(?:if you (?:run|were to run)|you (?:can|could|should) run (?:a )?query|"
+    r"does not include a pre[- ]computed|pre[- ]computed .{0,80}(?:not available|not included|missing)|"
+    r"to calculate .{0,80}(?:run|query|filter))\b",
+    re.IGNORECASE,
+)
+
+
+def _ask_schema_columns(compact_context: dict[str, Any]) -> list[dict[str, str]]:
+    query_schema = compact_context.get("query_schema")
+    if isinstance(query_schema, dict) and isinstance(query_schema.get("columns"), list):
+        return [
+            {"name": str(column["name"]), "type": str(column.get("type") or "UNKNOWN")}
+            for column in query_schema["columns"]
+            if isinstance(column, dict) and column.get("name")
+        ]
+    context = compact_context.get("context", {})
+    return [
+        {"name": str(column[0]), "type": str(column[1]) if len(column) > 1 else "UNKNOWN"}
+        for column in (context.get("schema", []) if isinstance(context, dict) else [])
+        if isinstance(column, (list, tuple)) and column
+    ]
+
+
+def _ask_missing_metric(question: str, columns: list[dict[str, str]]) -> str | None:
+    """Refuse the common derived business metrics when their source fields are absent."""
+    folded = question.casefold()
+    names = [re.sub(r"[^a-z0-9]+", " ", column["name"].casefold()).strip() for column in columns]
+    if re.search(r"\bprofit\s+margin\b", folded):
+        direct = any("profit margin" in name or "profit_margin" in name for name in names)
+        components = any(re.search(r"\bprofit\b", name) for name in names) and any(
+            re.search(r"\b(?:revenue|sales|gmv)\b", name) for name in names
+        )
+        if not direct and not components:
+            return "profit margin"
+    if re.search(r"\bmarketing\s+(?:spend|cost|expense|budget)\b", folded):
+        supported = any(
+            re.search(r"\b(?:marketing|advertising|ads?)\b", name)
+            and re.search(r"\b(?:spend|cost|expense|budget|investment)\b", name)
+            for name in names
+        )
+        if not supported:
+            return "marketing spend"
+    return None
+
+
+def _ask_out_of_schema_answer(metric: str, columns: list[dict[str, str]]) -> str:
+    available = ", ".join(f"`{column['name']}`" for column in columns[:20])
+    if len(columns) > 20:
+        available += f", and {len(columns) - 20} more"
+    if not available:
+        available = "no user-visible columns"
+    return (
+        f"I cannot calculate {metric} from this run because the dataset has no columns for the required inputs. "
+        f"Available columns include {available}."
+    )
+
+
+def _ask_query_context(
+    run_id: str,
+    question: str,
+    compact_context: dict[str, Any],
+    evidence: dict[str, Any],
+) -> str:
+    context_data = compact_context.get("context", {})
+    query_schema = compact_context.get("query_schema")
+    if not isinstance(query_schema, dict):
+        query_schema = {
+            "table_name": "active_dataset",
+            "columns": _ask_schema_columns(compact_context),
+            "categorical_samples": context_data.get("categorical_top_values", []),
+        }
+    payload = {
+        "run_id": run_id,
+        "table_name": query_schema.get("table_name", "active_dataset"),
+        "columns": query_schema.get("columns", []),
+        "categorical_samples": query_schema.get("categorical_samples", {}),
+        "verified_run_summary": context_data.get("summary", {}),
+        "verified_audit_and_kpi_evidence": evidence.get("evidence", []),
+        "question": question,
+    }
+    payload = filter_internal_agent_columns(payload, include_internal="_agent_" in question.casefold())
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _ask_repairable_duckdb_error(exc: Exception) -> bool:
+    name = type(exc).__name__.casefold()
+    message = str(exc).casefold()
+    return (
+        any(token in name for token in ("parser", "binder", "conversion"))
+        or any(token in message for token in (
+            "parser error", "binder error", "conversion error", "type mismatch",
+            "cannot cast", "does not exist", "no function matches",
+        ))
+    )
+
+
+def _ask_live_query(
+    question: str,
+    run_id: str,
+    dataset_path: Path,
+    compact_context: dict[str, Any],
+    evidence: dict[str, Any],
+    settings: Settings,
+) -> dict[str, Any] | None:
+    """Generate, validate, and run an active-run SQL query, repairing SQL errors once."""
+    visible_columns = _ask_schema_columns(compact_context)
+    query_schema = compact_context.get("query_schema", {})
+    categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
+    if not _ask_requires_dynamic_sql(question, visible_columns, categorical_samples, evidence):
+        return None
+    query_context = _ask_query_context(run_id, question, compact_context, evidence)
+    try:
+        variation_sql = build_variation_summary_sql(question, visible_columns)
+        if variation_sql:
+            generated = {"sql": variation_sql}
+        else:
+            generated = asyncio.run(generate_readonly_sql(question, query_context, settings))
+    except ChatProviderError as exc:
+        logger.warning("Groq SQL generation was unavailable for run %s: %s", run_id, str(exc))
+        return {"status": "unavailable"}
+    sql = generated.get("sql")
+    if not sql:
+        return {"status": "not_generated"}
+    try:
+        validated_sql = validate_read_only_analytical_sql(str(sql))
+    except ValueError:
+        logger.warning("Rejected unsafe Groq SQL for run %s", run_id)
+        return {"status": "rejected"}
+    try:
+        result = execute_read_only_analytical_query(
+            dataset_path,
+            validated_sql,
+            columns=visible_columns,
+        )
+    except Exception as first_error:
+        if not _ask_repairable_duckdb_error(first_error):
+            logger.warning("DuckDB analytical query failed for run %s: %s", run_id, str(first_error)[:500])
+            return {"status": "failed"}
+        try:
+            repaired = asyncio.run(generate_readonly_sql(
+                question,
+                query_context,
+                settings,
+                repair_error=str(first_error),
+                previous_sql=validated_sql,
+            ))
+            repaired_sql = repaired.get("sql")
+            if not repaired_sql:
+                return {"status": "failed"}
+            validated_repair = validate_read_only_analytical_sql(str(repaired_sql))
+            result = execute_read_only_analytical_query(
+                dataset_path,
+                validated_repair,
+                columns=visible_columns,
+            )
+        except Exception as repair_error:
+            logger.warning("DuckDB SQL repair failed for run %s: %s", run_id, str(repair_error)[:500])
+            return {"status": "failed"}
+    return {"status": "ok", **result}
+
 
 def _safe_relative_path(raw_name: str) -> PurePosixPath:
 
@@ -360,13 +661,28 @@ def _run_directory(run_id: str) -> Path:
 
         raise HTTPException(status_code=404, detail="Analysis run was not found.")
 
-    path = (OUTPUT_ROOT / run_id).resolve()
+    output_root = OUTPUT_ROOT.resolve()
+    candidates = [OUTPUT_ROOT / run_id]
+    if OUTPUT_ROOT.is_dir():
+        candidates.extend(
+            workspace / run_id
+            for workspace in OUTPUT_ROOT.iterdir()
+            if workspace.is_dir() and not workspace.is_symlink()
+        )
+    for candidate in candidates:
+        if candidate.is_symlink() or not candidate.is_dir():
+            continue
+        path = candidate.resolve()
+        if path.parent == output_root or path.parent.parent == output_root:
+            return path
 
-    if path.parent != OUTPUT_ROOT.resolve() or not path.is_dir():
+    raise HTTPException(status_code=404, detail="Analysis run was not found.")
 
-        raise HTTPException(status_code=404, detail="Analysis run was not found.")
 
-    return path
+def _ask_cache_scope(run_dir: Path) -> tuple[str, str]:
+    """Return the workspace/run identity used to scope in-memory Ask caches."""
+    resolved = run_dir.resolve()
+    return str(resolved.parent), resolved.name
 
 def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, Any]:
 
@@ -1268,15 +1584,16 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         )
         context_task = asyncio.to_thread(
             _cached_ask_dataset_context,
-            run_dir.name,
+            *_ask_cache_scope(run_dir),
             str(run_dir),
             str(parquet_path.resolve()),
             parquet_fingerprint,
             metadata_fingerprint,
         )
         evidence, compact_context = await asyncio.gather(evidence_task, context_task)
+        compact_context = copy.deepcopy(compact_context)
         evidence = json.loads(json.dumps(evidence, ensure_ascii=False, allow_nan=False))
-        run_context = _cached_ask_run_context(run_dir.name, str(run_dir), metadata_fingerprint)
+        run_context = _cached_ask_run_context(*_ask_cache_scope(run_dir), str(run_dir), metadata_fingerprint)
         relational = run_context["relational_analysis"]
         currency = relational.get("currency") if isinstance(relational, dict) else None
         if isinstance(currency, dict) and currency.get("code"):
@@ -1432,25 +1749,20 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
         run_dir = _run_directory(request.run_id)
     except HTTPException as exc:
         return _ask_error(exc.status_code, "run_not_found", str(exc.detail))
-    run_dir = run_dir.resolve()
-    if run_dir.parent.resolve() != OUTPUT_ROOT.resolve():
-        return _ask_error(404, "run_not_found", "Analysis run was not found.")
     settings = load_settings(PROJECT_ROOT / ".env")
     configuration_error = llm_configuration_error(settings)
-    if configuration_error:
+    groq_offline_fallback = settings.llm_provider == "groq" and not settings.groq_api_key.strip()
+    if configuration_error and not groq_offline_fallback:
         return _ask_error(503, "llm_not_configured", configuration_error)
-    parquet_path = run_dir / "master_analytics.parquet"
-    parquet_path = parquet_path.resolve()
-    if parquet_path.parent != run_dir or not parquet_path.is_file():
-        return _ask_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
-    if not parquet_path.exists():
-        return _ask_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
+    dataset_path = _ask_dataset_path(run_dir)
+    if dataset_path is None:
+        return _ask_error(409, "analytics_data_missing", "This run has no cleaned Parquet or CSV analytics table. Start a new analysis before using Ask AI.")
     try:
         normalized_question = re.sub(r"\s+", " ", question).strip().casefold()
         evidence = _cached_question_evidence(
             run_dir.name,
-            str(parquet_path.resolve()),
-            _parquet_fingerprint(parquet_path),
+            str(dataset_path),
+            _parquet_fingerprint(dataset_path),
             normalized_question,
         )
         evidence = json.loads(json.dumps(evidence))
@@ -1458,8 +1770,12 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
         return _ask_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
     except Exception as exc:
         logger.exception("Could not compute Ask AI evidence for run %s", request.run_id)
-        return _ask_error(422, "evidence_query_failed", "DuckDB could not compute the requested aggregate evidence for this run.")
-    context = _cached_ask_run_context(run_dir.name, str(run_dir), _metadata_fingerprint(run_dir))
+        evidence = {"row_count": None, "columns": [], "evidence": []}
+    context = _cached_ask_run_context(
+        *_ask_cache_scope(run_dir),
+        str(run_dir),
+        _metadata_fingerprint(run_dir),
+    )
     relational_analysis = context["relational_analysis"]
     currency = relational_analysis.get("currency")
     if isinstance(currency, dict) and currency.get("code") and evidence.get("evidence"):
@@ -1467,15 +1783,23 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
         evidence["evidence"][0]["facts"]["currency_code"] = currency["code"]
 
     if settings.llm_provider == "groq":
+        query_result: dict[str, Any] | None = None
+        query_required = False
         try:
             metadata_fingerprint = _metadata_fingerprint(run_dir)
             compact_context = _cached_ask_dataset_context(
-                run_dir.name,
+                *_ask_cache_scope(run_dir),
                 str(run_dir),
-                str(parquet_path.resolve()),
-                _parquet_fingerprint(parquet_path),
+                str(dataset_path),
+                _parquet_fingerprint(dataset_path),
                 metadata_fingerprint,
+                "_agent_" in question.casefold(),
             )
+            compact_context = copy.deepcopy(compact_context)
+            compact_context.setdefault("context", {})["run_id"] = run_dir.name
+            summary_context = compact_context["context"].get("summary")
+            if isinstance(summary_context, dict):
+                summary_context["run_id"] = run_dir.name
             summary_kpis = _summary_kpi_facts(context["analysis_summary"])
             if summary_kpis:
                 evidence.setdefault("evidence", []).append({
@@ -1494,9 +1818,105 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     "label": item["label"],
                     "facts": item["facts"],
                 })
+            evidence = filter_internal_agent_columns(
+                evidence,
+                include_internal="_agent_" in question.casefold(),
+            )
+            columns = _ask_schema_columns(compact_context)
+            query_schema = compact_context.get("query_schema", {})
+            categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
+            query_required = _ask_requires_dynamic_sql(question, columns, categorical_samples, evidence)
+            unsupported_metric = _ask_missing_metric(question, columns)
+            if unsupported_metric and not query_required:
+                answer = _ask_out_of_schema_answer(unsupported_metric, columns)
+                return {
+                    "answer": answer,
+                    "provider": "schema-validation",
+                    "model": None,
+                    "citations": [],
+                    "run_id": run_dir.name,
+                    "session_id": run_dir.name,
+                    "evidence": evidence.get("evidence", []),
+                    "charts": [],
+                    "insights": [],
+                    "error": None,
+                }
+
+            query_result = _ask_live_query(
+                question,
+                run_dir.name,
+                dataset_path,
+                compact_context,
+                evidence,
+                settings,
+            )
+            if unsupported_metric:
+                answer = _ask_out_of_schema_answer(unsupported_metric, columns)
+                return {
+                    "answer": answer,
+                    "provider": "schema-validation",
+                    "model": None,
+                    "citations": [],
+                    "run_id": run_dir.name,
+                    "session_id": run_dir.name,
+                    "evidence": evidence.get("evidence", []),
+                    "charts": [],
+                    "insights": [],
+                    "error": None,
+                }
+            if query_result and query_result.get("status") == "ok":
+                query_result = filter_internal_agent_columns(
+                    query_result,
+                    include_internal="_agent_" in question.casefold(),
+                )
+                evidence.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                    "label": "Live DuckDB analytical query result",
+                    "facts": {
+                        "columns": query_result.get("columns", []),
+                        "rows": query_result.get("rows", []),
+                        "truncated": query_result.get("truncated", False),
+                    },
+                })
             provider_context = context_with_question_evidence(compact_context["context"], evidence)
-            result = asyncio.run(route_dataset_chat(question, provider_context, settings))
+            if (
+                query_required
+                and query_result
+                and query_result.get("status") != "ok"
+                and not groq_offline_fallback
+            ):
+                provider_payload = json.loads(provider_context)
+                provider_payload["analytical_query"] = {
+                    "required": True,
+                    "status": query_result["status"],
+                    "statement": "No verified live result is available; do not make exact data claims.",
+                }
+                provider_context = json.dumps(provider_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            result = asyncio.run(route_dataset_chat(
+                question,
+                provider_context,
+                settings,
+                allow_ollama=False,
+            ))
         except ChatProviderError as exc:
+            if (
+                query_required
+                and query_result
+                and query_result.get("status") != "ok"
+                and not groq_offline_fallback
+            ):
+                return {
+                    "answer": "I could not compute the exact result because Groq was unavailable and no verified live DuckDB result could be produced.",
+                    "provider": "unavailable",
+                    "model": None,
+                    "citations": [],
+                    "run_id": run_dir.name,
+                    "session_id": run_dir.name,
+                    "evidence": evidence.get("evidence", []),
+                    "charts": [],
+                    "insights": [],
+                    "error": None,
+                }
             return _ask_error(
                 503,
                 "chat_provider_unavailable",
@@ -1508,6 +1928,26 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             return _ask_error(502, "llm_provider_error", f"{type(exc).__name__}: {str(exc)[:1000]}")
 
         answer = str(result.get("answer") or "").strip()
+        if query_result and query_result.get("status") == "ok" and _ASK_QUERY_DEFERRAL.search(answer):
+            live_item = next(
+                (
+                    item for item in evidence.get("evidence", [])
+                    if item.get("label") == "Live DuckDB analytical query result"
+                ),
+                None,
+            )
+            if live_item is not None and live_item.get("id"):
+                answer = _ask_result_fallback(query_result, str(live_item["id"]))
+        if (
+            query_required
+            and query_result
+            and query_result.get("status") != "ok"
+            and not groq_offline_fallback
+        ):
+            answer = (
+                "I could not compute the exact result from the active run because its live DuckDB query "
+                "could not be completed. I will not estimate or substitute an unfiltered summary."
+            )
         if not answer:
             return _ask_error(502, "empty_answer", "The configured model returned an empty answer. Try rephrasing the question.")
         evidence_ids = {str(item.get("id")) for item in evidence.get("evidence", []) if item.get("id")}
@@ -1525,6 +1965,15 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             citations = [first_id]
         if not verify_numeric_claims(answer, evidence, allow_rounding=True):
             logger.warning("Numeric claim in Groq Ask AI answer not verified for run %s", run_dir.name)
+            answer = (
+                "I cannot verify a numerical answer from the active run's supplied summary and query results, "
+                "so I won’t report an unverified figure."
+            )
+            citations = []
+        answer = filter_internal_agent_columns(
+            answer,
+            include_internal="_agent_" in question.casefold(),
+        )
         return {
             **result,
             "answer": answer,
@@ -1625,6 +2074,7 @@ def delete_run(run_id: str) -> dict[str, str]:
         raise HTTPException(status_code=500, detail=f"Could not delete run directory: {exc}")
     _cached_ask_run_context.cache_clear()
     _cached_question_evidence.cache_clear()
+    _cached_ask_dataset_context.cache_clear()
     return {"status": "deleted", "run_id": run_id}
 
 @app.get("/api/runs/{run_id}/model-schema")

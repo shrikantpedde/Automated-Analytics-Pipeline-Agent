@@ -98,7 +98,7 @@ def _category_gmv_share_for(pareto: Any, flag_column: str) -> float | None:
     return float(share)
 
 
-def _domain_kpi_cards(kpis: dict[str, Any], currency_sym: str = "R$") -> list[dict[str, str]]:
+def _domain_kpi_cards(kpis: dict[str, Any], currency_sym: str = "") -> list[dict[str, str]]:
     """Build display-ready business KPIs from whichever Olist measures were computed."""
     specs = [
         ("olist_total_orders", "Total orders", "Eligible order-level records in the final dataset."),

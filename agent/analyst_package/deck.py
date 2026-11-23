@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .context import PackageContext
 from .engine import fmt_num, fmt_pct, label
+from .presentation_format import presentation_kpi_display, source_currency_text
 
 
 def available() -> bool:
@@ -44,6 +45,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     blank = prs.slide_layouts[6]
     a, f = ctx.analysis, ctx.analysis.fields
     ml = label(f.metric) if f.metric else "Records"
+    monetary_metric = any(k.get("key") == "metric_total" and k.get("unit") == "amount" for k in a.kpis)
 
     def tb(slide, x, y, w, h, text, size=14, bold=False, color=INK, align=None, anchor=None):
         box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
@@ -54,7 +56,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         lines = text if isinstance(text, list) else [text]
         for i, line in enumerate(lines):
             p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-            p.text = line
+            p.text = source_currency_text(line)
             p.font.size, p.font.bold, p.font.color.rgb, p.font.name = Pt(size), bold, rgb(color), "Calibri"
             if align:
                 p.alignment = align
@@ -121,7 +123,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         box.fill.fore_color.rgb = rgb((0xEF, 0xF6, 0xFF))
         box.line.color.rgb = rgb((0xD9, 0xDE, 0xE5))
         tb(s, x + 0.15, yy + 0.2, 2.6, 0.5, k["name"], size=12, color=MUTED)
-        tb(s, x + 0.15, yy + 0.8, 2.6, 0.9, k["display"], size=30, bold=True, color=NAVY)
+        tb(s, x + 0.15, yy + 0.8, 2.6, 0.9, presentation_kpi_display(k), size=30, bold=True, color=NAVY)
 
     # 4 trend
     if ts.get("available"):
@@ -143,14 +145,16 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         ch.series[1].format.line.width = Pt(1.75)
         ch.series[1].smooth = False
         ch.value_axis.tick_labels.font.size = Pt(10)
-        ch.value_axis.tick_labels.number_format = '#,##0'
+        monetary_metric = any(k.get("key") == "metric_total" and k.get("unit") == "amount" for k in a.kpis)
+        ch.value_axis.tick_labels.number_format = '#,##0.00' if monetary_metric else '#,##0'
         ch.value_axis.tick_labels.number_format_is_linked = False
         ch.value_axis.has_major_gridlines = True
         ch.value_axis.major_gridlines.format.line.color.rgb = rgb((0xE1, 0xE0, 0xD9))
         ch.category_axis.tick_labels.font.size = Pt(9)
         bullets = []
         if ts.get("mom") is not None:
-            bullets.append(f"Latest complete {ts['grain_name'].lower()} ({ts['latest_period']}): {fmt_num(ts['latest_value'])}, {fmt_pct(ts['mom'], signed=True)} vs prior")
+            latest_value = fmt_num(ts["latest_value"], 2) if monetary_metric else fmt_num(ts["latest_value"])
+            bullets.append(f"Latest complete {ts['grain_name'].lower()} ({ts['latest_period']}): {latest_value}, {fmt_pct(ts['mom'], signed=True)} vs prior")
         if ts.get("yoy") is not None:
             bullets.append(f"Year over year: {fmt_pct(ts['yoy'], signed=True)}")
         if ts.get("t12m_growth") is not None:
@@ -181,7 +185,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         pl.gap_width = 60
         pl.has_data_labels = True
         pl.data_labels.font.size = Pt(10)
-        pl.data_labels.number_format = '#,##0'
+        pl.data_labels.number_format = '#,##0.00' if monetary_metric else '#,##0'
         pl.data_labels.number_format_is_linked = False
         ch.series[0].format.fill.solid()
         ch.series[0].format.fill.fore_color.rgb = rgb(BLUE)
@@ -206,7 +210,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         top_rev = float(pr_df.iloc[0]["Total Revenue"])
         top_share = float(pr_df.iloc[0]["Revenue Share %"])
         top20_share = float(ctx.product_revenue["Revenue Share %"].sum())
-        s = slide(f"Top products: {top_sku[:30]} leads with £{top_rev:,.0f} ({top_share:.1f}%)",
+        s = slide(f"Top products: {top_sku[:30]} leads with {top_rev:,.2f} ({top_share:.1f}%)",
                   f"Top {len(ctx.product_revenue)} products account for {top20_share:.1f}% of total merchandise revenue")
         hdr = ["SKU", "Description", "Revenue", "Units", "Share", "Pareto"]
         gt = s.shapes.add_table(len(pr_df) + 1, len(hdr), Inches(0.6), Inches(1.9), Inches(8.2), Inches(0.5 * (len(pr_df) + 1))).table
@@ -220,18 +224,18 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             vals = [
                 str(row.get("StockCode", "")),
                 str(row.get("Description", ""))[:28],
-                f"£{float(row.get('Total Revenue', 0)):,.0f}",
+                f"{float(row.get('Total Revenue', 0)):,.2f}",
                 f"{int(row.get('Units Sold', 0)):,}",
                 f"{float(row.get('Revenue Share %', 0)):.1f}%",
                 f"{float(row.get('Cumulative Pareto %', 0)):.1f}%"
             ]
             for j, v in enumerate(vals):
                 c = gt.cell(i, j)
-                c.text = v
+                c.text = source_currency_text(v)
                 c.text_frame.paragraphs[0].font.size = Pt(10)
                 c.vertical_anchor = MSO_ANCHOR.MIDDLE
         bullets = [
-            f"Catalog leader: {top_sku} generated £{top_rev:,.2f} across {int(pr_df.iloc[0]['Order Count']):,} orders.",
+            f"Catalog leader: {top_sku} generated {top_rev:,.2f} across {int(pr_df.iloc[0]['Order Count']):,} orders.",
             f"Concentration: Top 20 SKUs generate {top20_share:.1f}% of total merchandise revenue.",
             "Demand pattern: High repeat purchase velocity in core home accessories and giftware items.",
             "Inventory priority: Maintain safety stock and supplier SLAs for top 20 hero SKUs to prevent stockouts."

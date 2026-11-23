@@ -15,8 +15,7 @@ Design rules enforced here
 * Every figure is closed in a ``finally`` block (no leaked figures / memory).
 * Files are written to ``<name>.png.tmp`` and atomically renamed, then re-opened with
   Pillow to prove they are valid PNGs with >= 299 DPI metadata.
-* ``$`` in labels is escaped for Matplotlib mathtext, so "R$ 1.2M (10%) ... R$ 3M"
-  can never be swallowed as a math expression.
+* Source-currency values are rendered without guessed currency glyphs.
 * Value labels get head-room on the axis so nothing is clipped.
 """
 from __future__ import annotations
@@ -93,7 +92,7 @@ def _mpl(text: str) -> str:
 
 
 def fmt_brl(value: float | int | None, decimals: int = 1) -> str:
-    """Compact BRL: 1_234_567 -> 'R$ 1.2M', 1_500 -> 'R$ 1.5K', 12 -> 'R$ 12'."""
+    """Compact source-currency units: 1_234_567 -> '1.2M', 1_500 -> '1.5K', 12 -> '12'."""
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return "n/a"
     sign = "-" if value < 0 else ""
@@ -103,8 +102,8 @@ def fmt_brl(value: float | int | None, decimals: int = 1) -> str:
             num = f"{v / threshold:.{decimals}f}"
             if "." in num:
                 num = num.rstrip("0").rstrip(".")
-            return f"{sign}R$ {num}{suffix}"
-    return f"{sign}R$ {v:,.0f}"
+            return f"{sign}{num}{suffix}"
+    return f"{sign}{v:,.0f}"
 
 
 def pretty_label(raw: object, max_len: int = 34) -> str:
@@ -211,7 +210,7 @@ def plot_category_revenue(df: pd.DataFrame, out_dir: Path, top_n: int = 15) -> C
         data, "category",
         title=f"Top {min(top_n, len(data))} Product Categories by Gross Merchandise Value",
         subtitle="Share of total GMV in parentheses. Canceled and unavailable orders excluded; freight excluded.",
-        xlabel="Gross Merchandise Value (BRL / R$)", total=total,
+        xlabel="Gross Merchandise Value (source units)", total=total,
         path=Path(out_dir) / "category_revenue.png", top_n=top_n,
     )
     top = data.sort_values("gmv", ascending=False).iloc[0]

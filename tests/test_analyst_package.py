@@ -11,6 +11,7 @@ import json
 import re
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -20,6 +21,7 @@ from agent.analyst_package import build_analyst_package, impact_effort_lines
 from agent.analyst_package.context import PackageContext
 from agent.analyst_package.dashboard_html import build_cube, build_dashboard_html
 from agent.analyst_package.engine import analyze, detect_fields
+import agent.analyst_package.report as report_builder
 
 
 # ----------------------------------------------------------------------------------------------
@@ -127,6 +129,70 @@ def test_all_deliverables_written(built):
     assert scorecard["dq_score_after"].between(0, 100).all()
 
 
+def test_executive_presentation_uses_source_currency_units(built):
+    pytest.importorskip("pptx")
+    from pptx import Presentation
+
+    run_dir, _, _ = built
+    presentation = Presentation(run_dir / "executive_presentation.pptx")
+    slide_text = "\n".join(
+        shape.text
+        for slide in presentation.slides
+        for shape in slide.shapes
+        if shape.has_text_frame
+    )
+    assert not re.search(r"R\$|[$€£¥₹₩₽₺₫₴₦₱₪₡₲₵₸₭₮]", slide_text)
+
+    summary = json.loads((run_dir / "analysis_summary.json").read_text(encoding="utf-8"))
+    total = next(kpi["value"] for kpi in summary["kpis"] if kpi["key"] == "metric_total")
+    assert f"{total:,.2f}" in slide_text
+
+
+def test_executive_insight_report_uses_source_currency_units(built):
+    run_dir, _, _ = built
+    report = (run_dir / "executive_insight_report.md").read_text(encoding="utf-8")
+    summary = json.loads((run_dir / "analysis_summary.json").read_text(encoding="utf-8"))
+    total = next(kpi["value"] for kpi in summary["kpis"] if kpi["key"] == "metric_total")
+
+    assert not re.search(r"R\$|[$€£¥₹₩₽₺₫₴₦₱₪₡₲₵₸₭₮]", report)
+    assert f"{total:,.2f}" in report
+
+
+def test_executive_insight_report_deduplicates_consecutive_metric_bullets(tmp_path, monkeypatch):
+    kpi = {
+        "key": "metric_total",
+        "name": "Total Revenue",
+        "display": "20.35M",
+        "definition": "Total revenue",
+        "value": 20_350_000,
+    }
+    analysis = SimpleNamespace(
+        fields=SimpleNamespace(metric="revenue", metric_agg="sum"),
+        kpis=[kpi, dict(kpi)],
+        customers={},
+        sampled=False,
+        n_rows=2,
+        recommendations=[],
+    )
+    ctx = PackageContext(
+        run_dir=tmp_path,
+        run_id="report-dedup-test",
+        generated_at="",
+        input_files=[],
+        analysis=analysis,
+        frame=pd.DataFrame(),
+        safe_columns=[],
+    )
+    monkeypatch.setattr(report_builder, "_pdf", lambda *args: (_ for _ in ()).throw(RuntimeError("skip PDF")))
+    monkeypatch.setattr(report_builder, "build_executive_presentation", lambda *args: None)
+    monkeypatch.setattr("agent.report_styling.docx_report", lambda *args: None)
+
+    report_builder.build_executive_report(tmp_path, ctx)
+
+    report = (tmp_path / "executive_insight_report.md").read_text(encoding="utf-8")
+    assert report.count("- **Total Revenue**: 20.35M — Total revenue") == 1
+
+
 def test_engine_recovers_planted_patterns(built):
     _, _, emu = built
     a = analyze(emu["clean"])
@@ -177,6 +243,7 @@ def test_dashboard_is_self_contained_and_safe(built):
     run_dir, _, _ = built
     html = (run_dir / "interactive_dashboard.html").read_text(encoding="utf-8")
     assert not re.search(r"(src|href)=['\"]https?://", html), "dashboard must not load external resources"
+    assert "R$ " not in html, "HTML dashboard values must use source-currency units without a currency glyph"
     assert "innerHTML" not in html
     assert "const neighbor=complete.reduce" in html, "partial-period markers must connect to the nearest complete period"
     assert "const lastC=complete[complete.length-1]" not in html, "leading partial months must not bridge across the full chart"
@@ -195,7 +262,52 @@ def test_dashboard_is_self_contained_and_safe(built):
         pd.read_csv(run_dir / "master_analytics.csv")["revenue"].sum(), rel=1e-6), "cube must hold the full total"
 
 
+def test_enterprise_dashboard_payload_excel_and_html_contracts(built):
+    from jsonschema import Draft202012Validator
+    from openpyxl import load_workbook
+    from agent.analyst_package.dashboard_payload import PAYLOAD_SCHEMA
+
+    run_dir, _, _ = built
+    payload = json.loads((run_dir / "dashboard_payload.json").read_text(encoding="utf-8"))
+    assert set(payload) == {"metadata", "filters", "kpis", "charts", "records"}
+    Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(payload)
+    assert payload["metadata"]["row_count_clean"] == len(pd.read_csv(run_dir / "master_analytics.csv"))
+    assert payload["metadata"]["generated_at"].endswith("Z")
+    assert payload["kpis"][0]["value"] == pytest.approx(float(pd.read_csv(run_dir / "master_analytics.csv")["revenue"].sum()))
+    assert {"metric_trend", "top_category_breakdown", "numeric_distribution", "correlation_matrix"} <= {
+        chart["key"] for chart in payload["charts"]
+    }
+    assert len(payload["records"]) <= 5_000
+    assert all(isinstance(value, (str, int, float, bool, type(None))) for row in payload["records"] for value in row.values())
+
+    workbook = load_workbook(run_dir / "excel_interactive_dashboard.xlsx", data_only=False)
+    assert {"Executive_Dashboard", "KPI_Engine", "Clean_Data", "Data_Dictionary_Audit"} <= set(workbook.sheetnames)
+    assert "tbl_CleanData" in workbook["Clean_Data"].tables
+    assert workbook["Clean_Data"].max_row <= 5_001
+    executive = workbook["Executive_Dashboard"]
+    assert executive.sheet_view.showGridLines is False
+    assert executive.protection.sheet
+    assert executive["C4"].protection.locked is False
+    assert executive["C5"].protection.locked is False
+    assert executive["L4"].protection.locked is False
+    assert workbook["KPI_Engine"]["G3"].value == "Reset All Filters"
+    formulas = [str(cell.value).upper() for sheet in workbook.worksheets for row in sheet.iter_rows()
+                for cell in row if cell.data_type == "f"]
+    assert not any(token in formula for formula in formulas for token in ("INDIRECT(", "OFFSET(", "NA()"))
+    assert all(token in " ".join(formulas) for token in ("SUMIFS(", "IFERROR("))
+    cached = load_workbook(run_dir / "excel_interactive_dashboard.xlsx", data_only=True)
+    assert not [(sheet.title, cell.coordinate, cell.value) for sheet in cached.worksheets for row in sheet.iter_rows()
+                for cell in row if cell.data_type == "e"]
+
+    html = (run_dir / "interactive_dashboard.html").read_text(encoding="utf-8")
+    for marker in ("escapeHtml", "Reset All Filters", "cross", "downloadCsv", "exportPng", "drill-pager",
+                   "Last refresh (UTC)", "KPI definitions", "Known caveats", "No data available for selected filters"):
+        assert marker in html
+
+
 def test_dashboard_keeps_missing_date_rows_in_all_time_totals(tmp_path):
+    import openpyxl
+
     frame = make_clean(n=2000)
     frame.loc[frame.index[:3], "order_date"] = None
     analysis = analyze(frame)
@@ -232,6 +344,75 @@ def test_dashboard_keeps_missing_date_rows_in_all_time_totals(tmp_path):
     data = json.loads(payload)
     assert data["meta"]["all_time_value"] == pytest.approx(expected, rel=1e-6)
     assert data["cube"]["missing_date_rows"] == 3
+    from agent.analyst_package.excel_dashboard import build_excel_dashboard
+
+    excel_path = build_excel_dashboard(tmp_path / "excel_interactive_dashboard.xlsx", context)
+    workbook = openpyxl.load_workbook(excel_path, data_only=True)
+    assert workbook["Dashboard"]["B10"].value == pytest.approx(expected, rel=1e-6)
+    executive_values = [cell.value for row in workbook["Executive_Dashboard"].iter_rows(min_col=2, max_col=2)
+                        for cell in row if isinstance(cell.value, (int, float))]
+    assert any(value == pytest.approx(expected, rel=1e-6) for value in executive_values)
+
+
+def test_large_dashboard_exports_are_capped_and_kpi_cache_uses_full_frame(tmp_path):
+    from openpyxl import load_workbook
+    from agent.analyst_package.excel_dashboard import build_excel_dashboard
+    from agent.analyst_package.workbook import build_workbook
+
+    frame = make_clean(n=6_200)
+    analysis = analyze(frame)
+    parsed_frame = detect_fields(frame)[1]
+    context = PackageContext(
+        run_dir=tmp_path,
+        run_id="large-sample-check",
+        generated_at="2026-11-14T00:00:00Z",
+        input_files=["orders.csv"],
+        analysis=analysis,
+        frame=parsed_frame,
+        safe_columns=list(parsed_frame.columns),
+        source_row_count=len(parsed_frame),
+    )
+    expected_total = float(pd.to_numeric(parsed_frame[analysis.fields.metric], errors="coerce").sum())
+
+    dashboard_path = build_excel_dashboard(tmp_path / "large_dashboard.xlsx", context)
+    dashboard = load_workbook(dashboard_path, data_only=True)
+    assert dashboard["Clean_Data"].max_row == 5_001
+    assert dashboard["KPI_Engine"]["B2"].value == pytest.approx(expected_total, rel=1e-9)
+    assert dashboard["KPI_Engine"]["E2"].value == len(parsed_frame)
+    formulas = load_workbook(dashboard_path, data_only=False)
+    assert "Data!" in formulas["KPI_Engine"]["B2"].value
+    assert "Clean_Data" not in formulas["KPI_Engine"]["B2"].value
+
+    workbook_path = build_workbook(tmp_path / "large_analysis.xlsx", context)
+    workbook = load_workbook(workbook_path, read_only=True, data_only=True)
+    assert workbook["Clean_Data_Sample"].max_row <= 5_004
+
+
+def test_internal_agent_columns_are_not_used_in_executive_findings():
+    from types import SimpleNamespace
+    import duckdb
+    from agent.multi_pipeline import analyze_joined_business_metrics
+
+    public = {"executive_headline": "Revenue is stable", "actionable_recommendation": "Review category mix"}
+    private = {"executive_headline": "Revenue by _agent_revenue_class", "data_caveats": ["internal"]}
+    assert report_builder._public_strategic_insights(
+        SimpleNamespace(strategic_insights=[private, public])
+    ) == [public]
+
+    connection = duckdb.connect(database=":memory:")
+    connection.execute("""
+        CREATE TABLE internal_dimension AS
+        SELECT 'merchandise' AS _agent_revenue_class, 'Books' AS category, 10.0 AS revenue
+        UNION ALL SELECT 'service', 'Home', 20.0
+    """)
+    result = analyze_joined_business_metrics(connection, "internal_dimension", [
+        {"name": "_agent_revenue_class", "type": "VARCHAR"},
+        {"name": "category", "type": "VARCHAR"},
+        {"name": "revenue", "type": "DOUBLE"},
+    ])
+    connection.close()
+    assert {item["label"] for item in result["chart_data"]["category"]} == {"Books", "Home"}
+    assert not any("_agent_" in finding for finding in result["findings"])
 
 
 def test_dashboard_escapes_hostile_values(tmp_path):
@@ -293,6 +474,54 @@ def test_pii_columns_never_reach_shareable_outputs(built):
 def test_missing_input_is_reported_not_raised(tmp_path):
     st = build_analyst_package(tmp_path, run_id="x")
     assert st["status"] == "skipped"
+
+
+def test_full_builder_generates_dashboard_deliverables_for_superstore_utf8(tmp_path):
+    rows = 60
+    dates = pd.date_range("2024-01-01", periods=rows, freq="D")
+    superstore = pd.DataFrame({
+        "Row ID": np.arange(1, rows + 1),
+        "Order ID": [f"CA-{i // 2:05d}" for i in range(rows)],
+        "Order Date": dates,
+        "Ship Date": dates + pd.to_timedelta(3, unit="D"),
+        "Ship Mode": np.resize(["Standard Class", "Second Class", "First Class"], rows),
+        "Customer ID": [f"CU-{i % 12:04d}" for i in range(rows)],
+        "Segment": np.resize(["Consumer", "Corporate", "Home Office"], rows),
+        "Country": "United States",
+        "City": np.resize(["Seattle", "San Francisco", "Los Angeles"], rows),
+        "State": np.resize(["Washington", "California", "California"], rows),
+        "Postal Code": np.resize([98101, 94103, 90001], rows),
+        "Region": np.resize(["West", "West", "Central"], rows),
+        "Product ID": [f"FUR-{i % 8:04d}" for i in range(rows)],
+        "Category": np.resize(["Furniture", "Office Supplies", "Technology"], rows),
+        "Sub-Category": np.resize(["Chairs", "Binders", "Phones"], rows),
+        "Product Name": np.resize(["Desk — “Executive” model”", "Paper", "Phone"], rows),
+        "Sales": np.linspace(20.0, 500.0, rows),
+        "Quantity": np.resize([1, 2, 3], rows),
+        "Discount": np.resize([0.0, 0.1, 0.2], rows),
+        "Profit": np.linspace(-5.0, 80.0, rows),
+    })
+    superstore.to_csv(tmp_path / "master_analytics.csv", index=False, encoding="utf-8")
+
+    status = build_analyst_package(
+        tmp_path,
+        run_id="superstore-utf8-test",
+        input_files=["superstore.csv"],
+        fact_table="orders",
+    )
+
+    expected = (
+        "excel_interactive_dashboard.xlsx",
+        "interactive_dashboard.html",
+        "analysis_workbook.xlsx",
+        "executive_presentation.pptx",
+        "dashboard_payload.json",
+    )
+    assert status["status"] == "completed", status
+    assert not status["failed"], status["failed"]
+    for filename in expected:
+        assert filename in status["files"], filename
+        assert (tmp_path / filename).is_file() and (tmp_path / filename).stat().st_size > 0, filename
 
 
 def test_no_date_no_metric_dataset_still_builds(tmp_path):

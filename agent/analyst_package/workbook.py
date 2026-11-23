@@ -33,7 +33,7 @@ EFFORT_FILL = {"Low": "C6F6D5", "Medium": "FEEBC8", "High": "FED7D7"}
 THIN = Side(style="thin", color="D9DEE5")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "Calibri"
-MAX_SAMPLE_ROWS = 1_000
+MAX_SAMPLE_ROWS = 5_000
 
 
 def _clean(v: Any) -> Any:
@@ -828,8 +828,10 @@ def _sample(wb: Workbook, ctx: PackageContext) -> None:
     _tab(ws, "718096")
     df = ctx.frame[ctx.safe_columns]
     total = len(df)
-    shown = df.head(MAX_SAMPLE_ROWS)
-    _title(ws, "Cleaned analysis table (sample)", f"First {len(shown):,} of {total:,} rows, sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
+    sample_count = min(total, MAX_SAMPLE_ROWS)
+    indices = np.linspace(0, total - 1, num=sample_count, dtype=int) if sample_count else []
+    shown = df.iloc[indices]
+    _title(ws, "Cleaned analysis table (sample)", f"Repeatable representative sample: {len(shown):,} of {total:,} rows, sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
     first, last = _write_df(ws, shown, 4, 1, max_width=32, zebra=False, plain=True)
     _freeze(ws, "A5", f"A4:{get_column_letter(shown.shape[1])}{last}")
     _print_setup(ws)

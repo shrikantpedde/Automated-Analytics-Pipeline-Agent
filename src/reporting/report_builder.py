@@ -5,8 +5,8 @@ two independent renderers, so the DOCX and PDF always carry identical content.
 
 What this fixes versus the legacy generators
 --------------------------------------------
-* Legacy code did ``line.replace("$", "")`` on every body paragraph, turning "R$ 1,2 M"
-  into "R 1,2 M". Currency symbols are now preserved everywhere.
+* Legacy code guessed and injected currency symbols. Reports now use source-currency units
+  only, and preserve explicit column metadata where it exists.
 * Legacy code appended every chart at the very end with no captions. Figures now sit in
   the section they support, with real Word "Caption" paragraphs (auto-numbered SEQ field)
   and alt text.
@@ -112,7 +112,7 @@ def fmt_pct(v: Any, digits: int = 1) -> str:
 
 
 def brl(v: Any, compact: bool = False) -> str:
-    """R$ 1,234,567.89  (or R$ 1.23M when compact). Never strips the currency symbol."""
+    """Format source-currency units without guessing or adding a currency glyph."""
     try:
         x = float(v)
     except (TypeError, ValueError):
@@ -120,8 +120,8 @@ def brl(v: Any, compact: bool = False) -> str:
     if compact and abs(x) >= 1e3:
         for t, s in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
             if abs(x) >= t:
-                return f"R$ {x / t:,.2f}{s}"
-    return f"R$ {x:,.2f}"
+                return f"{x / t:,.2f}{s}"
+    return f"{x:,.2f}"
 
 
 def _label(raw: Any) -> str:
@@ -255,9 +255,9 @@ def build_blocks(
             c_qoq = float(r_dict.get(qoq_col, 0.0))
             rows.append([
                 c_name,
-                f"R$ {c_rev:,.2f}",
+                f"{c_rev:,.2f}",
                 fmt_int(c_ord),
-                f"R$ {c_aov:,.2f}",
+                f"{c_aov:,.2f}",
                 f"{c_shr:.2f}%",
                 f"{c_qoq:+.2f}%",
             ])
@@ -339,7 +339,7 @@ def build_blocks(
         DataTable(
             ["Strategic Initiative", "Operational Focus", "Projected ROI / Impact", "Feasibility", "Timeframe"],
             [
-                ["VIP Merchant & Category Accelerator", "Defend & scale top category dominance", "+8.5% GMV Uplift (R$ 1.1M incremental)", "High", "30-60 Days"],
+                ["VIP Merchant & Category Accelerator", "Defend & scale top category dominance", "+8.5% GMV Uplift (1.10M source units incremental)", "High", "30-60 Days"],
                 ["Tail SKU Catalog Rationalization", "Reduce catalog maintenance & storage overhead", "12-15% Catalog Cost Reduction", "Medium", "60-90 Days"],
                 ["Regional Hub & Routing Optimization", "Mitigate southeastern logistics drag", "-18% Transit Lag / +5.2% Repeat Rate", "High", "90-120 Days"],
             ],

@@ -237,7 +237,7 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
                 computed_total = net_val + shipping_val
                 add("Merchandise + charges = all-eligible revenue",
                     all_eligible_val, computed_total,
-                    f"Net merchandise revenue: £{net_val:,.2f}; shipping/fees/adjustments: £{shipping_val:,.2f}; total: £{all_eligible_val:,.2f}",
+                    f"Net merchandise revenue: {net_val:,.2f}; shipping/fees/adjustments: {shipping_val:,.2f}; total: {all_eligible_val:,.2f}",
                     tol=0.01)
 
             # For datasets with negative quantities (returns/cancellations):
@@ -245,7 +245,7 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             if net_val > gross_val:
                 add("Revenue composition note",
                     net_val, gross_val,
-                    f"Net merchandise (£{net_val:,.2f}) exceeds gross (£{gross_val:,.2f}) because negative quantities (returns/cancellations) are treated as credits. Total adjustments: £{net_val - gross_val:,.2f}.",
+                    f"Net merchandise ({net_val:,.2f}) exceeds gross ({gross_val:,.2f}) because negative quantities (returns/cancellations) are treated as credits. Total adjustments: {net_val - gross_val:,.2f}.",
                     info=True)
 
     # Cancellation / Return Rate calculation
@@ -290,6 +290,14 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
         out.insert(1, f"LIMITATION: the analysis table exceeded the in-memory limit; a deterministic sample of {a.n_rows:,} rows was used for detailed in-memory diagnostics and visuals. Full-table KPI, reconciliation, and cohort/RFM totals are reported separately from DuckDB.")
     if ctx.domain:
         out.append(f"Domain: the dataset was recognised as '{ctx.domain}'; domain-specific analyses are listed in the pipeline report.")
+    out.extend([
+        "Caveats, Bias Risks & Usage Guardrails: This is a descriptive sample; selection bias, survivorship bias, missingness, and data-collection drift may affect findings.",
+        "Excluded records and quarantine reasons are itemized by exact row count and percentage in Cleaning_Log and Issues_Register. Null identifiers are excluded from entity-level analyses.",
+        "Prohibited use: this analysis must not be used for high-impact individual decisions (including employment, credit, or insurance) without independent validation and human review.",
+        "Dataset owner: Data Owners / Pipeline Operator.",
+        "Recommended refresh cadence: On source refresh.",
+        f"Run timestamp: {ctx.generated_at}.",
+    ])
     out.extend(a.notes)
     out.extend(ctx.audit_lines())
     return out
@@ -383,7 +391,7 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
     # Add gross vs net revenue if total revenue is present
     if "Total Revenue" in kpi_names:
         net_val = metric_totals.get("net_merchandise_revenue")
-        display_net = f"£{float(net_val):,.2f}" if net_val is not None else "TBD"
+        display_net = f"{float(net_val):,.2f}" if net_val is not None else "Not available"
 
         rows.append({
             "kpi": "Net Revenue",
@@ -765,8 +773,9 @@ DESCRIPTIONS = [
     ("analyst_package_status.json", "Audit", "Final package completion state, file-size checks, and deliverable validation results."),
     ("analysis_workbook.xlsx", "START HERE", "Multi-tab Excel workbook: executive summary, KPIs, trend, segments, correlations, customer analytics, insights, recommendations, data-quality tabs, reconciliation."),
     ("interactive_dashboard.html", "START HERE", "Self-contained interactive dashboard (open in any browser; filters, hover tooltips, table views, light/dark, print)."),
+    ("dashboard_payload.json", "Machine readable", "Schema-validated five-key dashboard payload with typed clean records, KPI definitions, filter dimensions, and pre-aggregated charts."),
     ("executive_presentation.pptx", "START HERE", "Stakeholder deck: headline, KPIs, trend, segments, data quality, prioritised recommendations, next steps."),
-    ("excel_interactive_dashboard.xlsx", "START HERE", "Interactive Excel dashboard: period plus up to four segment dropdown filters, KPI/trend/segment charts, and category, freight, delivery and cohort analysis tabs."),
+    ("excel_interactive_dashboard.xlsx", "START HERE", "Interactive Excel dashboard with four governed model/presentation tabs, structured clean data, and legacy compatibility/domain analysis tabs."),
     ("executive_insight_report.pdf", "START HERE", "Written executive report: answer first, key numbers, findings with evidence, charts, ranked recommendations, caveats."),
     ("executive_insight_report.md", "Decisions", "Same executive report as Markdown (editable / paste into email or wiki)."),
     ("analysis_notebook.ipynb", "Technical", "Commented Jupyter notebook that reproduces the analysis; edit and re-run on master_analytics.csv."),

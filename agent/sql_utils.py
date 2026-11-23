@@ -6,7 +6,7 @@ def extract_currency_symbol(semantic_profiles: dict[str, Any] | None) -> str:
     if not semantic_profiles:
         return ""
     profiles = semantic_profiles if isinstance(semantic_profiles, dict) else {}
-    symbols = {"USD": "$", "EUR": "€", "GBP": "£", "INR": "₹", "BRL": "R$", "KRW": "₩", "RUB": "₽", "JPY": "¥", "CNY": "¥"}
+    symbols = {}
 
     def _find_currency_from_patterns(columns):
         for col in columns:

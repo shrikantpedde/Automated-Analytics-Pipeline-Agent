@@ -36,7 +36,6 @@ class OlistAnalyticsPipeline:
         self,
         input_dir: Path | str,
         output_dir: Path | str,
-        currency_symbol: str = "R$",
     ):
         self.input_dir = Path(input_dir).resolve()
         self.output_dir = Path(output_dir).resolve()

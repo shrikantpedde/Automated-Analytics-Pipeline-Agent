@@ -106,8 +106,8 @@ def get_sns_style_config(dark_mode: bool = False) -> dict[str, Any]:
 # =============================================================================
 # Formatting Utilities
 # =============================================================================
-def fmt_currency(val: float | int | None, prefix: str = "$") -> str:
-    """Format currency: 1250000.5 -> '$1,250,000.50'."""
+def fmt_currency(val: float | int | None, prefix: str = "") -> str:
+    """Format source-currency units: 1250000.5 -> '1,250,000.50'."""
     if val is None or (isinstance(val, float) and (val != val)):
         return f"{prefix}0.00"
     v = float(val)
@@ -115,8 +115,8 @@ def fmt_currency(val: float | int | None, prefix: str = "$") -> str:
     return f"{sign}{prefix}{abs(v):,.2f}"
 
 
-def fmt_compact(val: float | int | None, prefix: str = "$") -> str:
-    """Format compact currency: 1250000.5 -> '$1.25M'."""
+def fmt_compact(val: float | int | None, prefix: str = "") -> str:
+    """Format compact source-currency units: 1250000.5 -> '1.25M'."""
     if val is None or (isinstance(val, float) and (val != val)):
         return f"{prefix}0"
     v = abs(float(val))

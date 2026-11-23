@@ -38,6 +38,7 @@ from src.analytics_guardrails import classify_column_role, is_free_text_column
 
 # Register Olist plugin (import triggers registration)
 from .domains import olist_plugin  # noqa: F401
+from .governance import apply_governance_outputs
 
 
 LLM_CALLS = 0
@@ -85,7 +86,14 @@ def write_json(path: Path, data: Any) -> None:
     )
 
 
-def write_data_dictionary(path: Path, profiles: dict[str, Any], relationships: list[dict[str, Any]]) -> None:
+def write_data_dictionary(
+    path: Path,
+    profiles: dict[str, Any],
+    relationships: list[dict[str, Any]],
+    *,
+    semantic_profiles: dict[str, dict[str, Any]] | None = None,
+    quality: dict[str, dict[str, Any]] | None = None,
+) -> None:
     """Write a readable schema dictionary and the validated relationship map."""
     meanings = {
         "order_id": "Order identifier and order-level grain.",
@@ -95,7 +103,7 @@ def write_data_dictionary(path: Path, profiles: dict[str, Any], relationships: l
         "order_purchase_timestamp": "Timestamp when the customer placed the order.",
         "order_delivered_customer_date": "Timestamp received by the customer.",
         "order_estimated_delivery_date": "Estimated delivery date.",
-        "price": "Item price; used for gross merchandise value (GMV).",
+        "price": "Price-related field; interpretation depends on the source grain and run rules.",
         "freight_value": "Freight charged for the order item.",
         "payment_value": "Amount recorded for a payment transaction.",
         "payment_type": "Payment method recorded for a transaction.",
@@ -109,7 +117,6 @@ def write_data_dictionary(path: Path, profiles: dict[str, Any], relationships: l
         "# Data dictionary and schema", "",
         "Generated from cleaned source tables. Types, null rates, and distinct counts are measured from the data.", "",
     ]
-    is_olist = False
     for table_name, info in profiles.items():
         columns = info.get("columns", [])
         lines.extend([
@@ -119,7 +126,6 @@ def write_data_dictionary(path: Path, profiles: dict[str, Any], relationships: l
         for column in columns:
             name = str(column.get("name", ""))
             normalized = name.casefold()
-            is_olist = is_olist or normalized in meanings
             null_count = int(column.get("null_count") or 0)
             null_percent = float(column.get("null_percent") or 0)
             distinct_count = int(column.get("distinct_count") or 0)
@@ -143,16 +149,78 @@ def write_data_dictionary(path: Path, profiles: dict[str, Any], relationships: l
         )
     if not relationships:
         lines.append("No primary-key/foreign-key relationship passed validation.")
-    if is_olist:
-        lines.extend([
-            "", "## Olist metric definitions", "",
-            "- GMV/revenue is item price excluding canceled and unavailable orders; freight is separate.",
-            "- Average order value is GMV divided by orders with positive GMV.",
-            "- Delivery breach means delivered after the estimated date, among orders with both dates.",
-            "- Repeat-customer rate uses unique customers with at least two eligible orders.",
-            "- Historical CLV proxy is observed spend in this dataset, not a future-value prediction.",
-            "- Category profitability is not inferred because standard Olist files do not provide cost or margin.",
-        ])
+    profiled_definitions: list[str] = []
+    for table_name, profile in (semantic_profiles or {}).items():
+        if not isinstance(profile, dict):
+            continue
+        table_quality = (quality or {}).get(table_name, {})
+        table_definitions: list[str] = []
+        measures = list(profile.get("available_measures") or [])
+        metric_records = profile.get("metrics") or []
+        if not measures:
+            measures = [
+                str(item.get("column"))
+                for item in metric_records
+                if isinstance(item, dict) and item.get("column")
+            ]
+        primary_metric = profile.get("primary_metric")
+        if primary_metric and primary_metric not in measures:
+            measures.insert(0, str(primary_metric))
+        if measures:
+            table_definitions.append("**Profiled measures:**")
+            aggregation = profile.get("metric_aggregation")
+            metric_details = {
+                str(item.get("column")): item
+                for item in metric_records
+                if isinstance(item, dict) and item.get("column")
+            }
+            for measure in dict.fromkeys(str(item) for item in measures if str(item).strip()):
+                details = []
+                metric = metric_details.get(measure, {})
+                if measure == primary_metric:
+                    details.append("primary profiled measure")
+                kind = metric.get("kind")
+                if kind:
+                    details.append(f"kind: {kind}")
+                measure_aggregation = metric.get("aggregation") or (
+                    aggregation if measure == primary_metric else None
+                )
+                if measure_aggregation:
+                    details.append(f"aggregation: {measure_aggregation}")
+                unit = metric.get("unit")
+                if unit:
+                    details.append(f"unit: {unit}")
+                suffix = f" ({'; '.join(details)})" if details else ""
+                table_definitions.append(f"- `{measure}`{suffix}.")
+
+        entities = profile.get("entity_ids") or []
+        if profile.get("entity_id"):
+            entities = [*entities, profile["entity_id"]]
+        entities = list(dict.fromkeys(str(item) for item in entities if str(item).strip()))
+        if entities:
+            table_definitions.append(f"**Profiled entities:** {', '.join(f'`{item}`' for item in entities)}.")
+
+        metric_definition = table_quality.get("metric_definition") or {}
+        expression = metric_definition.get("exact_expression")
+        if metric_definition.get("status") == "proposed" and expression:
+            metric_name = metric_definition.get("metric_name") or primary_metric or "profiled measure"
+            table_definitions.append(f"**Proposed derived measure:** `{metric_name} = {expression}`.")
+
+        rules = table_quality.get("business_rule_quarantine_rules") or []
+        if rules:
+            table_definitions.append("**Profiled business rules:**")
+            for rule in rules:
+                if not isinstance(rule, dict) or not rule.get("rule"):
+                    continue
+                row_count = rule.get("rows")
+                count_text = f" ({int(row_count):,} rows)" if isinstance(row_count, (int, float)) else ""
+                table_definitions.append(f"- {rule['rule']}{count_text}.")
+
+        if table_definitions:
+            profiled_definitions.extend(["", f"### {table_name}", "", *table_definitions])
+
+    if profiled_definitions:
+        lines.extend(["", "## Profiled metric definitions", *profiled_definitions])
     lines.extend(["", "Derived CSV files use UTF-8 with BOM for spreadsheet-friendly opening."])
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -378,20 +446,28 @@ def analyze_joined_business_metrics(
         str(column["name"]): re.sub(r"[^a-z0-9]", "", str(column["name"]).casefold())
         for column in columns
     }
-    numeric = [column for column in columns if _numeric_type(str(column.get("type", "")))]
+    def is_internal_column(column: dict[str, str]) -> bool:
+        return str(column.get("name", "")).casefold().lstrip("_").startswith("agent_")
+
+    numeric = [column for column in columns
+               if not is_internal_column(column) and _numeric_type(str(column.get("type", "")))]
     categorical = [
         column for column in columns
-        if str(column.get("type", "")).upper().startswith(("VARCHAR", "ENUM"))
+        if not is_internal_column(column)
+        and str(column.get("type", "")).upper().startswith(("VARCHAR", "ENUM"))
     ]
     dates = [
         column for column in columns
-        if any(token in str(column.get("type", "")).upper() for token in ("DATE", "TIMESTAMP"))
+        if not is_internal_column(column)
+        and (any(token in str(column.get("type", "")).upper() for token in ("DATE", "TIMESTAMP"))
         or is_date_like_column(str(column.get("name", "")))
+        )
     ]
 
     def pick(items: list[dict[str, str]], priorities: tuple[str, ...], *, exclude: tuple[str, ...] = ()) -> dict[str, str] | None:
         for token in priorities:
             match = next((item for item in items if token in normalized[str(item["name"])]
+                          and not str(item["name"]).casefold().lstrip("_").startswith("agent_")
                           and not any(block in normalized[str(item["name"])] for block in exclude)), None)
             if match:
                 return match
@@ -696,6 +772,18 @@ def analyze_joined_business_metrics(
     }
 
 
+def _contains_internal_agent_column(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            (isinstance(key, str) and re.search(r"_{1,2}agent_[a-z0-9_]+", key, re.IGNORECASE))
+            or _contains_internal_agent_column(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_contains_internal_agent_column(item) for item in value)
+    return isinstance(value, str) and bool(re.search(r"_{1,2}agent_[a-z0-9_]+", value, re.IGNORECASE))
+
+
 def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
     """Use the domain plugin's joined_dataset output, with fallback for backward compat."""
     if "joined_dataset" in domain_analysis:
@@ -717,7 +805,7 @@ def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
         if value is None:
             continue
         if kind == "brl":
-            display = f"R$ {float(value):,.2f}"
+            display = f"{float(value):,.2f}"
         elif kind == "percent":
             display = f"{float(value):.1%}"
         elif kind == "days":
@@ -2224,21 +2312,37 @@ def make_charts_pdf(
                 if not any(
                     token in typ
                     for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL")
-                ):
+                ) or str(column["name"]).casefold().lstrip("_").startswith("agent_"):
                     continue
 
                 col_ref = '"' + column['name'].replace('"', '""') + '"'
-                frame = con.execute(
-                    f"SELECT {col_ref} AS value FROM {qi(table)} "
-                    f"WHERE {col_ref} IS NOT NULL LIMIT 10000"
-                ).fetchdf()
-                if frame.empty:
+                stats_row = con.execute(
+                    f"SELECT MIN({col_ref}), MAX({col_ref}), "
+                    f"quantile_cont({col_ref}, 0.25), quantile_cont({col_ref}, 0.5), "
+                    f"quantile_cont({col_ref}, 0.75), COUNT({col_ref}) "
+                    f"FROM {qi(table)} WHERE {col_ref} IS NOT NULL AND isfinite({col_ref})"
+                ).fetchone()
+                low, high, q1, median_value, q3, value_count = stats_row
+                if not value_count or low is None or high is None:
                     continue
 
+                bins = 30
+                width = (float(high) - float(low)) / bins if float(high) > float(low) else 1.0
+                histogram = con.execute(
+                    f"WITH counts AS ("
+                    f"SELECT LEAST({bins - 1}, GREATEST(0, CAST(FLOOR(({col_ref} - ?) / ?) AS INTEGER))) AS bucket, "
+                    f"COUNT(*) AS n FROM {qi(table)} "
+                    f"WHERE {col_ref} IS NOT NULL AND isfinite({col_ref}) GROUP BY 1), "
+                    f"bins AS (SELECT range AS bucket FROM range({bins})) "
+                    f"SELECT bins.bucket, COALESCE(counts.n, 0) FROM bins LEFT JOIN counts USING (bucket) "
+                    f"ORDER BY bins.bucket",
+                    [float(low), width],
+                ).fetchall()
+                iqr_value = float(q3) - float(q1)
+                bin_centers = [float(low) + (bucket + 0.5) * width for bucket in range(bins)]
+                bin_counts = [int(row[1]) for row in histogram]
                 fig, axis = plt.subplots(figsize=(8, 4.5))
-                axis.hist(frame["value"], bins=30, color="#B0B0B0", edgecolor="white", linewidth=0.35)
-                median_value = frame["value"].median()
-                iqr_value = frame["value"].quantile(0.75) - frame["value"].quantile(0.25)
+                axis.bar(bin_centers, bin_counts, width=width, color="#B0B0B0", edgecolor="white", linewidth=0.35)
                 axis.axvline(median_value, color="#1B365D", linewidth=1.6, label=f"Median {median_value:,.2f}")
                 axis.set_title(f"{column['name']} distribution · median {median_value:,.2f}, IQR {iqr_value:,.2f}")
                 axis.set_xlabel(column["name"])
@@ -2903,6 +3007,12 @@ def run_pipeline(
     run_name = datetime.now().strftime("run_%Y%m%d_%H%M%S")
     run_dir = output_dir / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
+    # Preserve the original uploads in a read-only baseline before any transformation.
+    try:
+        from .governance import preserve_raw_baseline
+        preserve_raw_baseline(files, run_dir)
+    except Exception:
+        pass
 
     temp_root = Path(tempfile.mkdtemp(prefix="analytics_agent_"))
     db_path = temp_root / "work.duckdb"
@@ -3483,6 +3593,15 @@ def run_pipeline(
         # Export the final relation by its exposed schema.
         actual_columns = [col["name"] for col in columns_for(con, analysis_table)]
         export_table(con, analysis_table, actual_columns, master_path, format="both", partition_by=partition_columns)
+        try:
+            apply_governance_outputs(
+                run_dir,
+                run_id=run_name,
+                input_files=files,
+                master_csv="master_analytics.csv",
+            )
+        except Exception as exc:
+            write_json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
         relational_analysis = run_hive_analytics(master_path.with_suffix(".parquet"), run_dir)
         relational_analysis["currency"] = infer_currency_metadata(
             master_path.with_suffix(".parquet"),
@@ -3641,6 +3760,7 @@ def run_pipeline(
         correlation_columns = [
             column for column in columns_for(con, analysis_table)
             if not key_like(str(column.get("name", "")))
+            and not str(column.get("name", "")).casefold().lstrip("_").startswith("agent_")
             and classify_column_role(str(column.get("name", "")), dtype=str(column.get("type", ""))) != "identifier"
         ]
         correlation_analysis = numeric_correlation_analysis(
@@ -3817,6 +3937,19 @@ def run_pipeline(
             "domain_metric_audit": domain_analysis.get("metric_audit"),
             "domain_eligibility": domain_analysis.get("eligibility"),
         }
+        executive_key_insights = [
+            f"Fact table selected: {fact_name}.",
+            f"{len(applied_relationships)} validated relationships applied.",
+            *[f"Retention gate exception: {item['table']}. {item['reason']}" for item in retention_gate_exemptions],
+            *business_analysis.get("findings", []),
+            *[f"Risk alert: {item}" for item in risk_signals],
+            *domain_analysis.get("insights", []),
+            *domain_analysis.get("analysis_warnings", []),
+        ]
+        executive_key_insights = [
+            item for item in executive_key_insights
+            if not _contains_internal_agent_column(item)
+        ]
         eda_json = {
             "kpis": kpis,
             "joined_dataset": joined_dataset,
@@ -3828,15 +3961,7 @@ def run_pipeline(
             "relationship_count": len(applied_relationships),
             "correlation_analysis": correlation_analysis,
             "relational_analysis": relational_analysis,
-            "key_insights": [
-                f"Fact table selected: {fact_name}.",
-                f"{len(applied_relationships)} validated relationships applied.",
-                *[f"Retention gate exception: {item['table']}. {item['reason']}" for item in retention_gate_exemptions],
-                *business_analysis.get("findings", []),
-                *[f"Risk alert: {item}" for item in risk_signals],
-                *domain_analysis.get("insights", []),
-                *domain_analysis.get("analysis_warnings", []),
-            ],
+            "key_insights": executive_key_insights,
             "delivery_driver_analysis": {
                 "statistical_tests": domain_analysis.get("statistical_tests", []),
                 "feature_importance": domain_analysis.get("feature_importance", []),
@@ -3852,7 +3977,13 @@ def run_pipeline(
             "top_risks": risk_signals,
             "recommendations": business_recommendations,
         }
-        write_data_dictionary(run_dir / "data_dictionary.md", profiles, model_relationships)
+        write_data_dictionary(
+            run_dir / "data_dictionary.md",
+            profiles,
+            model_relationships,
+            semantic_profiles=semantic_profiles,
+            quality=quality,
+        )
         write_json(run_dir / "profile.json", profile_json)
         write_json(run_dir / "metric_verification.json", metric_verification_json)
         write_json(run_dir / "ingestion_classification.json", {
@@ -4467,8 +4598,14 @@ def run_pipeline(
                 gate_status=analysis_status,
                 quality_status=quality_check_status,
                 domain="Olist" if domain_analysis.get("detected") else "",
-                extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
-                strategic_insights=business_analysis.get("strategic_insights", []),
+                extra_insights=[
+                    item for item in [*business_analysis.get("findings", []), *domain_analysis.get("insights", [])]
+                    if not _contains_internal_agent_column(item)
+                ],
+                strategic_insights=[
+                    item for item in business_analysis.get("strategic_insights", [])
+                    if not _contains_internal_agent_column(item)
+                ],
                 chart_titles=diagnostics_payload.get("chart_titles", {}) if 'diagnostics_payload' in locals() else {},
                 cohort_rfm=cohort_rfm_payload if 'cohort_rfm_payload' in locals() else {},
             )

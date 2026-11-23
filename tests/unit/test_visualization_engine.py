@@ -31,29 +31,28 @@ class TestFormattingUtilities:
 
     def test_fmt_currency_basic(self) -> None:
         """Test currency formatting."""
-        assert fmt_currency(1250000.50) == "$1,250,000.50"
-        assert fmt_currency(45000) == "$45,000.00"
-        assert fmt_currency(99.99) == "$99.99"
-        assert fmt_currency(0) == "$0.00"
+        assert fmt_currency(1250000.50) == "1,250,000.50"
+        assert fmt_currency(45000) == "45,000.00"
+        assert fmt_currency(99.99) == "99.99"
+        assert fmt_currency(0) == "0.00"
 
     def test_fmt_currency_negative(self) -> None:
         """Test negative currency formatting."""
-        # Format is -$1,500.50 (prefix before sign)
-        assert fmt_currency(-1500.50) == "-$1,500.50"
+        assert fmt_currency(-1500.50) == "-1,500.50"
 
     def test_fmt_currency_none(self) -> None:
         """Test None handling in currency formatting."""
-        assert fmt_currency(None) == "$0.00"
+        assert fmt_currency(None) == "0.00"
 
     def test_fmt_currency_nan(self) -> None:
         """Test NaN handling in currency formatting."""
-        assert fmt_currency(float("nan")) == "$0.00"
+        assert fmt_currency(float("nan")) == "0.00"
 
     def test_fmt_compact_basic(self) -> None:
         """Test compact number formatting."""
-        assert fmt_compact(1250000) == "$1.25M"
-        assert fmt_compact(45000) == "$45.0K"
-        assert fmt_compact(500) == "$500"
+        assert fmt_compact(1250000) == "1.25M"
+        assert fmt_compact(45000) == "45.0K"
+        assert fmt_compact(500) == "500"
 
     def test_fmt_pct_basic(self) -> None:
         """Test percentage formatting."""

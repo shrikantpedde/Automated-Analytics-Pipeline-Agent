@@ -51,15 +51,15 @@ DPI = 300
 # ==============================================================================
 # Helper Formatting Utilities (Strict Financial Formatting)
 # ==============================================================================
-def fmt_currency(val: float | int | None, prefix: str = "$") -> str:
-    """Format currency: 1250000.5 -> '$1,250,000.50'."""
+def fmt_currency(val: float | int | None, prefix: str = "") -> str:
+    """Format source-currency units: 1250000.5 -> '1,250,000.50'."""
     if val is None or (isinstance(val, float) and math.isnan(val)):
         return f"{prefix}0.00"
     return f"{prefix}{float(val):,.2f}"
 
 
-def fmt_compact(val: float | int | None, prefix: str = "$") -> str:
-    """Format compact currency: 1250000 -> '$1.25M', 45000 -> '$45.0K'."""
+def fmt_compact(val: float | int | None, prefix: str = "") -> str:
+    """Format compact source-currency units: 1250000 -> '1.25M', 45000 -> '45.0K'."""
     if val is None or (isinstance(val, float) and math.isnan(val)):
         return f"{prefix}0"
     v = float(val)
@@ -1352,9 +1352,9 @@ class DataPilotPipeline:
             "| `order_date` | Timestamp | Date | NOT NULL | 2010-01-01 to 2035-01-01 | UTC checkout authorization timestamp |",
             "| `category` | String | String | NOT NULL | Standardized Title Case | Commercial product hierarchy category classification |",
             "| `region` | String | String | NOT NULL | Standardized Title Case | Geographic customer delivery territory |",
-            "| `revenue` | Float64 | Decimal(12,2) | NOT NULL | > $0.00 | Gross item checkout price in USD |",
-            "| `cogs` | Float64 | Decimal(12,2) | NOT NULL | >= $0.00 | Wholesale baseline Cost of Goods Sold |",
-            "| `freight_value` | Float64 | Decimal(12,2) | NOT NULL | >= $0.00 | Logistics shipping and transit cost |",
+            "| `revenue` | Float64 | Decimal(12,2) | NOT NULL | >= 0.00 | Gross item checkout price in source currency units |",
+            "| `cogs` | Float64 | Decimal(12,2) | NOT NULL | >= 0.00 | Wholesale baseline Cost of Goods Sold |",
+            "| `freight_value` | Float64 | Decimal(12,2) | NOT NULL | >= 0.00 | Logistics shipping and transit cost |",
             "| `gross_profit` | Float64 | Decimal(12,2) | NOT NULL | Any Real | Net unit contribution profit: Revenue - COGS - Freight |",
             "| `gross_margin_pct` | Float64 | Decimal(5,2) | NOT NULL | -100.0% to 100.0% | Unit contribution profit percentage: (Gross Profit / Revenue) * 100 |",
             "",
@@ -1413,7 +1413,7 @@ class DataPilotPipeline:
             "## LAYER 2: DIAGNOSTIC ANALYSIS ('Why Did It Happen?')",
             "### 1. Root-Cause Driver Analysis",
             f"The primary revenue engine is anchored by **{kpis.top_category}**, which captures {kpis.top_category_share:.1f}% of total demand. "
-            "Diagnostic drill-down confirms this is driven by high consumable reorder frequency combined with consistent basket sizes ($90+ AOV). "
+            "Diagnostic drill-down confirms this is driven by high consumable reorder frequency combined with consistent basket sizes (90+ source units AOV). "
             "Conversely, secondary categories exhibit lower velocity due to longer consumer consideration cycles.",
             "",
             "### 2. Pareto Revenue Concentration Analysis (80/20 Rule)",
@@ -1427,7 +1427,7 @@ class DataPilotPipeline:
             "## LAYER 3: PREDICTIVE INSIGHTS ('What Will Happen Next?')",
             "- **3-Month Moving Average Trend:** The 3M SMA shows sustained month-over-month growth averaging +3.8%, signaling resilient baseline demand.",
             "- **Seasonality Signal:** Promotional campaign cycles generate sharp quarterly surges followed by temporary volume contractions.",
-            "- **30-Day Forward Projection:** Baseline forward volume is projected to generate between $5,400 and $6,200 in the upcoming operational cycle.",
+            "- **30-Day Forward Projection:** Baseline forward volume is projected to generate between 5,400 and 6,200 in source currency units in the upcoming operational cycle.",
             "",
             "## LAYER 4: PRESCRIPTIVE ACTION PLAN ('What Should We Do?')",
             "",
@@ -1437,7 +1437,7 @@ class DataPilotPipeline:
             "   - *Anomaly / Risk Warning:* Rising diesel tariffs threaten peripheral shipping margins if fulfillment is not localized.",
             "",
             "2. **Algorithmic Cross-Category Bundling (Priority: MEDIUM | Expected ROI: +12.0% AOV):**",
-            "   - *Action:* Pair top-performing anchor products with high-margin accessories at checkout to elevate order economics above $95.00.",
+            "   - *Action:* Pair top-performing anchor products with high-margin accessories at checkout to elevate order economics above 95.00 source units.",
             "   - *Risk:* Over-discounting core anchor SKUs could dilute gross brand equity.",
             "",
             "3. **Automated Customer Retention Loops (Priority: HIGH | Expected ROI: +24.0% CLV):**",

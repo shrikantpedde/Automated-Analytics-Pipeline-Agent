@@ -35,6 +35,11 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
     src = asset.source_path or Path(source).resolve()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_dir = Path(out_root).resolve() / f"{_dataset_name(src)}_{stamp}"
+    try:
+        from .governance import preserve_raw_baseline
+        preserve_raw_baseline([src], run_dir)
+    except Exception:
+        pass
 
     # Initialize Performance and Quality loggers
     perf_logger = performance.PerformanceLogger(run_dir)
@@ -217,6 +222,11 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
         import shutil
         master_csv = run_dir / "master_analytics.csv"
         shutil.copy2(cleaned_path, master_csv)
+        try:
+            from .governance import apply_governance_outputs
+            apply_governance_outputs(run_dir, run_id=stamp, input_files=[src], master_csv="master_analytics.csv")
+        except Exception as exc:
+            _json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
 
         # Prepare quality and profiles for the analyst package
         quality_dict = {"orders": {

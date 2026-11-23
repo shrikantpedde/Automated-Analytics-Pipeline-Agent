@@ -6,7 +6,28 @@ from pathlib import Path
 from typing import Any
 
 from .context import PackageContext
+from .presentation_format import source_currency_text
 from ..report_styling import build_executive_presentation
+
+_INTERNAL_AGENT_LABEL = re.compile(r"_{1,2}agent_[a-z0-9_]+", re.IGNORECASE)
+
+
+def _public_strategic_insights(ctx: PackageContext) -> list[dict[str, Any]]:
+    """Keep pipeline-internal column labels out of executive-facing deliverables."""
+    def contains_internal(value: Any) -> bool:
+        if isinstance(value, dict):
+            return any(
+                (isinstance(key, str) and _INTERNAL_AGENT_LABEL.search(key)) or contains_internal(item)
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return any(contains_internal(item) for item in value)
+        return isinstance(value, str) and bool(_INTERNAL_AGENT_LABEL.search(value))
+
+    return [
+        insight for insight in ctx.strategic_insights
+        if not contains_internal(insight)
+    ]
 
 
 def _unique_insights(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -57,7 +78,7 @@ def _headline(ctx: PackageContext) -> str:
     if full_revenue is not None:
         val = full_revenue
         if isinstance(val, (int, float)):
-            parts.append(f"£{val:,.2f} net revenue")
+            parts.append(f"{val:,.2f} net revenue")
         else:
             parts.append(f"{val} net revenue")
 
@@ -87,11 +108,12 @@ def _executive_decisions(ctx: PackageContext) -> list[dict[str, Any]]:
     Synthesize Top-3 Executive Decisions from strategic insights.
     Each decision includes: Decision, Rationale (with financial_impact), Confidence Level, and Next Step.
     """
-    if not ctx.strategic_insights:
+    strategic_insights = _public_strategic_insights(ctx)
+    if not strategic_insights:
         return []
 
     decisions = []
-    for i, insight in enumerate(ctx.strategic_insights[:3]):
+    for i, insight in enumerate(strategic_insights[:3]):
         headline = insight.get("executive_headline", "Executive Finding")
         financial_impact = insight.get("financial_impact", "")
         actionable = insight.get("actionable_recommendation", insight.get("prescriptive_action", ""))
@@ -146,7 +168,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     CELL = ParagraphStyle("CELL", parent=B, fontSize=8, leading=10, spaceAfter=0)
     CELLB = ParagraphStyle("CELLB", parent=CELL, fontName="Helvetica-Bold", textColor=colors.white)
 
-    esc = lambda t: html.escape(str(t))
+    esc = lambda t: html.escape(source_currency_text(t))
 
     def table(rows: list[list[str]], widths: list[float]) -> Table:
         data = [[Paragraph(esc(c), CELLB if r == 0 else CELL) for c in row] for r, row in enumerate(rows)]
@@ -171,9 +193,10 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     ]
 
     # Grounded Strategic Insights Section with Bulleted Bold Lead-Ins
-    if ctx.strategic_insights:
+    strategic_insights = _public_strategic_insights(ctx)
+    if strategic_insights:
         story.append(Paragraph("Key Strategic Insights & Recommendations", H2))
-        for insight in ctx.strategic_insights:
+        for insight in strategic_insights:
             headline = esc(str(insight.get("executive_headline") or "Executive Finding"))
             obs = esc(str(insight.get("observation") or insight.get("finding") or ""))
             impact = esc(str(insight.get("financial_impact") or ""))
@@ -296,6 +319,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
 def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     a = ctx.analysis
     charts = list(ctx.chart_files)
+    strategic_insights = _public_strategic_insights(ctx)
     written = []
 
     md = run_dir / "executive_insight_report.md"
@@ -312,7 +336,9 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     if audit_lines:
         lines.extend(["", "## Metric verification & row eligibility", *[f"- {line}" for line in audit_lines], ""])
     for kpi in a.kpis[:8]:
-        lines.append(f"- **{kpi['name']}**: {kpi['display']} — {kpi['definition']}")
+        metric_line = f"- **{kpi['name']}**: {kpi['display']} — {kpi['definition']}"
+        if not lines or lines[-1] != metric_line:
+            lines.append(metric_line)
     if ctx.overall_dq.get("after") is not None:
         o = ctx.overall_dq
         lines.append(f"- **Data Quality Score**: {o['after']:.1f}/100 ({o['rag']}) — Was {o['before']:.1f} prior to cleaning.")
@@ -323,11 +349,11 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         lines.append("| StockCode | Description | Total Revenue | Units Sold | Order Count | Revenue Share % | Cumulative Pareto % |")
         lines.append("| --- | --- | --- | --- | --- | --- | --- |")
         for _, pr in ctx.product_revenue.head(15).iterrows():
-            lines.append(f"| {pr.get('StockCode', '')} | {pr.get('Description', '')} | £{float(pr.get('Total Revenue', 0)):,.2f} | {int(pr.get('Units Sold', 0)):,} | {int(pr.get('Order Count', 0)):,} | {float(pr.get('Revenue Share %', 0)):.2f}% | {float(pr.get('Cumulative Pareto %', 0)):.2f}% |")
+            lines.append(f"| {pr.get('StockCode', '')} | {pr.get('Description', '')} | {float(pr.get('Total Revenue', 0)):,.2f} | {int(pr.get('Units Sold', 0)):,} | {int(pr.get('Order Count', 0)):,} | {float(pr.get('Revenue Share %', 0)):.2f}% | {float(pr.get('Cumulative Pareto %', 0)):.2f}% |")
         lines.append("")
 
     lines.append("## 4. What we found")
-    for insight in ctx.strategic_insights:
+    for insight in strategic_insights:
         lines.extend([
             f"### {insight.get('executive_headline', 'Executive Finding')}",
             f"**Observation:** {insight.get('observation', '')}",
@@ -367,7 +393,7 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     lines.append("## 7. How much to trust these numbers")
     lines.append("All metrics are derived from deterministic SQL queries executed against the cleaned dataset. Statistical significance is computed via scipy.stats (Spearman, Pearson, Welch's t-test with 95% CIs). No LLM-generated confidence scores are used.")
     lines.append("")
-    md.write_text("\n".join(lines), encoding="utf-8")
+    md.write_text(source_currency_text("\n".join(lines)), encoding="utf-8")
     written.append(md.name)
 
     try:
@@ -384,7 +410,7 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     try:
         from ..report_styling import docx_report
         docx_lines = ["## Executive Summary", _headline(ctx)]
-        for insight in ctx.strategic_insights:
+        for insight in strategic_insights:
             docx_lines.extend([
                 f"### {insight.get('executive_headline')}",
                 f"**Observation:** {insight.get('observation')}",
@@ -415,7 +441,7 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
             docx_lines.append("## Top Revenue-Generating Products")
             for _, pr in ctx.product_revenue.head(10).iterrows():
-                docx_lines.append(f"- **{pr.get('StockCode', '')} - {pr.get('Description', '')}**: £{float(pr.get('Total Revenue', 0)):,.2f} ({float(pr.get('Revenue Share %', 0)):.2f}% share, {int(pr.get('Units Sold', 0)):,} units across {int(pr.get('Order Count', 0)):,} orders)")
+                docx_lines.append(f"- **{pr.get('StockCode', '')} - {pr.get('Description', '')}**: {float(pr.get('Total Revenue', 0)):,.2f} ({float(pr.get('Revenue Share %', 0)):.2f}% share, {int(pr.get('Units Sold', 0)):,} units across {int(pr.get('Order Count', 0)):,} orders)")
             docx_lines.append("")
 
         docx_report(

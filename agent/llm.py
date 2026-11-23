@@ -348,6 +348,32 @@ def _fact_numeric_values(value: Any, prefix: str = ""):
         for idx, item in enumerate(value):
             new_prefix = f"{prefix}[{idx}]" if prefix else f"[{idx}]"
             yield from _fact_numeric_values(item, new_prefix)
+    elif isinstance(value, str) and prefix.rsplit(".", 1)[-1] == "top_5_entities":
+        try:
+            yield from _fact_numeric_values(json.loads(value), prefix)
+        except json.JSONDecodeError:
+            return
+
+
+def _variation_entity_identifiers(value: Any):
+    """Find entity labels attached to live distribution summaries."""
+    if isinstance(value, dict):
+        dimension = value.get("dimension")
+        top_entities = value.get("top_5_entities")
+        if dimension is not None and isinstance(top_entities, str):
+            try:
+                top_entities = json.loads(top_entities)
+            except json.JSONDecodeError:
+                top_entities = []
+        if dimension is not None and isinstance(top_entities, list):
+            for entity in top_entities:
+                if isinstance(entity, dict) and entity.get("entity") is not None:
+                    yield str(dimension), str(entity["entity"])
+        for item in value.values():
+            yield from _variation_entity_identifiers(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _variation_entity_identifiers(item)
 
 
 def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: bool = True) -> bool:
@@ -356,7 +382,9 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
     Performs semantic matching: numeric claims must match facts with semantically related keys.
     """
     known = list(_fact_numeric_values(facts))
+    entity_identifiers = list(_variation_entity_identifiers(facts))
     text_lower = (text or "").lower()
+    normalized_text = re.sub(r"[^a-z0-9]+", "", text_lower)
 
     for match in _NUMBER_CLAIM.finditer(text or ""):
         try:
@@ -365,6 +393,23 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
             claim *= {"k": Decimal(1_000), "thousand": Decimal(1_000), "m": Decimal(1_000_000), "million": Decimal(1_000_000), "b": Decimal(1_000_000_000), "billion": Decimal(1_000_000_000)}.get(scale, Decimal(1))
         except InvalidOperation:
             return False
+
+        # Digits inside an exact entity label are identifiers, not numeric claims.
+        is_entity_identifier = False
+        for dimension, identifier in entity_identifiers:
+            if not identifier:
+                continue
+            dimension_key = re.sub(r"[^a-z0-9]+", "", dimension.casefold())
+            if not dimension_key or dimension_key not in normalized_text:
+                continue
+            for label_match in re.finditer(rf"(?<![\w]){re.escape(identifier)}(?![\w])", text, re.IGNORECASE):
+                if label_match.start() <= match.start("number") and match.end("number") <= label_match.end():
+                    is_entity_identifier = True
+                    break
+            if is_entity_identifier:
+                break
+        if is_entity_identifier:
+            continue
 
         # Check if the text around the number mentions key terms that match fact keys
         # Get context around the match (50 chars before and after)

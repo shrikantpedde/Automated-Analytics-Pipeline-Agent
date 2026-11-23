@@ -56,7 +56,7 @@ def test_domain_kpi_cards_have_dataset_values_and_clear_units():
 
     by_key = {card["key"]: card for card in cards}
     assert by_key["olist_total_orders"]["display"] == "99,441"
-    assert by_key["olist_gross_merchandise_value"]["display"] == "R$ 13,494,400.74"
+    assert by_key["olist_gross_merchandise_value"]["display"] == "13,494,400.74"
     assert by_key["olist_delivery_sla_breach_rate"]["display"] == "8.1%"
     assert by_key["olist_average_delivery_days"]["display"] == "12.5 days"
     assert by_key["olist_top_20pct_category_gmv_share"]["display"] == "76.3%"

@@ -21,19 +21,19 @@ class TestExcelDashboardFormatter:
     """Tests for the Excel dashboard formatter functions."""
 
     def test_fmt_currency_basic(self) -> None:
-        assert fmt_currency(1250000.50) == "$1,250,000.50"
-        assert fmt_currency(45000) == "$45,000.00"
-        assert fmt_currency(99.99) == "$99.99"
+        assert fmt_currency(1250000.50) == "1,250,000.50"
+        assert fmt_currency(45000) == "45,000.00"
+        assert fmt_currency(99.99) == "99.99"
 
     def test_fmt_currency_negative(self) -> None:
-        assert fmt_currency(-1500.50) == "$-1,500.50"  # Standard format with prefix first
+        assert fmt_currency(-1500.50) == "-1,500.50"
 
     def test_fmt_currency_none(self) -> None:
-        assert fmt_currency(None) == "$0.00"
+        assert fmt_currency(None) == "0.00"
 
     def test_fmt_currency_nan(self) -> None:
         import math
-        assert fmt_currency(float('nan')) == "$0.00"
+        assert fmt_currency(float('nan')) == "0.00"
 
 
 class TestExcelDashboardGenerator:

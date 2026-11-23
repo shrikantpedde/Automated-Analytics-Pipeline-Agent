@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from .context import PackageContext
+from .dashboard_payload import create_dashboard_payload
 from .engine import fmt_num, fmt_pct, label
 from agent.insights import strategic_memo_fields
 from src.analytics_guardrails import classify_column_role
@@ -254,7 +255,7 @@ def _static_sections(ctx: PackageContext) -> dict[str, str]:
     category = domain_csv("category_performance.csv")
     if not category.empty and {"category", "gmv", "order_volume", "average_review_score"}.issubset(category.columns):
         ranked = []
-        for measure, title, display in (("gmv", "GMV", lambda value: f"R$ {float(value):,.2f}"),
+        for measure, title, display in (("gmv", "GMV", lambda value: f"{float(value):,.2f}"),
                                         ("order_volume", "Order volume", lambda value: f"{int(value):,}"),
                                         ("average_review_score", "Average review score", lambda value: f"{float(value):.2f}")):
             valid = category.dropna(subset=[measure])
@@ -283,14 +284,14 @@ def _static_sections(ctx: PackageContext) -> dict[str, str]:
         total_ratio = shipping_total / product_total if product_total else 0.0
         out["domain_unit_economics"] = _table(
             ["Measure", "Value", "Definition"],
-            [["Product revenue (price)", f"R$ {product_total:,.2f}", "Item price, excluding freight"],
-             ["Shipping revenue (freight)", f"R$ {shipping_total:,.2f}", "Item freight value, shown separately"],
+            [["Product revenue (price)", f"{product_total:,.2f}", "Item price, excluding freight"],
+             ["Shipping revenue (freight)", f"{shipping_total:,.2f}", "Item freight value, shown separately"],
              ["Freight-to-price ratio", f"{total_ratio:.1%}", "Shipping revenue ÷ product revenue"]])
         freight = freight.sort_values("freight_to_price_ratio", ascending=False).head(10)
         out["domain_freight"] = _table(
             ["Customer state", "Orders", "Product revenue", "Shipping revenue", "Freight / price"],
-            [[html.escape(str(row.customer_state)), f"{int(row.orders):,}", f"R$ {float(row.product_revenue):,.2f}",
-              f"R$ {float(row.shipping_revenue):,.2f}", f"{float(row.freight_to_price_ratio):.1%}"]
+            [[html.escape(str(row.customer_state)), f"{int(row.orders):,}", f"{float(row.product_revenue):,.2f}",
+              f"{float(row.shipping_revenue):,.2f}", f"{float(row.freight_to_price_ratio):.1%}"]
              for row in freight.itertuples(index=False)])
 
     delivery = domain_csv("delivery_review_impact.csv")
@@ -389,9 +390,9 @@ CSS = """
   --axis:#475569;
   --border:#475569;
   --border-focus:#38bdf8;
-  --series-1:#38bdf8;
-  --series-2:#f472b6;
-  --series-3:#4ade80;
+  --series-1:#0072b2;
+  --series-2:#e69f00;
+  --series-3:#56b4e9;
   --dim:#475569;
   --good:#4ade80;
   --good-bg:rgba(74,222,128,.15);
@@ -418,6 +419,10 @@ button:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:2px s
 .filters .scope{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--text-2);max-width:280px}
 .filters .scope strong{color:var(--text);font-weight:600}
 .filters label{display:flex;flex-direction:column;font-size:11px;font-weight:600;color:var(--muted);gap:4px;text-transform:uppercase;letter-spacing:0.03em}
+.drill-controls{display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap;margin:8px 0}
+.drill-controls button{padding:5px 9px}
+.governance{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:8px 18px}
+.governance li{overflow-wrap:anywhere}
 .grid{display:grid;gap:14px}
 .tiles{grid-template-columns:repeat(auto-fit,minmax(210px,1fr));margin-bottom:18px}
 .tile,.card{background:var(--surface-1);border:1px solid var(--border);border-radius:10px;padding:16px 18px;box-shadow:var(--shadow);transition:box-shadow .2s ease,border-color .2s ease}
@@ -488,7 +493,7 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--border);color
 .guardrails-list{list-style:none;padding:0;margin:0;display:grid;gap:8px}
 .guardrails-list li{font-size:12px;color:var(--text-2);padding-left:18px;position:relative}
 .guardrails-list li::before{content:'▸';position:absolute;left:0;color:var(--series-2);font-weight:600}
-@media print{.filters,.actions,.card-h button{display:none}.tile,.card{break-inside:avoid}}
+@media print{.filters,.actions,.card-h button,.drill-controls{display:none}.tile,.card{break-inside:avoid}.wrap{max-width:none;padding:0}}
 @media (forced-colors:active){.chip{border:1px solid CanvasText}}
 """
 
@@ -497,8 +502,10 @@ JS = r"""
 'use strict';
 const D=JSON.parse(document.getElementById('dp-data').textContent);
 const M=D.meta, C=D.cube, S=D.static;
+const P=JSON.parse(document.getElementById('dashboard-payload').textContent);
 const $=(s,r=document)=>r.querySelector(s);
 const el=(t,a={},txt)=>{const e=document.createElement(t);for(const k in a)e.setAttribute(k,a[k]);if(txt!==undefined)e.textContent=txt;return e;};
+function escapeHtml(value){return String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));}
 const NS='http://www.w3.org/2000/svg';
 const sv=(t,a={},txt)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!==undefined)e.textContent=txt;return e;};
 const fmt=v=>{if(v==null||!isFinite(v))return 'n/a';const a=Math.abs(v);if(a>=1e9)return (v/1e9).toFixed(2)+'B';if(a>=1e6)return (v/1e6).toFixed(2)+'M';if(a>=1e4)return (v/1e3).toFixed(1)+'K';if(a>=100)return Math.round(v).toLocaleString();if(a>=1)return v.toFixed(2);return Number(v.toPrecision(3)).toString();};
@@ -521,10 +528,10 @@ return [...m.entries()].map(([k,o])=>({k,name:C.dims[d].values[k],v:val(o[0],o[2
 // ---------- charts ----------
 function niceMax(x){if(!(x>0))return 1;const e=Math.pow(10,Math.floor(Math.log10(x)));const f=x/e;return (f<=1?1:f<=2?2:f<=2.5?2.5:f<=5?5:10)*e;}
 function lineChart(host,pts){host.replaceChildren();const W=host.clientWidth||600,H=270,m={l:56,r:16,t:22,b:34};
-const svg=sv('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':`${M.metric} by ${C.grain.toLowerCase()}`});
+const svg=sv('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':escapeHtml(`${M.metric} by ${C.grain.toLowerCase()}`)});
 svg.appendChild(sv('text',{x:m.l,y:14,style:'font-size:11px;font-weight:600;fill:var(--text-2)'},`${M.metric} (${M.agg.toUpperCase()})`));
 svg.appendChild(sv('text',{x:(W+m.l-m.r)/2,y:H-4,'text-anchor':'middle',style:'font-size:11px;font-weight:600;fill:var(--text-2)'},`Reporting Period (${C.grain})`));
-const vals=pts.map(p=>p.v).filter(v=>v!=null);if(!vals.length){host.appendChild(el('p',{class:'muted'},'No data for this selection.'));return;}
+const vals=pts.map(p=>p.v).filter(v=>v!=null);if(!vals.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));return;}
 const lo=Math.min(0,Math.min(...vals)),hi=niceMax(Math.max(...vals));const x=i=>m.l+(pts.length<2?(W-m.l-m.r)/2:i*(W-m.l-m.r)/(pts.length-1)),y=v=>H-m.b-(v-lo)/(hi-lo||1)*(H-m.t-m.b);
 for(let g=0;g<=4;g++){const gv=lo+(hi-lo)*g/4,gy=y(gv);svg.appendChild(sv('line',{x1:m.l,x2:W-m.r,y1:gy,y2:gy,stroke:'var(--grid)','stroke-width':1}));svg.appendChild(sv('text',{x:m.l-6,y:gy+4,'text-anchor':'end'},fmt(gv)));}
 svg.appendChild(sv('line',{x1:m.l,x2:W-m.r,y1:y(0),y2:y(0),stroke:'var(--axis)'}));
@@ -538,13 +545,14 @@ if(pts.length<=40)complete.forEach(o=>svg.appendChild(sv('circle',{cx:x(o.i),cy:
 const cross=sv('line',{y1:m.t,y2:H-m.b,stroke:'var(--axis)','stroke-width':1,visibility:'hidden'});svg.appendChild(cross);const dot=sv('circle',{r:5,fill:'var(--series-1)',stroke:'var(--surface-1)','stroke-width':2,visibility:'hidden'});svg.appendChild(dot);
 const hit=sv('rect',{x:m.l,y:m.t,width:W-m.l-m.r,height:H-m.t-m.b,fill:'transparent',tabindex:0});svg.appendChild(hit);
 function at(i,e){const p=pts[i];if(!p||p.v==null)return;cross.setAttribute('x1',x(i));cross.setAttribute('x2',x(i));cross.setAttribute('visibility','visible');dot.setAttribute('cx',x(i));dot.setAttribute('cy',y(p.v));dot.setAttribute('visibility','visible');
-const prev=pts.slice(0,i).reverse().find(q=>!q.partial&&q.v!=null);const ch=prev&&prev.v?(p.v/prev.v-1):null;const rows=[[M.metric+(p.partial?' (partial period)':''),fmt(p.v)],[M.rows_label,p.n.toLocaleString()]];if(ch!=null&&!p.partial)rows.push(['vs prior complete '+C.grain.toLowerCase(),pct(ch,true)]);
+const prev=pts.slice(0,i).reverse().find(q=>!q.partial&&q.v!=null);const ch=prev&&prev.v?(p.v/prev.v-1):null;const total=vals.reduce((a,b)=>a+b,0),average=vals.length?total/vals.length:0;const rows=[[M.metric+(p.partial?' (partial period)':''),fmt(p.v)],[M.rows_label,p.n.toLocaleString()],['Share of selected total',pct(total?p.v/total:null)],['vs selected average',pct(average?p.v/average-1:null)]];if(ch!=null&&!p.partial)rows.push(['vs prior complete '+C.grain.toLowerCase(),pct(ch,true)]);
 const r=hit.getBoundingClientRect();showTT(e||{clientX:r.left+x(i),clientY:r.top+20},p.label,rows);}
 hit.addEventListener('pointermove',e=>{const r=hit.getBoundingClientRect();const px=(e.clientX-r.left)/r.width*(W-m.l-m.r);const i=Math.max(0,Math.min(pts.length-1,Math.round(px/((W-m.l-m.r)/Math.max(1,pts.length-1)))));at(i,e);});
 hit.addEventListener('pointerleave',()=>{cross.setAttribute('visibility','hidden');dot.setAttribute('visibility','hidden');hideTT();});
 let ki=pts.length-1;hit.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')ki=Math.max(0,ki-1);else if(e.key==='ArrowRight')ki=Math.min(pts.length-1,ki+1);else return;e.preventDefault();at(ki);});hit.addEventListener('blur',()=>{hideTT();});
 host.appendChild(svg);}
-function barChart(host,items,d){host.replaceChildren();const top=items.slice(0,10);if(!top.length){host.appendChild(el('p',{class:'muted'},'No data for this selection.'));return;}
+function barChart(host,items,d){host.replaceChildren();const top=items.slice(0,10);if(!top.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));return;}
+const selectedTotal=items.reduce((sum,item)=>sum+(Number(item.v)||0),0),selectedAverage=items.length?selectedTotal/items.length:0;
 const W=host.clientWidth||420,rowH=26,m={l:Math.min(150,Math.max(70,Math.max(...top.map(t=>t.name.length))*6.2)),r:56,t:18,b:18},H=top.length*rowH+m.t+m.b;
 const hi=niceMax(Math.max(...top.map(t=>t.v),0)),svg=sv('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':`${M.metric} by ${C.dims[d].label}`});const x=v=>m.l+Math.max(0,v)/hi*(W-m.l-m.r);
 svg.appendChild(sv('text',{x:m.l,y:12,style:'font-size:10px;font-weight:600;fill:var(--text-2)'},`${C.dims[d].label} (Segments)`));
@@ -555,48 +563,60 @@ g.appendChild(sv('rect',{x:0,y:y0,width:W,height:rowH,fill:'transparent'}));
 g.appendChild(sv('text',{x:m.l-8,y:y0+rowH/2+4,'text-anchor':'end',style:'fill:var(--text-2)'},t.name.length>22?t.name.slice(0,21)+'…':t.name));
 g.appendChild(sv('rect',{class:'m',x:m.l,y:y0+4,width:Math.max(2,x(t.v)-m.l),height:rowH-8,rx:3,fill:dimmed?'var(--dim)':'var(--series-1)'}));
 g.appendChild(sv('text',{x:x(t.v)+6,y:y0+rowH/2+4,style:'fill:var(--text)'},fmt(t.v)));
-const tip=e=>showTT(e||{clientX:g.getBoundingClientRect().left+60,clientY:g.getBoundingClientRect().top},t.name,[[M.metric,fmt(t.v)],[M.rows_label,t.n.toLocaleString()]]);
+const tip=e=>showTT(e||{clientX:g.getBoundingClientRect().left+60,clientY:g.getBoundingClientRect().top},t.name,[[M.metric,fmt(t.v)],[M.rows_label,t.n.toLocaleString()],['Share of selected total',pct(selectedTotal?t.v/selectedTotal:null)],['vs selected average',pct(selectedAverage?t.v/selectedAverage-1:null)]]);
 g.addEventListener('pointermove',tip);g.addEventListener('pointerleave',hideTT);g.addEventListener('focus',()=>tip());g.addEventListener('blur',hideTT);
 const pick=()=>{st.sel[d]=(st.sel[d]===t.k)?-1:t.k;sync();render();};g.addEventListener('click',pick);g.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();pick();}});
 svg.appendChild(g);});host.appendChild(svg);}
-function histChart(host,h){host.replaceChildren();const W=host.clientWidth||520,H=200,m={l:44,r:8,t:8,b:26};const hi=niceMax(Math.max(...h.counts));const n=h.counts.length,bw=(W-m.l-m.r)/n;
+function histChart(host,h){host.replaceChildren();const W=host.clientWidth||520,H=200,m={l:44,r:8,t:8,b:26};const hi=niceMax(Math.max(...h.counts));const n=h.counts.length,bw=(W-m.l-m.r)/n,binTotal=h.counts.reduce((sum,value)=>sum+value,0),binAverage=n?binTotal/n:0;
 const svg=sv('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':'Histogram of '+M.metric});
 for(let g=0;g<=3;g++){const gv=hi*g/3,gy=H-m.b-gv/hi*(H-m.t-m.b);svg.appendChild(sv('line',{x1:m.l,x2:W-m.r,y1:gy,y2:gy,stroke:'var(--grid)'}));svg.appendChild(sv('text',{x:m.l-6,y:gy+4,'text-anchor':'end'},fmt(gv)));}
 h.counts.forEach((c,i)=>{const bh=c/hi*(H-m.t-m.b),bx=m.l+i*bw;const r=sv('rect',{x:bx+1,y:H-m.b-bh,width:Math.max(1,bw-2),height:bh,rx:2,fill:'var(--series-1)',tabindex:0});
-const tip=e=>showTT(e||{clientX:r.getBoundingClientRect().left,clientY:r.getBoundingClientRect().top},fmt(h.edges[i])+' – '+fmt(h.edges[i+1]),[['rows',c.toLocaleString()]]);r.addEventListener('pointermove',tip);r.addEventListener('pointerleave',hideTT);r.addEventListener('focus',()=>tip());r.addEventListener('blur',hideTT);svg.appendChild(r);});
+const tip=e=>showTT(e||{clientX:r.getBoundingClientRect().left,clientY:r.getBoundingClientRect().top},fmt(h.edges[i])+' – '+fmt(h.edges[i+1]),[['rows',c.toLocaleString()],['share of selected rows',pct(binTotal?c/binTotal:null)],['vs average bin',pct(binAverage?c/binAverage-1:null)]]);r.addEventListener('pointermove',tip);r.addEventListener('pointerleave',hideTT);r.addEventListener('focus',()=>tip());r.addEventListener('blur',hideTT);svg.appendChild(r);});
 [h.median,h.mean].forEach((v,j)=>{if(v<h.edges[0]||v>h.edges[n])return;const px=m.l+(v-h.edges[0])/(h.edges[n]-h.edges[0])*(W-m.l-m.r);svg.appendChild(sv('line',{x1:px,x2:px,y1:m.t,y2:H-m.b,stroke:'var(--series-2)','stroke-width':1.5,'stroke-dasharray':j?'2 3':'0'}));svg.appendChild(sv('text',{x:px+4,y:m.t+10+j*14,style:'fill:var(--text-2)'},(j?'mean ':'median ')+fmt(v)));});
 svg.appendChild(sv('text',{x:m.l,y:H-8},fmt(h.edges[0])));svg.appendChild(sv('text',{x:W-m.r,y:H-8,'text-anchor':'end'},fmt(h.edges[n])));host.appendChild(svg);}
 // ---------- tiles / tables ----------
-function dataTable(host,headers,rows){host.replaceChildren();const t=el('table');const th=el('thead'),tr=el('tr');headers.forEach(h=>tr.appendChild(el('th',{scope:'col'},h)));th.appendChild(tr);t.appendChild(th);const tb=el('tbody');rows.forEach(r=>{const x=el('tr');r.forEach((c,i)=>x.appendChild(el('td',{class:i?'n':''},String(c))));tb.appendChild(x);});t.appendChild(tb);const w=el('div',{class:'tbl-wrap'});w.appendChild(t);host.appendChild(w);}
-function tiles(rows,pts){const host=$('#tiles');host.replaceChildren();let sum=0,count=0,valid=0;rows.forEach(r=>{sum+=V(r);count+=N(r);valid+=NN(r);});
+function dataTable(host,headers,rows){host.replaceChildren();if(!rows.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));return;}const t=el('table');const th=el('thead'),tr=el('tr');headers.forEach(h=>tr.appendChild(el('th',{scope:'col'},h)));th.appendChild(tr);t.appendChild(th);const tb=el('tbody');rows.forEach(r=>{const x=el('tr');r.forEach((c,i)=>x.appendChild(el('td',{class:i?'n':''},String(c))));tb.appendChild(x);});t.appendChild(tb);const w=el('div',{class:'tbl-wrap'});w.appendChild(t);host.appendChild(w);}
+let tablePage=0;
+function recordPeriod(value){if(!value)return null;const date=new Date(value);if(!isFinite(date.getTime()))return null;const year=date.getUTCFullYear(),month=date.getUTCMonth()+1;if(C.grain==='Quarter')return `${year}Q${Math.ceil(month/3)}`;if(C.grain==='Year')return String(year);if(C.grain==='Day')return date.toISOString().slice(0,10);return `${year}-${String(month).padStart(2,'0')}`;}
+function filteredRecords(){const dateKey=P.filters.date_field;return P.records.filter(record=>{if(dateKey&&st.range!=='all'){const period=recordPeriod(record[dateKey]),index=C.periods.indexOf(period);if(index<st.from||index>st.to||index<0)return false;}
+for(let i=0;i<ND;i++){if(st.sel[i]<0)continue;const dim=C.dims[i],selected=dim.values[st.sel[i]],recordDim=P.filters.dimensions.find(item=>item.key===dim.key);if(!recordDim)continue;const value=record[dim.key]==null?'(missing)':String(record[dim.key]);if(selected==='Other'){const direct=dim.values.filter(item=>item!=='Other');if(direct.includes(value))return false;}else if(value!==selected)return false;}
+return true;});}
+function renderRecordTable(rows){const host=$('#drill-table'),pager=$('#drill-pager');host.replaceChildren();pager.replaceChildren();if(!rows.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));$('#drill-count').textContent='0 rows';tablePage=0;return;}
+const columns=Object.keys(rows[0]),pageCount=Math.max(1,Math.ceil(rows.length/25));tablePage=Math.min(tablePage,pageCount-1);const start=tablePage*25,pageRows=rows.slice(start,start+25);const table=el('table'),thead=el('thead'),header=el('tr');columns.forEach(column=>header.appendChild(el('th',{scope:'col'},column.replaceAll('_',' '))));thead.appendChild(header);table.appendChild(thead);const body=el('tbody');pageRows.forEach(row=>{const tr=el('tr');columns.forEach(column=>tr.appendChild(el('td',{},row[column]==null?'—':String(row[column]))));body.appendChild(tr);});table.appendChild(body);const wrap=el('div',{class:'tbl-wrap'});wrap.appendChild(table);host.appendChild(wrap);$('#drill-count').textContent=`${rows.length.toLocaleString()} rows · page ${tablePage+1} of ${pageCount}`;
+[['First',0],['Previous',Math.max(0,tablePage-1)],['Next',Math.min(pageCount-1,tablePage+1)],['Last',pageCount-1]].forEach(([name,page])=>{const button=el('button',{type:'button'},name);button.disabled=page===tablePage;button.addEventListener('click',()=>{tablePage=Number(page);renderRecordTable(filteredRecords());});pager.appendChild(button);});}
+function downloadCsv(){const rows=filteredRecords(),columns=Object.keys(P.records[0]||{});const quote=value=>{let text=String(value??'');if(/^[=+\-@\t\r]/.test(text))text="'"+text;return '"'+text.replaceAll('"','""')+'"';};const content='\uFEFF'+[columns.map(quote).join(','),...rows.map(row=>columns.map(column=>quote(row[column])).join(','))].join('\r\n');const link=el('a',{href:URL.createObjectURL(new Blob([content],{type:'text/csv;charset=utf-8'})),download:'filtered_dashboard.csv'});link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);}
+function exportPng(){const rows=filteredRecords(),canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');if(!ctx)return;canvas.width=1600;canvas.height=900;ctx.scale(2,2);ctx.fillStyle='#fff';ctx.fillRect(0,0,800,450);ctx.fillStyle='#172033';ctx.font='bold 22px Arial';ctx.fillText(M.title,28,38);ctx.font='14px Arial';ctx.fillText(`${rows.length.toLocaleString()} rows · ${P.metadata.generated_at}`,28,64);const values=rows.map(row=>Number(row[P.kpis[0]?.metric_key])).filter(Number.isFinite),total=values.reduce((sum,value)=>sum+value,0),average=values.length?total/values.length:0;ctx.font='bold 17px Arial';ctx.fillText(`${M.metric}: ${fmt(M.agg==='sum'?total:average)}    Rows: ${rows.length.toLocaleString()}`,28,105);const chart= C.dims.length?byDim(0).slice(0,10):[];const max=Math.max(1,...chart.map(item=>item.v));ctx.font='12px Arial';chart.forEach((item,index)=>{const y=145+index*27;ctx.fillStyle='#0072b2';ctx.fillRect(205,y,Math.max(1,450*item.v/max),16);ctx.fillStyle='#172033';ctx.fillText(item.name.slice(0,28),28,y+13);ctx.fillText(fmt(item.v),670,y+13);});canvas.toBlob(blob=>{if(!blob)return;const url=URL.createObjectURL(blob),link=el('a',{href:url,download:'dashboard_snapshot.png'});link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);},'image/png');}
+function tiles(rows,pts){const host=$('#tiles');host.replaceChildren();let sum=0,count=0,valid=0;rows.forEach(r=>{sum+=V(r);count+=N(r);valid+=NN(r);});if(st.range==='all'){undatedSlice(-1).forEach(r=>{sum+=r[ND];count+=r[ND+1];valid+=r[ND+2];});}
 const done=pts.filter(p=>!p.partial&&p.v!=null),current=done.length?done[done.length-1]:null,previous=done.length>1?done[done.length-2]:null;
 const periodLabel=C.grain==='Month'?'MoM':C.grain==='Quarter'?'QoQ':C.grain+' vs prior';
 function changeBadge(now,before){if(!C.has_time)return {text:'N/A — no date column',kind:'na'};if(now==null||before==null||!isFinite(now)||!isFinite(before)||before<=0)return {text:'N/A — no prior complete period',kind:'na'};const change=now/before-1;return {text:periodLabel+' '+pct(change,true),kind:change>=0?'up':'down'};}
-function addTile(title,value,now,before,detail,compare=true){const tile=el('div',{class:'tile'});tile.appendChild(el('div',{class:'k'},title));tile.appendChild(el('div',{class:'v'},fmt(value)));const sub=el('div',{class:'d'}),badge=compare?changeBadge(now,before):{text:'Full dataset · unfiltered',kind:'na'};sub.appendChild(el('span',{class:'delta '+badge.kind},badge.text));if(detail)sub.appendChild(document.createTextNode(' · '+detail));tile.appendChild(sub);host.appendChild(tile);}
+function addTile(title,value,now,before,detail,compare=true){const tile=el('div',{class:'tile'});tile.appendChild(el('div',{class:'k'},title));tile.appendChild(el('div',{class:'v'},fmt(value)));const sub=el('div',{class:'d'}),badge=compare?changeBadge(now,before):{text:'Selected filter total',kind:'na'};sub.appendChild(el('span',{class:'delta '+badge.kind},badge.text));if(compare&&before!=null)sub.appendChild(document.createTextNode(' · baseline '+fmt(before)));if(detail)sub.appendChild(document.createTextNode(' · '+detail));tile.appendChild(sub);host.appendChild(tile);}
 const totalTitle=(M.agg==='sum'?'All-Time Total ':'All-Time Average ')+M.metric+(M.sampled?' · analysis sample':'');
-const totalScope=M.sampled?M.analysis_rows.toLocaleString()+' analyzed sample rows of '+M.source_rows.toLocaleString()+' source rows; dashboard filters do not apply':M.all_time_rows.toLocaleString()+' analyzed rows; dashboard filters do not apply';
-addTile(totalTitle,M.all_time_value,null,null,totalScope,false);
+const totalScope=count.toLocaleString()+' rows in the current filter selection';
+addTile(totalTitle,val(sum,valid),null,null,totalScope,false);
 const periodCount=current?current.n:count,previousCount=previous?previous.n:null;
 if(C.has_time){const latestTitle='Latest Complete Period '+M.metric+(current?' · '+current.label:'');addTile(latestTitle,current?current.v:null,current?current.v:null,previous?previous.v:null,current?'complete period within the selected date range and segments':'no complete period in the selected date range');}
 addTile(M.rows_label+(current?' · '+current.label:''),periodCount,current?periodCount:null,previousCount,current?'complete period within the selection':'selected time-series range');
 if(M.agg==='sum'){const average=current&&current.n?current.v/current.n:(count?sum/count:null),previousAverage=previous&&previous.n?previous.v/previous.n:null;addTile('Average per '+M.row_unit,average,average,previousAverage,'metric ÷ '+M.rows_label.toLowerCase());}}
 // ---------- controls ----------
 function buildControls(){const f=$('#filters');
-if(C.has_time){const lab=el('label',{},'Period');const sel=el('select',{id:'preset','aria-label':'Date range'});[['all','All time'],['12','Last 12 '+C.grain.toLowerCase()+'s'],['6','Last 6 '+C.grain.toLowerCase()+'s'],['3','Last 3 '+C.grain.toLowerCase()+'s']].forEach(o=>sel.appendChild(el('option',{value:o[0]},o[1])));
-sel.addEventListener('change',()=>{const n=C.periods.length;st.range=sel.value;st.from=sel.value==='all'?0:Math.max(0,n-parseInt(sel.value));st.to=n-1;render();});lab.appendChild(sel);f.appendChild(lab);}
-C.dims.forEach((d,i)=>{const lab=el('label',{},d.label);const sel=el('select',{'data-dim':i,'aria-label':d.label});sel.appendChild(el('option',{value:-1},'All'));d.values.forEach((v,j)=>sel.appendChild(el('option',{value:j},v)));sel.addEventListener('change',()=>{st.sel[i]=parseInt(sel.value);render();});lab.appendChild(sel);f.appendChild(lab);});
-const rst=el('button',{type:'button'},'Reset filters');rst.addEventListener('click',()=>{st.range='all';st.from=0;st.to=C.periods.length-1;st.sel.fill(-1);sync();render();});f.appendChild(rst);}
-function sync(){const p=$('#preset');if(p)p.value=st.range;document.querySelectorAll('select[data-dim]').forEach(s=>{s.value=st.sel[+s.dataset.dim];});}
+if(C.has_time){const lab=el('label',{},'Period');const sel=el('select',{id:'preset','aria-label':'Date range'});[['all','All time'],['12','Last 12 '+C.grain.toLowerCase()+'s'],['6','Last 6 '+C.grain.toLowerCase()+'s'],['3','Last 3 '+C.grain.toLowerCase()+'s'],['custom','Custom range']].forEach(o=>sel.appendChild(el('option',{value:o[0]},o[1])));
+sel.addEventListener('change',()=>{const n=C.periods.length;if(sel.value!=='custom'){st.range=sel.value;st.from=sel.value==='all'?0:Math.max(0,n-parseInt(sel.value));st.to=n-1;tablePage=0;sync();render();}});lab.appendChild(sel);f.appendChild(lab);
+for(const [id,title,which] of [['period-from','From',0],['period-to','To',1]]){const rangeLabel=el('label',{},title);const rangeSelect=el('select',{id,'aria-label':title+' period'});C.periods.forEach((period,index)=>rangeSelect.appendChild(el('option',{value:index},period)));rangeSelect.value=String(which?st.to:st.from);rangeSelect.addEventListener('change',()=>{const index=parseInt(rangeSelect.value);if(which){st.to=Math.max(st.from,index);}else{st.from=Math.min(st.to,index);}st.range='custom';tablePage=0;sync();render();});rangeLabel.appendChild(rangeSelect);f.appendChild(rangeLabel);}}
+C.dims.forEach((d,i)=>{const lab=el('label',{},d.label);const sel=el('select',{'data-dim':i,'aria-label':d.label});sel.appendChild(el('option',{value:-1},'All'));d.values.forEach((v,j)=>sel.appendChild(el('option',{value:j},v)));sel.addEventListener('change',()=>{st.sel[i]=parseInt(sel.value);tablePage=0;render();});lab.appendChild(sel);f.appendChild(lab);});
+const rst=el('button',{type:'button'},'Reset All Filters');rst.addEventListener('click',()=>{st.range='all';st.from=0;st.to=C.periods.length-1;st.sel.fill(-1);tablePage=0;sync();render();});f.appendChild(rst);}
+function sync(){const p=$('#preset');if(p)p.value=st.range;const from=$('#period-from'),to=$('#period-to');if(from)from.value=String(st.from);if(to)to.value=String(st.to);document.querySelectorAll('select[data-dim]').forEach(s=>{s.value=st.sel[+s.dataset.dim];});}
 const tableToggles=new Map();
 function card(id,title,sub,tableFn){const c=$('#'+id);if(!c)return;const b=c.querySelector('button.tg');if(b&&!b.dataset.b){b.dataset.b=1;b.addEventListener('click',()=>{const t=c.querySelector('.tview');t.classList.toggle('hidden');c.querySelector('.cv').classList.toggle('hidden');b.textContent=t.classList.contains('hidden')?'Table view':'Chart view';});}}
-function render(){const rows=slice(-1);const pts=series(rows);tiles(rows,pts);
+function render(){const rows=slice(-1);const pts=series(rows);tiles(rows,pts);renderRecordTable(filteredRecords());
 if(C.has_time){lineChart($('#c-trend .cv'),pts);dataTable($('#c-trend .tview'),[C.grain,M.metric,M.rows_label],pts.map(p=>[p.label+(p.partial?' (partial)':''),fmt(p.v),p.n.toLocaleString()]));}
-C.dims.forEach((d,i)=>{const items=byDim(i);barChart($(`#c-dim${i} .cv`),items,i);dataTable($(`#c-dim${i} .tview`),[d.label,M.metric,M.rows_label],items.map(t=>[t.name,fmt(t.v),t.n.toLocaleString()]));});}
+C.dims.forEach((d,i)=>{const items=byDim(i);barChart($(`#c-dim${i} .cv`),items,i);dataTable($(`#c-dim${i} .tview`),[d.label,M.metric,M.rows_label],items.map(t=>[t.name,fmt(t.v),t.n.toLocaleString()]));});drawStatic();}
 // ---------- init ----------
 document.title=M.title;
-function drawStatic(){if(S.hist)histChart($('#c-hist .cv'),S.hist);}
+function drawStatic(){if(!S.hist)return;const metricKey=P.kpis[0]?.metric_key,values=filteredRecords().map(row=>Number(row[metricKey])).filter(Number.isFinite),counts=new Array(S.hist.counts.length).fill(0),edges=S.hist.edges;values.forEach(value=>{let index=edges.findIndex((edge,i)=>i<edges.length-1&&value>=edge&&value<edges[i+1]);if(value===edges[edges.length-1])index=counts.length-1;if(index>=0)counts[index]++;});histChart($('#c-hist .cv'),{...S.hist,counts});}
 buildControls();document.querySelectorAll('.card button.tg').forEach(b=>{const c=b.closest('.card');b.addEventListener('click',()=>{const t=c.querySelector('.tview'),v=c.querySelector('.cv');t.classList.toggle('hidden');v.classList.toggle('hidden');b.textContent=t.classList.contains('hidden')?'Table view':'Chart view';});});
 let rt;window.addEventListener('resize',()=>{clearTimeout(rt);rt=setTimeout(()=>{render();drawStatic();},120);});
+$('#download-csv').addEventListener('click',downloadCsv);$('#export-png').addEventListener('click',exportPng);
 render();drawStatic();
 if(S.hist){const rows=S.hist.counts.map((c,i)=>[fmt(S.hist.edges[i])+' – '+fmt(S.hist.edges[i+1]),c.toLocaleString()]);dataTable($('#c-hist .tview'),['Range','Rows'],rows);}
 })();
@@ -703,6 +723,7 @@ def _dimension_title(ctx: PackageContext, dimension: str, metric: str) -> str:
 def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     a = ctx.analysis
     f = a.fields
+    structured_payload = create_dashboard_payload(ctx)
     cube = build_cube(ctx)
     static = _static_sections(ctx)
     titles = ctx.chart_titles or {}
@@ -741,15 +762,17 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         f"<h1>{html.escape(metric_label)} dashboard</h1>",
         f"<div class='sub'>Run {html.escape(ctx.run_id)} · {html.escape(period)} · {html.escape(scope)} · generated {html.escape(ctx.generated_at)}</div></div>",
         f"<div class='actions'>{dq_chip}{date_exclusion_chip}"
-        f"<button type='button' onclick='window.print()'>Print</button></div></header>",
+        "<button type='button' id='download-csv'>Download Filtered CSV</button>"
+        "<button type='button' id='export-png'>Export Dashboard / Chart PNG</button>"
+        "<button type='button' onclick='window.print()'>Print / Save PDF</button></div></header>",
         ("<section class='audit-callout' aria-labelledby='audit-title'>"
          "<h2 id='audit-title'>Data Model / Audit</h2><h3>Metric verification &amp; row eligibility</h3><ul>"
          + "".join(f"<li>{html.escape(line)}</li>" for line in ctx.audit_lines()) + "</ul></section>"
          if ctx.audit_lines() else ""),
         _bluf_html(ctx),
         _executive_decisions_html(ctx),
-        "<div class='filters' id='filters' role='group' aria-label='Filters for KPIs and Core Trends'><div class='scope'><strong>Filters · KPIs &amp; Core Trends</strong><span class='muted'>Other sections use the full analyzed dataset, unfiltered.</span></div></div>",
-        "<div class='grid tiles' id='tiles' aria-live='polite'></div>",
+        "<div class='filters' id='filters' role='group' aria-label='Global dashboard filters'><div class='scope'><strong>Filters · KPIs &amp; Core Trends</strong><span class='muted'>Global filters synchronize all interactive totals, charts and drill-down rows.</span></div></div>",
+        "<section aria-labelledby='kpi-title'><h2 id='kpi-title'>Decision KPIs · selected value vs. prior complete period</h2><div class='grid tiles' id='tiles' aria-live='polite'></div></section>",
     ]
     if cube["has_time"]:
         trend_title = str(titles.get("trend") or f"Review {metric_label} change by {cube['grain'].lower()}.")
@@ -759,6 +782,13 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         for i, d in enumerate(cube["dims"]):
             parts.append(_card(f"c-dim{i}", _dimension_title(ctx, d['key'], metric_label), f"Top 10 of {len(d['values'])}"))
         parts.append("</div></section>")
+    columns = list(structured_payload["records"][0]) if structured_payload["records"] else []
+    parts.append(
+        "<section aria-labelledby='drill-title'><h2 id='drill-title'>Explore the filtered records</h2>"
+        "<div class='muted'>The table is paginated at 25 rows; strings are rendered as text and exports use the current filters.</div>"
+        "<div class='drill-controls'><span id='drill-count' class='muted' aria-live='polite'></span><div id='drill-pager'></div></div>"
+        f"<div id='drill-table' data-columns='{html.escape(json.dumps(columns), quote=True)}'></div></section>"
+    )
     parts.append("<section class='deep-dive' aria-labelledby='deep-dive-title'><h2 id='deep-dive-title'>Full-Dataset Deep Dives (Unfiltered)</h2><div class='muted'>These profiles, domain tables, insights, and recommendations use the full analyzed dataset and do not change with the filters above.</div>")
     two = []
     if static.get("hist"):
@@ -788,9 +818,25 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         parts.append(f"<section><h2>Top data issues</h2><div class='card'>{static['issues']}<div class='muted' style='margin-top:6px'>Full list: data_issues_register.csv</div></div></section>")
     parts.append(f"<section><h2>KPI definitions</h2><div class='card'>{static['kpidefs']}</div></section>")
     parts.append("</section>")
-    parts.append("<footer>Generated by DataPilot AI. Figures are computed from the cleaned data; outliers are flagged, never removed. See methodology.md and analysis_workbook.xlsx (Reconciliation tab) for tie-outs.</footer>")
+    definitions = "".join(f"<li><strong>{html.escape(item['label'])}:</strong> {html.escape(item['definition'])}</li>"
+                          for item in structured_payload["metadata"]["kpi_definitions"])
+    caveats = "".join(f"<li>{html.escape(caveat)}</li>" for caveat in structured_payload["metadata"]["caveats"])
+    parts.append(
+        "<footer class='governance-footer'><h2>Governance &amp; Reconciliation</h2><ul class='governance'>"
+        f"<li><strong>Last refresh (UTC):</strong> {html.escape(structured_payload['metadata']['generated_at'])}</li>"
+        f"<li><strong>Data source:</strong> {html.escape(structured_payload['metadata']['data_source'])}</li>"
+        f"<li><strong>Sample size:</strong> n = {structured_payload['metadata']['row_count_clean']:,} cleaned rows"
+        f" ({structured_payload['metadata']['row_count_raw']:,} raw rows)</li>"
+        f"<li><strong>KPI definitions:</strong><ul>{definitions}</ul></li>"
+        f"<li><strong>Known caveats:</strong><ul>{caveats or '<li>None recorded.</li>'}</ul></li>"
+        "</ul><p>Figures are computed from cleaned data. Compare against analysis_workbook.xlsx (Reconciliation tab).</p></footer>"
+    )
     parts.append("<div class='tt' id='tt' role='tooltip'></div></div>")
-    parts.append(f"<script type='application/json' id='dp-data'>{_safe_json(payload)}</script><script>{JS}</script></body></html>")
+    parts.append(
+        f"<script type='application/json' id='dp-data'>{_safe_json(payload)}</script>"
+        f"<script type='application/json' id='dashboard-payload'>{_safe_json(structured_payload)}</script>"
+        f"<script>{JS}</script></body></html>"
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(parts), encoding="utf-8")
     return path

@@ -642,14 +642,11 @@ def _build_executive_narrative(ctx) -> str:
     metric_total = None
     for k in a.kpis:
         if k.get("key") in ("metric_total", "total_gmv", "Total Revenue"):
-            metric_total = k.get("value")
+            metric_total = k
             break
 
-    if metric_total:
-        if "£" in str(metric_total) or "$" in str(metric_total):
-            kpi_parts.append(f"{metric_total} net revenue generated")
-        elif isinstance(metric_total, (int, float)):
-            kpi_parts.append(f"£{metric_total:,.2f} net revenue generated")
+    if metric_total and isinstance(metric_total.get("value"), (int, float)):
+        kpi_parts.append(f"{metric_total['value']:,.2f} net revenue generated")
 
     # Get total orders
     total_orders = None
@@ -712,6 +709,7 @@ def build_executive_presentation(
     from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
     from pptx.enum.shapes import MSO_SHAPE
     import re
+    from .analyst_package.presentation_format import presentation_kpi_display, source_currency_text
 
     images = images or []
     image_paths = [Path(item) for item in images]
@@ -756,7 +754,7 @@ def build_executive_presentation(
         tf = txBox.text_frame
         tf.word_wrap = True
         p = tf.paragraphs[0]
-        p.text = text
+        p.text = source_currency_text(text)
         p.font.size = Pt(font_size)
         p.font.bold = bold
         p.font.color.rgb = color
@@ -772,7 +770,7 @@ def build_executive_presentation(
         p = tf.paragraphs[0]
         for run_data in runs:
             run = p.add_run()
-            run.text = run_data.get("text", "")
+            run.text = source_currency_text(run_data.get("text", ""))
             run.font.size = Pt(run_data.get("size", 14))
             run.font.bold = run_data.get("bold", False)
             run.font.italic = run_data.get("italic", False)
@@ -856,7 +854,7 @@ def build_executive_presentation(
     for i, kpi in enumerate(ctx.analysis.kpis[:4]):
         x = Inches(0.6) + i * (kpi_width + kpi_gap)
         add_callout_box(slide, x, kpi_y, kpi_width, kpi_height,
-                        kpi["name"], kpi["display"], kpi["definition"])
+                        kpi["name"], presentation_kpi_display(kpi), source_currency_text(kpi["definition"]))
 
     # Data Quality Score
     if ctx.overall_dq.get("after") is not None:
@@ -981,14 +979,14 @@ def build_executive_presentation(
             vals = [
                 str(row.get("StockCode", "")),
                 str(row.get("Description", ""))[:28],
-                f"£{float(row.get('Total Revenue', 0)):,.2f}",
+                f"{float(row.get('Total Revenue', 0)):,.2f}",
                 f"{int(row.get('Units Sold', 0)):,}",
                 f"{float(row.get('Revenue Share %', 0)):.2f}%",
                 f"{float(row.get('Cumulative Pareto %', 0)):.2f}%"
             ]
             for j, v in enumerate(vals):
                 cell = t.cell(i, j)
-                cell.text = v
+                cell.text = source_currency_text(v)
                 cell.fill.solid()
                 cell.fill.fore_color.rgb = RGBColor.from_string("F7FAFC") if i % 2 == 0 else WHITE
                 p = cell.text_frame.paragraphs[0]
@@ -1000,7 +998,7 @@ def build_executive_presentation(
                 cell.vertical_anchor = MSO_ANCHOR.MIDDLE
 
         bullets = [
-            f"• Leader: {top_sku} generates £{top_rev:,.2f} ({top_share:.2f}% of sales).",
+            f"• Leader: {top_sku} generates {top_rev:,.2f} ({top_share:.2f}% of sales).",
             f"• SKU Pareto: Top 20 products account for {top20_share:.1f}% of catalog revenue.",
             f"• Order Velocity: {int(pr_df.iloc[0]['Order Count']):,} distinct transactions for top SKU alone.",
             "• Inventory Strategy: Implement Tier-1 automated safety stock reordering to prevent stockouts on top 20 hero SKUs."

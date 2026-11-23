@@ -72,7 +72,7 @@ def test_ask_api_isolates_context_to_requested_run(tmp_path: Path, monkeypatch):
 
     captured_context = {}
 
-    async def route_only_active(_question, context_json, _settings):
+    async def route_only_active(_question, context_json, _settings, **_kwargs):
         captured_context.update(json.loads(context_json))
         return {"answer": "The active run contains 11 rows [E1].", "provider": "groq", "model": "test"}
 
@@ -364,7 +364,6 @@ def test_ask_api_reuses_evidence_for_normalized_question(tmp_path: Path, monkeyp
 @pytest.mark.parametrize("question", [
     "Which month had the highest revenue?",
     "How many At-Risk customers are there?",
-    "What is the total profit margin?",
     "Based on this dataset, what are the top 3 data-backed actions to grow revenue and reduce risk?",
 ])
 def test_ask_api_routes_groq_questions_with_full_verified_evidence(tmp_path: Path, monkeypatch, question):
@@ -391,6 +390,10 @@ def test_ask_api_routes_groq_questions_with_full_verified_evidence(tmp_path: Pat
         {"label": "Top category and payment breakdowns", "facts": {"top_categories": "books", "top_payment_methods": "credit_card"}},
         {"label": "Pipeline audit reconciliation", "facts": {"source_rows": 10, "retained_rows": 8}},
     ])
+    async def no_live_query(*_args, **_kwargs):
+        return {"sql": None, "provider": "groq", "model": "test"}
+
+    monkeypatch.setattr(api, "generate_readonly_sql", no_live_query)
     api._cached_question_evidence.cache_clear()
     api._cached_ask_run_context.cache_clear()
     seen_contexts = []
@@ -416,6 +419,481 @@ def test_ask_api_routes_groq_questions_with_full_verified_evidence(tmp_path: Pat
         "Top category and payment breakdowns",
         "Pipeline audit reconciliation",
     } <= labels
+
+
+def _write_ask_parquet(run_dir: Path, create_sql: str, filename: str = "master_analytics.parquet") -> Path:
+    parquet_path = run_dir / filename
+    connection = duckdb.connect(database=":memory:")
+    try:
+        connection.execute(create_sql)
+        connection.execute(
+            f"COPY ask_source TO '{parquet_path.as_posix()}' (FORMAT PARQUET)"
+        )
+    finally:
+        connection.close()
+    return parquet_path
+
+
+def test_ask_requires_live_sql_for_columns_categories_and_aggregations():
+    columns = [
+        {"name": "Contract", "type": "VARCHAR"},
+        {"name": "InternetService", "type": "VARCHAR"},
+        {"name": "Churn", "type": "VARCHAR"},
+    ]
+    categories = {
+        "Contract": ["Month-to-month", "One year", "Two year"],
+        "InternetService": ["Fiber optic", "DSL", "No"],
+        "Churn": ["Yes", "No"],
+    }
+
+    assert api._ask_requires_dynamic_sql("Tell me about Contract", columns)
+    assert api._ask_requires_dynamic_sql("How many rows are there?")
+    assert api._ask_requires_dynamic_sql("How many customers have Fiber optic?", columns, categories)
+
+
+def test_ask_skips_stage_one_for_cached_executive_questions_but_not_slices():
+    columns = [
+        {"name": "revenue", "type": "DOUBLE"},
+        {"name": "Country", "type": "VARCHAR"},
+    ]
+    categories = {"Country": ["Germany", "France"]}
+    evidence = {"evidence": [{"id": "E1", "label": "Run summary", "facts": {"total_revenue": 10}}]}
+
+    assert not api._ask_requires_dynamic_sql(
+        "Give me an executive summary of revenue in this dataset",
+        columns,
+        categories,
+        evidence,
+    )
+    assert not api._ask_requires_dynamic_sql(
+        "What recommendations do you have to improve revenue?",
+        columns,
+        categories,
+        evidence,
+    )
+    assert api._ask_requires_dynamic_sql(
+        "Summarize revenue by country",
+        columns,
+        categories,
+        evidence,
+    )
+    assert api._ask_requires_dynamic_sql(
+        "What insights do you see for Germany?",
+        columns,
+        categories,
+        evidence,
+    )
+
+
+def test_ask_dataset_context_cache_is_scoped_by_workspace_and_run(tmp_path: Path, monkeypatch):
+    run_id = "run_20261120_190000"
+    first_run = tmp_path / "workspace_a" / run_id
+    second_run = tmp_path / "workspace_b" / run_id
+    first_run.mkdir(parents=True)
+    second_run.mkdir(parents=True)
+    calls = []
+
+    def build_context(dataset_path, **_kwargs):
+        calls.append(str(dataset_path))
+        return {"context": {"source": str(dataset_path)}, "query_schema": {"columns": []}}
+
+    monkeypatch.setattr(api, "build_compact_dataset_context", build_context)
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+
+    def cached_for(run_dir):
+        dataset_path = run_dir / "master_analytics.parquet"
+        return api._cached_ask_dataset_context(
+            str(run_dir.parent),
+            run_id,
+            str(run_dir),
+            str(dataset_path),
+            "data-fingerprint",
+            "metadata-fingerprint",
+        )
+
+    first_result = cached_for(first_run)
+    assert cached_for(first_run) is first_result
+    cached_for(second_run)
+
+    assert calls == [
+        str(first_run / "master_analytics.parquet"),
+        str(second_run / "master_analytics.parquet"),
+    ]
+
+
+def test_ask_uses_deterministic_fallback_when_groq_is_unconfigured(tmp_path: Path, monkeypatch):
+    run_id = "run_20261119_120003"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    _write_ask_parquet(
+        run_dir,
+        "CREATE TABLE ask_source AS SELECT 1 AS visible_value UNION ALL SELECT 2",
+    )
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="",
+    ))
+    monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
+        "row_count": 2,
+        "columns": [],
+        "evidence": [{"id": "E1", "label": "Dataset size", "facts": {"row_count": 2}}],
+    })
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+
+    response = api.ask_dataset(api.AskRequest(
+        question="How many rows?",
+        run_id=run_id,
+    ))
+
+    assert response["provider"] == "local-deterministic"
+    assert response["answer"] == "The dataset contains 2 rows [E1]."
+
+
+@pytest.mark.parametrize(
+    ("question", "create_sql", "query_sql", "expected_rows", "expected_answer"),
+    [
+        (
+            "What is the churn rate for Month-to-month customers with Fiber optic?",
+            """CREATE TABLE ask_source AS SELECT * FROM (VALUES
+                ('Month-to-month', 'Fiber optic', 'Yes'),
+                ('Month-to-month', 'Fiber optic', 'No'),
+                ('Month-to-month', 'DSL', 'Yes'),
+                ('One year', 'Fiber optic', 'No'),
+                ('Two year', 'DSL', 'No'),
+                ('Two year', 'No', 'Yes'),
+                ('One year', 'No', 'No'),
+                ('Two year', 'Fiber optic', 'No')
+            ) AS t(Contract, InternetService, Churn)""",
+            """SELECT ROUND(CAST(SUM(CASE WHEN "Churn" = 'Yes' THEN 1 ELSE 0 END) AS DOUBLE)
+                * 100.0 / NULLIF(COUNT(*) FILTER (
+                    WHERE "Contract" = 'Month-to-month' AND "InternetService" = 'Fiber optic'
+                ), 0), 2) AS churn_rate_pct, COUNT(*) AS customers
+                FROM active_dataset
+                WHERE "Contract" = 'Month-to-month' AND "InternetService" = 'Fiber optic'""",
+            [{"churn_rate_pct": 50.0, "customers": 2}],
+            "50.00%",
+        ),
+        (
+            "How many orders in Germany had revenue above 500?",
+            """CREATE TABLE ask_source AS SELECT * FROM (VALUES
+                ('Germany', 700.0), ('Germany', 400.0), ('Germany', 800.0), ('France', 900.0)
+            ) AS t(Country, revenue)""",
+            """SELECT COUNT(*) AS order_count FROM active_dataset
+                WHERE "Country" = 'Germany' AND "revenue" > 500""",
+            [{"order_count": 2}],
+            "2 orders",
+        ),
+    ],
+)
+def test_ask_executes_live_filtered_duckdb_query(
+    tmp_path: Path,
+    monkeypatch,
+    question,
+    create_sql,
+    query_sql,
+    expected_rows,
+    expected_answer,
+):
+    run_id = "run_20261119_120000"
+    run_dir = tmp_path / "telco-workspace" / run_id
+    run_dir.mkdir(parents=True)
+    filename = "cleaned.parquet" if "churn rate" in question.casefold() else "master_analytics.parquet"
+    _write_ask_parquet(run_dir, create_sql, filename)
+    if "churn rate" in question.casefold():
+        (run_dir / "analysis_summary.json").write_text(
+            json.dumps({"kpis": [{"name": "churn_rate_pct", "value": 99.0}]}),
+            encoding="utf-8",
+        )
+    sibling = tmp_path / "run_20261119_120099"
+    sibling.mkdir()
+    _write_ask_parquet(
+        sibling,
+        "CREATE TABLE ask_source AS SELECT 'sibling-only' AS sibling_secret",
+    )
+    (sibling / "analysis_summary.json").write_text(
+        json.dumps({"key_insights": ["sibling-only summary"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+    monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
+        "row_count": 4,
+        "columns": [],
+        "evidence": [{"id": "E1", "label": "Active run row count", "facts": {"row_count": 4}}],
+    })
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    generated_contexts = []
+    live_ids = []
+
+    async def generate_sql(_question, context_json, _settings, **_kwargs):
+        generated_contexts.append(json.loads(context_json))
+        return {"sql": query_sql, "provider": "groq", "model": "test"}
+
+    async def synthesize(_question, context_json, _settings, **_kwargs):
+        context = json.loads(context_json)
+        live = next(
+            item for item in context["question_evidence"]
+            if item["label"] == "Live DuckDB analytical query result"
+        )
+        assert live["facts"]["rows"] == expected_rows
+        live_ids.append(live["id"])
+        if "churn rate" in question.casefold():
+            return {
+                "answer": (
+                    "If you run a query that filters on Contract and InternetService, the summary "
+                    "does not include a pre-computed churn rate."
+                ),
+                "provider": "groq",
+                "model": "test",
+            }
+        detail = (
+            f"The churn rate is {expected_answer}"
+            if "churn rate" in question.casefold()
+            else f"The verified count is {expected_answer}"
+        )
+        text = f"{detail} [E{len(context['question_evidence'])}]."
+        return {"answer": text, "provider": "groq", "model": "test"}
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_sql)
+    monkeypatch.setattr(api, "route_dataset_chat", synthesize)
+    response = api.ask_dataset(api.AskRequest(question=question, run_id=run_id))
+
+    assert response["provider"] == "groq"
+    assert response["answer"].startswith("The ")
+    assert generated_contexts[0]["run_id"] == run_id
+    assert generated_contexts[0]["table_name"] == "active_dataset"
+    assert "sibling_secret" not in json.dumps(generated_contexts[0])
+    assert "sibling-only" not in json.dumps(generated_contexts[0])
+    assert {column["name"] for column in generated_contexts[0]["columns"]} >= (
+        {"Contract", "InternetService", "Churn"}
+        if "churn rate" in question.casefold()
+        else {"Country", "revenue"}
+    )
+    if "Germany" in question:
+        assert "Germany" in json.dumps(generated_contexts[0]["categorical_samples"])
+    else:
+        categorical_samples = generated_contexts[0]["categorical_samples"]
+        assert {key: set(values) for key, values in categorical_samples.items()} == {
+            "Contract": {"Month-to-month", "One year", "Two year"},
+            "InternetService": {"Fiber optic", "DSL", "No"},
+            "Churn": {"Yes", "No"},
+        }
+        assert generated_contexts[0]["verified_run_summary"]["kpis"][0]["value"] == 99.0
+        assert response["answer"] == (
+            f"The live DuckDB query returned churn rate pct: 50.00%, customers: 2 [{live_ids[0]}]."
+        )
+
+
+def test_ask_executes_distribution_summary_for_high_cardinality_variation(tmp_path: Path, monkeypatch):
+    run_id = "run_20261120_161804"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    _write_ask_parquet(
+        run_dir,
+        """CREATE TABLE ask_source AS
+        SELECT Invoice, CAST(revenue AS DOUBLE) AS revenue FROM (VALUES
+            ('INV-001', 10.0), ('INV-001', 20.0),
+            ('INV-002', 5.0), ('INV-002', 15.0),
+            ('INV-003', 40.0), ('INV-004', 10.0),
+            ('INV-005', 50.0), ('INV-006', 60.0)
+        ) AS t(Invoice, revenue)""",
+    )
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+    monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
+        "row_count": 8, "columns": [], "evidence": [],
+    })
+    monkeypatch.setattr(api, "generate_readonly_sql", lambda *_args, **_kwargs: pytest.fail(
+        "A named-entity variation query should use the verified distribution query",
+    ))
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    executed_queries = []
+
+    execute_query = api.execute_read_only_analytical_query
+
+    def record_query(path, sql, **kwargs):
+        executed_queries.append((Path(path), sql, kwargs.get("columns")))
+        return execute_query(path, sql, **kwargs)
+
+    async def synthesize(_question, context_json, _settings, **_kwargs):
+        context = json.loads(context_json)
+        live = next(
+            item for item in context["question_evidence"]
+            if item["label"] == "Live DuckDB analytical query result"
+        )
+        row = live["facts"]["rows"][0]
+        assert row["entity_count"] == 6
+        assert row["median_entity_total"] == 35.0
+        assert len(json.loads(row["top_5_entities"])) == 5
+        return {
+            "answer": f"Revenue varies by Invoice based on the verified distribution [{live['id']}].",
+            "provider": "groq",
+            "model": "test",
+        }
+
+    monkeypatch.setattr(api, "execute_read_only_analytical_query", record_query)
+    monkeypatch.setattr(api, "route_dataset_chat", synthesize)
+    response = api.ask_dataset(api.AskRequest(
+        question="How does revenue vary by Invoice?",
+        run_id=run_id,
+    ))
+
+    assert response["provider"] == "groq"
+    assert response["answer"].startswith("Revenue varies by Invoice")
+    assert len(executed_queries) == 1
+    source_path, sql, columns = executed_queries[0]
+    assert source_path.name == "master_analytics.parquet"
+    assert {column["name"]: column["type"] for column in columns} == {
+        "Invoice": "VARCHAR",
+        "revenue": "DOUBLE",
+    }
+    sql_folded = " ".join(sql.casefold().split())
+    for requirement in (
+        "count(distinct entity)",
+        "min(entity_total)",
+        "percentile_cont(0.25)",
+        "median(entity_total)",
+        "avg(entity_total)",
+        "percentile_cont(0.75)",
+        "max(entity_total)",
+        "stddev(entity_total)",
+        "limit 5",
+    ):
+        assert requirement in sql_folded
+
+
+@pytest.mark.parametrize("filename", [
+    "cleaned.parquet",
+    "fact_telco_customers.parquet",
+    "cleaned_telco_customers.csv",
+])
+def test_ask_resolves_cleaned_sources_under_workspace_runs(tmp_path: Path, monkeypatch, filename):
+    run_id = "run_20261119_120050"
+    run_dir = tmp_path / "telco-workspace" / run_id
+    run_dir.mkdir(parents=True)
+    if filename.endswith(".csv"):
+        source = run_dir / filename
+        source.write_text(
+            "Contract,InternetService,Churn\nMonth-to-month,Fiber optic,Yes\n",
+            encoding="utf-8",
+        )
+    else:
+        source = _write_ask_parquet(
+            run_dir,
+            """CREATE TABLE ask_source AS SELECT * FROM (VALUES
+                ('Month-to-month', 'Fiber optic', 'Yes')
+            ) AS t(Contract, InternetService, Churn)""",
+            filename,
+        )
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+
+    assert api._run_directory(run_id) == run_dir.resolve()
+    assert api._ask_dataset_path(run_dir) == source.resolve()
+
+
+def test_ask_repairs_duckdb_column_error_once(tmp_path: Path, monkeypatch):
+    run_id = "run_20261119_120001"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    _write_ask_parquet(run_dir, """CREATE TABLE ask_source AS SELECT * FROM (VALUES
+        ('Germany', 700.0), ('Germany', 400.0), ('France', 900.0)
+    ) AS t("Country Name", revenue)""")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+    monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
+        "row_count": 3, "columns": [], "evidence": [],
+    })
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    generation_calls = []
+
+    async def generate_sql(_question, context_json, _settings, **kwargs):
+        generation_calls.append(kwargs)
+        if kwargs.get("repair_error"):
+            assert "Parser Error" in kwargs["repair_error"] or "Binder Error" in kwargs["repair_error"]
+            assert kwargs["previous_sql"]
+            assert "Country Name" in context_json
+            return {
+                "sql": """SELECT COUNT(*) AS order_count FROM active_dataset
+                    WHERE "Country Name" = 'Germany' AND "revenue" > 500""",
+                "provider": "groq",
+                "model": "test",
+            }
+        return {
+            "sql": "SELECT COUNT(*) AS order_count FROM active_dataset WHERE Country Name = 'Germany'",
+            "provider": "groq",
+            "model": "test",
+        }
+
+    async def synthesize(_question, context_json, _settings, **_kwargs):
+        context = json.loads(context_json)
+        live = next(
+            item for item in context["question_evidence"]
+            if item["label"] == "Live DuckDB analytical query result"
+        )
+        assert live["facts"]["rows"] == [{"order_count": 1}]
+        live_id = live["id"]
+        return {"answer": f"There was 1 matching order [{live_id}].", "provider": "groq", "model": "test"}
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_sql)
+    monkeypatch.setattr(api, "route_dataset_chat", synthesize)
+    response = api.ask_dataset(api.AskRequest(
+        question="How many orders in Germany had revenue above 500?",
+        run_id=run_id,
+    ))
+
+    assert response["answer"].startswith("There was 1 matching order")
+    assert len(generation_calls) == 2
+    assert generation_calls[1]["repair_error"]
+
+
+@pytest.mark.parametrize("question", [
+    "What is the profit margin?",
+    "How much was marketing spend?",
+])
+def test_ask_refuses_metrics_absent_from_active_schema(tmp_path: Path, monkeypatch, question):
+    run_id = "run_20261119_120002"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    _write_ask_parquet(run_dir, """CREATE TABLE ask_source AS SELECT * FROM (VALUES
+        (2, 10.0), (3, 15.0)
+    ) AS t(Quantity, Price)""")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+    monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
+        "row_count": 2, "columns": [], "evidence": [],
+    })
+    monkeypatch.setattr(api, "generate_readonly_sql", lambda *_args, **_kwargs: pytest.fail(
+        "A missing metric should be refused before SQL generation",
+    ))
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+
+    response = api.ask_dataset(api.AskRequest(question=question, run_id=run_id))
+
+    assert response["provider"] == "schema-validation"
+    assert "cannot" in response["answer"].casefold()
+    assert "Quantity" in response["answer"]
+    assert "Price" in response["answer"]
+    assert not any(token in response["answer"] for token in ("£", "$"))
 
 
 def test_ask_starters_prioritize_business_fields_and_skip_identifiers():

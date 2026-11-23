@@ -3,7 +3,7 @@
 Production-grade Matplotlib / Seaborn visualization engine implementing Senior BI standards:
 - 300 DPI publication resolution with explicit PIL metadata verification.
 - Executive color palettes (Corporate Slate Blue, Deep Teal, Charcoal, Coral accent).
-- Formatted numerical values on axes and explicit data labels on bars/points (e.g. '$1.2M', '15.2%').
+- Formatted numerical values on axes and explicit data labels on bars/points (e.g. '1.2M', '15.2%').
 - Dynamic subtitles communicating headline analytical takeaways.
 - Axis headroom padding to guarantee zero label truncation or clipping.
 """
@@ -40,8 +40,8 @@ AMBER_ACCENT = "#D97706"
 DPI = 300
 
 
-def _fmt_compact(val: float | int | None, prefix: str = "$") -> str:
-    """Format compact numbers: 1_250_000 -> '$1.25M', 45_000 -> '$45.0K'."""
+def _fmt_compact(val: float | int | None, prefix: str = "") -> str:
+    """Format compact source units: 1_250_000 -> '1.25M', 45_000 -> '45.0K'."""
     if val is None or (isinstance(val, float) and math.isnan(val)):
         return "N/A"
     sign = "-" if val < 0 else ""

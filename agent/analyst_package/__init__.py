@@ -6,6 +6,7 @@ artifacts an enterprise analyst would hand over with a dataset:
 
     analysis_workbook.xlsx          multi-tab Excel workbook (summary, KPIs, trend, segments, quality, ...)
     interactive_dashboard.html      self-contained interactive dashboard
+    dashboard_payload.json          schema-validated five-key dashboard data payload
     excel_interactive_dashboard.xlsx  filterable Excel dashboard plus category, freight, delivery and cohort tabs
     executive_insight_report.pdf/.md  written business report with findings, charts, recommendations
     analysis_notebook.ipynb         commented, re-runnable Jupyter notebook of the analysis
@@ -29,7 +30,7 @@ import time
 import traceback
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -38,6 +39,7 @@ import pandas as pd
 from . import deck as _deck
 from .context import PackageContext
 from .dashboard_html import build_dashboard_html
+from .dashboard_payload import build_dashboard_payload
 from .docs import (analysis_sql, build_assumptions, build_dictionary, deliverables_index, kpi_definitions, lineage_md, make_charts,
                    reconcile)
 from .engine import (Analysis, analyze, as_jsonable, compute_product_revenue, detect_fields, impact_effort_lines, is_sensitive)
@@ -76,6 +78,7 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
     "chart_distribution.png",
     "chart_trend.png",
     "interactive_dashboard.html",
+    "dashboard_payload.json",
     "analysis_workbook.xlsx",
 )
 
@@ -312,7 +315,8 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
         analysis_columns = _get_analysis_columns(header)
         row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
         # First get the true source row count
-        source_rows = sum(1 for _ in open(path)) - 1  # subtract header
+        with path.open(encoding="utf-8") as source_file:
+            source_rows = sum(1 for _ in source_file) - 1  # subtract header
         df = pd.read_csv(path, low_memory=False, nrows=row_limit + 1, usecols=analysis_columns)
         sampled = source_rows > row_limit
         if sampled:
@@ -763,7 +767,9 @@ def build_analyst_package(
         return status
 
     ctx = PackageContext(
-        run_dir=run_dir, run_id=run_id, generated_at=datetime.now().strftime("%Y-%m-%d %H:%M"), input_files=list(input_files or []),
+        run_dir=run_dir, run_id=run_id,
+        generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        input_files=list(input_files or []),
         analysis=analysis, frame=frame, safe_columns=[c for c in frame.columns if not is_sensitive(c)], gate_status=gate_status or "n/a",
         quality_status=quality_status or "n/a", fact_table=fact_table, domain=domain, relationships=list(applied_relationships or []),
         source_row_count=source_row_count,
@@ -961,11 +967,12 @@ def build_analyst_package(
     artifact_tasks: dict[str, Callable[[], Any]] = {
         "Excel workbook": lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx),
         "Interactive dashboard": lambda: build_dashboard_html(run_dir / "interactive_dashboard.html", ctx),
+        "Structured dashboard payload": lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx),
         "Excel interactive dashboard": lambda: build_excel_dashboard(run_dir / "excel_interactive_dashboard.xlsx", ctx),
         "Executive insight report": lambda: build_executive_report(run_dir, ctx),
         "Analysis notebook": lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, analysis_csv),
     }
-    with ThreadPoolExecutor(max_workers=min(5, len(artifact_tasks))) as pool:
+    with ThreadPoolExecutor(max_workers=min(6, len(artifact_tasks))) as pool:
         futures = {pool.submit(guard, name, build): name for name, build in artifact_tasks.items()}
         for future in as_completed(futures):
             name = futures[future]
@@ -976,6 +983,7 @@ def build_analyst_package(
                 output_name = {
                     "Excel workbook": "analysis_workbook.xlsx",
                     "Interactive dashboard": "interactive_dashboard.html",
+                    "Structured dashboard payload": "dashboard_payload.json",
                     "Excel interactive dashboard": "excel_interactive_dashboard.xlsx",
                     "Analysis notebook": "analysis_notebook.ipynb",
                 }[name]
@@ -1021,7 +1029,7 @@ def build_analyst_package(
             # Don't fail the whole package on QA failure, just warn
 
     # Build final status dict for strict validation
-    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     # Ensure analyst_package_status.json is in files list before validation
     files_with_status = sorted(set(status["files"]) | {"analyst_package_status.json"})
     final_status = {

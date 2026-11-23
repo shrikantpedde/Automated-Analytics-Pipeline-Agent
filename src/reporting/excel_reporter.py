@@ -141,8 +141,8 @@ def _write_kpi_cards(ws, start_row: int, kpis: dict[str, Any], card_width: int =
         c3.alignment = CENTER
 
 
-def fmt_currency(val: float | int | None, prefix: str = "$") -> str:
-    """Format currency: 1250000.5 -> '$1,250,000.50'."""
+def fmt_currency(val: float | int | None, prefix: str = "") -> str:
+    """Format source-currency units: 1250000.5 -> '1,250,000.50'."""
     if val is None or (isinstance(val, float) and (val != val)):  # NaN check
         return f"{prefix}0.00"
     v = float(val)

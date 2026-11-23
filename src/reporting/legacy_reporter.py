@@ -135,7 +135,7 @@ class ExecutiveReportCompiler:
         top_cat = kpis.get("top_category", "Core category")
         top_share = float(kpis.get("top_category_share", 0.1) * 100.0)
         total_gmv = float(kpis.get("total_gmv", 0.0))
-        gmv_fmt = f"${total_gmv:,.2f}" if total_gmv > 1000 else f"R$ {total_gmv:,.2f}"
+        gmv_fmt = f"{total_gmv:,.2f}"
         orders_count = int(kpis.get("orders", 0))
 
         b_txt = box_p.add_run(
@@ -209,9 +209,9 @@ class ExecutiveReportCompiler:
                 row_cells = cat_table.add_row().cells
                 row_cells[0].text = str(r[c_col]).replace("_", " ").title()
                 rev_v = float(r[r_col])
-                row_cells[1].text = f"${rev_v:,.2f}" if rev_v > 1000 else f"R$ {rev_v:,.2f}"
+                row_cells[1].text = f"{rev_v:,.2f}"
                 row_cells[2].text = f"{int(r[o_col]):,}"
-                row_cells[3].text = f"${float(r[a_col]):,.2f}"
+                row_cells[3].text = f"{float(r[a_col]):,.2f}"
                 s_val = float(r[s_col])
                 if s_val < 1.0:
                     s_val *= 100.0
@@ -262,7 +262,7 @@ class ExecutiveReportCompiler:
                 "Regional Fulfillment Hub Deployment",
                 "Delivery SLA breach rate of 8.1% concentrated in peripheral states (AM, AL, AC); freight drag 14.2% on GMV",
                 "Establish cross-dock nodes in Southeast & South corridors; negotiate regional carrier SLAs; implement dynamic routing",
-                "+18.5% Net Margin ($2.5M annual); -22% avg delivery days",
+                "+18.5% Net Margin (2.5M source units annual); -22% avg delivery days",
                 "Medium (carrier dependency)",
                 "High / 90-120 Days",
             ),
@@ -270,15 +270,15 @@ class ExecutiveReportCompiler:
                 "VIP Merchant Tier Program",
                 "Top category (health_beauty) captures 9.3% GMV; 80% of revenue from top 15 categories (Pareto)",
                 "Launch tiered vendor benefits: preferential placement, reduced commission, co-marketing funds for top 50 sellers",
-                "+8.5% GMV Uplift ($1.1M incremental); +12% seller retention",
+                "+8.5% GMV Uplift (1.1M source units incremental); +12% seller retention",
                 "Low (internal execution)",
                 "High / 30-60 Days",
             ),
             (
                 "Automated Retention Lifecycle Flows",
-                "Repeat customer rate only 3.0%; RFM shows 42% customers in 'Lost' segment; CLV R$ 142",
+                "Repeat customer rate only 3.0%; RFM shows 42% customers in 'Lost' segment; CLV 142 source units",
                 "Deploy 30/60/90-day post-purchase email/SMS replenishment triggers for consumables; loyalty tier unlocks",
-                "+24% CLV (R$ 34/customer); +18% repeat rate within 6 months",
+                "+24% CLV (34 source units/customer); +18% repeat rate within 6 months",
                 "Low (marketing automation)",
                 "High / 30-45 Days",
             ),
@@ -286,15 +286,15 @@ class ExecutiveReportCompiler:
                 "Tail SKU Rationalization & Margin Recovery",
                 "Bottom 40 categories contribute <5% GMV but 35% catalog maintenance cost; freight drag up to 28%",
                 "Automated SKU health scoring (velocity, margin, return rate); sunset <5 orders/quarter; consolidate variants",
-                "12-15% Catalog Cost Reduction (R$ 380K); +2.1% platform margin",
+                "12-15% Catalog Cost Reduction (380K source units); +2.1% platform margin",
                 "Low (data-driven)",
                 "Medium / 60-90 Days",
             ),
             (
                 "Cross-Category Bundling Engine",
-                "AOV R$ 137; category affinity analysis shows health_beauty + perfumery + baby have 3.2x co-purchase rate",
+                "AOV 137 source units; category affinity analysis shows health_beauty + perfumery + baby have 3.2x co-purchase rate",
                 "ML-driven bundle recommendations at checkout; dynamic discount on 2nd category; A/B test placement",
-                "+12% AOV (R$ 16.4); +6.8% items per order",
+                "+12% AOV (16.4 source units); +6.8% items per order",
                 "Medium (ML model deployment)",
                 "Medium / 60-90 Days",
             ),
@@ -407,7 +407,7 @@ class ExecutiveReportCompiler:
         top_cat = kpis.get("top_category", "Core Category")
         top_share = float(kpis.get("top_category_share", 0.1) * 100.0)
         total_gmv = float(kpis.get("total_gmv", 0.0))
-        gmv_fmt = f"${total_gmv:,.2f}" if total_gmv > 1000 else f"R$ {total_gmv:,.2f}"
+        gmv_fmt = f"{total_gmv:,.2f}"
         orders_count = int(kpis.get("orders", 0))
 
         verdict_text = (
@@ -473,7 +473,7 @@ class ExecutiveReportCompiler:
                     s_val *= 100.0
                 table_rows.append([
                     str(r[c_col]).replace("_", " ").title()[:24],
-                    f"${rev_v:,.2f}" if rev_v > 1000 else f"R$ {rev_v:,.2f}",
+                    f"{rev_v:,.2f}",
                     f"{int(r[o_col]):,}",
                     f"{s_val:.2f}%",
                     f"{float(r[q_col]):+.2f}%",
@@ -518,7 +518,7 @@ class ExecutiveReportCompiler:
                 "Regional Fulfillment Hubs",
                 "SLA breach 8.1% in AM/AL/AC; 14.2% freight drag",
                 "Cross-dock nodes in SE/South; dynamic carrier routing",
-                "+18.5% Net Margin ($2.5M/yr); -22% delivery days",
+                "+18.5% Net Margin (2.5M source units/yr); -22% delivery days",
                 "Medium",
                 "High / 90-120d",
             ],
@@ -526,15 +526,15 @@ class ExecutiveReportCompiler:
                 "VIP Merchant Tier Program",
                 "Top cat 9.3% GMV; 80% revenue from top 15 cats",
                 "Tiered vendor benefits: placement, commission, co-marketing",
-                "+8.5% GMV ($1.1M); +12% seller retention",
+                "+8.5% GMV (1.1M source units); +12% seller retention",
                 "Low",
                 "High / 30-60d",
             ],
             [
                 "Automated Retention Flows",
-                "Repeat rate 3.0%; 42% in 'Lost' RFM; CLV R$ 142",
+                "Repeat rate 3.0%; 42% in 'Lost' RFM; CLV 142 source units",
                 "30/60/90-day replenishment triggers; loyalty tiers",
-                "+24% CLV (R$ 34/cust); +18% repeat rate",
+                "+24% CLV (34 source units/cust); +18% repeat rate",
                 "Low",
                 "High / 30-45d",
             ],
@@ -542,15 +542,15 @@ class ExecutiveReportCompiler:
                 "Tail SKU Rationalization",
                 "Bottom 40 cats <5% GMV, 35% catalog cost; 28% freight drag",
                 "SKU health scoring; sunset <5 orders/qtr; consolidate",
-                "12-15% Cost Reduction (R$ 380K); +2.1% margin",
+                "12-15% Cost Reduction (380K source units); +2.1% margin",
                 "Low",
                 "Medium / 60-90d",
             ],
             [
                 "Cross-Category Bundling",
-                "AOV R$ 137; health+perfumery+baby 3.2x co-purchase",
+                "AOV 137 source units; health+perfumery+baby 3.2x co-purchase",
                 "ML bundle recs at checkout; dynamic 2nd cat discount",
-                "+12% AOV (R$ 16.4); +6.8% items/order",
+                "+12% AOV (16.4 source units); +6.8% items/order",
                 "Medium",
                 "Medium / 60-90d",
             ],

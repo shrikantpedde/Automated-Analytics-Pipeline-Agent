@@ -189,6 +189,14 @@ def clean_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[str, Any]]
         clean = clean.dropna(how="all").reset_index(drop=True)
         actions.append({"operation": "drop_empty_rows", "column": None, "affected_rows": empty_rows,
                         "reason": "Rows with no values contain no usable observations."})
+    # Sort on every column with an explicit stable tie-breaker before DISTINCT,
+    # making duplicate retention independent of source read/insertion order.
+    if len(clean.columns):
+        clean = clean.sort_values(
+            by=list(clean.columns),
+            kind="stable",
+            na_position="first",
+        ).reset_index(drop=True)
     dupes = int(clean.duplicated().sum())
     if dupes:
         preview = clean.loc[clean.duplicated(keep="first")].head(3).astype("string").fillna("<NA>").to_dict(orient="records")
@@ -214,6 +222,9 @@ def clean_large_asset(asset: DataAsset, destination: str | Path) -> tuple[pd.Dat
         else:
             expressions.append(qcol)
     query = f"SELECT DISTINCT {', '.join(expressions)} FROM source_data"
+    order_columns = ", ".join(q for q in expressions if " AS " not in q)
+    if order_columns:
+        query += f" ORDER BY {order_columns}"
     before_rows = int(conn.execute("SELECT COUNT(*) FROM source_data").fetchone()[0])
     after_rows = int(conn.execute(f"SELECT COUNT(*) FROM ({query}) q").fetchone()[0])
     path = Path(destination).resolve()

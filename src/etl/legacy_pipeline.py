@@ -797,7 +797,7 @@ def run_analysis(input_dir: Path = Path("."), output_path: Path = Path("category
     assert abs(cat["Total_Revenue"].sum() - total_revenue) < 0.005, "Revenue sum mismatch"
 
     export.to_csv(output_path, index=False, encoding="utf-8", lineterminator="\\n")
-    print(f"Generated {output_path}: {len(export)} categories, Total Revenue: R$ {total_revenue:,.2f}")
+    print(f"Generated {output_path}: {len(export)} categories, Total Revenue: {total_revenue:,.2f}")
     return export
 
 
