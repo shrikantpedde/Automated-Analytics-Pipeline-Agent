@@ -67,6 +67,23 @@ def table_scorecard(quality: dict[str, Any], profiles: dict[str, Any], date_vali
         sign = [i for i in q.get("value_standardizations", []) if _sign_error(i)]
         invalid += sum(int(i.get("rows", 0) or 0) for i in sign)
         checked += raw * len(sign)
+        # ---- raw business-rule defects the type-cast checks cannot see (measured on the RAW rows) ----
+        # negative quantities, zero/negative prices, non-product rows, ... and rows with no entity key (e.g. customer id).
+        # Netted sales (valid at the time, later reversed) are not defects, so they are excluded here.
+        netted_rows = int((q.get("returns_netting") or {}).get("rows_removed") or 0)
+        business_invalid = max(0, int(q.get("business_rule_quarantined", 0) or 0) - netted_rows)
+        entity_names = [str(c.get("name")) for c in prof.get("columns", [])
+                        if re.search(r"(^|_)(customer|client|account|member|patient|subscriber|user)_?(id|key|no|number)$", snake(str(c.get("name"))))]
+        entity_col = entity_names[0] if entity_names else None
+        miss_after = int(next((c.get("null_count", 0) for c in prof.get("columns", []) if c.get("name") == entity_col), 0) or 0) if entity_col else 0
+        before_nulls = q.get("before_null_counts") or {}
+        miss_before = int(next((v for k, v in before_nulls.items() if snake(str(k)) == snake(entity_col or "")), miss_after) or 0) if entity_col else 0
+        if "business_rule_quarantined" in q and raw:
+            invalid += business_invalid
+            checked += raw
+        if entity_col and raw:
+            invalid += miss_before
+            checked += raw
         valid_before = 1 - invalid / checked if checked else 1.0
 
         std = [i for i in q.get("value_standardizations", []) if not _sign_error(i)]
@@ -81,7 +98,12 @@ def table_scorecard(quality: dict[str, Any], profiles: dict[str, Any], date_vali
         future = {k.partition(".")[2]: int(v) for k, v in ((date_validation or {}).get("future_date_by_column") or {}).items() if k.partition(".")[0] == name}
         future_n = sum(future.values())
         denom = max(1, (clean * max(1, len(future))) + left_checked)
-        valid_after = 1 - (left_invalid + future_n) / denom if (left_invalid or future_n) else 1.0
+        # Missing entity keys survive cleaning, so they keep counting against validity after cleaning too.
+        # Same units as 'before' (cast cells + one business-rule unit per row + one entity-key unit per row), so the two
+        # scores are comparable: after cleaning the business-rule units are all clean, but missing entity keys remain.
+        biz_units = clean if ("business_rule_quarantined" in q and clean) else 0
+        entity_units = clean if (entity_col and clean) else 0
+        valid_after = 1 - (left_invalid + future_n + miss_after) / (denom + biz_units + entity_units) if (left_invalid or future_n or miss_after) else 1.0
         # uniqueness: a column that is almost, but not quite, unique is a key with duplicates (a legitimately repeating
         # foreign key sits well below 98%, so it is not penalised)
         n_clean = max(1, int(prof.get("rows", clean) or clean))
@@ -98,6 +120,8 @@ def table_scorecard(quality: dict[str, Any], profiles: dict[str, Any], date_vali
             "completeness_before": comp_before, "completeness_after": comp_after, "imputed_cells": imputed,
             "completeness_after_native": comp_native,
             "validity_before": valid_before, "validity_after": valid_after,
+            "business_rule_defect_rows": business_invalid, "missing_entity_key_rows_before": miss_before,
+            "missing_entity_key_rows_after": miss_after, "entity_key_column": entity_col or "",
             "uniqueness_before": uniq_before, "uniqueness_after": uniq_after,
             "consistency_before": cons_before, "consistency_after": 1.0,
             "dq_score_before": before, "dq_score_after": after, "improvement_pts": after - before,
@@ -158,7 +182,7 @@ def column_quality(quality: dict[str, Any], profiles: dict[str, Any], today: dat
                 "null_before": int((q.get("before_null_counts") or {}).get(name, 0)),
                 "distinct": distinct, "distinct_ratio": distinct / max(nn, 1),
                 "min": c.get("min"), "max": c.get("max"), "mean": c.get("mean"), "median": c.get("median"),
-                "imputed": int(imp.get(name, {}).get("missing_filled", 0) or 0),
+                "imputed": int((imp.get(name) or {}).get("missing_filled", 0) or 0),
                 "imputation": f"{imp[name]['strategy']}={imp[name]['value']}" if name in imp else "",
                 "values_standardised": std.get(name, 0),
                 "unparseable_values": int(cast.get("invalid_values", 0) or 0),

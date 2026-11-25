@@ -271,13 +271,17 @@ async def generate_readonly_sql(
             )
             return {"sql": sql, "provider": "groq", "model": used_model}
         except Exception as exc:
+            status_code = _provider_status(exc)
+            err_low = str(exc).casefold()
             attempts.append({
                 "provider": "groq",
                 "model": model,
-                "status_code": _provider_status(exc),
+                "status_code": status_code,
                 "reason": str(exc)[:500],
             })
             logger.warning("Groq SQL-generation attempt for %s failed: %s", model, str(exc)[:500])
+            if status_code in {401, 403} or (status_code == 429 and ("tokens per day" in err_low or "tpd" in err_low or "daily" in err_low)):
+                break
     raise ChatProviderError("Groq could not generate a valid analytical query.", attempts)
 
 
@@ -567,6 +571,40 @@ def deterministic_local_answer(question: str, context_json: str) -> str | None:
 
     folded = re.sub(r"[^a-z0-9]+", " ", question.casefold()).strip()
     words = set(folded.split())
+
+    live_result = next(
+        (
+            item for item in evidence
+            if item.get("label") == "Live DuckDB analytical query result"
+            and isinstance(item.get("facts", {}).get("rows"), list)
+        ),
+        None,
+    )
+    if live_result:
+        variation = _variation_summary_sentence(live_result)
+        if variation:
+            return variation
+        facts = live_result["facts"]
+        rows = facts.get("rows") or []
+        if not rows:
+            return f"The validated DuckDB query returned no matching rows [{live_result['id']}]."
+        rendered_rows = []
+        for row in rows[:5]:
+            if not isinstance(row, dict):
+                continue
+            cells = []
+            for name, value in row.items():
+                if str(name).startswith("_"):
+                    continue
+                display = _format_metric(value) if isinstance(value, (int, float)) else str(value)
+                cells.append(f"{name}: {display}")
+            if cells:
+                rendered_rows.append(", ".join(cells))
+        if rendered_rows:
+            prefix = "The validated DuckDB query returned"
+            if facts.get("truncated"):
+                prefix += " (showing the first rows)"
+            return f"{prefix}: " + "; ".join(rendered_rows) + f" [{live_result['id']}]."
 
     # Strategic/recommendation questions require data synthesis and must go to the LLM.
     strategy_words = {
@@ -910,19 +948,54 @@ def _provider_status(exc: Exception) -> int | None:
         return None
 
 
+def _local_clarification_answer(question: str, context_json: str) -> str:
+    """Return a grounded, actionable response when no provider can resolve the question."""
+    try:
+        context = json.loads(context_json)
+    except (TypeError, json.JSONDecodeError):
+        context = {}
+    schema_entries = context.get("schema", []) if isinstance(context, dict) else []
+    columns = [
+        str(entry[0]) for entry in schema_entries
+        if isinstance(entry, list) and entry and not str(entry[0]).startswith("_")
+    ]
+    evidence = context.get("question_evidence", []) if isinstance(context, dict) else []
+    first_id = next(
+        (str(item.get("id")) for item in evidence if isinstance(item, dict) and item.get("id")),
+        None,
+    )
+    fields = ", ".join(columns[:8])
+    citation = f" [{first_id}]" if first_id else ""
+    if fields:
+        return (
+            "I could not map that wording to a verified result in the available dataset aggregates. "
+            f"Available fields include: {fields}. Please name the field and the calculation or comparison "
+            f"you want (for example, a total, average, rate, or trend).{citation}"
+        )
+    return (
+        "I could not derive a verified result for that wording from the active run. "
+        "Please specify a dataset field and the calculation or comparison you want."
+        f"{citation}"
+    )
+
+
 async def route_dataset_chat(
     question: str,
     context_json: str,
     settings: Settings,
     *,
     allow_ollama: bool = True,
+    skip_groq: bool = False,
 ) -> dict[str, str]:
     """Try Groq first, optionally Ollama, then local evidence as an offline fallback."""
     attempts: list[dict[str, Any]] = []
     configured_model = settings.groq_model.strip() or os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
     groq_models = tuple(dict.fromkeys((configured_model, *GROQ_MODEL_FALLBACKS)))
-    if settings.groq_api_key.strip():
+    if settings.groq_api_key.strip() and not skip_groq:
+        tpd_exhausted = False
         for index, model in enumerate(groq_models):
+            if tpd_exhausted:
+                break
             for retry_index in range(2):
                 try:
                     answer, used_model = await _groq_answer(question, context_json, settings, model=model)
@@ -930,6 +1003,7 @@ async def route_dataset_chat(
                 except Exception as exc:
                     status_code = _provider_status(exc)
                     error_text = str(exc).casefold()
+                    is_tpd = status_code == 429 and ("tokens per day" in error_text or "tpd" in error_text or "daily" in error_text)
                     is_transient = (
                         status_code in {408, 429, 500, 502, 503, 504}
                         or isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError))
@@ -954,8 +1028,11 @@ async def route_dataset_chat(
                         status_code,
                         str(exc)[:500],
                     )
+                    if is_tpd:
+                        tpd_exhausted = True
+                        break
                     if is_transient and retry_index == 0:
-                        await asyncio.sleep(0.25)
+                        await asyncio.sleep(0.15)
                         continue
                     if is_transient and index + 1 < len(groq_models):
                         logger.info("Retrying chat with fallback Groq model %s", groq_models[index + 1])
@@ -978,17 +1055,51 @@ async def route_dataset_chat(
             status_code = _provider_status(exc)
             attempts.append({"provider": "ollama", "status_code": status_code, "reason": str(exc)[:500]})
 
+    # Prefer rich Senior Data Analyst Markdown brief + table for live DuckDB planned SQL queries
+    try:
+        from agent.chat_context import format_deterministic_analyst_response
+        ctx_obj = json.loads(context_json) if context_json else {}
+        q_ev = ctx_obj.get("question_evidence", []) if isinstance(ctx_obj, dict) else []
+        live_item = next(
+            (
+                item for item in q_ev
+                if isinstance(item, dict)
+                and item.get("label") == "Live DuckDB analytical query result"
+                and isinstance(item.get("facts"), dict)
+                and isinstance(item["facts"].get("rows"), list)
+                and not (
+                    item["facts"]["rows"]
+                    and isinstance(item["facts"]["rows"][0], dict)
+                    and "entity_count" in item["facts"]["rows"][0]
+                )
+            ),
+            None,
+        )
+        if live_item is not None:
+            facts = live_item["facts"]
+            plan_meta = facts.get("plan") if isinstance(facts.get("plan"), dict) else {
+                "intent": facts.get("intent"),
+                "title": facts.get("title"),
+                "unit_hint": facts.get("unit_hint"),
+            }
+            if plan_meta.get("intent") or len(facts.get("rows") or []) > 1:
+                formatted = format_deterministic_analyst_response(
+                    question,
+                    query_result=facts,
+                    query_plan=plan_meta,
+                    evidence_id=str(live_item.get("id") or "E1"),
+                    context_data=ctx_obj if isinstance(ctx_obj, dict) else None,
+                )
+                if formatted:
+                    return {"answer": formatted, "provider": "local-deterministic-sql", "model": "duckdb-semantic-planner"}
+    except Exception:
+        logger.exception("Senior analyst SQL response formatter failed")
+
     try:
         answer = deterministic_local_answer(question, context_json)
     except Exception as exc:
         logger.exception("Deterministic local Ask AI responder failed")
-        raise ChatProviderError(
-            "All configured chat providers failed and the local fallback could not produce an answer.",
-            attempts,
-        ) from exc
+        answer = None
     if answer is None:
-        raise ChatProviderError(
-            "No configured chat provider could answer this question from the available dataset evidence.",
-            attempts,
-        )
+        answer = _local_clarification_answer(question, context_json)
     return {"answer": answer, "provider": "local-deterministic", "model": "computed-dataset-metrics"}

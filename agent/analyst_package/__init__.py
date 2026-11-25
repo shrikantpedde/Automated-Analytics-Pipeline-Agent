@@ -40,7 +40,7 @@ from . import deck as _deck
 from .context import PackageContext
 from .dashboard_html import build_dashboard_html
 from .dashboard_payload import build_dashboard_payload
-from .docs import (analysis_sql, build_assumptions, build_dictionary, deliverables_index, kpi_definitions, lineage_md, make_charts,
+from .docs import (reconciliation_markdown, analysis_sql, build_assumptions, build_dictionary, deliverables_index, kpi_definitions, lineage_md, make_charts,
                    reconcile)
 from .engine import (Analysis, analyze, as_jsonable, compute_product_revenue, detect_fields, impact_effort_lines, is_sensitive)
 from .quality import audit_issues, cleaning_log, column_quality, issues_register, overall_score, table_scorecard
@@ -50,7 +50,7 @@ from .report import build_executive_report
 from .workbook import build_workbook
 from .status_schema import enforce_deterministic_sync, validate_and_write_status
 from agent.semantic_profile import profile_dataset
-from src.analytics_guardrails import classify_column_role
+from src.analytics_guardrails import classify_column_role, is_internal_column
 from agent.insights import build_insights as build_strategic_insights
 from agent.config import Settings
 from .qa_gate import run_qa_audit
@@ -72,6 +72,9 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
     "analysis_summary.json",
     "business_report.docx",
     "business_report.pdf",
+    "executive_insight_report.md",
+    "executive_insight_report.pdf",
+    "executive_presentation.pptx",
     "category_pareto.png",
     "chart_correlation.png",
     "chart_data_quality.png",
@@ -84,6 +87,72 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
 
 MAX_ANALYSIS_ROWS = 100_000
 MAX_ANALYSIS_CELLS = 5_000_000
+
+_INTERNAL_FIELD_RE = re.compile(r"(?<![A-Za-z0-9])_[A-Za-z0-9][A-Za-z0-9_]*", re.I)
+
+
+def _public_business_text(text: str) -> str:
+    value = str(text)
+    return "" if _INTERNAL_FIELD_RE.search(value) else value
+
+
+def _public_business_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _public_business_text(value)
+    if isinstance(value, dict):
+        return {
+            str(key): _public_business_value(item)
+            for key, item in value.items()
+            if not is_internal_column(str(key))
+        }
+    if isinstance(value, list):
+        return [
+            cleaned for item in value
+            if (cleaned := _public_business_value(item)) not in ("", None)
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            cleaned for item in value
+            if (cleaned := _public_business_value(item)) not in ("", None)
+        )
+    return value
+
+
+def _cell_is_public(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        missing = pd.isna(value)
+        if not hasattr(missing, "__len__") and bool(missing):
+            return True
+    except Exception:
+        pass
+    return not bool(_INTERNAL_FIELD_RE.search(str(value)))
+
+
+def _public_business_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    visible_columns = [column for column in frame.columns if not is_internal_column(str(column))]
+    public = frame.loc[:, visible_columns].copy()
+    for column in public.columns:
+        if "column" in str(column).casefold():
+            visible_rows = [_cell_is_public(value) for value in public[column].tolist()]
+            public = public.loc[visible_rows]
+    for column in public.columns:
+        public[column] = public[column].map(_public_business_value)
+    return public
+
+
+def _clean_insight_title(text: str, limit: int = 90) -> str:
+    """Short, human title: internal column names removed, cut at a word boundary (never mid-word)."""
+    cleaned = _public_business_text(text).strip()
+    first = re.split(r"(?<=[.!?;])\s", cleaned, maxsplit=1)[0].strip()
+    first = first if 12 <= len(first) <= limit * 2 else cleaned
+    if len(first) > limit and " (" in first:  # drop a trailing parenthetical before resorting to an ellipsis
+        first = first.split(" (", 1)[0].rstrip(" ,;:")
+    if len(first) <= limit:
+        return first.rstrip(" ;,:-")
+    cut = first[:limit].rsplit(" ", 1)[0].rstrip(" ;,:-(")
+    return cut + "\u2026"
 
 
 def _build_strategic_from_analysis(analysis: Analysis) -> list[dict[str, Any]]:
@@ -140,9 +209,9 @@ def _build_audit_context(
     table_audit = table_audits.get(fact_table, {}) if isinstance(table_audits, dict) else {}
     if not table_audit and isinstance(table_audits, dict):
         table_audit = next((item for item in table_audits.values() if isinstance(item, dict) and (item.get("definition") or item.get("verification"))), {})
-    definition = table_audit.get("definition") or quality.get(fact_table, {}).get("metric_definition") or {}
+    definition = table_audit.get("definition") or (quality.get(fact_table) or {}).get("metric_definition") or {}
 
-    verification = metric_doc.get("master_metric") or table_audit.get("verification") or quality.get(fact_table, {}).get("metric_verification") or {}
+    verification = metric_doc.get("master_metric") or table_audit.get("verification") or (quality.get(fact_table) or {}).get("metric_verification") or {}
     if domain_metric_audit:
         definition = domain_metric_audit
         verification = domain_metric_audit.get("verification") or verification
@@ -315,8 +384,7 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
         analysis_columns = _get_analysis_columns(header)
         row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
         # First get the true source row count
-        with path.open(encoding="utf-8") as source_file:
-            source_rows = sum(1 for _ in source_file) - 1  # subtract header
+        source_rows = sum(1 for _ in open(path, encoding="utf-8", errors="replace")) - 1  # subtract header
         df = pd.read_csv(path, low_memory=False, nrows=row_limit + 1, usecols=analysis_columns)
         sampled = source_rows > row_limit
         if sampled:
@@ -691,6 +759,11 @@ def build_analyst_package(
             df_full, _ = _load_frame(src, use_sample=False)
 
         semantic_profile, audit_context = _build_audit_context(run_dir, df, quality, fact_table)
+        try:  # currency detected by the pipeline (relational_analysis.json); absent -> currency-neutral units
+            _rel = json.loads((Path(run_dir) / "relational_analysis.json").read_text(encoding="utf-8"))
+            audit_context["currency"] = _rel.get("currency") if isinstance(_rel, dict) else None
+        except (OSError, ValueError):
+            audit_context.setdefault("currency", None)
         semantic_for_engine = dict(semantic_profile)
         if not audit_context.get("has_verified_metric"):
             # Standalone package callers may provide no Phase 1/2 verification artifact.
@@ -729,6 +802,11 @@ def build_analyst_package(
         )
         if full_rfm_available:
             audit_context.pop("rfm_block", None)
+            try:  # one RFM source: engine insights/recommendations must quote the same segment counts as the RFM table
+                from .segments import harmonize_customer_segments
+                harmonize_customer_segments(analysis, cohort_payload)
+            except Exception:
+                log.exception("analyst package: RFM harmonisation skipped")
         elif analysis.customers.get("hard_block"):
             audit_context["rfm_block"] = analysis.customers.get("block_reason")
         elif not audit_context.get("metric_reportable", True) and analysis.fields.entity and analysis.fields.date:
@@ -770,7 +848,7 @@ def build_analyst_package(
         run_dir=run_dir, run_id=run_id,
         generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         input_files=list(input_files or []),
-        analysis=analysis, frame=frame, safe_columns=[c for c in frame.columns if not is_sensitive(c)], gate_status=gate_status or "n/a",
+        analysis=analysis, frame=frame, safe_columns=[c for c in frame.columns if not is_internal_column(str(c)) and not is_sensitive(c)], gate_status=gate_status or "n/a",
         quality_status=quality_status or "n/a", fact_table=fact_table, domain=domain, relationships=list(applied_relationships or []),
         source_row_count=source_row_count,
         table_rows={t: (int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)) for t, q in quality.items()},
@@ -818,13 +896,20 @@ def build_analyst_package(
             ctx.strategic_insights = insights_result.get("strategic_insights", [])
             ctx.chart_titles = insights_result.get("chart_titles", ctx.chart_titles)
         except Exception as e:
-            log.warning("Failed to build strategic insights: %s", e)
+            log.warning("Failed to build strategic insights: %s", e, exc_info=True)
             # Fall back to deterministic insights from engine
             ctx.strategic_insights = _build_strategic_from_analysis(analysis)
 
     if extra_insights:
-        ctx.extra_insights = [{"id": f"PIP-{i:02d}", "category": "Pipeline", "title": str(t)[:80], "finding": str(t), "so_what": "Domain finding from the pipeline analysis.",
-                               "evidence": "business_report", "priority": 40, "confidence": "High"} for i, t in enumerate(extra_insights[:8], 1)]
+        ctx.extra_insights = [{"id": f"PIP-{i:02d}", "category": "Pipeline", "title": _clean_insight_title(str(t)), "finding": _public_business_text(str(t)), "so_what": "Supporting finding from the domain pipeline; review alongside the analyst insights above and reconcile any figure that differs.",
+                               "evidence": "business_report", "priority": 40, "confidence": "Medium"} for i, t in enumerate(extra_insights[:8], 1)]
+
+    ctx.audit = _public_business_value(ctx.audit)
+    ctx.insights[:] = _public_business_value(ctx.insights)
+    ctx.extra_insights = _public_business_value(ctx.extra_insights)
+    ctx.strategic_insights = _public_business_value(ctx.strategic_insights)
+    ctx.recommendations[:] = _public_business_value(ctx.recommendations)
+    ctx.chart_titles = _public_business_value(ctx.chart_titles)
 
     # Reconciliation assertion for product revenue totals
     def _verify_revenue_reconciliation() -> None:
@@ -868,7 +953,11 @@ def build_analyst_package(
             with status_lock:
                 status["failed"][name] = f"{type(exc).__name__}: {exc}"
                 status["warnings"].append(f"{name} could not be built ({type(exc).__name__}: {exc}).")
-                (run_dir / "analyst_package_errors.log").open("a", encoding="utf-8").write(f"--- {name}\n{traceback.format_exc()}\n")
+                try:
+                    with (run_dir / "analyst_package_errors.log").open("a", encoding="utf-8") as error_log:
+                        error_log.write(f"--- {name}\n{traceback.format_exc()}\n")
+                except OSError:
+                    log.exception("Could not persist analyst-package traceback for %s", name)
             return None
 
     def write_csv(name: str, data: pd.DataFrame) -> None:
@@ -896,6 +985,12 @@ def build_analyst_package(
         profiles, quality, analysis, ctx.audit.get("semantic_profile"), ctx.audit.get("metric_definition")
     )) if profiles else pd.DataFrame()
     ctx.dictionary = ctx.dictionary if ctx.dictionary is not None else pd.DataFrame()
+    ctx.scorecard = _public_business_frame(ctx.scorecard)
+    ctx.column_quality = _public_business_frame(ctx.column_quality)
+    ctx.cleaning_log = _public_business_frame(ctx.cleaning_log)
+    ctx.issues = _public_business_frame(ctx.issues)
+    ctx.dictionary = _public_business_frame(ctx.dictionary)
+    ctx.reconciliation = _public_business_value(ctx.reconciliation)
     fact_rows = ctx.table_rows.get(fact_table, (None, None))[1] if fact_table else None
     ctx.reconciliation = guard("Reconciliation", lambda: reconcile(ctx, fact_rows)) or []
     ctx.assumptions = build_assumptions(ctx)
@@ -909,8 +1004,8 @@ def build_analyst_package(
     insight_columns = ["id", "category", "title", "finding", "so_what", "evidence", "confidence"]
     kpi_frame = kpi_definitions(ctx)
     csv_outputs: list[tuple[str, pd.DataFrame, list[str]]] = [
-        ("recommendations.csv", recs[rec_columns] if not recs.empty else pd.DataFrame(columns=rec_columns), rec_columns),
-        ("insights.csv", ins[insight_columns] if not ins.empty else pd.DataFrame(columns=insight_columns), insight_columns),
+        ("recommendations.csv", recs.reindex(columns=rec_columns) if not recs.empty else pd.DataFrame(columns=rec_columns), rec_columns),
+        ("insights.csv", ins.reindex(columns=insight_columns) if not ins.empty else pd.DataFrame(columns=insight_columns), insight_columns),
         ("kpi_definitions.csv", kpi_frame, list(kpi_frame.columns)),
         ("data_quality_scorecard.csv", ctx.scorecard, ["table", "rows_raw", "rows_clean", "dq_score_before", "dq_score_after", "rag_before", "rag_after"]),
         ("column_quality.csv", ctx.column_quality, ["table", "column", "type", "null_count", "null_percent", "distinct_count", "flags"]),
@@ -940,6 +1035,7 @@ def build_analyst_package(
             pool.submit(guard, "Charts", lambda: make_charts(ctx, run_dir)): ("charts", None),
             pool.submit(guard, "Advanced metrics", write_advanced_metrics): ("advanced_metrics", None),
             pool.submit(guard, "analysis_queries.sql", lambda: (run_dir / "analysis_queries.sql").write_text(analysis_sql(ctx, analysis_csv), encoding="utf-8")): ("sql", None),
+            pool.submit(guard, "reconciliation_report.md", lambda: (run_dir / "reconciliation_report.md").write_text(reconciliation_markdown(ctx), encoding="utf-8")): ("reconciliation_md", None),
             pool.submit(guard, "Assumptions", lambda: (run_dir / "assumptions_and_limitations.md").write_text("# Assumptions and limitations\n\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(ctx.assumptions, 1)) + "\n", encoding="utf-8")): ("assumptions", None),
         }
         for item in csv_outputs:
@@ -972,6 +1068,13 @@ def build_analyst_package(
         "Executive insight report": lambda: build_executive_report(run_dir, ctx),
         "Analysis notebook": lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, analysis_csv),
     }
+    output_name_map = {
+        "Excel workbook": "analysis_workbook.xlsx",
+        "Interactive dashboard": "interactive_dashboard.html",
+        "Structured dashboard payload": "dashboard_payload.json",
+        "Excel interactive dashboard": "excel_interactive_dashboard.xlsx",
+        "Analysis notebook": "analysis_notebook.ipynb",
+    }
     with ThreadPoolExecutor(max_workers=min(6, len(artifact_tasks))) as pool:
         futures = {pool.submit(guard, name, build): name for name, build in artifact_tasks.items()}
         for future in as_completed(futures):
@@ -979,20 +1082,26 @@ def build_analyst_package(
             result = future.result()
             if name == "Executive insight report":
                 status["files"].extend(result or [])
-            elif result:
-                output_name = {
-                    "Excel workbook": "analysis_workbook.xlsx",
-                    "Interactive dashboard": "interactive_dashboard.html",
-                    "Structured dashboard payload": "dashboard_payload.json",
-                    "Excel interactive dashboard": "excel_interactive_dashboard.xlsx",
-                    "Analysis notebook": "analysis_notebook.ipynb",
-                }[name]
-                status["files"].append(output_name)
-    if _deck.available():
-        if guard("Presentation", lambda: _deck.build_deck(run_dir / "executive_presentation.pptx", ctx)):
-            status["files"].append("executive_presentation.pptx")
-    else:
-        status["warnings"].append("executive_presentation.pptx was skipped: install python-pptx (pip install python-pptx) to enable it.")
+            else:
+                output_name = output_name_map[name]
+                if result or ((run_dir / output_name).is_file() and (run_dir / output_name).stat().st_size > 0):
+                    status["files"].append(output_name)
+    # Retry any critical deliverable serially if a concurrent task failed (e.g. thread contention)
+    for critical_name, critical_fn in (
+        ("dashboard_payload.json", lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx)),
+        ("interactive_dashboard.html", lambda: build_dashboard_html(run_dir / "interactive_dashboard.html", ctx)),
+        ("analysis_workbook.xlsx", lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx)),
+    ):
+        target_p = run_dir / critical_name
+        if not target_p.is_file() or target_p.stat().st_size == 0:
+            if guard(f"{critical_name} (retry)", critical_fn):
+                status["files"].append(critical_name)
+    if not (run_dir / "executive_insight_report.pdf").is_file() or not (run_dir / "executive_insight_report.md").is_file():
+        retry_rep = guard("Executive insight report (retry)", lambda: build_executive_report(run_dir, ctx))
+        if retry_rep:
+            status["files"].extend(retry_rep)
+    if guard("Presentation", lambda: _deck.build_deck(run_dir / "executive_presentation.pptx", ctx)):
+        status["files"].append("executive_presentation.pptx")
 
     # CSV evidence tables are already written in parallel with the chart phase.
     summary = {
@@ -1075,7 +1184,7 @@ def build_analyst_package(
             # Write failed status with minimal schema
             validate_and_write_status(run_dir, failed_status, generated_at=generated_at)
         except Exception:
-            pass
+            log.exception("Could not persist failed analyst-package status after strict validation error")
         return failed_status
     except Exception as exc:  # pragma: no cover
         log.exception("analyst package: final verification status could not be persisted")
@@ -1083,5 +1192,5 @@ def build_analyst_package(
         try:
             validate_and_write_status(run_dir, failed_status, generated_at=generated_at)
         except Exception:
-            pass
+            log.exception("Could not persist failed analyst-package status after final verification error")
         return failed_status

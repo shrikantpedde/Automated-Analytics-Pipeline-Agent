@@ -108,7 +108,7 @@ def test_groq_rate_limit_retries_then_uses_next_model(monkeypatch):
     assert result["provider"] == "ollama"
 
 
-def test_router_surfaces_unanswerable_question_when_offline_fallback_returns_none(monkeypatch):
+def test_router_returns_clear_local_guidance_when_offline_fallback_returns_none(monkeypatch):
     import agent.llm_router as router
 
     async def unavailable_groq(*_args, **_kwargs):
@@ -121,8 +121,11 @@ def test_router_surfaces_unanswerable_question_when_offline_fallback_returns_non
     monkeypatch.setattr(router, "_ollama_answer", unavailable_ollama)
     monkeypatch.setattr(router, "deterministic_local_answer", lambda *_args: None)
 
-    with pytest.raises(ChatProviderError):
-        asyncio.run(route_dataset_chat("What is the churn rate?", "{}", Settings(groq_api_key="")))
+    result = asyncio.run(route_dataset_chat("What is the churn rate?", "{}", Settings(groq_api_key="")))
+
+    assert result["provider"] == "local-deterministic"
+    assert "could not derive a verified result" in result["answer"]
+    assert "specify a dataset field" in result["answer"]
 
 
 def test_readonly_sql_generation_passes_schema_and_repair_error_to_groq(monkeypatch):

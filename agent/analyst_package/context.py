@@ -43,6 +43,12 @@ class PackageContext:
     business_context: str = ""               # Optional free-text business context for LLM synthesis
     audit: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def currency(self) -> dict[str, Any] | None:
+        """Detected currency ({code, source, confidence}) or None -> show currency-neutral units."""
+        found = (self.audit or {}).get("currency")
+        return found if isinstance(found, dict) and found.get("code") else None
+
     def audit_lines(self) -> list[str]:
         """Human-readable formula, eligibility, and verification audit for every renderer."""
         audit = self.audit or {}
@@ -85,14 +91,37 @@ class PackageContext:
                     f"{int(row_counts.get('eligible_rows', 0)):,} eligible rows."
                 )
             metric_totals = reconciliation.get("metric_totals") or {}
+            from ..currency import money_text, unit_statement
+            cur = self.currency
+            if metric_totals.get("returns_netted") and metric_totals.get("gross_sales_value") is not None:
+                gross_v, matched_v = float(metric_totals["gross_sales_value"]), float(metric_totals.get("matched_returns_value") or 0)
+                net_v, unm_v = float(metric_totals.get("net_revenue_value") or 0), float(metric_totals.get("unmatched_returns_value") or 0)
+                bridge_net = float(metric_totals.get("net_after_all_credits_value") or net_v)
+                lines.append(
+                    f"Revenue bridge: Gross Sales {money_text(gross_v, cur)} - Matched Cancellations / Returns "
+                    f"{money_text(matched_v, cur)} - Unmatched Credit Notes {money_text(unm_v, cur)} = "
+                    f"Net Merchandise Revenue {money_text(bridge_net, cur)}."
+                )
+                lines.append(
+                    f"Unmatched returns / credits with no traceable original sale: {money_text(unm_v, cur)}; "
+                    f"Net Revenue before unmatched credits: {money_text(net_v, cur)}."
+                )
+                for item in (metric_totals.get("largest_reversals") or [])[:1]:
+                    lines.append(
+                        f"Largest reversed sale: {item.get('sku')} on invoice {item.get('invoice') or 'n/a'} - {float(item.get('units') or 0):,.0f} units, "
+                        f"{money_text(float(item.get('value') or 0), cur)}, {'reversed in full' if item.get('fully_reversed') else 'partly reversed'}; excluded from Net Revenue."
+                    )
+            elif metric_totals.get("returns_note"):
+                lines.append(f"Returns not netted: {metric_totals['returns_note']} Revenue shown is gross of returns.")
             if metric_totals.get("all_eligible_revenue") is not None:
-                lines.append(f"All-eligible revenue: {float(metric_totals['all_eligible_revenue']):,.2f} source-currency units.")
+                lines.append(f"All-eligible revenue: {money_text(float(metric_totals['all_eligible_revenue']), cur)}.")
             if metric_totals.get("net_merchandise_revenue") is not None:
                 lines.append(
                     f"Net merchandise revenue: {float(metric_totals['net_merchandise_revenue']):,.2f}; "
                     f"shipping / fees / manual adjustments: {float(metric_totals.get('shipping_fees_manual_adjustments') or 0):,.2f}; "
-                    f"combined eligible revenue: {float(metric_totals['all_eligible_revenue']):,.2f} source-currency units."
+                    f"combined eligible revenue: {money_text(float(metric_totals['all_eligible_revenue']), cur)}."
                 )
+            lines.append(unit_statement(cur))
             lines.append(
                 "Row eligibility: "
                 f"{int(eligibility.get('total_ingested_rows', 0)):,} source rows ingested; "

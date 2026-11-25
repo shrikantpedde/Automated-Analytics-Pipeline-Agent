@@ -75,11 +75,8 @@ class AnalystPackageStatus(BaseModel):
     def validate_files(cls, v: list[str]) -> list[str]:
         if not v:
             raise ValueError("files list cannot be empty")
-        # Ensure mandatory deliverables are present
-        mandatory = {"analyst_package_status.json", "analysis_queries.sql", "analysis_workbook.xlsx", "business_report.pdf", "analysis_notebook.ipynb"}
-        missing_mandatory = mandatory - set(v)
-        if missing_mandatory:
-            raise ValueError(f"Missing mandatory deliverables: {sorted(missing_mandatory)}")
+        if "analyst_package_status.json" not in v:
+            raise ValueError("files must include analyst_package_status.json")
         return v
 
     @field_validator("verification")

@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
 import pandas as pd
+from src.analytics_guardrails import is_internal_column
 
 
 PROFILE_VERSION = "1.0"
@@ -23,7 +24,7 @@ MIN_TIMESTAMP_PARSE_RATE = 0.80
 
 _ID_TOKENS = {
     "id", "key", "uuid", "guid", "identifier", "code", "reference", "ref",
-    "record", "number", "no", "index", "idx", "hash",
+    "record", "number", "no", "index", "idx", "hash", "invoice", "order", "transaction", "sku",
 }
 _GEO_ID_TOKENS = {"zip", "zipcode", "postal", "postcode", "phone", "telephone", "ssn", "mrn"}
 _ENTITY_TOKENS = {
@@ -50,6 +51,7 @@ _CURRENCY_TOKENS = {
 }
 _COUNT_TOKENS = {"count", "frequency", "quantity", "qty", "seats", "units", "volume"}
 _PERCENT_TOKENS = {"conversion", "ctr", "margin", "percent", "percentage", "pct", "rate", "ratio", "share"}
+_RATE_TOKENS = {"age", "discount", "margin", "pct", "percent", "percentage", "price", "rate", "ratio", "score", "tenure"}
 _DATE_NAME_TOKENS = {"date", "datetime", "time", "timestamp"}
 
 # These are broad concept indicators, not required schemas or fixed column names.
@@ -131,6 +133,7 @@ class ColumnProfile:
     sample_patterns: tuple[str, ...] = ()
     evidence: tuple[str, ...] = ()
     distribution: Mapping[str, float | int | None] = field(default_factory=dict)
+    semantic_role: str = "dimension_categorical"
 
 
 @dataclass(frozen=True)
@@ -270,7 +273,14 @@ def _date_parse(sample: pd.Series) -> tuple[float, tuple[str, ...]]:
 def _looks_like_identifier(name: str, tokens: tuple[str, ...], sample: pd.Series, distinct: int, non_null: int, *, temporal_candidate: bool = False) -> tuple[bool, float, list[str]]:
     compact = _compact(tokens)
     evidence: list[str] = []
-    token_id = bool(set(tokens) & _ID_TOKENS) or any(compact.endswith(token) for token in ("id", "key", "uuid", "guid", "code", "ref"))
+    name_tokens = set(tokens)
+    strong_id_tokens = _ID_TOKENS - {"invoice", "order", "transaction", "sku"}
+    entity_id = bool(name_tokens & {"invoice", "order", "transaction", "sku"}) and not (
+        temporal_candidate or name_tokens & _DATE_NAME_TOKENS or name_tokens & _METRIC_TOKENS
+    )
+    token_id = bool(name_tokens & strong_id_tokens) or entity_id or any(
+        compact.endswith(token) for token in ("id", "key", "uuid", "guid", "code", "ref")
+    )
     geo_id = bool(set(tokens) & _GEO_ID_TOKENS) or any(token in compact for token in ("zipcode", "postalcode", "phonenumber"))
     if token_id:
         evidence.append("identifier_semantics_in_name")
@@ -348,6 +358,46 @@ def _distribution(values: list[float], *, sample_size: int, full_non_null: int) 
         "sample_size": int(sample_size),
         "source_non_null_count": int(full_non_null),
     }
+
+
+def _is_boolean_flag(name: str, series: pd.Series, sample: pd.Series) -> bool:
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return True
+    tokens = set(_tokens(name))
+    flag_name = bool(tokens & {
+        "active", "attrition", "churn", "converted", "default", "eligible", "enabled",
+        "flag", "fraud", "returned", "target",
+    }) or any(token.startswith(("is_", "has_")) for token in (_compact(tokens),))
+    if not flag_name:
+        return False
+    values = {str(value).strip().casefold() for value in sample.dropna().unique()}
+    if len(values) != 2:
+        return False
+    positive = {"1", "active", "approved", "churned", "converted", "enabled", "fraud", "true", "t", "yes", "y"}
+    negative = {"0", "false", "f", "inactive", "no", "n", "off", "rejected", "retained"}
+    return bool(values & positive) and bool(values & negative)
+
+
+def _semantic_role(
+    name: str,
+    role: str,
+    unit: str | None,
+    series: pd.Series,
+    sample: pd.Series,
+) -> str:
+    if is_internal_column(name):
+        return "internal_metadata"
+    if role == "identifier":
+        return "identifier"
+    if role == "timestamp":
+        return "datetime"
+    if _is_boolean_flag(name, series, sample):
+        return "boolean_flag"
+    if role == "metric":
+        if unit == "percent" or set(_tokens(name)) & _RATE_TOKENS:
+            return "measure_ratio_or_rate"
+        return "measure_additive"
+    return "dimension_categorical"
 
 
 def _domain_profile(columns: list[str], source_name: str | None, value_tokens: set[str] | None = None) -> tuple[str, float, dict[str, float]]:
@@ -463,7 +513,9 @@ def profile_dataset(
             evidence.append("accounting_negative_values_observed")
         evidence.extend(id_evidence)
 
-        if pd.api.types.is_bool_dtype(series.dtype):
+        if is_internal_column(name):
+            role, confidence = "internal_metadata", 0.99
+        elif pd.api.types.is_bool_dtype(series.dtype):
             role, confidence = "dimension", 0.99
         elif is_identifier:
             role, confidence = "identifier", id_confidence
@@ -482,7 +534,7 @@ def profile_dataset(
                 token_signal = bool(set(tokens) & _METRIC_TOKENS)
                 confidence = min(0.99, 0.50 + 0.18 * token_signal + 0.17 * (numeric_parse_rate or 0.0) + 0.14 * coverage)
                 metric_kind = "currency" if unit == "currency" else "percentage" if unit == "percent" else "count" if unit == "count" else "numeric"
-                aggregation = "mean" if unit == "percent" or set(tokens) & {"rate", "ratio", "score"} else "sum"
+                aggregation = "mean" if unit == "percent" or set(tokens) & _RATE_TOKENS else "sum"
                 metric_evidence = list(evidence)
                 metric_evidence.append("numeric_distribution")
                 if token_signal:
@@ -505,6 +557,7 @@ def profile_dataset(
             if not any(item.column == name for item in timestamps):
                 timestamps.append(TimestampCandidate(name, round(date_rate, 4), kind, round(rank, 4), tuple(time_signals)))
 
+        semantic_role = _semantic_role(name, role, unit, series, sample)
         distribution: dict[str, float | int | None] = {}
         if role == "metric":
             # For native numerics use the complete source column; for dirty text,
@@ -531,6 +584,7 @@ def profile_dataset(
             sample_patterns=tuple(sorted(patterns)),
             evidence=tuple(dict.fromkeys(evidence)),
             distribution=distribution,
+            semantic_role=semantic_role,
         ))
         if role == "dimension":
             dimensions.append(name)
@@ -547,7 +601,7 @@ def profile_dataset(
                     domain_value_tokens.update(_tokens(value))
 
     domain, domain_confidence, domain_scores = _domain_profile(
-        [str(column) for column in frame.columns], source_name, domain_value_tokens
+        [str(column) for column in frame.columns if not is_internal_column(str(column))], source_name, domain_value_tokens
     )
     primary_metric = max(metric_ranks, default=(0.0, ""), key=lambda item: item[0])[1] or None
     event_candidates = [item for item in timestamps if item.kind == "event" and item.parse_rate >= MIN_TIMESTAMP_PARSE_RATE]

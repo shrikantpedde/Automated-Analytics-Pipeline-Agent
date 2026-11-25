@@ -46,8 +46,8 @@ def _pipeline_audit_lines(out: Path, quality: dict[str, Any], actions: list[dict
     elif metric_name:
         lines.append(f"Primary metric: {metric_name}; selection was recorded in semantic_profile.json.")
 
-    before = quality.get("before", {}).get("rows")
-    after = quality.get("after", {}).get("rows")
+    before = (quality.get("before") or {}).get("rows")
+    after = (quality.get("after") or {}).get("rows")
     if before is not None and after is not None:
         removed = max(0, int(before) - int(after))
         lines.append(f"Row eligibility: {int(before):,} source rows ingested; {int(after):,} rows eligible after cleaning; {removed:,} rows excluded during cleaning.")

@@ -10,6 +10,7 @@ import {
   Tooltip, XAxis, YAxis, Area, AreaChart, Line, LineChart
 } from "recharts";
 import ReactMarkdown from "react-markdown";
+import ExecutiveDashboard from "./dashboard/ExecutiveDashboard";
 import remarkGfm from "remark-gfm";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { Badge, Button, Card, ProgressBar } from "./components/ui";
@@ -48,6 +49,8 @@ type QualityTable = {
   duplicate_rows_removed?: number;
   empty_rows_removed?: number;
   sparse_rows_removed?: number;
+  business_rule_quarantined?: number;
+  business_rule_quarantine_rules?: Array<{ rule?: string; rows?: number }>;
   value_standardizations?: Array<{ column: string; from: string; to: string; rows: number; rule: string }>;
   retention_gate_exempt?: boolean;
   retention_gate_reason?: string;
@@ -69,7 +72,7 @@ type Run = {
   retention: number;
   kpis: Record<string, unknown>;
   key_insights: string[];
-  currency?: { code: string; locale?: string; source?: string } | null;
+  currency?: { code: string; symbol?: string; locale?: string; source?: string } | null;
   joined_dataset?: JoinedDataset;
   quality: {
     tables?: Record<string, QualityTable>;
@@ -87,7 +90,18 @@ type SchemaTable = {
   name: string;
   role?: string;
   rows?: number;
-  columns?: Array<{ name: string; type?: string; isPrimaryKey?: boolean; distinct_count?: number; semantic_role?: string }>;
+  columns?: Array<{
+    name: string;
+    type?: string;
+    isPrimaryKey?: boolean;
+    null_percent?: number;
+    distinct_count?: number;
+    min?: string | number | null;
+    max?: string | number | null;
+    sample?: unknown;
+    business_meaning?: string;
+    semantic_role?: string;
+  }>;
 };
 
 type Schema = {
@@ -110,6 +124,24 @@ type Preview = {
   has_previous: boolean;
   has_next: boolean;
 };
+
+function isInternalFieldName(name: string): boolean {
+  return name.startsWith("_") || /^agent_/i.test(name);
+}
+
+function isIdentifierFieldName(name: string): boolean {
+  const normalized = name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return /(^| )(id|key|uuid|guid|hash|index|idx|code|reference|ref|number)( |$)/.test(normalized);
+}
+
+function containsInternalFieldReference(text: string, run?: Run): boolean {
+  if (/\b_{1,2}[a-z0-9][a-z0-9_]*/i.test(text)) return true;
+  const internalNames = Object.values(run?.quality.tables || {})
+    .flatMap((table) => table.columns || [])
+    .map((column) => column.name)
+    .filter((name) => name && isInternalFieldName(name));
+  return internalNames.some((name) => text.toLowerCase().includes(name.toLowerCase()));
+}
 
 type OutputPreviewData = {
   preview_type?: string;
@@ -202,29 +234,74 @@ type DashboardPayload = {
 };
 
 function isDashboardPayload(value: unknown): value is DashboardPayload {
-  if (!value || typeof value !== "object") return false;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const payload = value as Record<string, unknown>;
   const keys = Object.keys(payload).sort();
   if (keys.join(",") !== "charts,filters,kpis,metadata,records") return false;
-  const metadata = payload.metadata;
-  const filters = payload.filters;
-  return Boolean(
-    metadata && typeof metadata === "object"
-    && filters && typeof filters === "object"
-    && Array.isArray(payload.kpis)
-    && Array.isArray(payload.charts)
-    && Array.isArray(payload.records)
-    && typeof (metadata as Record<string, unknown>).generated_at === "string"
-    && typeof (metadata as Record<string, unknown>).dataset_version === "string"
-    && typeof (metadata as Record<string, unknown>).row_count_raw === "number"
-    && typeof (metadata as Record<string, unknown>).row_count_clean === "number"
-    && typeof (metadata as Record<string, unknown>).data_source === "string"
-    && Array.isArray((metadata as Record<string, unknown>).kpi_definitions)
-    && Array.isArray((metadata as Record<string, unknown>).caveats)
-    && ((filters as Record<string, unknown>).date_field === null || typeof (filters as Record<string, unknown>).date_field === "string")
-    && Array.isArray((filters as Record<string, unknown>).dimensions)
-    && payload.records.every((record) => Boolean(record) && typeof record === "object" && !Array.isArray(record)),
-  );
+  const metadata = payload.metadata as Record<string, unknown> | null;
+  const filters = payload.filters as Record<string, unknown> | null;
+  const keyPattern = /^[a-z][a-z0-9_]*$/;
+  const stringArray = (item: unknown): item is string[] => Array.isArray(item) && item.every((entry) => typeof entry === "string");
+  const numberArray = (item: unknown): item is number[] => Array.isArray(item) && item.every((entry) => typeof entry === "number" && Number.isFinite(entry));
+  const numberOrNull = (item: unknown) => item === null || (typeof item === "number" && Number.isFinite(item));
+  const exactKeys = (item: Record<string, unknown>, expected: string[]) =>
+    Object.keys(item).sort().join(",") === expected.slice().sort().join(",");
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)
+    || !filters || typeof filters !== "object" || Array.isArray(filters)) return false;
+  if (!exactKeys(metadata, ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "kpi_definitions", "caveats"])
+    || typeof metadata.generated_at !== "string" || !Number.isFinite(Date.parse(metadata.generated_at))
+    || typeof metadata.dataset_version !== "string"
+    || !Number.isInteger(metadata.row_count_raw) || Number(metadata.row_count_raw) < 0
+    || !Number.isInteger(metadata.row_count_clean) || Number(metadata.row_count_clean) < 0
+    || typeof metadata.data_source !== "string"
+    || !Array.isArray(metadata.kpi_definitions) || !stringArray(metadata.caveats)) return false;
+  if (!metadata.kpi_definitions.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const definition = item as Record<string, unknown>;
+    return exactKeys(definition, ["key", "label", "definition"])
+      && typeof definition.key === "string" && keyPattern.test(definition.key)
+      && typeof definition.label === "string" && typeof definition.definition === "string";
+  })) return false;
+  if (!exactKeys(filters, ["date_field", "dimensions"])
+    || (filters.date_field !== null && (typeof filters.date_field !== "string" || !keyPattern.test(filters.date_field)))
+    || !Array.isArray(filters.dimensions)) return false;
+  if (!filters.dimensions.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const dimension = item as Record<string, unknown>;
+    return exactKeys(dimension, ["key", "label", "values"])
+      && typeof dimension.key === "string" && keyPattern.test(dimension.key)
+      && typeof dimension.label === "string" && stringArray(dimension.values);
+  })) return false;
+  if (!Array.isArray(payload.kpis) || !payload.kpis.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const kpi = item as Record<string, unknown>;
+    return exactKeys(kpi, ["key", "label", "metric_key", "aggregation", "value", "baseline", "variance_pct"])
+      && typeof kpi.key === "string" && keyPattern.test(kpi.key)
+      && typeof kpi.label === "string"
+      && (kpi.metric_key === null || (typeof kpi.metric_key === "string" && keyPattern.test(kpi.metric_key)))
+      && ["sum", "mean", "count"].includes(String(kpi.aggregation))
+      && numberOrNull(kpi.value) && numberOrNull(kpi.baseline) && numberOrNull(kpi.variance_pct);
+  })) return false;
+  if (!Array.isArray(payload.charts) || !payload.charts.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const chart = item as Record<string, unknown>;
+    const required = ["key", "title", "dimension", "labels", "values", "total_value"];
+    const allowed = new Set([...required, "kind", "metric_key", "period_grain", "series", "stats", "matrix_columns", "matrix_pairs"]);
+    return required.every((key) => key in chart) && Object.keys(chart).every((key) => allowed.has(key))
+      && typeof chart.key === "string" && keyPattern.test(chart.key)
+      && typeof chart.title === "string"
+      && (chart.dimension === null || (typeof chart.dimension === "string" && keyPattern.test(chart.dimension)))
+      && stringArray(chart.labels) && numberArray(chart.values)
+      && chart.labels.length === chart.values.length
+      && typeof chart.total_value === "number" && Number.isFinite(chart.total_value);
+  })) return false;
+  if (!Array.isArray(payload.records)) return false;
+  return payload.records.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    return Object.entries(item).every(([key, cell]) => keyPattern.test(key)
+      && (cell === null || typeof cell === "string" || typeof cell === "boolean"
+        || (typeof cell === "number" && Number.isFinite(cell))));
+  });
 }
 
 type EmailState = {
@@ -423,7 +500,7 @@ export default function App() {
         }
       });
     return () => { cancelled = true; };
-  }, [run?.run_id]);
+  }, [run?.run_id, run?.files?.length]);
 
   useEffect(() => {
     setChartGroup("All");
@@ -750,6 +827,32 @@ export default function App() {
       rawRows: item.input,
     }));
   }, [tableRows]);
+  const isSingleTable = tableRows.length === 1;
+  const cleaningWaterfallData = useMemo(() => {
+    const raw = tableRows.reduce((total, item) => total + item.input, 0);
+    const duplicates = tableRows.reduce((total, item) => total + item.duplicates, 0);
+    const deduplicated = Math.max(0, raw - duplicates);
+    const retained = Math.min(deduplicated, run?.rows_kept ?? 0);
+    const rows = [
+      { stage: "Raw", range: [0, raw], value: raw },
+      { stage: "Deduplicated", range: [0, deduplicated], value: deduplicated },
+    ];
+    let remaining = deduplicated;
+    const reasons = Object.values(run?.quality.tables || {})
+      .flatMap((table) => table.business_rule_quarantine_rules || [])
+      .filter((item) => Number(item.rows) > 0);
+    for (const reason of reasons) {
+      const count = Math.min(remaining - retained, Number(reason.rows) || 0);
+      if (count <= 0) continue;
+      rows.push({ stage: reason.rule || "Quarantined", range: [remaining - count, remaining], value: count });
+      remaining -= count;
+    }
+    if (remaining > retained) {
+      rows.push({ stage: "Other exclusions", range: [retained, remaining], value: remaining - retained });
+    }
+    rows.push({ stage: "Retained", range: [0, retained], value: retained });
+    return rows;
+  }, [run, tableRows]);
 
   // Dynamic pipeline stages based on actual run data
   const dynamicPipelineStages = useMemo(() => {
@@ -794,6 +897,8 @@ export default function App() {
     const seenLabels = new Set<string>();
     const cards = (run?.joined_dataset?.kpi_cards ?? []).filter((card) => {
       if (card.key === "joined_rows" || !card.display) return false;
+      if (isInternalFieldName(card.key) || isInternalFieldName(card.label)
+        || /source sheet|internal metadata|agent classification/i.test(`${card.key} ${card.label}`)) return false;
       const label = `${card.key} ${card.label}`.toLowerCase();
       if (/profit margin|profit_margin/.test(label) && availability?.metric_availability?.profit_margin_pct?.available === false) return false;
       if (/profit/.test(label) && !/margin/.test(label) && availability?.metric_availability?.profit?.available === false) return false;
@@ -808,13 +913,36 @@ export default function App() {
 
   const topInsights = useMemo(() => {
     const seen = new Set<string>();
+    const internalNames = Object.values(run?.quality.tables || {})
+      .flatMap((table) => table.columns || [])
+      .map((column) => column.name)
+      .filter((name) => name && isInternalFieldName(name))
+      .map((name) => name.toLowerCase());
+    const jargonRe = /\b(?:fact table selected|validated relationships applied|iqr_1_5x|internal metadata|retention gate exception)\b/i;
     return (run?.key_insights || []).map((item) => String(item || "").trim()).filter((item) => {
+      if (jargonRe.test(item)) return false;
+      if (internalNames.some((name) => item.toLowerCase().includes(name))) return false;
+      if (containsInternalFieldReference(item, run || undefined)) return false;
       const normalized = item.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
       if (!normalized || seen.has(normalized)) return false;
       seen.add(normalized);
       return true;
     });
   }, [run?.key_insights]);
+  const reconciliationBridge = useMemo(() => {
+    const audit = (run?.quality?.dataset_reconciliation || {}) as Record<string, unknown>;
+    const totals = (audit.metric_totals || {}) as Record<string, unknown>;
+    const counts = (audit.row_counts || {}) as Record<string, unknown>;
+    const entries = [
+      ["Gross", totals.gross_sales_value ?? totals.raw_normalized_total],
+      ["After deduplication", totals.after_deduplication_total ?? counts.rows_after_deduplication],
+      ["Quarantined", counts.business_rule_quarantined_rows ?? counts.quarantined_rows],
+      ["Matched returns", totals.matched_returns_value],
+      ["Unmatched credits", totals.unmatched_returns_value],
+      ["Net business metric", totals.net_revenue_value ?? totals.all_eligible_revenue],
+    ].filter(([, value]) => value !== undefined && value !== null);
+    return entries as Array<[string, number | string]>;
+  }, [run]);
   const profileTables = Object.entries(run?.quality.tables || {});
   const profiledColumnCount = profileTables.reduce((total, [, table]) => total + (table.columns?.length || 0), 0);
 
@@ -822,26 +950,119 @@ export default function App() {
   const tooLarge = files.some((file) => file.size > 200 * 1024 * 1024);
   const activeFile = files[Math.min(activeFileIndex, Math.max(0, files.length - 1))];
 
-  // Category breakdown chart from loaded preview rows if present
+  // High-signal dimension drivers: prioritize full-dataset SUM(primary_metric) over 2..50 cardinality dimensions.
   const categoryChartData = useMemo(() => {
-    if (!preview?.rows || !preview.rows.length) return [];
-    // Try to find category and numeric value column
-    const catCol = preview.columns.find((c) => /category|segment|region|status|type/i.test(c));
-    const valCol = preview.columns.find((c) => /payment|price|revenue|amount|total|value|qty|quantity/i.test(c));
-    if (!catCol) return [];
+    const truncateLabel = (txt: string, maxLen = 20) => (txt.length > maxLen ? txt.slice(0, maxLen - 1) + "…" : txt);
+    const primaryMetricLabel = dashboardPayload?.kpis?.[0]?.label
+      || prettify(String((dashboardData?.relational_analysis?.kpis as Record<string, unknown> | undefined)?.primary_measure || "Value"));
 
-    const agg: Record<string, number> = {};
-    preview.rows.forEach((row) => {
-      const cat = row[catCol] || "Unassigned";
-      const val = valCol ? Number(row[valCol]) || 1 : 1;
-      agg[cat] = (agg[cat] || 0) + val;
+    // 1. Authoritative full-dataset structured dashboard payload
+    if (dashboardPayload?.charts?.length) {
+      const segChart = dashboardPayload.charts.find(
+        (c) => !c.key.includes("trend") && Array.isArray(c.labels) && c.labels.length >= 2 && c.values?.length >= 2,
+      );
+      if (segChart) {
+        const dimMeta = dashboardPayload.filters.dimensions.find((d) => d.key === segChart.dimension);
+        const dimLabel = dimMeta?.label || prettify(String(segChart.dimension || "Segment"));
+        const rows = segChart.labels.map((label, idx) => ({
+          name: String(label),
+          shortName: truncateLabel(String(label)),
+          value: Number(segChart.values[idx] || 0),
+        })).sort((a, b) => b.value - a.value).slice(0, 10);
+        const total = segChart.total_value > 0 ? segChart.total_value : rows.reduce((s, r) => s + Math.max(0, r.value), 0);
+        return rows.map((row) => ({
+          ...row,
+          share: total > 0 ? (row.value / total) * 100 : 0,
+          dimension: dimLabel,
+          total,
+          metricLabel: primaryMetricLabel,
+          isCount: false,
+        }));
+      }
+    }
+
+    // 2. Full-dataset DuckDB relational breakdown
+    const relSeg = dashboardData?.relational_analysis?.queries?.find((q) => q.id === "segment_breakdown" && q.rows?.length >= 2);
+    if (relSeg) {
+      const dimLabel = prettify(relSeg.title.match(/\bby\s+(.+)$/i)?.[1] || "Segment");
+      const rows = relSeg.rows
+        .map((row) => ({
+          name: String(row.segment ?? row.dimension ?? "").trim(),
+          value: finiteNumber(row.total ?? row.value) ?? 0,
+        }))
+        .filter((r) => Boolean(r.name))
+        .sort((a, b) => b.value - a.value)
+        .slice(0, 10);
+      const total = rows.reduce((s, r) => s + Math.max(0, r.value), 0);
+      if (rows.length >= 2) {
+        return rows.map((row) => ({
+          ...row,
+          shortName: truncateLabel(row.name),
+          share: total > 0 ? (row.value / total) * 100 : 0,
+          dimension: dimLabel,
+          total,
+          metricLabel: primaryMetricLabel,
+          isCount: false,
+        }));
+      }
+    }
+
+    // 3. Bounded fallback from preview rows: enforce 2..50 distinct values, exclude free_text/IDs, sum primary metric
+    if (!preview?.rows || !preview.rows.length) return [];
+    const schemaCols = schema?.tables?.flatMap((table) => table.columns || []) || [];
+    const numericMetricCol = preview.columns.find((col) => {
+      if (isInternalFieldName(col) || isIdentifierFieldName(col)) return false;
+      const sc = schemaCols.find((c) => c.name === col);
+      const role = String(sc?.semantic_role || "").toLowerCase();
+      return (role.includes("measure") || /revenue|sales|amount|gmv|total|profit|mrr|arr|value|price/i.test(col))
+        && preview.rows.some((r) => finiteNumber(r[col]) !== null);
     });
 
-    return Object.entries(agg)
-      .map(([name, val]) => ({ name, value: Math.round(val * 10) / 10 }))
+    const candidates = preview.columns
+      .filter((column) => !isInternalFieldName(column) && !isIdentifierFieldName(column))
+      .map((name) => {
+        const schemaColumn = schemaCols.find((column) => column.name === name);
+        const role = String(schemaColumn?.semantic_role || "").toLowerCase();
+        if (role === "identifier" || role === "internal_metadata" || role === "free_text" || role === "pii" || role === "sensitive") return null;
+        if (schemaColumn?.distinct_count != null && (schemaColumn.distinct_count < 2 || schemaColumn.distinct_count > 50)) return null;
+        const values = preview.rows.map((row) => String(row[name] ?? "").trim()).filter(Boolean);
+        const distinct = new Set(values);
+        const cardinality = schemaColumn?.distinct_count ?? distinct.size;
+        if (cardinality < 2 || cardinality > 50 || distinct.size < 2) return null;
+        const sums = new Map<string, number>();
+        preview.rows.forEach((row) => {
+          const k = String(row[name] ?? "").trim();
+          if (!k) return;
+          const v = numericMetricCol ? (finiteNumber(row[numericMetricCol]) ?? 0) : 1;
+          sums.set(k, (sums.get(k) || 0) + v);
+        });
+        const total = [...sums.values()].reduce((a, b) => a + b, 0);
+        const counts = new Map<string, number>();
+        values.forEach((val) => counts.set(val, (counts.get(val) || 0) + 1));
+        const entropy = [...counts.values()].reduce((score, c) => {
+          const p = c / Math.max(1, values.length);
+          return score - p * Math.log(p);
+        }, 0);
+        return { name, sums, total, entropy, cardinality };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+      .sort((left, right) => right.entropy - left.entropy || left.cardinality - right.cardinality);
+    const selected = candidates[0];
+    if (!selected) return [];
+    return [...selected.sums.entries()]
+      .map(([name, val]) => ({
+        name,
+        shortName: truncateLabel(name),
+        value: val,
+        share: selected.total > 0 ? (val / selected.total) * 100 : 0,
+        dimension: prettify(selected.name),
+        total: selected.total,
+        metricLabel: numericMetricCol ? prettify(numericMetricCol) : "Rows",
+        isCount: !numericMetricCol,
+      }))
       .sort((a, b) => b.value - a.value)
-      .slice(0, 6);
-  }, [preview]);
+      .slice(0, 10);
+  }, [dashboardPayload, dashboardData, preview, schema]);
 
   return (
     <div className="app-shell" data-theme={themeMode}>
@@ -1154,104 +1375,158 @@ export default function App() {
                 <>
                   <div className="overview-profile-grid">
                     <Card className="overview-profile-card">
-                      <PanelTitle title="Dataset Profile" subtitle="What was analyzed" icon={<Database size={15} />} />
+                      <PanelTitle title="Dataset Profile" subtitle="Verified scope & data completeness" icon={<Database size={15} />} />
                       <div className="overview-fact-pills">
-                        <span><strong>{n(run.table_count)}</strong> tables</span>
-                        <span><strong>{n(profiledColumnCount)}</strong> columns</span>
+                        <span><strong>{n(run.table_count)}</strong> {run.table_count === 1 ? "table" : "tables"}</span>
+                        <span><strong>{n(profiledColumnCount)}</strong> business columns</span>
                         <span><strong>{n(run.rows_in)}</strong> source rows</span>
-                        <span><strong>{n(run.rows_kept)}</strong> retained rows</span>
+                        <span><strong>{n(run.rows_kept)}</strong> clean records ({pct(run.retention)})</span>
                       </div>
                     </Card>
                     <Card className="overview-profile-card">
-                      <PanelTitle title="Analysis Scope" subtitle="Grain and validated model scope" icon={<Network size={15} />} />
+                      <PanelTitle title="Analytical Configuration" subtitle="Primary grain, currency & model structure" icon={<Network size={15} />} />
                       <div className="overview-fact-pills">
-                        <span><strong>{schema?.factTable ? prettify(schema.factTable) : "Dataset"}</strong> primary table</span>
-                        <span><strong>{n(joinCount)}</strong> validated joins</span>
-                        <span><strong>{run.currency?.code || "Unspecified"}</strong> currency</span>
+                        <span><strong>{schema?.factTable ? prettify(schema.factTable) : "Primary Dataset"}</strong> core table</span>
+                        <span><strong>{run.currency?.code || "Numeric"}</strong> {run.currency?.symbol ? `(${run.currency.symbol})` : "units"}</span>
+                        {joinCount > 0 && <span><strong>{n(joinCount)}</strong> relational joins</span>}
                         {run.joined_dataset?.grain && <span><strong>{run.joined_dataset.grain}</strong> grain</span>}
                       </div>
                     </Card>
                   </div>
                   <Card className="top-insights-card">
-                    <div className="top-insights-heading"><div><span className="eyebrow">EXECUTIVE READOUT</span><h2>Executive Summary &amp; Key Findings</h2></div><span>{topInsights.length} findings</span></div>
-                    <p className="executive-summary-lead">Analysis covers <strong>{n(run.rows_kept)}</strong> retained rows across <strong>{n(run.table_count)}</strong> tables, with <strong>{n(joinCount)}</strong> validated relationships.</p>
-                    {topInsights.length ? <ul>{(showAllInsights ? topInsights : topInsights.slice(0, 4)).map((insight) => <li key={insight}>{renderInsightHighlights(insight)}</li>)}</ul> : <p>No validated insights were generated for this run.</p>}
-                    {topInsights.length > 4 && <button className="insights-expand" type="button" aria-expanded={showAllInsights} onClick={() => setShowAllInsights((value) => !value)}>{showAllInsights ? "Show fewer findings" : `Show all ${topInsights.length} findings`}</button>}
+                    <div className="top-insights-heading"><div><span className="eyebrow">EXECUTIVE BRIEF</span><h2>Executive Summary &amp; Key Findings</h2></div><span>{topInsights.length} findings</span></div>
+                    <p className="executive-summary-lead">
+                      {topInsights[0]
+                        ? renderInsightHighlights(topInsights[0])
+                        : (
+                          <>
+                            This analysis evaluates <strong>{n(run.rows_kept)}</strong> verified records
+                            {datasetKpiCards[0] ? <> totaling <strong>{formatJoinedKpiDisplay(datasetKpiCards[0])}</strong> in {datasetKpiCards[0].label.toLowerCase()}</> : null}
+                            {categoryChartData[0] ? <>, with <strong>{categoryChartData[0].name}</strong> leading {categoryChartData[0].dimension.toLowerCase()} at <strong>{categoryChartData[0].share.toFixed(1)}%</strong></> : null}.
+                          </>
+                        )}
+                    </p>
+                    {topInsights.length > 1 ? (
+                      <ul>
+                        {(showAllInsights ? topInsights.slice(1) : topInsights.slice(1, 5)).map((insight) => (
+                          <li key={insight}>{renderInsightHighlights(insight)}</li>
+                        ))}
+                      </ul>
+                    ) : topInsights.length === 1 ? null : (
+                      <p>Key drivers and quality metrics are summarized below across {n(run.rows_kept)} clean records.</p>
+                    )}
+                    {topInsights.length > 5 && <button className="insights-expand" type="button" aria-expanded={showAllInsights} onClick={() => setShowAllInsights((value) => !value)}>{showAllInsights ? "Show fewer findings" : `Show all ${topInsights.length} findings`}</button>}
                   </Card>
                   {/* Charts Grid */}
                   <div className="charts-grid">
                     {/* Left Chart: Table Retention / Kept Rows */}
                     <Card className="panel">
                       <PanelTitle
-                        title="Dataset rows & retention"
-                        subtitle="Real cleaning metrics by table"
+                        title={isSingleTable ? "Data Cleaning & Quarantine Waterfall" : "Dataset rows & retention"}
+                        subtitle={isSingleTable ? "Source rows through deduplication, quarantine, and retention" : "Retention quality across source tables"}
                         icon={<BarChart3 size={16} />}
                       />
-                      <div className="chart" style={{ height: 230 }}>
-                        <ResponsiveContainer width="100%" height="100%">
-                          <AreaChart data={tableRetentionChartData} margin={{ top: 10, right: 15, left: -10, bottom: 0 }}>
-                            <defs>
-                              <linearGradient id="retentionGrad" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="var(--accent-purple)" stopOpacity={0.35} />
-                                <stop offset="95%" stopColor="var(--accent-purple)" stopOpacity={0} />
-                              </linearGradient>
-                            </defs>
-                            <CartesianGrid stroke="var(--border-subtle)" vertical={false} />
-                            <XAxis dataKey="table" tick={{ fill: "var(--text-secondary)", fontSize: 9 }} angle={-25} textAnchor="end" height={48} interval="preserveStartEnd" axisLine={false} tickLine={false} />
-                            <YAxis tick={{ fill: "var(--text-secondary)", fontSize: 9 }} axisLine={false} tickLine={false} tickFormatter={(v) => `${v}%`} domain={[0, 100]} />
-                            <Tooltip
-                              contentStyle={{ background: "var(--bg-card)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 10 }}
-                              formatter={(val: number | string | Array<number | string> | undefined) => [`${val}%`, "Retention rate"]}
-                            />
-                            <Area
-                              type="monotone"
-                              dataKey="retainedPct"
-                              stroke="var(--accent-purple)"
-                              strokeWidth={2.5}
-                              fillOpacity={1}
-                              fill="url(#retentionGrad)"
-                            />
-                          </AreaChart>
-                        </ResponsiveContainer>
-                      </div>
-                    </Card>
-
-                    {/* Right Chart: Category Breakdown or Table Size */}
-                    <Card className="panel">
-                      <PanelTitle
-                        title={categoryChartData.length > 0 ? "Distribution by category" : "Table row comparison"}
-                        subtitle={categoryChartData.length > 0 ? "Computed from preview records" : "Cleaned vs input rows"}
-                        icon={<BarChart3 size={16} />}
-                      />
-                      <div className="chart" style={{ height: 230 }}>
-                        {categoryChartData.length > 0 ? (
+                      <div className="chart" style={{ height: 248 }}>
+                        {isSingleTable ? (
                           <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={categoryChartData} layout="vertical" margin={{ top: 8, right: 18, left: 12, bottom: 4 }}>
+                            <BarChart data={cleaningWaterfallData} layout="vertical" margin={{ top: 8, right: 24, left: 8, bottom: 6 }}>
                               <CartesianGrid stroke="var(--border-subtle)" horizontal={false} />
-                              <XAxis type="number" tick={{ fill: "var(--text-secondary)", fontSize: 9 }} axisLine={false} tickLine={false} />
-                              <YAxis type="category" dataKey="name" tick={{ fill: "var(--text-primary)", fontSize: 9 }} axisLine={false} tickLine={false} width={112} />
+                              <XAxis type="number" domain={[0, "dataMax"]} tick={{ fill: "var(--text-secondary)", fontSize: 10 }} tickFormatter={(v) => formatAnalyticValue(Number(v))} axisLine={false} tickLine={false} />
+                              <YAxis type="category" dataKey="stage" tick={{ fill: "var(--text-primary)", fontSize: 10.5 }} axisLine={false} tickLine={false} width={132} />
                               <Tooltip
-                                contentStyle={{ background: "var(--bg-card)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 10 }}
-                                formatter={(v: number | string | Array<number | string> | undefined) => [n(v), "Volume"]}
+                                contentStyle={{ background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 11.5 }}
+                                formatter={(value: number | string | Array<number | string> | undefined) => {
+                                  const range = Array.isArray(value) ? value.map(Number) : [];
+                                  return [n(range.length === 2 ? Math.abs(range[1] - range[0]) : value), "Rows"];
+                                }}
                               />
-                              <Bar dataKey="value" radius={[0, 5, 5, 0]} maxBarSize={16}>
-                                {categoryChartData.map((_, index) => (
-                                  <Cell key={index} fill={regionColors[index % regionColors.length]} />
+                              <Bar dataKey="range" radius={[0, 5, 5, 0]} maxBarSize={18}>
+                                {cleaningWaterfallData.map((_, index) => (
+                                  <Cell key={index} fill={index === 0 ? "var(--accent-purple)" : index === cleaningWaterfallData.length - 1 ? "var(--accent-green)" : "var(--accent-blue)"} />
                                 ))}
                               </Bar>
                             </BarChart>
                           </ResponsiveContainer>
                         ) : (
                           <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={tableRetentionChartData} layout="vertical" margin={{ top: 8, right: 18, left: 12, bottom: 4 }}>
-                              <CartesianGrid stroke="var(--border-subtle)" horizontal={false} />
-                              <XAxis type="number" tick={{ fill: "var(--text-secondary)", fontSize: 9 }} axisLine={false} tickLine={false} />
-                              <YAxis type="category" dataKey="table" tick={{ fill: "var(--text-primary)", fontSize: 9 }} axisLine={false} tickLine={false} width={112} />
+                            <AreaChart data={tableRetentionChartData} margin={{ top: 10, right: 16, left: -4, bottom: 4 }}>
+                              <defs>
+                                <linearGradient id="retentionGrad" x1="0" y1="0" x2="0" y2="1">
+                                  <stop offset="5%" stopColor="var(--accent-purple)" stopOpacity={0.35} />
+                                  <stop offset="95%" stopColor="var(--accent-purple)" stopOpacity={0} />
+                                </linearGradient>
+                              </defs>
+                              <CartesianGrid stroke="var(--border-subtle)" vertical={false} />
+                              <XAxis dataKey="table" tick={{ fill: "var(--text-secondary)", fontSize: 10 }} angle={-22} textAnchor="end" height={48} interval="preserveStartEnd" axisLine={false} tickLine={false} />
+                              <YAxis tick={{ fill: "var(--text-secondary)", fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={(v) => `${v}%`} domain={[0, 100]} />
                               <Tooltip
-                                contentStyle={{ background: "var(--bg-card)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 10 }}
+                                contentStyle={{ background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 11.5 }}
+                                formatter={(val: number | string | Array<number | string> | undefined) => [`${val}%`, "Retention rate"]}
+                              />
+                              <Area
+                                type="monotone"
+                                dataKey="retainedPct"
+                                stroke="var(--accent-purple)"
+                                strokeWidth={2.5}
+                                fillOpacity={1}
+                                fill="url(#retentionGrad)"
+                              />
+                            </AreaChart>
+                          </ResponsiveContainer>
+                        )}
+                      </div>
+                    </Card>
+
+                    {/* Right Chart: High-Signal Top Dimension Drivers (SUM of primary metric) */}
+                    <Card className="panel">
+                      <PanelTitle
+                        title={categoryChartData.length > 0 ? `Top Dimension Drivers · ${categoryChartData[0].dimension}` : isSingleTable ? "Top Dimension Drivers" : "Table row comparison"}
+                        subtitle={categoryChartData.length > 0
+                          ? `Top ${categoryChartData.length} by ${categoryChartData[0].metricLabel} (${formatAnalyticValue(categoryChartData[0].total, categoryChartData[0].isCount ? "" : String(run.currency?.symbol || ""))})`
+                          : isSingleTable ? "Primary categorical breakdown by business metric" : "Cleaned vs input rows"}
+                        icon={<BarChart3 size={16} />}
+                      />
+                      <div className="chart" style={{ height: 248 }}>
+                        {categoryChartData.length > 0 ? (
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={categoryChartData} layout="vertical" margin={{ top: 8, right: 24, left: 6, bottom: 6 }}>
+                              <CartesianGrid stroke="var(--border-subtle)" horizontal={false} />
+                              <XAxis
+                                type="number"
+                                tick={{ fill: "var(--text-secondary)", fontSize: 10 }}
+                                tickFormatter={(v) => formatAnalyticValue(Number(v), categoryChartData[0]?.isCount ? "" : String(run.currency?.symbol || ""))}
+                                axisLine={false}
+                                tickLine={false}
+                              />
+                              <YAxis type="category" dataKey="shortName" tick={{ fill: "var(--text-primary)", fontSize: 10.5 }} axisLine={false} tickLine={false} width={132} />
+                              <Tooltip
+                                contentStyle={{ background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 11.5 }}
+                                labelFormatter={(_label, items) => String(items?.[0]?.payload?.name || _label || "")}
+                                formatter={(value: number | string | Array<number | string> | undefined, _name: string | undefined, item: { payload?: { share?: number; metricLabel?: string; isCount?: boolean } } | undefined) => [
+                                  `${formatAnalyticValue(Number(value), item?.payload?.isCount ? "" : String(run.currency?.symbol || ""))} (${Number(item?.payload?.share || 0).toFixed(1)}% share)`,
+                                  item?.payload?.metricLabel || "Value",
+                                ]}
+                              />
+                              <Bar dataKey="value" radius={[0, 5, 5, 0]} maxBarSize={18}>
+                                {categoryChartData.map((_, index) => (
+                                  <Cell key={index} fill={regionColors[index % regionColors.length]} />
+                                ))}
+                              </Bar>
+                            </BarChart>
+                          </ResponsiveContainer>
+                        ) : isSingleTable ? (
+                          <div className="chart-empty-state">No eligible categorical dimension (2–50 segments) is available for breakdown.</div>
+                        ) : (
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={tableRetentionChartData} layout="vertical" margin={{ top: 8, right: 20, left: 12, bottom: 6 }}>
+                              <CartesianGrid stroke="var(--border-subtle)" horizontal={false} />
+                              <XAxis type="number" tick={{ fill: "var(--text-secondary)", fontSize: 10 }} tickFormatter={(v) => formatAnalyticValue(Number(v))} axisLine={false} tickLine={false} />
+                              <YAxis type="category" dataKey="table" tick={{ fill: "var(--text-primary)", fontSize: 10.5 }} axisLine={false} tickLine={false} width={120} />
+                              <Tooltip
+                                contentStyle={{ background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 11.5 }}
                                 formatter={(v: number | string | Array<number | string> | undefined) => [n(v), "Cleaned rows"]}
                               />
-                              <Bar dataKey="keptRows" radius={[0, 5, 5, 0]} maxBarSize={16}>
+                              <Bar dataKey="keptRows" radius={[0, 5, 5, 0]} maxBarSize={18}>
                                 {tableRetentionChartData.map((_, index) => (
                                   <Cell key={index} fill={regionColors[index % regionColors.length]} />
                                 ))}
@@ -1262,6 +1537,20 @@ export default function App() {
                       </div>
                     </Card>
                   </div>
+                  {reconciliationBridge.length > 0 && (
+                    <Card className="panel reconciliation-bridge-card">
+                      <PanelTitle title="Reconciliation Bridge" subtitle="Source-to-net metric tie-out from the run audit" icon={<Network size={16} />} />
+                      <div className="reconciliation-bridge-steps">
+                        {reconciliationBridge.map(([label, value], index) => (
+                          <div className="reconciliation-bridge-step" key={label}>
+                            <span>{label}</span>
+                            <strong>{n(value)}</strong>
+                            {index < reconciliationBridge.length - 1 && <ArrowRight size={14} aria-hidden="true" />}
+                          </div>
+                        ))}
+                      </div>
+                    </Card>
+                  )}
 
                   {/* Visual Analysis Artifacts if any */}
                   {chartFiles.length > 0 && (
@@ -1730,13 +2019,23 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
   };
   // Helper to normalize KPI label for deduplication (case-insensitive, ignoring currency suffixes)
   const normalizeKpiLabel = (label: string) => label.toLowerCase().replace(/[\s,]+/g, " ").replace(/\s*(?:million|m|bn|billion|b|trillion|t|crore|cr|\£|\$|\€|₹)?$/i, "").trim();
-  const joinedKpis = (run.joined_dataset?.kpi_cards || []).filter((item) => item.key !== "joined_rows" && item.display && !isUnavailableProfitMetric(item.label) && !kpis.some((kpi) => normalizeKpiLabel(kpi.label) === normalizeKpiLabel(item.label))).slice(0, 2);
+  const joinedKpis = (run.joined_dataset?.kpi_cards || []).filter((item) =>
+    item.key !== "joined_rows"
+      && item.display
+      && !isInternalFieldName(item.key)
+      && !isInternalFieldName(item.label)
+      && !containsInternalFieldReference(`${item.key} ${item.label}`, run)
+      && !/source sheet|internal metadata|agent classification/i.test(`${item.key} ${item.label}`)
+      && !isUnavailableProfitMetric(item.label)
+      && !kpis.some((kpi) => normalizeKpiLabel(kpi.label) === normalizeKpiLabel(item.label)),
+  ).slice(0, 2);
   joinedKpis.forEach((item) => kpis.push({ label: item.label, value: formatJoinedKpiDisplay(item), subtitle: item.note || "Dataset metric" }));
   summaryKpis.forEach((item) => {
     if (kpis.length >= 6) return;
     const label = String(item.name || item.label || item.metric || "").trim();
     const value = finiteNumber(item.value);
-    if (!label || value === null || kpis.some((kpi) => kpi.label.toLowerCase() === label.toLowerCase())) return;
+    if (!label || value === null || containsInternalFieldReference(label, run)
+      || kpis.some((kpi) => kpi.label.toLowerCase() === label.toLowerCase())) return;
     const delta = String(item.delta || item.change || "").trim();
     if (isUnavailableProfitMetric(label)) return;
     kpis.push({ label, value: formatAnalyticValue(value, String(item.unit || "")), subtitle: String(item.subtitle || item.note || "Executive metric"), trend: /\bnan\b/i.test(delta) || /(?<![\d.])0(?:\.0+)?(?![\d])/.test(delta) ? undefined : delta || undefined });
@@ -1792,14 +2091,18 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
   const tableBreakdown = Object.entries(run.quality?.tables || {}).map(([name, table]) => ({
     name: prettify(name), value: finiteNumber(table.retention) === null ? 0 : Number((Number(table.retention) * 100).toFixed(1)),
   })).filter((item) => item.value > 0).sort((a, b) => b.value - a.value).slice(0, 8);
-  const distributionMetric = metricRows.filter((row) => /^(min|q1|median|mean|q3|max|p\d+)$/i.test(String(row.statistic || "")) && finiteNumber(row.value) !== null);
-  const distributionUnit = String(distributionMetric[0]?.unit || "");
-  const relationalMeasureSummary = relationalQueries.find((query) => query.id === "measure_summary")?.rows[0];
-  const profileDistribution = distributionMetric.slice(0, 8).map((row) => ({ name: prettify(String(row.statistic)), value: Number(row.value) }));
-  const relationalDistribution = (["minimum", "median", "maximum"] as const)
-    .map((key) => ({ name: prettify(key), value: finiteNumber(relationalMeasureSummary?.[key]) }))
-    .filter((row): row is { name: string; value: number } => row.value !== null);
-  const distributionData = profileDistribution.length ? profileDistribution : relationalDistribution;
+  const cohortAnalysis = summary.cohort_rfm && typeof summary.cohort_rfm === "object"
+    ? summary.cohort_rfm as Record<string, unknown> : {};
+  const cohortRfm = cohortAnalysis.rfm && typeof cohortAnalysis.rfm === "object"
+    ? cohortAnalysis.rfm as Record<string, unknown> : {};
+  const cohortRows = Array.isArray(cohortRfm.segments) ? cohortRfm.segments
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((item) => ({
+      name: String(item.segment || item.label || ""),
+      value: finiteNumber(item.customer_count ?? item.customers ?? item.count),
+    }))
+    .filter((item): item is { name: string; value: number } => Boolean(item.name) && item.value !== null)
+    .sort((a, b) => b.value - a.value) : [];
   const exceptionRows = metricRows.filter((row) => /correlat|outlier|anomal/i.test(`${row.analysis_type || ""} ${row.metric || ""} ${row.statistic || ""}`) && finiteNumber(row.value) !== null && finiteNumber(row.value) !== 0);
   const relationalCorrelations = relationalQueries.find((query) => query.id === "measure_correlations");
   const profileExceptions = exceptionRows.slice(0, 8).map((row) => ({ name: prettify(String(row.metric || row.statistic || row.analysis_type)), value: Number(row.value) }));
@@ -1833,17 +2136,19 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
     ...(run.quality?.quality_warnings || []).map((finding) => ({ finding })),
   ];
   const seenInsights = new Set<string>();
+  const insightsJargonRe = /\b(?:fact table selected|validated relationships applied|iqr_1_5x|internal metadata|retention gate exception)\b/i;
   const insights = rawInsights.filter(({ finding, recommendation }) => {
-    if (/_agent_[a-z0-9_]+/i.test(finding) || /_agent_[a-z0-9_]+/i.test(recommendation || "")) return false;
+    if (insightsJargonRe.test(finding)) return false;
+    if (containsInternalFieldReference(finding, run) || containsInternalFieldReference(recommendation || "", run)) return false;
     const key = finding.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-    if (!key || /\bnan\b/i.test(finding) || /(?<![\d.])0(?:\.0+)?(?![\d])/.test(finding) || seenInsights.has(key)) return false;
+    if (!key || /\bnan\b/i.test(finding) || seenInsights.has(key)) return false;
     seenInsights.add(key);
     return true;
-  }).slice(0, 6).map(({ finding, recommendation }) => {
+  }).slice(0, 8).map(({ finding, recommendation }) => {
     const lower = finding.toLowerCase();
-    const tag = /outlier|anomal|spike|unexpected/i.test(lower) ? "ANOMALY"
-      : /risk|warning|retention|duplicate|missing|quality|drift|failed|negative/i.test(lower) ? "RISK"
-      : /growth|increase|opportun|potential|upward/i.test(lower) ? "OPP" : "PERF";
+    const tag = /outlier|anomal|spike|unexpected|skew/i.test(lower) ? "ANOMALY"
+      : /risk|warning|retention|duplicate|missing|quality|drift|failed|negative|exposure|concentration|unattributed|leakage/i.test(lower) ? "RISK"
+      : /growth|increase|opportun|potential|upward|lift|reinforce/i.test(lower) ? "OPP" : "PERF";
     return { tag, finding, recommendation };
   });
 
@@ -1861,33 +2166,45 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
   const chartImage = (name: string) => imageUrl(run.run_id, name);
 
   const trendChart = findChart("chart_trend.png", "revenue_trend.png");
-  const distributionChart = findChart("chart_distribution.png", "distribution.png");
   const correlationChart = findChart("chart_correlation.png", "correlation.png");
   const topPerformersChart = findChart("top_performers.png", "chart_top_performers.png");
   const segmentChart = [...availableCharts.values()].find((name) => /^chart_segment_\d+_.+\.png$/i.test(name));
   const paretoChart = findChart("category_pareto.png");
   const categoryChart = segmentChart || paretoChart;
+  const htmlDashboardFile = run.files.find((f) => f.name.toLowerCase() === "interactive_dashboard.html");
   return (
     <section className="executive-dashboard" aria-label="Executive analytics dashboard">
       <div className="dashboard-heading">
-        <div><span className="eyebrow">EXECUTIVE OVERVIEW</span><h1>Analytics dashboard</h1><p>Validated findings for {run.joined_dataset?.file?.replace(/\.csv$/i, "") || "the active dataset"}.</p></div>
-        <div className="dashboard-live-status"><span className="live-status-dot" />{busy ? "Refreshing metrics" : "Analysis complete"}</div>
+        <div>
+          <span className="eyebrow">EXECUTIVE ANALYTICS</span>
+          <h1>Interactive Power BI-Style Dashboard</h1>
+          <p>Cross-filtered executive readout for {run.joined_dataset?.file?.replace(/\.csv$/i, "").replace(/_/g, " ") || "the active dataset"}.</p>
+        </div>
+        <div className="dashboard-heading-actions">
+          {htmlDashboardFile && (
+            <a
+              href={fileUrl(run.run_id, htmlDashboardFile.name) + "?inline=true"}
+              target="_blank"
+              rel="noreferrer"
+              className="hero-action-btn hero-action-outline"
+              style={{ textDecoration: "none" }}
+            >
+              <ArrowUpRight size={14} />Open Fullscreen HTML Report
+            </a>
+          )}
+          <div className="dashboard-live-status"><span className="live-status-dot" />{busy ? "Refreshing metrics" : "Live model active"}</div>
+        </div>
       </div>
       {error && <Notice tone="error" message={error} />}
-      {payload && <InteractivePayloadDashboard payload={payload} />}
-      {!payload && <div className="executive-kpi-strip">
-        {kpis.map((kpi) => <Card className="executive-kpi-card" key={kpi.label}>
-          <span className="executive-kpi-label">{kpi.label}</span><strong title={kpi.value}>{kpi.value}</strong>
-          <span className="executive-kpi-subtitle">{kpi.subtitle}</span>
-          {kpi.trend && <span className="executive-kpi-trend"><ArrowUpRight size={13} />{kpi.trend}</span>}
-        </Card>)}
-      </div>}
-      {!payload && payloadError && <p className="dashboard-payload-status" role="status">Interactive payload unavailable for this run: {payloadError}</p>}
+      <ExecutiveDashboard runId={run.run_id} />
+      {!payload && payloadError && !data && (
+        <p className="dashboard-payload-status" role="status">Interactive payload unavailable for this run: {payloadError}</p>
+      )}
       {relationalAnalysis?.executed && relationalQueries.length > 0 && (
         <section className="relational-query-section" aria-label="DuckDB query results">
           <div className="dashboard-section-title">
-            <div><span className="eyebrow">AUTOMATED SQL</span><h2>Relational analysis results</h2></div>
-            <span>{relationalAnalysis.engine} · {relationalAnalysis.query_count} queries</span>
+            <div><span className="eyebrow">AUTOMATED SQL</span><h2>Relational SQL Queries &amp; Aggregations</h2></div>
+            <span>{relationalAnalysis.engine} · {relationalAnalysis.query_count} verified queries</span>
           </div>
           {relationalInsights.length > 0 && <ul className="relational-query-insights">{relationalInsights.map((insight) => <li key={insight}>{insight}</li>)}</ul>}
           <div className="relational-query-grid">
@@ -1896,58 +2213,66 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
                 <h3>{query.title}</h3>
                 {query.rows.length > 0 ? (
                   <div className="relational-query-table-wrap"><table><thead><tr>{query.columns.map((column) => <th key={column}>{prettify(column)}</th>)}</tr></thead><tbody>
-                    {query.rows.map((row, index) => <tr key={`${query.id}-${index}`}>{query.columns.map((column) => {
+                    {query.rows.slice(0, 8).map((row, index) => <tr key={`${query.id}-${index}`}>{query.columns.map((column) => {
                       const value = row[column];
                       const numeric = finiteNumber(value);
                       const display = numeric === null ? String(value ?? "—") : new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(numeric);
                       return <td key={column} title={display}>{display}</td>;
                     })}</tr>)}
                   </tbody></table></div>
-                ) : <p className="dashboard-chart-empty">This query returned no rows.</p>}
+                ) : <p className="dashboard-chart-empty" style={{ minHeight: 80 }}>This query returned no rows.</p>}
                 <details className="relational-query-sql"><summary>View executed SQL</summary><pre>{query.sql}</pre></details>
               </Card>
             ))}
           </div>
         </section>
       )}
-      {!payload && <div className="dashboard-legacy-charts">
-      <div className="dashboard-charts-top">
-        <DashboardChartFrame title="Trend over time" subtitle={trendMetric?.[0] || relationalTrend?.title || "Time-based measures"}>
-          {visibleTrendData.length > 1 ? <ResponsiveContainer width="100%" height={280}><LineChart data={visibleTrendData} margin={{ top: 12, right: 18, bottom: 4, left: 4 }}>
-            {chartGrid}<XAxis dataKey="period" tick={chartTick} angle={-25} textAnchor="end" height={58} interval="preserveStartEnd" axisLine={{ stroke: "var(--border-subtle)" }} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), trendUnit)} />
-            <Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), trendUnit), trendMetric?.[0] || "Value"]} /><Line type="monotone" dataKey="value" stroke="var(--accent-primary)" strokeWidth={3} dot={{ r: 3, fill: "var(--accent-primary)" }} activeDot={{ r: 6 }} />
-          </LineChart></ResponsiveContainer> : trendChart ? <DashboardChartImage src={chartImage(trendChart)} alt="Trend over time" /> : <DashboardEmptyChart busy={busy} text="Time series measures will appear here when available." />}
-        </DashboardChartFrame>
-        <DashboardChartFrame title="Category & segment breakdown" subtitle={dimensionName ? `By ${prettify(dimensionName)}` : "Quality retention by source table"}>
-          {(breakdownData.length ? breakdownData : tableBreakdown).length ? <ResponsiveContainer width="100%" height={280}><BarChart data={breakdownData.length ? breakdownData : tableBreakdown} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>
-            {chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || "")) : `${value}%`} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} />
-            <Tooltip {...chartTooltip} formatter={(value) => [dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || "")) : `${Number(value).toFixed(1)}%`, "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} />
-          </BarChart></ResponsiveContainer> : categoryChart ? <DashboardChartImage src={chartImage(categoryChart)} alt="Category breakdown" /> : <DashboardEmptyChart busy={busy} text="No category breakdown is available for this run." />}
-        </DashboardChartFrame>
-      </div>
-      <div className="dashboard-charts-bottom">
-        <DashboardChartFrame title="Distribution" subtitle="Observed summary statistics">
-          {distributionData.length ? <ResponsiveContainer width="100%" height={250}><BarChart data={distributionData} margin={{ top: 10, right: 18, bottom: 52, left: 8 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} angle={-25} textAnchor="end" height={64} interval="preserveStartEnd" axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), distributionUnit)} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), distributionUnit), "Value"]} /><Bar dataKey="value" fill="var(--accent-purple)" radius={[6, 6, 0, 0]}>{distributionData.map((item) => <Cell key={item.name} fill="var(--accent-purple)" />)}</Bar></BarChart></ResponsiveContainer> : distributionChart ? <DashboardChartImage src={chartImage(distributionChart)} alt="Distribution" /> : <DashboardEmptyChart busy={busy} text="Distribution statistics were not emitted for this run." />}
-        </DashboardChartFrame>
-        <DashboardChartFrame title="Correlation & outliers" subtitle="Exceptions flagged in the analysis">
-          {exceptionData.length ? <ResponsiveContainer width="100%" height={230}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer> : correlationChart ? <DashboardChartImage src={chartImage(correlationChart)} alt="Correlation & outliers" /> : <DashboardEmptyChart busy={busy} text="No correlation or outlier measures were flagged." />}
-        </DashboardChartFrame>
-        <DashboardChartFrame title="Top performers" subtitle="Leading measured segments or retained tables" hide={topPerformers.length === 0 && !segmentChart && !paretoChart && !topPerformersChart}>
-          {topPerformers.length ? <ResponsiveContainer width="100%" height={230}><BarChart data={topPerformers} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer> : topPerformersChart ? <DashboardChartImage src={chartImage(topPerformersChart)} alt="Top performers" /> : categoryChart ? <DashboardChartImage src={chartImage(categoryChart)} alt="Top performers" /> : <DashboardEmptyChart busy={busy} text="No top performers were emitted for this run." />}
-        </DashboardChartFrame>
-      </div>
-      </div>}
+      {(!payload && (visibleTrendData.length > 1 || breakdownData.length > 0 || trendChart || categoryChart)) && (
+        <details className="dashboard-compatibility-preview">
+          <summary>Legacy chart view (compatibility fallback)</summary>
+          <div className="dashboard-legacy-charts">
+            <div className="dashboard-charts-top">
+              <DashboardChartFrame title="Trend over time" subtitle={trendMetric?.[0] || relationalTrend?.title || "Time-based measures"}>
+                {visibleTrendData.length > 1 ? <ResponsiveContainer width="100%" height={260}><LineChart data={visibleTrendData} margin={{ top: 12, right: 18, bottom: 4, left: 4 }}>
+                  {chartGrid}<XAxis dataKey="period" tick={chartTick} angle={-25} textAnchor="end" height={58} interval="preserveStartEnd" axisLine={{ stroke: "var(--border-subtle)" }} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), trendUnit)} />
+                  <Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), trendUnit), trendMetric?.[0] || "Value"]} /><Line type="monotone" dataKey="value" stroke="var(--accent-primary)" strokeWidth={3} dot={{ r: 3, fill: "var(--accent-primary)" }} activeDot={{ r: 6 }} />
+                </LineChart></ResponsiveContainer> : trendChart ? <DashboardChartImage src={chartImage(trendChart)} alt="Trend over time" /> : <DashboardEmptyChart busy={busy} text="Time series measures will appear here when available." />}
+              </DashboardChartFrame>
+              <DashboardChartFrame title="Category & segment breakdown" subtitle={dimensionName ? `By ${prettify(dimensionName)}` : "Quality retention by source table"}>
+                {(breakdownData.length ? breakdownData : tableBreakdown).length ? <ResponsiveContainer width="100%" height={260}><BarChart data={breakdownData.length ? breakdownData : tableBreakdown} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>
+                  {chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || "")) : `${value}%`} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} />
+                  <Tooltip {...chartTooltip} formatter={(value) => [dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || "")) : `${Number(value).toFixed(1)}%`, "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} />
+                </BarChart></ResponsiveContainer> : categoryChart ? <DashboardChartImage src={chartImage(categoryChart)} alt="Category breakdown" /> : <DashboardEmptyChart busy={busy} text="No category breakdown is available for this run." />}
+              </DashboardChartFrame>
+            </div>
+            {(cohortRows.length > 0 || exceptionData.length > 0 || topPerformers.length > 0) && (
+              <div className="dashboard-charts-bottom">
+                <DashboardChartFrame title={cohortRows.length ? "Cohort / RFM segments" : "Segment distribution"} subtitle={cohortRows.length ? `${cohortRows.length} measured segments` : "Top observed values by the selected dimension"} hide={!cohortRows.length && !breakdownData.length}>
+                  <ResponsiveContainer width="100%" height={240}><BarChart data={(cohortRows.length ? cohortRows : breakdownData).slice(0, 8)} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 12 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={120} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), cohortRows.length ? "Entities" : "Metric value"]} /><Bar dataKey="value" fill="var(--accent-purple)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer>
+                </DashboardChartFrame>
+                <DashboardChartFrame title="Correlation & outliers" subtitle="Exceptions flagged in the analysis" hide={!exceptionData.length && !correlationChart}>
+                  {exceptionData.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer> : correlationChart ? <DashboardChartImage src={chartImage(correlationChart)} alt="Correlation & outliers" /> : <DashboardEmptyChart busy={busy} text="No correlation or outlier measures were flagged." />}
+                </DashboardChartFrame>
+                <DashboardChartFrame title="Top performers" subtitle="Leading measured segments or retained tables" hide={!topPerformers.length && !topPerformersChart}>
+                  {topPerformers.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={topPerformers} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer> : topPerformersChart ? <DashboardChartImage src={chartImage(topPerformersChart)} alt="Top performers" /> : null}
+                </DashboardChartFrame>
+              </div>
+            )}
+          </div>
+        </details>
+      )}
       <section className="dashboard-insights-section">
-        <div className="dashboard-section-title"><div><span className="eyebrow">DECISION SUPPORT</span><h2>Actionable insights</h2></div><span>{insights.length} validated findings</span></div>
+        <div className="dashboard-section-title"><div><span className="eyebrow">DECISION SUPPORT</span><h2>Actionable Insights &amp; Quantified Follow-ups</h2></div><span>{insights.length} executive findings</span></div>
         {insights.length ? <div className="dashboard-insight-grid">{insights.map((item) => <article className={`dashboard-insight-card insight-${item.tag.toLowerCase()}`} key={`${item.tag}-${item.finding}`}>
-          <span className="dashboard-insight-tag">[{item.tag}]</span><p className="dashboard-insight-finding">{item.finding}</p>{item.recommendation && <p className="dashboard-insight-action"><strong>Measured follow-up</strong>{item.recommendation}</p>}
+          <span className="dashboard-insight-tag">[{item.tag}]</span><p className="dashboard-insight-finding">{renderInsightHighlights(item.finding)}</p>{item.recommendation && <p className="dashboard-insight-action"><strong>Recommended action</strong>{item.recommendation}</p>}
         </article>)}</div> : <div className="dashboard-insights-empty">No validated risk, opportunity, performance, or anomaly findings are available for this run.</div>}
       </section>
     </section>
   );
 }
 
-function InteractivePayloadDashboard({ payload }: { payload: DashboardPayload }) {
+/** Standalone interactive dashboard for full-payload exploration; kept for optional embedding. */
+export function InteractivePayloadDashboard({ payload }: { payload: DashboardPayload }) {
   const [dimensionFilters, setDimensionFilters] = useState<Record<string, string>>({});
   const [yearFilter, setYearFilter] = useState("");
   const [dateStart, setDateStart] = useState("");
@@ -2371,7 +2696,9 @@ function InteractivePayloadDashboard({ payload }: { payload: DashboardPayload })
           </Card>)}
         </div>
         <div className="payload-chart-grid">
-          {payload.charts.map((chart) => {
+          {payload.charts.filter((chart) =>
+            getChartKind(chart) !== "distribution" || chartHasContext(chart) || chart.values.length > 1
+          ).map((chart) => {
             const kind = getChartKind(chart);
             return <Card className={`payload-chart-card payload-chart-${kind}`} key={chart.key}>
               <h3>{chartTitle(chart)}</h3>
@@ -2467,30 +2794,32 @@ function DataModelBox({
   if (tables.length > 0) {
     if (tables.length === 1 && rels.length === 0) {
       const table = tables[0];
+      const groups = new Map<string, string[]>();
+      for (const column of table.columns || []) {
+        if (isInternalFieldName(column.name)) continue;
+        const role = String(column.semantic_role || "").toLowerCase();
+        const group = role.includes("ident") || role.includes("key") ? "Identifiers"
+          : role.includes("measure") || role.includes("numeric") ? "Measures"
+          : role.includes("date") || role.includes("time") ? "Timestamps"
+          : role.includes("text") || role.includes("free") ? "Free text"
+          : "Dimensions";
+        groups.set(group, [...(groups.get(group) || []), column.name]);
+      }
+      const order = ["Measures", "Dimensions", "Timestamps", "Identifiers", "Free text"];
+      const orderedGroups = [...groups.entries()].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
       return (
         <div className="data-model-canvas single-table-canvas">
           <div className="model-fact-box">
             <div className="fact-header">
-              <span className="fact-title">{table.name}</span>
-              <span className="fact-pill">TABLE · {n(table.rows || run.rows_kept)} rows</span>
+              <span className="fact-title">{prettify(table.name)}</span>
+              <span className="fact-pill">FACT GRAIN · {n(table.rows || run.rows_kept)} rows · {table.columns?.filter((c) => !isInternalFieldName(c.name)).length || 0} fields</span>
             </div>
             <div className="fact-body">
-              {table.columns && table.columns.length > 0 ? (
-                table.columns.slice(0, 4).map((col, idx) => (
-                  <div key={col.name} className={"fact-field " + (idx === 0 ? "fact-pk" : "fact-fk")}>
-                    {idx === 0 ? <Key size={10} className="key-icon" /> : <ArrowUpRight size={10} />}
-                    <span>{col.name}</span>
-                  </div>
-                ))
-              ) : (
-                <div className="fact-field fact-pk">
-                  <Key size={10} className="key-icon" />
-                  <span>record_id</span>
+              {orderedGroups.map(([group, columns]) => (
+                <div className="fact-role-group" key={group}>
+                  <strong>{group} ({columns.length})</strong><span>{columns.slice(0, 14).join(" · ")}{columns.length > 14 ? ` +${columns.length - 14} more` : ""}</span>
                 </div>
-              )}
-              <div className="fact-footer-cols">
-                {table.columns ? table.columns.slice(4, 7).map((column) => column.name).join(" · ") : "measures · analytics"}
-              </div>
+              ))}
             </div>
           </div>
         </div>
@@ -2499,73 +2828,81 @@ function DataModelBox({
 
     const factTable = tables.find((t) => t.role === "fact") || tables[0];
     const dimTables = tables.filter((t) => t.name !== factTable?.name);
+    const relForDim = (dimName: string) => rels.find(
+      (r) => String(r.toTable || r.right || "").toLowerCase() === dimName.toLowerCase()
+        || String(r.fromTable || r.left || "").toLowerCase() === dimName.toLowerCase(),
+    );
 
     return (
       <div className="data-model-canvas">
         {/* Dimension Tables Column */}
         {dimTables.length > 0 ? (
           <div className="model-dim-col">
-            {dimTables.slice(0, 3).map((table) => (
+            {dimTables.slice(0, 4).map((table) => (
               <div key={table.name} className="model-table-box dim-box">
-                <strong className="table-box-title">{table.name}</strong>
-                <span className="table-box-sub">DIM · {n(table.rows || 0)} rows</span>
+                <strong className="table-box-title">{prettify(table.name)}</strong>
+                <span className="table-box-sub">DIM · {n(table.rows || 0)} rows · {table.columns?.length || 0} cols</span>
               </div>
             ))}
           </div>
         ) : (
           <div className="model-dim-col">
             <div className="model-table-box dim-box">
-              <strong className="table-box-title">Source Data</strong>
+              <strong className="table-box-title">Source Entities</strong>
               <span className="table-box-sub">DIM · {n(run.rows_kept)} rows</span>
             </div>
           </div>
         )}
 
-        {/* Connectors */}
+        {/* Connectors showing verified join keys and coverage */}
         <div className="model-connectors-col">
-          <div className="connector-branch top">
-            <span className="match-tag">100% match</span>
-          </div>
-          {dimTables.length > 1 && (
-            <div className="connector-branch bottom">
-              <span className="match-tag">100% match</span>
-            </div>
-          )}
+          {(dimTables.length > 0 ? dimTables.slice(0, 4) : [null]).map((table, idx) => {
+            const rel = table ? relForDim(table.name) : rels[0];
+            const cov = rel && typeof rel.fkValueCoverage === "number" ? `${(Number(rel.fkValueCoverage) * 100).toFixed(1)}% match` : "many-to-one";
+            const keyHint = rel && (rel.fromColumn || rel.toColumn) ? `${String(rel.fromColumn || "")} → ${String(rel.toColumn || "")}` : "";
+            return (
+              <div className="connector-branch" key={table?.name || idx}>
+                <span className="match-tag" title={keyHint || cov}>{cov}{keyHint ? ` · ${keyHint}` : ""}</span>
+              </div>
+            );
+          })}
         </div>
 
         {/* Fact Table Card */}
         {factTable && (
           <div className="model-fact-box">
             <div className="fact-header">
-              <span className="fact-title">{factTable.name}</span>
-              <span className="fact-pill">FACT · {n(factTable.rows || run.rows_kept)}</span>
+              <span className="fact-title">{prettify(factTable.name)}</span>
+              <span className="fact-pill">FACT · {n(factTable.rows || run.rows_kept)} rows</span>
             </div>
             <div className="fact-body">
               {factTable.columns && factTable.columns.length > 0 ? (
-                factTable.columns.slice(0, 4).map((col, idx) => (
-                  <div key={col.name} className={"fact-field " + (idx === 0 ? "fact-pk" : "fact-fk")}>
-                    {idx === 0 ? <Key size={10} className="key-icon" /> : <ArrowUpRight size={10} />}
+                factTable.columns.filter((c) => !isInternalFieldName(c.name)).slice(0, 5).map((col, idx) => (
+                  <div key={col.name} className={"fact-field " + (idx === 0 || col.isPrimaryKey ? "fact-pk" : "fact-fk")}>
+                    {idx === 0 || col.isPrimaryKey ? <Key size={12} className="key-icon" /> : <ArrowUpRight size={12} />}
                     <span>{col.name}</span>
                   </div>
                 ))
               ) : (
                 <div className="fact-field fact-pk">
-                  <Key size={10} className="key-icon" />
+                  <Key size={12} className="key-icon" />
                   <span>record_id</span>
                 </div>
               )}
               <div className="fact-footer-cols">
-                {factTable.columns ? factTable.columns.slice(4, 7).map((c) => c.name).join(" · ") : "measures · analytics"}
+                {factTable.columns && factTable.columns.length > 5
+                  ? `+${factTable.columns.length - 5} more business fields`
+                  : "Analytical star grain"}
               </div>
             </div>
           </div>
         )}
 
         <div className="model-meta-col">
-          <span>{rels.length > 0 ? "many-to-one" : "single-table"}</span>
+          <span>{rels.length > 0 ? `${rels.length} validated join${rels.length === 1 ? "" : "s"}` : "single-table"}</span>
           <span>star schema</span>
           <button className="text-button" style={{ marginTop: 6 }} onClick={goModel}>
-            Schema details <ArrowRight size={10} />
+            Schema details <ArrowRight size={12} />
           </button>
         </div>
       </div>
@@ -2810,69 +3147,182 @@ function PreviewPanel({
 
 // ── Model Panel ───────────────────────────────────────────────────────────────
 function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; busy: boolean }) {
+  const [roleFilter, setRoleFilter] = useState<string>("All");
+  const [colSearch, setColSearch] = useState("");
+  const [showImageDiagram, setShowImageDiagram] = useState(false);
+
   const tables = (schema?.tables || []).filter((table) => table.name !== "final_analytics_dataset");
   const relationships = schema?.relationships || (Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : []);
   const hasSingleTable = tables.length === 1 && relationships.length === 0;
-  const [activeTableName, setActiveTableName] = useState("");
-  const activeTable = tables.find((table) => table.name === activeTableName) || tables[0];
+  const businessColumns = tables.flatMap((table) =>
+    (table.columns || [])
+      .filter((column) => !isInternalFieldName(column.name))
+      .map((column) => ({ ...column, tableName: table.name }))
+  );
   const diagram = apiUrl("/api/runs/" + encodeURIComponent(run.run_id) + "/model-diagram");
   const hasDiagram = run.files.some((file) => file.name === "model_schema.png");
+  const semanticRole = (column: NonNullable<SchemaTable["columns"]>[number]) => {
+    const role = String(column.semantic_role || "").toLowerCase();
+    if (role.includes("ident") || role.includes("key")) return "Identifier";
+    if (role.includes("measure") || role.includes("numeric")) return "Measure";
+    if (role.includes("date") || role.includes("time")) return "Timestamp";
+    if (role.includes("free")) return "Free Text";
+    return "Dimension";
+  };
+
+  const roleCounts = businessColumns.reduce<Record<string, number>>((acc, col) => {
+    const r = semanticRole(col);
+    acc[r] = (acc[r] || 0) + 1;
+    return acc;
+  }, {});
+  const avgNullPct = businessColumns.length
+    ? businessColumns.reduce((sum, c) => sum + (finiteNumber(c.null_percent) ?? 0), 0) / businessColumns.length
+    : 0;
+  const filteredColumns = businessColumns.filter((col) => {
+    const r = semanticRole(col);
+    if (roleFilter !== "All" && r !== roleFilter) return false;
+    if (colSearch.trim()) {
+      const needle = colSearch.trim().toLowerCase();
+      return `${col.tableName} ${col.name} ${col.type || ""} ${r}`.toLowerCase().includes(needle);
+    }
+    return true;
+  });
 
   return (
     <div className="stack">
       <Card className="panel">
-        <PanelTitle
-          title="Data model schema"
-          subtitle="Star schema diagram and columnar relationship map."
-          icon={<Network size={16} />}
-        />
+        <div className="dashboard-heading" style={{ marginBottom: 14 }}>
+          <PanelTitle
+            title="Semantic Data Model & Schema"
+            subtitle="Verified entity grain, relationship keys, and column-level completeness profile."
+            icon={<Network size={16} />}
+          />
+          {!hasSingleTable && hasDiagram && (
+            <button
+              type="button"
+              className="model-role-pill"
+              onClick={() => setShowImageDiagram((v) => !v)}
+            >
+              {showImageDiagram ? "Show interactive diagram" : "Show rendered PNG diagram"}
+            </button>
+          )}
+        </div>
+
+        <div className="model-kpi-strip">
+          <div className="model-kpi-card"><span>Tables</span><strong>{n(tables.length || run.table_count)}</strong></div>
+          <div className="model-kpi-card"><span>Business Fields</span><strong>{n(businessColumns.length)}</strong></div>
+          <div className="model-kpi-card"><span>Validated Joins</span><strong>{n(relationships.length)}</strong></div>
+          <div className="model-kpi-card"><span>Field Completeness</span><strong>{(100 - avgNullPct).toFixed(1)}%</strong></div>
+        </div>
 
         <div className="schema-image">
           {busy ? (
             <p className="loading"><LoaderCircle size={16} className="spin" />Loading schema...</p>
-          ) : hasSingleTable ? (
+          ) : (!hasSingleTable && hasDiagram && showImageDiagram) ? (
+            <a href={diagram} target="_blank" rel="noreferrer" title="Open full resolution diagram">
+              <img src={diagram} alt="Data model diagram" />
+            </a>
+          ) : tables.length > 0 ? (
             <DataModelBox run={run} schema={schema} goModel={() => undefined} />
           ) : hasDiagram ? (
             <a href={diagram} target="_blank" rel="noreferrer" title="Open full resolution diagram">
               <img src={diagram} alt="Data model diagram" />
             </a>
           ) : (
-            <Empty title="Diagram not rendered as image" detail="View columnar details below." icon={<Network size={20} />} />
+            <Empty title="Diagram not rendered" detail="View columnar details below." icon={<Network size={20} />} />
           )}
         </div>
 
-        {tables.length > 0 && (
-          <section className="schema-browser" aria-label="Browse model columns">
-            <div className="schema-browser-heading">
-              <h3>Table schema details</h3>
-              <span>{tables.length} tables</span>
-            </div>
-            <div className="schema-nav" role="tablist" aria-label="Tables">
-              {tables.map((table) => (
-                <button
-                  key={table.name}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTable?.name === table.name}
-                  onClick={() => setActiveTableName(table.name)}
-                >
-                  {table.name} ({table.role || "table"})
-                </button>
-              ))}
-            </div>
-            {activeTable && (
-              <section className="schema-columns" role="tabpanel" aria-label={activeTable.name + " columns"}>
-                <h4>{activeTable.name} ({n(activeTable.rows || 0)} rows)</h4>
-                <div className="schema-columns-list">
-                  {(activeTable.columns || []).map((column) => (
-                    <div className="schema-column" key={column.name}>
-                      <span style={{ color: "#c4b8ff" }}>{column.name}</span>
-                      <small style={{ color: "var(--text-muted)", marginLeft: 6 }}>{column.type || "VARCHAR"}</small>
-                    </div>
-                  ))}
+        {relationships.length > 0 && (
+          <div className="model-rel-grid" aria-label="Validated relationships">
+            {relationships.map((rel, idx) => {
+              const fromT = String(rel.fromTable || rel.left || "");
+              const fromC = String(rel.fromColumn || "");
+              const toT = String(rel.toTable || rel.right || "");
+              const toC = String(rel.toColumn || "");
+              const cov = typeof rel.fkValueCoverage === "number" ? `${(rel.fkValueCoverage * 100).toFixed(1)}% FK coverage` : "Validated key";
+              return (
+                <div className="model-rel-card" key={`${fromT}.${fromC}-${toT}.${toC}-${idx}`}>
+                  <div className="model-rel-card-head">
+                    <span>{prettify(fromT)} → {prettify(toT)}</span>
+                    <span className="match-tag">{cov}</span>
+                  </div>
+                  <div className="model-rel-card-meta">
+                    <code>{fromC} = {toC}</code>
+                    {Boolean(rel.cardinality) && <span>· {String(rel.cardinality)}</span>}
+                  </div>
                 </div>
-              </section>
-            )}
+              );
+            })}
+          </div>
+        )}
+
+        {tables.length > 0 && (
+          <section className="schema-browser schema-browser-full-width" aria-label="Complete business schema">
+            <div className="schema-browser-heading">
+              <h3>Business Column Dictionary</h3>
+              <span>Showing {filteredColumns.length} of {businessColumns.length} fields across {tables.length} table{tables.length === 1 ? "" : "s"}</span>
+            </div>
+            <div className="model-filter-bar">
+              <input
+                type="search"
+                className="model-search-input"
+                placeholder="Search field name, table, or SQL type..."
+                value={colSearch}
+                onChange={(e) => setColSearch(e.target.value)}
+                aria-label="Filter schema columns"
+              />
+              <div className="model-role-pills" role="group" aria-label="Filter by semantic role">
+                {["All", "Measure", "Dimension", "Timestamp", "Identifier", "Free Text"].map((role) => {
+                  const count = role === "All" ? businessColumns.length : (roleCounts[role] || 0);
+                  if (role !== "All" && count === 0) return null;
+                  return (
+                    <button
+                      key={role}
+                      type="button"
+                      className={"model-role-pill" + (roleFilter === role ? " active" : "")}
+                      onClick={() => setRoleFilter(role)}
+                    >
+                      {role} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="schema-columns schema-semantic-table">
+              <div className="schema-dictionary-table-wrap">
+                <table className="schema-dictionary-table">
+                  <thead><tr>
+                    <th>Table</th><th>Business Column</th><th>SQL Type</th>
+                    <th>Semantic Role</th><th>Null %</th><th>Distinct Count</th>
+                  </tr></thead>
+                  <tbody>
+                    {filteredColumns.map((column) => {
+                      const nullPct = finiteNumber(column.null_percent);
+                      const completePct = nullPct === null ? 100 : Math.max(0, Math.min(100, 100 - nullPct));
+                      const roleName = semanticRole(column);
+                      return (
+                        <tr key={`${column.tableName}.${column.name}`}>
+                          <td>{prettify(column.tableName)}</td>
+                          <td><strong>{column.name}</strong></td>
+                          <td><code>{column.type || "VARCHAR"}</code></td>
+                          <td><span className={"semantic-role-badge role-" + roleName.toLowerCase().replace(/\s+/g, "-")}>{roleName}</span></td>
+                          <td>
+                            {nullPct === null ? "—" : (
+                              <div className="null-cell">
+                                <span className="null-bar-track"><span className="null-bar-fill" style={{ width: `${completePct}%`, background: nullPct > 15 ? "var(--accent-warning)" : "var(--accent-primary)" }} /></span>
+                                <span>{nullPct.toFixed(1)}%</span>
+                              </div>
+                            )}
+                          </td>
+                          <td>{column.distinct_count == null ? "—" : n(column.distinct_count)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </section>
         )}
       </Card>
@@ -2897,7 +3347,7 @@ function Deliverables({
     "analysis_workbook.xlsx", "excel_interactive_dashboard.xlsx", "executive_insight_report.pdf", "executive_insight_report.md",
     "00_README_deliverables_index.md", "recommendations.csv", "insights.csv", "kpi_definitions.csv", "data_quality_scorecard.csv",
     "column_quality.csv", "cleaning_log.csv", "data_issues_register.csv", "data_dictionary.csv", "reconciliation_report.csv",
-    "analysis_queries.sql", "assumptions_and_limitations.md", "analysis_summary.json", "data_lineage.md", "analyst_package_status.json",
+    "analysis_queries.sql", "assumptions_and_limitations.md", "analysis_summary.json", "dashboard_payload.json", "data_lineage.md", "analyst_package_status.json",
   ]);
   const categories = [
     ["Analyst Package (dashboards, report, deck, notebook)", [".html", ".pptx", ".ipynb"]],
@@ -2982,10 +3432,10 @@ function Deliverables({
 
       {/* Download Center Card */}
       <Card className="panel">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12, marginBottom: 14 }}>
           <PanelTitle
             title="Download center"
-            subtitle="Preview any file in-app or download original deliverables."
+            subtitle="Launch interactive dashboards, preview reports in-app, or download deliverables."
             icon={<ArrowDownToLine size={16} />}
           />
           <a
@@ -2998,13 +3448,68 @@ function Deliverables({
           </a>
         </div>
 
+        {(() => {
+          const htmlDash = run.files.find((f) => f.name.toLowerCase() === "interactive_dashboard.html");
+          const pdfRep = run.files.find((f) => f.name.toLowerCase() === "executive_insight_report.pdf");
+          const wbXlsx = run.files.find((f) => f.name.toLowerCase() === "analysis_workbook.xlsx");
+          const deckPptx = run.files.find((f) => f.name.toLowerCase() === "executive_presentation.pptx");
+          if (!htmlDash && !pdfRep && !wbXlsx && !deckPptx) return null;
+          return (
+            <div className="deliverables-spotlight">
+              <div className="deliverables-spotlight-copy">
+                <span className="eyebrow">EXECUTIVE ANALYST SUITE</span>
+                <h3>{htmlDash ? "Interactive Dynamic Dashboard Ready" : "Core Analyst Package Deliverables Ready"}</h3>
+                <p>Interactive cross-filtered HTML dashboard, boardroom PDF report, PowerPoint deck, and reconciliation workbook.</p>
+              </div>
+              <div className="deliverables-spotlight-actions">
+                {htmlDash && (
+                  <>
+                    <button type="button" className="hero-action-btn hero-action-green" onClick={() => setPreviewFile(htmlDash)}>
+                      <Eye size={14} /> Preview Interactive Dashboard
+                    </button>
+                    <a
+                      href={fileUrl(run.run_id, htmlDash.name) + "?inline=true"}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="hero-action-btn hero-action-outline"
+                      style={{ textDecoration: "none" }}
+                    >
+                      <ArrowUpRight size={14} /> Open Fullscreen
+                    </a>
+                  </>
+                )}
+                {pdfRep && (
+                  <button type="button" className="hero-action-btn hero-action-outline" onClick={() => setPreviewFile(pdfRep)}>
+                    <FileText size={14} /> Preview Insight Report (PDF)
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
         {categories.map(([name, extensions]) => {
           const isAnalystGroup = name.startsWith("Analyst Package");
-          const matches = run.files.filter((file) =>
-            isAnalystGroup
-              ? extensions.includes(file.extension) || analystNames.has(file.name)
-              : extensions.includes(file.extension) && !analystNames.has(file.name),
-          );
+          const corePriority = [
+            "interactive_dashboard.html",
+            "executive_insight_report.pdf",
+            "executive_insight_report.md",
+            "executive_presentation.pptx",
+            "analysis_workbook.xlsx",
+            "dashboard_payload.json",
+          ];
+          const matches = run.files
+            .filter((file) =>
+              isAnalystGroup
+                ? extensions.includes(file.extension) || analystNames.has(file.name)
+                : extensions.includes(file.extension) && !analystNames.has(file.name),
+            )
+            .sort((a, b) => {
+              const ia = corePriority.indexOf(a.name.toLowerCase());
+              const ib = corePriority.indexOf(b.name.toLowerCase());
+              if (ia >= 0 || ib >= 0) return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+              return a.name.localeCompare(b.name);
+            });
           return matches.length ? (
             <section className="export-group" key={name}>
               <div className="export-heading">
@@ -3013,7 +3518,7 @@ function Deliverables({
               </div>
               <div className="deliverables-grid">
                 {matches.map((file) => {
-                  const fileType = ({ ".xlsx": "XLSX", ".xlsm": "XLSX", ".pdf": "PDF", ".docx": "DOCX", ".sql": "SQL", ".ipynb": "IPYNB", ".csv": "CSV", ".parquet": "PARQUET" } as Record<string, string>)[file.extension] || file.extension.replace(".", "").toUpperCase();
+                  const fileType = ({ ".html": "HTML", ".pptx": "PPTX", ".md": "MD", ".json": "JSON", ".xlsx": "XLSX", ".xlsm": "XLSX", ".pdf": "PDF", ".docx": "DOCX", ".sql": "SQL", ".ipynb": "IPYNB", ".csv": "CSV", ".parquet": "PARQUET" } as Record<string, string>)[file.extension.toLowerCase()] || file.extension.replace(".", "").toUpperCase();
                   return (
                     <article className="download-tile" key={file.name}>
                       <div className="download-tile-top"><span className={`download-tile-type type-${fileType.toLowerCase()}`}>{fileType}</span><span className="download-tile-size">{size(file.size)}</span></div>
@@ -3028,6 +3533,11 @@ function Deliverables({
                         >
                           <Eye size={13} /><span>Preview</span>
                         </button>
+                        {file.extension.toLowerCase() === ".html" && (
+                          <a href={fileUrl(run.run_id, file.name) + "?inline=true"} target="_blank" rel="noreferrer" className="download-tile-button" aria-label={"Open " + file.name}>
+                            <ArrowUpRight size={13} /><span>Open</span>
+                          </a>
+                        )}
                         <a href={fileUrl(run.run_id, file.name)} download className="download-tile-button" aria-label={"Download " + file.name}>
                           <ArrowDownToLine size={14} /><span>Download</span>
                         </a>

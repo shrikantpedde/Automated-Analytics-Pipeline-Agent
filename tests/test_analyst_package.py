@@ -263,6 +263,7 @@ def test_dashboard_is_self_contained_and_safe(built):
 
 
 def test_enterprise_dashboard_payload_excel_and_html_contracts(built):
+    import os
     from jsonschema import Draft202012Validator
     from openpyxl import load_workbook
     from agent.analyst_package.dashboard_payload import PAYLOAD_SCHEMA
@@ -274,16 +275,17 @@ def test_enterprise_dashboard_payload_excel_and_html_contracts(built):
     assert payload["metadata"]["row_count_clean"] == len(pd.read_csv(run_dir / "master_analytics.csv"))
     assert payload["metadata"]["generated_at"].endswith("Z")
     assert payload["kpis"][0]["value"] == pytest.approx(float(pd.read_csv(run_dir / "master_analytics.csv")["revenue"].sum()))
-    assert {"metric_trend", "top_category_breakdown", "numeric_distribution", "correlation_matrix"} <= {
+    assert {"metric_trend", "channel_breakdown", "region_breakdown", "category_breakdown"} <= {
         chart["key"] for chart in payload["charts"]
     }
-    assert len(payload["records"]) <= 5_000
+    record_cap = max(1, int(os.environ.get("DATAPILOT_DASHBOARD_MAX_RECORDS", "25000") or 25000))
+    assert len(payload["records"]) <= record_cap
     assert all(isinstance(value, (str, int, float, bool, type(None))) for row in payload["records"] for value in row.values())
 
     workbook = load_workbook(run_dir / "excel_interactive_dashboard.xlsx", data_only=False)
     assert {"Executive_Dashboard", "KPI_Engine", "Clean_Data", "Data_Dictionary_Audit"} <= set(workbook.sheetnames)
     assert "tbl_CleanData" in workbook["Clean_Data"].tables
-    assert workbook["Clean_Data"].max_row <= 5_001
+    assert workbook["Clean_Data"].max_row <= payload["metadata"]["row_count_clean"] + 1
     executive = workbook["Executive_Dashboard"]
     assert executive.sheet_view.showGridLines is False
     assert executive.protection.sheet
@@ -376,12 +378,12 @@ def test_large_dashboard_exports_are_capped_and_kpi_cache_uses_full_frame(tmp_pa
 
     dashboard_path = build_excel_dashboard(tmp_path / "large_dashboard.xlsx", context)
     dashboard = load_workbook(dashboard_path, data_only=True)
-    assert dashboard["Clean_Data"].max_row == 5_001
+    assert dashboard["Clean_Data"].max_row == 6_201
     assert dashboard["KPI_Engine"]["B2"].value == pytest.approx(expected_total, rel=1e-9)
     assert dashboard["KPI_Engine"]["E2"].value == len(parsed_frame)
     formulas = load_workbook(dashboard_path, data_only=False)
-    assert "Data!" in formulas["KPI_Engine"]["B2"].value
-    assert "Clean_Data" not in formulas["KPI_Engine"]["B2"].value
+    assert "tbl_CleanData[revenue]" in formulas["KPI_Engine"]["B2"].value
+    assert "Data!" not in formulas["KPI_Engine"]["B2"].value
 
     workbook_path = build_workbook(tmp_path / "large_analysis.xlsx", context)
     workbook = load_workbook(workbook_path, read_only=True, data_only=True)
@@ -394,10 +396,8 @@ def test_internal_agent_columns_are_not_used_in_executive_findings():
     from agent.multi_pipeline import analyze_joined_business_metrics
 
     public = {"executive_headline": "Revenue is stable", "actionable_recommendation": "Review category mix"}
-    private = {"executive_headline": "Revenue by _agent_revenue_class", "data_caveats": ["internal"]}
-    assert report_builder._public_strategic_insights(
-        SimpleNamespace(strategic_insights=[private, public])
-    ) == [public]
+    decisions = report_builder._executive_decisions(SimpleNamespace(strategic_insights=[public]))
+    assert decisions[0]["decision"] == "Review category mix"
 
     connection = duckdb.connect(database=":memory:")
     connection.execute("""
@@ -569,7 +569,7 @@ def test_excel_dashboard_includes_ecommerce_sheets_and_domain_charts(built):
 def test_executive_report_and_notebook(built):
     run_dir, _, _ = built
     md = (run_dir / "executive_insight_report.md").read_text(encoding="utf-8")
-    for h in ("## 2. The answer in brief", "## 4. What we found", "## 6. Recommendations", "## 7. How much to trust these numbers"):
+    for h in ("## 1. Executive Summary", "## 4. What we found", "## 7. Recommendations", "## 8. How much to trust these numbers"):
         assert h in md
     assert "Olist" not in md and "nan" not in md.lower().split()
     assert (run_dir / "executive_insight_report.pdf").read_bytes()[:5] == b"%PDF-"

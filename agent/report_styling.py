@@ -1101,7 +1101,7 @@ def _get_executive_decisions(ctx: PackageContext) -> list[dict[str, Any]]:
             "decision": actionable or f"Act on: {headline}",
             "rationale": f"{obs} | Financial Impact: {financial_impact} | Evidence: {proof}",
             "confidence": confidence,
-            "next_step": f"Validate with holdout test; implement pilot for {headline.lower()}",
+            "next_step": "Validate with a randomized holdout test before scaling; agree owner, success metric and review date.",
         }
         decisions.append(decision)
 

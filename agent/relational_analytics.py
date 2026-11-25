@@ -15,7 +15,7 @@ _NUMERIC_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYI
 _PRIMARY_MEASURE_TERMS = ("revenue", "gmv", "sales", "amount", "payment", "price", "total")
 _MEASURE_TERMS = (*_PRIMARY_MEASURE_TERMS, "freight", "quantity", "qty", "profit", "cost", "review", "score", "delivery", "delay", "discount", "margin")
 _DIMENSION_TERMS = ("category", "segment", "region", "state", "province", "country", "market", "territory", "department", "product_type")
-_SENSITIVE_DIMENSION_TERMS = ("email", "phone", "address", "first_name", "last_name", "customer_name", "full_name", "comment", "review_text", "description", "password", "token", "ssn", "passport", "birth", "latitude", "longitude", "geolocation")
+_SENSITIVE_DIMENSION_TERMS = ("email", "phone", "address", "first_name", "last_name", "customer_name", "full_name", "comment", "review_text", "password", "token", "ssn", "passport", "birth", "latitude", "longitude", "geolocation")
 _TARGET_FLAG_TERMS = ("churn", "attrition", "target", "default", "survived", "outcome", "status", "flag", "label")
 _MAX_CATEGORICAL_CARDINALITY = 50
 _CURRENCY_LOCALES = {"BRL": "pt-BR", "USD": "en-US", "EUR": "de-DE", "GBP": "en-GB", "CAD": "en-CA", "AUD": "en-AU", "JPY": "ja-JP", "INR": "en-IN", "MXN": "es-MX"}
@@ -114,9 +114,10 @@ def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) ->
         connection.execute(f"CREATE VIEW _currency_source AS SELECT * FROM {reader_sql}")
         columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in connection.execute("DESCRIBE SELECT * FROM _currency_source").fetchall()]
         normalized_names = [re.sub(r"[^a-z0-9]", "", column["name"].casefold()) for column in columns]
-        for code in _CURRENCY_LOCALES:
-            if any(re.search(rf"(?:^|){code.casefold()}(?:$|)", name) for name in normalized_names):
-                return {"code": code, "locale": _CURRENCY_LOCALES[code], "source": "currency field name"}
+        from .currency import currency_from_column_names  # whole-token match: 'fraud' or 'audience' must not read as AUD
+        named = currency_from_column_names([column["name"] for column in columns])
+        if named and named in _CURRENCY_LOCALES:
+            return {"code": named, "locale": _CURRENCY_LOCALES[named], "source": "currency field name", "confidence": "high"}
         currency_field = next((column["name"] for column in columns if re.sub(r"[^a-z0-9]", "", column["name"].casefold()) in {"currency", "currencycode", "transactioncurrency"}), None)
         if currency_field:
             values = connection.execute(
@@ -442,7 +443,8 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
                 })
 
         distribution_requested = bool(re.search(r"\b(?:distribution|frequency|frequencies|count|counts)\b", question_folded))
-        if asks_for_breakdown or distribution_requested:
+        variation_requested = bool(re.search(r"\b(?:vary|varies|variation)\b", question_folded))
+        if asks_for_breakdown or distribution_requested or variation_requested:
             for column in columns:
                 name = column["name"]
                 if (
@@ -450,29 +452,66 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
                     or not _question_mentions_column(question, name)
                     or name in prebuilt_groups
                     or any(item["column"] == name for item in category_distributions)
-                    or any(item.get("facts", {}).get("dimension") == name for item in evidence if "target-rate breakdown" in item.get("label", ""))
+                    or any((item.get("facts") or {}).get("dimension") == name for item in evidence if "target-rate breakdown" in item.get("label", ""))
                 ):
                     continue
                 field = _qi(name)
-                rows = connection.execute(
-                    f"SELECT CAST({field} AS VARCHAR), COUNT(*)::BIGINT FROM _qa_fact "
-                    f"WHERE {field} IS NOT NULL GROUP BY {field} ORDER BY 2 DESC, 1 LIMIT 10"
-                ).fetchall()
-                evidence.append({
-                    "id": f"E{len(evidence) + 1}",
-                    "label": f"Fallback exact count breakdown for {name}",
-                    "facts": {
-                        "column": name,
-                        "groups": [
-                            {
-                                "value": _safe(value),
-                                "count": int(count),
-                                "percent_of_rows": round(100.0 * int(count) / row_count, 4) if row_count else 0.0,
-                            }
-                            for value, count in rows
-                        ],
-                    },
-                })
+                # When a numeric measure exists, compute SUM/AVG alongside COUNT
+                # so Ask AI can report actual metric breakdowns for explicitly named columns
+                _fb_measure = measures[0]["name"] if measures else None
+                if _fb_measure:
+                    _fb_mf = _qi(_fb_measure)
+                    fb_rows = connection.execute(
+                        f"SELECT CAST({field} AS VARCHAR), COUNT(*)::BIGINT, "
+                        f"SUM(TRY_CAST({_fb_mf} AS DOUBLE)) AS sum_val, "
+                        f"AVG(TRY_CAST({_fb_mf} AS DOUBLE)) AS avg_val "
+                        f"FROM _qa_fact "
+                        f"WHERE {field} IS NOT NULL GROUP BY {field} ORDER BY sum_val DESC NULLS LAST, 1 LIMIT 10"
+                    ).fetchall()
+                    # Total across all groups for share calculation
+                    _fb_total_row = connection.execute(
+                        f"SELECT SUM(TRY_CAST({_fb_mf} AS DOUBLE)) FROM _qa_fact WHERE {field} IS NOT NULL AND TRY_CAST({_fb_mf} AS DOUBLE) IS NOT NULL"
+                    ).fetchone()
+                    _fb_grand_total = _safe(_fb_total_row[0]) if _fb_total_row else None
+                    evidence.append({
+                        "id": f"E{len(evidence) + 1}",
+                        "label": f"Fallback metric breakdown for {name}",
+                        "facts": {
+                            "column": name,
+                            "measure": _fb_measure,
+                            "total": _fb_grand_total,
+                            "groups": [
+                                {
+                                    "value": _safe(value),
+                                    "count": int(count),
+                                    "aggregate_value": _safe(sum_val),
+                                    "average_value": _safe(avg_val),
+                                    "percent_of_rows": round(100.0 * int(count) / row_count, 4) if row_count else 0.0,
+                                }
+                                for value, count, sum_val, avg_val in fb_rows
+                            ],
+                        },
+                    })
+                else:
+                    rows = connection.execute(
+                        f"SELECT CAST({field} AS VARCHAR), COUNT(*)::BIGINT FROM _qa_fact "
+                        f"WHERE {field} IS NOT NULL GROUP BY {field} ORDER BY 2 DESC, 1 LIMIT 10"
+                    ).fetchall()
+                    evidence.append({
+                        "id": f"E{len(evidence) + 1}",
+                        "label": f"Fallback exact count breakdown for {name}",
+                        "facts": {
+                            "column": name,
+                            "groups": [
+                                {
+                                    "value": _safe(value),
+                                    "count": int(count),
+                                    "percent_of_rows": round(100.0 * int(count) / row_count, 4) if row_count else 0.0,
+                                }
+                                for value, count in rows
+                            ],
+                        },
+                    })
 
         category_value_matches: list[tuple[str, str]] = []
         normalized_question = _normalized_words(question)
@@ -608,14 +647,46 @@ def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
             )
             queries[-1]["rows"].reverse()
 
-        dimension = next((
+        dimension = None
+        dim_candidates = [
             column
             for term in _DIMENSION_TERMS
             for column in columns
             if term in column["name"].casefold()
             and not _is_identifier(column["name"])
-            and not re.search(r"categories|categorylist", column["name"].casefold())
-        ), None)
+            and not re.search(r"categories|categorylist|description|comment|notes?|title|summary", column["name"].casefold())
+        ]
+        # Deduplicate preserving priority order, then pick first with 2 <= cardinality <= 50
+        seen_dim_names: set[str] = set()
+        ordered_dims = [c for c in dim_candidates if not (c["name"] in seen_dim_names or seen_dim_names.add(c["name"]))]
+        for cand in ordered_dims:
+            try:
+                cd_row = connection.execute(
+                    f"SELECT COUNT(DISTINCT {_qi(cand['name'])}) FROM _hive_fact WHERE {_qi(cand['name'])} IS NOT NULL"
+                ).fetchone()
+                nu = int(cd_row[0] or 0) if cd_row else 0
+                if 2 <= nu <= 50:
+                    dimension = cand
+                    break
+            except Exception:
+                continue
+        if dimension is None:
+            # Universal fallback across all text/varchar columns with 2 <= cardinality <= 50
+            for cand in columns:
+                if cand.get("type", "").upper() in {"VARCHAR", "STRING", "TEXT"} and not _is_identifier(cand["name"]):
+                    cname_low = cand["name"].casefold()
+                    if re.search(r"description|comment|notes?|title|address|email|phone|url", cname_low):
+                        continue
+                    try:
+                        cd_row = connection.execute(
+                            f"SELECT COUNT(DISTINCT {_qi(cand['name'])}) FROM _hive_fact WHERE {_qi(cand['name'])} IS NOT NULL"
+                        ).fetchone()
+                        nu = int(cd_row[0] or 0) if cd_row else 0
+                        if 2 <= nu <= 50:
+                            dimension = cand
+                            break
+                    except Exception:
+                        continue
         if dimension and metric:
             dim, measure = _qi(dimension["name"]), _qi(metric["name"])
             execute(
@@ -623,6 +694,7 @@ def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
                 f"{metric['name']} by {dimension['name']}",
                 f"SELECT CAST({dim} AS VARCHAR) AS segment, SUM(TRY_CAST({measure} AS DOUBLE)) AS total, "
                 f"COUNT(*)::BIGINT AS records FROM _hive_fact WHERE {dim} IS NOT NULL "
+                f"AND TRIM(CAST({dim} AS VARCHAR)) <> '' "
                 f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL GROUP BY 1 ORDER BY total DESC LIMIT 20",
                 20,
             )

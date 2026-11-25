@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -9,12 +10,12 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import duckdb
 from jsonschema import Draft202012Validator
 
+from ..date_parsing import parse_dates
 from .context import PackageContext
 from .engine import label
-from src.analytics_guardrails import classify_column_role
+from src.analytics_guardrails import classify_column_role, is_internal_column
 
 
 PAYLOAD_SCHEMA: dict[str, Any] = {
@@ -44,7 +45,6 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
             "properties": {
                 "date_field": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9_]*$"},
                 "dimensions": {"type": "array", "items": {"$ref": "#/$defs/filter_dimension"}},
-                "years": {"type": "array", "items": {"type": "string"}},
             },
         },
         "kpis": {"type": "array", "items": {"$ref": "#/$defs/kpi"}},
@@ -104,48 +104,6 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
                 "labels": {"type": "array", "items": {"type": "string"}},
                 "values": {"type": "array", "items": {"type": "number"}},
                 "total_value": {"type": "number"},
-                "kind": {"type": "string", "enum": ["trend", "breakdown", "performers", "distribution", "correlation"]},
-                "metric_key": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9_]*$"},
-                "period_grain": {"type": "string", "enum": ["D", "W", "M", "Q", "Y"]},
-                "series": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "required": ["key", "label", "values"],
-                        "additionalProperties": False,
-                        "properties": {
-                            "key": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
-                            "label": {"type": "string"},
-                            "values": {"type": "array", "items": {"type": "number"}},
-                        },
-                    },
-                },
-                "stats": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "min": {"type": ["number", "null"]},
-                        "p25": {"type": ["number", "null"]},
-                        "median": {"type": ["number", "null"]},
-                        "p75": {"type": ["number", "null"]},
-                        "max": {"type": ["number", "null"]},
-                        "count": {"type": "number"},
-                    },
-                },
-                "matrix_columns": {"type": "array", "items": {"type": "string"}},
-                "matrix_pairs": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "required": ["x", "y", "value"],
-                        "additionalProperties": False,
-                        "properties": {
-                            "x": {"type": "string"},
-                            "y": {"type": "string"},
-                            "value": {"type": "number"},
-                        },
-                    },
-                },
             },
         },
     },
@@ -196,17 +154,13 @@ def _number(value: Any) -> float | None:
     return result if np.isfinite(result) else None
 
 
-def _quoted_identifier(value: str) -> str:
-    return '"' + value.replace('"', '""') + '"'
-
-
 def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     """Create the exact five-key payload after validating its complete schema."""
     frame = ctx.frame
     fields = ctx.analysis.fields
     source_columns = [
         column for column in ctx.safe_columns
-        if column in frame.columns and not str(column).casefold().lstrip("_").startswith("agent_")
+        if column in frame.columns and not is_internal_column(str(column))
     ]
     key_map: dict[str, str] = {}
     used: set[str] = set()
@@ -220,46 +174,50 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         key_map[column] = key
         used.add(key)
 
-    sample_count = min(len(frame), 5_000)
-    sample_indices = np.linspace(0, len(frame) - 1, num=sample_count, dtype=int) if sample_count else []
-    record_sample = frame[source_columns].iloc[sample_indices]
-    records = [{key_map[column]: _primitive(value) for column, value in row.items()}
-               for row in record_sample.to_dict(orient="records")]
+    # Row-level drill-down must stay bounded: embedding every row of a 1M-row table makes the payload (and the
+    # HTML dashboard that inlines it) hundreds of MB. KPIs/charts are computed from the FULL frame below; only
+    # the drill-down table uses an evenly spaced, deterministic sample, and the caveats say so.
+    max_records = max(1, int(os.environ.get("DATAPILOT_DASHBOARD_MAX_RECORDS", "25000") or 25000))
+    drill_frame = frame[source_columns]
+    records_sampled = len(drill_frame) > max_records
+    if records_sampled:
+        step = int(np.ceil(len(drill_frame) / max_records))
+        drill_frame = drill_frame.iloc[::step]
+    records = [
+        {key_map[column]: _primitive(value) for column, value in row.items()}
+        for row in drill_frame.to_dict(orient="records")
+    ]
     metric_key = key_map.get(fields.metric) if fields.metric else None
+    metric_values = (pd.to_numeric(frame[fields.metric], errors="coerce").replace([np.inf, -np.inf], np.nan)
+                     if fields.metric else pd.Series(1.0, index=frame.index))
     agg = fields.metric_agg if fields.metric else "count"
     agg = agg if agg in {"sum", "mean", "count"} else "sum"
-    con = duckdb.connect(database=":memory:")
-    con.register("_dashboard_source", frame)
-    metric_sql = _quoted_identifier(fields.metric) if fields.metric and fields.metric in frame else None
-    metric_expr = f"TRY_CAST({metric_sql} AS DOUBLE)" if metric_sql else None
-    if not metric_expr:
-        aggregate_expr = "COUNT(*)"
+    current: float | None
+    if not fields.metric:
+        current = float(len(frame))
     elif agg == "sum":
-        aggregate_expr = f"SUM({metric_expr})"
-    elif agg == "mean":
-        aggregate_expr = f"AVG({metric_expr})"
+        value = metric_values.sum(min_count=1)
+        current = _number(value)
     else:
-        aggregate_expr = f"COUNT({metric_expr})"
-    current = _number(con.execute(f"SELECT {aggregate_expr} FROM _dashboard_source").fetchone()[0])
+        current = _number(metric_values.mean())
 
     baseline: float | None = None
     latest_value: float | None = None
     latest_baseline: float | None = None
     date_key = key_map.get(fields.date) if fields.date else None
     latest_period: str | None = None
-    if fields.date and fields.date in frame:
-        date_sql = _quoted_identifier(fields.date)
-        grain = str(ctx.analysis.timeseries.get("grain", "M")).upper()
-        grain_sql = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year"}.get(grain, "month")
-        timeline_aggregate = aggregate_expr if agg != "count" else "COUNT(*)"
-        timeline = con.execute(
-            f"SELECT CAST(date_trunc('{grain_sql}', TRY_CAST({date_sql} AS TIMESTAMP)) AS VARCHAR) AS period, "
-            f"{timeline_aggregate} AS value FROM _dashboard_source "
-            f"WHERE TRY_CAST({date_sql} AS TIMESTAMP) IS NOT NULL GROUP BY 1 ORDER BY 1"
-        ).fetchall()
-        if len(timeline) > 1:
-            latest_period, latest_value = str(timeline[-1][0]), _number(timeline[-1][1])
-            latest_baseline = _number(timeline[-2][1])
+    if fields.date and fields.date in frame and frame[fields.date].notna().any():
+        dates = parse_dates(frame[fields.date], utc=True)
+        dated = pd.DataFrame({"date": dates, "value": metric_values})
+        dated = dated.dropna(subset=["date"])
+        if not dated.empty:
+            frequency = ctx.analysis.timeseries.get("grain", "M")
+            periods = dated["date"].dt.tz_localize(None).dt.to_period(frequency)
+            grouped = dated.assign(period=periods).groupby("period")["value"].agg(agg).dropna()
+            if len(grouped) > 1:
+                latest_period = str(grouped.index[-1])
+                latest_value = _number(grouped.iloc[-1])
+                latest_baseline = _number(grouped.iloc[-2])
     metric_label = label(fields.metric) if fields.metric else "Records"
     definition_text = f"{agg.title()} of {fields.metric}" if fields.metric else "Count of cleaned records"
     definitions = [{"key": "primary_metric", "label": metric_label, "definition": definition_text}]
@@ -289,255 +247,86 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "variance_pct": latest_variance,
         })
 
-    candidate_dims = [
-        source for source in fields.dims
-        if source in key_map and not str(source).casefold().lstrip("_").startswith("agent_")
-    ]
-    preferred_filter_dims = [
-        source for term in ("region", "category", "segment")
-        for source in candidate_dims
-        if term in re.sub(r"[^a-z0-9]", "", str(source).casefold())
-        and not (term == "category" and "subcategory" in re.sub(r"[^a-z0-9]", "", str(source).casefold()))
-    ]
-    filter_candidates = list(dict.fromkeys(preferred_filter_dims or candidate_dims[:3]))[:4]
     filter_dims: list[dict[str, Any]] = []
-    for source in filter_candidates:
-        if source not in key_map or str(source).casefold().lstrip("_").startswith("agent_"):
+    candidate_dims: list[str] = list(fields.dims[:6])
+    # Fallback search if primary dims were filtered out, selecting clean 2..50 cardinality business dimensions
+    if len(candidate_dims) < 2:
+        for col in source_columns:
+            if col in candidate_dims or col == fields.metric or col == fields.date or col in fields.id_cols:
+                continue
+            s = frame[col]
+            if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+                continue
+            nu = int(s.dropna().nunique())
+            if 2 <= nu <= 50:
+                candidate_dims.append(col)
+
+    for source in candidate_dims:
+        if source not in key_map:
             continue
         series = frame[source]
-        role = classify_column_role(source, series.dropna().head(100).tolist(), str(series.dtype))
-        if role in {"free_text", "lifecycle_status"}:
+        nu = int(series.dropna().nunique())
+        if nu < 2 or nu > 50:
             continue
-        source_sql = _quoted_identifier(source)
-        value_rows = con.execute(
-            f"SELECT CAST({source_sql} AS VARCHAR), COUNT(*) FROM _dashboard_source "
-            f"WHERE {source_sql} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 100"
-        ).fetchall()
-        values = [str(value) for value, _ in value_rows]
-        has_missing = bool(con.execute(f"SELECT COUNT(*) FROM _dashboard_source WHERE {source_sql} IS NULL").fetchone()[0])
-        if has_missing:
+        role = classify_column_role(source, series.dropna().head(100).tolist(), str(series.dtype))
+        if role in {"free_text", "identifier", "internal_metadata", "lifecycle_status", "pii", "sensitive"}:
+            continue
+        values = series.dropna().astype(str).value_counts().index[:50].tolist()
+        if series.isna().any():
             values.append("(missing)")
         filter_dims.append({"key": key_map[source], "label": label(source), "values": values})
+        if len(filter_dims) >= 4:
+            break
 
     charts: list[dict[str, Any]] = []
-    available_dims = [
-        source for source in candidate_dims
-        if classify_column_role(source, frame[source].dropna().head(100).tolist(), str(frame[source].dtype))
-        not in {"free_text", "lifecycle_status"}
-    ]
-    preferred_dim = next(
-        (source for source in available_dims if re.search(r"category|region|segment", str(source), re.I)),
-        available_dims[0] if available_dims else None,
-    )
-    group_aggregate = f"COUNT(*)" if not metric_expr else (
-        f"COUNT({metric_expr})" if agg == "count" else
-        f"{'AVG' if agg == 'mean' else 'SUM'}({metric_expr})"
-    )
-    category_dims = [
-        source for term in ("category", "region", "segment")
-        for source in available_dims
-        if term in re.sub(r"[^a-z0-9]", "", str(source).casefold())
-        and not (term == "category" and "subcategory" in re.sub(r"[^a-z0-9]", "", str(source).casefold()))
-    ]
-    category_dims = list(dict.fromkeys(category_dims)) or ([preferred_dim] if preferred_dim else [])
-    for index, dimension in enumerate(category_dims[:4]):
-        dim_sql = _quoted_identifier(dimension)
-        group_rows = con.execute(
-            f"SELECT COALESCE(CAST({dim_sql} AS VARCHAR), '(missing)') AS category, "
-            f"{group_aggregate} AS value FROM _dashboard_source GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
-        ).fetchall()
-        total_value = _number(con.execute(f"SELECT {aggregate_expr} FROM _dashboard_source").fetchone()[0]) or 0.0
-        category_labels = [str(row[0]) for row in group_rows]
-        category_values = [_number(row[1]) or 0.0 for row in group_rows]
-        lead_share = category_values[0] / total_value * 100 if category_values and total_value > 0 and agg == "sum" else None
+    for index, dimension in enumerate(filter_dims[:3]):
+        source = next((name for name, key in key_map.items() if key == dimension["key"]), None)
+        if source is None:
+            continue
+        valid_mask = frame[source].notna() & (frame[source].astype("string").str.strip() != "")
+        if not valid_mask.any():
+            continue
+        groups = metric_values.loc[valid_mask].groupby(frame.loc[valid_mask, source].astype("string")).agg(agg).dropna().sort_values(ascending=False)
+        if len(groups) < 2:
+            continue
+        total_value = _number(groups.sum()) or 0.0
+        display_groups = groups.head(10)
+        labels = [str(value) for value in display_groups.index]
+        values = [_number(value) or 0.0 for value in display_groups.to_list()]
+        if len(labels) < 2 or (all(abs(v) < 1e-12 for v in values)):
+            continue
+        lead_share = values[0] / total_value * 100 if values and total_value > 0 and agg == "sum" else None
+        title = (f"{labels[0]} contributes {lead_share:.1f}% of {metric_label}"
+                 if labels and lead_share is not None else f"Review {metric_label} by {dimension['label']}")
         charts.append({
-            "key": "top_category_breakdown" if index == 0 else f"breakdown_{key_map[dimension]}",
-            "title": (f"{category_labels[0]} contributes {lead_share:.1f}% of {metric_label} by {label(dimension)}"
-                      if category_labels and lead_share is not None else f"{metric_label} by {label(dimension)}"),
-            "dimension": key_map[dimension],
-            "labels": category_labels,
-            "values": category_values,
+            "key": f"{dimension['key']}_breakdown",
+            "title": title,
+            "dimension": dimension["key"],
+            "labels": labels,
+            "values": values,
             "total_value": total_value,
-            "kind": "breakdown",
-            "metric_key": metric_key,
         })
-    if not category_dims:
-        charts.append({"key": "top_category_breakdown", "title": f"{metric_label} by category",
-                       "dimension": None, "labels": [], "values": [], "total_value": 0.0, "kind": "breakdown",
-                       "metric_key": metric_key})
-
-    performer_dim = next(
-        (source for term in (r"sub.?categor", r"state", r"product", r"region", r"category")
-         for source in available_dims if re.search(term, str(source), re.I)),
-        preferred_dim,
-    )
-    if performer_dim:
-        performer_sql = _quoted_identifier(performer_dim)
-        performer_rows = con.execute(
-            f"SELECT COALESCE(CAST({performer_sql} AS VARCHAR), '(missing)') AS category, "
-            f"{group_aggregate} AS value FROM _dashboard_source GROUP BY 1"
-        ).fetchall()
-        ranked = sorted(
-            ((str(name), _number(value) or 0.0) for name, value in performer_rows),
-            key=lambda item: (-item[1], item[0].casefold()),
-        )
-        top = ranked[:5]
-        bottom = sorted(ranked, key=lambda item: (item[1], item[0].casefold()))[:5]
-        performers = top + [item for item in bottom if item[0] not in {name for name, _ in top}]
-        charts.append({
-            "key": "top_bottom_performers",
-            "title": f"Top and bottom {label(performer_dim)} by {metric_label}",
-            "dimension": key_map[performer_dim],
-            "labels": [name for name, _ in performers],
-            "values": [value for _, value in performers],
-            "total_value": _number(con.execute(f"SELECT {aggregate_expr} FROM _dashboard_source").fetchone()[0]) or 0.0,
-            "kind": "performers",
-            "metric_key": metric_key,
-        })
-
-    trend_rows = []
-    trend_series: list[dict[str, Any]] = []
-    if fields.date and fields.date in frame:
-        date_sql = _quoted_identifier(fields.date)
-        trend_metrics = list(dict.fromkeys([column for column in (fields.metric, fields.profit) if column and column in key_map]))
-        trend_expressions = []
-        for index, source in enumerate(trend_metrics):
-            source_expr = f"TRY_CAST({_quoted_identifier(source)} AS DOUBLE)"
-            source_agg = aggregate_expr if source == fields.metric else (
-                f"AVG({source_expr})" if agg == "mean" and source == fields.metric else f"SUM({source_expr})"
-            )
-            trend_expressions.append(f"{source_agg} AS value_{index}")
-        if trend_expressions:
-            trend_rows = con.execute(
-                f"SELECT CAST(date_trunc('{grain_sql}', TRY_CAST({date_sql} AS TIMESTAMP)) AS VARCHAR) AS period, "
-                f"{', '.join(trend_expressions)} FROM _dashboard_source "
-                f"WHERE TRY_CAST({date_sql} AS TIMESTAMP) IS NOT NULL GROUP BY 1 ORDER BY 1"
-            ).fetchall()
-            trend_series = [{
-                "key": key_map[source],
-                "label": label(source),
-                "values": [_number(row[index + 1]) or 0.0 for row in trend_rows],
-            } for index, source in enumerate(trend_metrics)]
-    trend_insight = f"Track {metric_label} over time"
-    trend_summary = ctx.analysis.timeseries.get("trend") or {}
-    if trend_summary.get("direction") and ctx.analysis.timeseries.get("mom") is not None:
-        trend_insight = (
-            f"{metric_label} trends {trend_summary['direction']} "
-            f"({float(ctx.analysis.timeseries['mom']) * 100:+.1f}% latest complete period)"
-        )
-    charts.append({
-        "key": "metric_trend",
-        "title": trend_insight,
-        "dimension": date_key,
-        "labels": [str(row[0]) for row in trend_rows],
-        "values": trend_series[0]["values"] if trend_series else [],
-        "total_value": sum(trend_series[0]["values"]) if trend_series else 0.0,
-        "kind": "trend",
-        "metric_key": metric_key,
-        "period_grain": str(ctx.analysis.timeseries.get("grain", "M")).upper(),
-        "series": trend_series,
-    })
-
-    numeric_columns = [
-        column for column in source_columns
-        if pd.api.types.is_numeric_dtype(frame[column]) and column in key_map and column in fields.measures
-    ][:8]
-    distribution_source = fields.metric if fields.metric in numeric_columns else (numeric_columns[0] if numeric_columns else None)
-    histogram_labels: list[str] = []
-    histogram_values: list[float] = []
-    histogram_total = 0.0
-    distribution_stats: dict[str, Any] = {}
-    if distribution_source:
-        value_sql = f"TRY_CAST({_quoted_identifier(distribution_source)} AS DOUBLE)"
-        low, high, count = con.execute(
-            f"SELECT MIN({value_sql}), MAX({value_sql}), COUNT({value_sql}) FROM _dashboard_source"
-        ).fetchone()
-        histogram_total = float(count or 0)
-        quantiles = con.execute(
-            f"SELECT quantile_cont({value_sql}, 0.25), quantile_cont({value_sql}, 0.5), "
-            f"quantile_cont({value_sql}, 0.75) FROM _dashboard_source WHERE {value_sql} IS NOT NULL"
-        ).fetchone()
-        distribution_stats = {
-            "min": _number(low),
-            "p25": _number(quantiles[0]) if quantiles else None,
-            "median": _number(quantiles[1]) if quantiles else None,
-            "p75": _number(quantiles[2]) if quantiles else None,
-            "max": _number(high),
-            "count": histogram_total,
-        }
-        if low is not None and high is not None and count:
-            low, high = float(low), float(high)
-            bins = 20
-            width = (high - low) / bins if high > low else 1.0
-            bucket_rows = con.execute(
-                f"SELECT LEAST({bins - 1}, GREATEST(0, CAST(FLOOR(({value_sql} - ?) / ?) AS INTEGER))) AS bucket, "
-                f"COUNT(*) FROM _dashboard_source WHERE {value_sql} IS NOT NULL GROUP BY 1 ORDER BY 1",
-                [low, width],
-            ).fetchall()
-            counts_by_bucket = {int(bucket): int(n) for bucket, n in bucket_rows}
-            for bucket in range(bins):
-                start, end = low + bucket * width, low + (bucket + 1) * width
-                histogram_labels.append(f"{start:.3g}–{end:.3g}")
-                histogram_values.append(float(counts_by_bucket.get(bucket, 0)))
-    charts.append({
-        "key": "numeric_distribution",
-        "title": f"Distribution of {label(distribution_source) if distribution_source else metric_label}",
-        "dimension": key_map.get(distribution_source) if distribution_source else None,
-        "labels": histogram_labels,
-        "values": histogram_values,
-        "total_value": histogram_total,
-        "kind": "distribution",
-        "metric_key": key_map.get(distribution_source) if distribution_source else None,
-        "stats": distribution_stats,
-    })
-
-    correlation_labels: list[str] = []
-    correlation_values: list[float] = []
-    correlation_pairs: list[dict[str, Any]] = []
-    if len(numeric_columns) > 1:
-        pairs = [(left, right) for index, left in enumerate(numeric_columns) for right in numeric_columns[index + 1:]]
-        expressions = [
-            f"corr(TRY_CAST({_quoted_identifier(left)} AS DOUBLE), TRY_CAST({_quoted_identifier(right)} AS DOUBLE))"
-            for left, right in pairs
-        ]
-        correlations = con.execute(
-            f"SELECT {', '.join(expressions)} FROM _dashboard_source"
-        ).fetchone()
-        for (left, right), value in zip(pairs, correlations or []):
-            number = _number(value)
-            if number is not None:
-                correlation_labels.append(f"{label(left)} × {label(right)}")
-                correlation_values.append(number)
-                correlation_pairs.append({"x": key_map[left], "y": key_map[right], "value": number})
-    charts.append({
-        "key": "correlation_matrix",
-        "title": "Numeric correlation matrix",
-        "dimension": None,
-        "labels": correlation_labels,
-        "values": correlation_values,
-        "total_value": sum(correlation_values),
-        "kind": "correlation",
-        "matrix_columns": [key_map[column] for column in numeric_columns],
-        "matrix_pairs": correlation_pairs,
-    })
-    years = (
-        [str(row[0]) for row in con.execute(
-            f"SELECT DISTINCT CAST(date_part('year', TRY_CAST({_quoted_identifier(fields.date)} AS TIMESTAMP)) AS INTEGER) "
-            f"FROM _dashboard_source WHERE TRY_CAST({_quoted_identifier(fields.date)} AS TIMESTAMP) IS NOT NULL "
-            "ORDER BY 1"
-        ).fetchall()]
-        if fields.date and fields.date in frame else []
-    )
-    con.close()
+    if date_key and metric_values is not None:
+        dates = parse_dates(frame[fields.date])
+        timeline = pd.DataFrame({"date": dates, "value": metric_values}).dropna(subset=["date"])
+        if not timeline.empty:
+            timeline["period"] = timeline["date"].dt.to_period(ctx.analysis.timeseries.get("grain", "M")).astype(str)
+            grouped = timeline.groupby("period")["value"].agg(agg)
+            charts.append({
+                "key": "metric_trend",
+                "title": f"Track {metric_label} over time",
+                "dimension": date_key,
+                "labels": grouped.index.tolist(),
+                "values": [_number(value) or 0.0 for value in grouped.to_list()],
+                "total_value": _number(grouped.sum()) or 0.0,
+            })
 
     caveats = list(dict.fromkeys([*ctx.audit_lines(), *ctx.assumptions]))
     if ctx.analysis.sampled:
         caveats.append("Dashboard records represent the repeatable analysis sample, not the full source population.")
-    if sample_count < len(frame):
-        caveats.append(
-            "Filtered drill-down calculations use a deterministic sample of up to 5,000 records; "
-            "unfiltered KPIs and chart aggregates are calculated from the full analysis frame."
-        )
+    if records_sampled:
+        caveats.append(f"The drill-down table shows an evenly spaced sample of {len(records):,} of {len(frame):,} cleaned rows; "
+                       "KPIs and charts are computed from all cleaned rows.")
     source_name = ", ".join(Path(name).name for name in ctx.input_files) or "Uploaded dataset"
     payload = {
         "metadata": {
@@ -549,11 +338,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "kpi_definitions": definitions,
             "caveats": caveats,
         },
-        "filters": {
-            "date_field": date_key,
-            "dimensions": filter_dims,
-            "years": years,
-        },
+        "filters": {"date_field": date_key, "dimensions": filter_dims},
         "kpis": kpis,
         "charts": charts,
         "records": records,

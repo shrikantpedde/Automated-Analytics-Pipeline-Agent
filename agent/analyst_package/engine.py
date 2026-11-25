@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair, verified_primary_metric
+from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair, is_internal_column, verified_primary_metric
 
 try:  # scipy is a declared dependency, but never let a stats failure kill the package
     from scipy import stats as sps
@@ -140,19 +140,11 @@ def _parse_dates(s: pd.Series) -> pd.Series:
     if pd.api.types.is_datetime64_any_dtype(s):
         out = s
     else:
-        txt = s.astype("string")
+        from ..date_parsing import parse_dates
         try:
-            out = pd.to_datetime(txt, errors="coerce", format="ISO8601")
+            out = parse_dates(s)
         except Exception:
             out = pd.Series(pd.NaT, index=s.index)
-        base = int(txt.notna().sum())
-        if base and out.notna().sum() < 0.9 * base:
-            try:
-                alt = pd.to_datetime(txt, errors="coerce", format="mixed")
-                if alt.notna().sum() > out.notna().sum():
-                    out = alt
-            except Exception:
-                pass
     try:
         if getattr(out.dt, "tz", None) is not None:
             out = out.dt.tz_convert(None)
@@ -209,6 +201,8 @@ def detect_fields(
     # ---- date columns -------------------------------------------------------------
     date_cols: list[str] = []
     for col in df.columns:
+        if is_internal_column(str(col)):
+            continue
         s = df[col]
         if _is_numeric(s) or pd.api.types.is_bool_dtype(s):
             continue
@@ -250,7 +244,7 @@ def detect_fields(
 
     # ---- identifiers ----------------------------------------------------------------
     for col in df.columns:
-        if col in date_cols:
+        if col in date_cols or is_internal_column(str(col)):
             continue
         nm = snake(col)
         s = df[col]
@@ -298,7 +292,7 @@ def detect_fields(
     measures: list[str] = []
     for col in df.columns:
         s = df[col]
-        if col in f.id_cols or col in date_cols or not _is_numeric(s):
+        if is_internal_column(str(col)) or col in f.id_cols or col in date_cols or not _is_numeric(s):
             continue
         nn = int(s.notna().sum())
         is_profile_metric = col == profiled_metric and profile_columns.get(str(col), {}).get("role") == "metric"
@@ -341,26 +335,30 @@ def detect_fields(
     f.secondary = [c for c in sorted(measures, key=lambda c: (-float(df[c].notna().mean()), c)) if c != f.metric][:6]
 
     # ---- dimensions -----------------------------------------------------------------
-    max_card = int(min(60, max(15, 0.05 * n)))
+    max_card = int(min(50, max(15, 0.05 * n)))
     scored: list[tuple[float, str]] = []
 
     # Domain-specific dimension boost from semantic profile if available
     domain = semantic_profile.get("domain", "generic")
     from .schema_profiler import DOMAIN_INDICATORS
+    from src.analytics_guardrails import classify_column_role as _guardrail_role
     domain_dims = DOMAIN_INDICATORS.get(domain, {}).get("dimensions", [])
 
     for col in df.columns:
-        if col in f.id_cols or col in date_cols or col == f.metric or is_sensitive(col) or str(col).startswith("__agent_") or str(col) == "_source_sheet":
+        if is_internal_column(str(col)) or col in f.id_cols or col in date_cols or col == f.metric or is_sensitive(col):
             continue
         s = df[col]
         nn = int(s.notna().sum())
-        if nn < 0.3 * n: # Lowered from 0.5 to catch high-signal but sparse dimensions
+        if nn < 0.3 * n:  # Lowered from 0.5 to catch high-signal but sparse dimensions
             continue
         nu = int(s.nunique(dropna=True))
         textual = not _is_numeric(s)
         small_int = _is_numeric(s) and nu <= 12 and bool(re.search(r"(rating|score|class|tier|grade|level|type|status|flag|rank|stars?)", snake(col)))
         boolean = pd.api.types.is_bool_dtype(s)
         if not (textual or small_int or boolean) or nu < 2 or nu > max_card:
+            continue
+        col_role = _guardrail_role(str(col), s.dropna().head(50).tolist(), str(s.dtype))
+        if col_role in {"free_text", "identifier", "internal_metadata", "pii", "sensitive"}:
             continue
         c = compact(col)
         score = 0.0
@@ -370,7 +368,7 @@ def detect_fields(
             score += 5.0
 
         score += 3.0 if any(tok in c for tok in _DIM_GOOD) else 0.0
-        score += 2.0 if 3 <= nu <= 25 else 0.0 # Slightly increased boost
+        score += 2.5 if 3 <= nu <= 30 else 0.0
         score += 1.0 * float(s.notna().mean())
         score -= 0.5 if "__" in col else 0.0   # dims joined from other tables rank a little lower than own columns
         score -= 0.02 * nu
@@ -968,9 +966,9 @@ def feature_importance(df: pd.DataFrame, f: Fields, max_features: int = 20) -> d
     if X.shape[1] < 2:
         return {"available": False, "reason": "no variance in features"}
 
-    # Limit sample size for speed
-    if len(X) > 50000:
-        idx = np.random.choice(len(X), 50000, replace=False)
+    # Limit sample size for speed (keep ranking accurate without stalling FastAPI worker threads)
+    if len(X) > 8000:
+        idx = np.random.RandomState(42).choice(len(X), 8000, replace=False)
         X = X.iloc[idx]
         y = y.iloc[idx]
 
@@ -980,18 +978,19 @@ def feature_importance(df: pd.DataFrame, f: Fields, max_features: int = 20) -> d
         from sklearn.ensemble import RandomForestRegressor
         from sklearn.inspection import permutation_importance
 
-        rf = RandomForestRegressor(n_estimators=100, max_depth=8, random_state=42, n_jobs=-1)
+        n_repeats = 3
+        rf = RandomForestRegressor(n_estimators=40, max_depth=6, random_state=42, n_jobs=1)
         rf.fit(X, y)
 
         # Permutation importance with confidence intervals
-        perm = permutation_importance(rf, X, y, n_repeats=10, random_state=42, n_jobs=-1)
+        perm = permutation_importance(rf, X, y, n_repeats=n_repeats, random_state=42, n_jobs=1)
 
         importances = pd.DataFrame({
             "feature": X.columns,
             "importance_mean": perm.importances_mean,
             "importance_std": perm.importances_std,
-            "importance_ci_lower": perm.importances_mean - 1.96 * perm.importances_std / np.sqrt(10),
-            "importance_ci_upper": perm.importances_mean + 1.96 * perm.importances_std / np.sqrt(10),
+            "importance_ci_lower": perm.importances_mean - 1.96 * perm.importances_std / np.sqrt(n_repeats),
+            "importance_ci_upper": perm.importances_mean + 1.96 * perm.importances_std / np.sqrt(n_repeats),
         }).sort_values("importance_mean", ascending=False).head(max_features)
 
         for _, row in importances.iterrows():
@@ -1429,12 +1428,17 @@ def analyze(
             if top_gmv is not None:
                 kpis.append(_kpi("top_category_gmv", f"Top {label(s0['dim'])} GMV", top_gmv, fmt_num(top_gmv),
                                  f"{ml} contribution of the top {label(s0['dim'])}.", "segment sum", s0["dim"], "amount"))
-            # Add bottom_category
-            if len(t0) > 1:
-                bottom_name = str(t0.index[-1])
+            # Add bottom_category: the real lowest entity from the FULL table (never the "Other (N more)" bucket
+            # or the "(missing)" placeholder).
+            full0 = s0.get("full") if s0.get("full") is not None else t0
+            _names = full0.index.astype(str)
+            named0 = full0[~(_names.str.startswith("Other (") | (_names == "(missing)"))]
+            if len(named0) > 1:
+                bottom_name = str(named0.index[-1])
+                t0 = named0  # the bottom KPIs below read t0.iloc[-1]
                 kpis.append(_kpi("bottom_category", bottom_name, bottom_name, bottom_name,
-                                 f"Lowest {ml.lower()} {label(s0['dim'])}.", f"argmin by {s0['dim']}", s0["dim"], "text"))
-                bottom_gmv = float(t0.iloc[-1]["measure_total"]) if "measure_total" in t0.columns else None
+                                 f"Lowest {ml.lower()} {label(s0['dim'])} (of {int(s0.get('n_segments', len(named0)))} {(label(s0['dim']).lower()[:-1] + 'ies') if label(s0['dim']).lower().endswith('y') else label(s0['dim']).lower() + 's'}).", f"argmin by {s0['dim']}", s0["dim"], "text"))
+                bottom_gmv = float(t0.iloc[-1]["measure_total"] if "measure_total" in t0.columns else t0.iloc[-1]["value"]) if ("measure_total" in t0.columns or "value" in t0.columns) else None
                 if bottom_gmv is not None:
                     kpis.append(_kpi("bottom_category_gmv", f"Bottom {label(s0['dim'])} GMV", bottom_gmv, fmt_num(bottom_gmv),
                                      f"{ml} contribution of the lowest {label(s0['dim'])}.", "segment sum", s0["dim"], "amount"))

@@ -15,15 +15,14 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import duckdb
 
+from ..date_parsing import parse_dates
 from .context import PackageContext
 from .engine import entity_label, fmt_num, label
 from src.analytics_guardrails import classify_column_role
 
 TOP_VALUES = 12
 MAX_CUBE_ROWS = 30_000
-MAX_SAMPLE_ROWS = 5_000
 MAX_LEN = 100
 NAVY, SLATE, BLUE, LIGHT, INPUT = "#1B365D", "#4A5568", "#2A78D6", "#EFF6FF", "#FFF4C2"
 
@@ -66,114 +65,47 @@ def build_cube(ctx: PackageContext) -> dict[str, Any]:
         match = next((c for c in df.columns if any(p in str(c).casefold() for p in patterns)), None)
         if match:
             preferred.append(match)
-    candidates = [c for c in dict.fromkeys([*preferred, *f.dims])
-                  if c in df.columns and not str(c).casefold().lstrip("_").startswith("agent_")]
-    con = duckdb.connect(database=":memory:")
-    con.register("_dashboard_frame", df)
-
-    def qi(name: str) -> str:
-        return '"' + name.replace('"', '""') + '"'
-
-    def ql(value: str) -> str:
-        return "'" + value.replace("'", "''") + "'"
-
-    dimensions = []
-    distinct_by_dimension: dict[str, int] = {}
-    dim_meta = []
-    for column in candidates:
-        if classify_column_role(column, df[column].dropna().head(100).tolist(), str(df[column].dtype)) in {"free_text", "lifecycle_status"}:
-            continue
-        col = qi(column)
-        distinct = int(con.execute(f"SELECT COUNT(DISTINCT {col}) FROM _dashboard_frame").fetchone()[0] or 0)
-        if distinct > 1:
-            dimensions.append(column)
-            distinct_by_dimension[column] = distinct
-        if len(dimensions) == 4:
-            break
-
-    if f.date and f.date in df and ts.get("available"):
-        grain = str(ts.get("grain", "M"))
-        grain_sql = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year"}.get(grain.upper(), "month")
-        date_sql = qi(f.date)
-        period_rows = con.execute(
-            f"SELECT DISTINCT date_trunc('{grain_sql}', TRY_CAST({date_sql} AS TIMESTAMP)) AS period "
-            f"FROM _dashboard_frame WHERE TRY_CAST({date_sql} AS TIMESTAMP) IS NOT NULL ORDER BY 1"
-        ).fetchall()
-        period_lookup = {
-            pd.Timestamp(row[0]).to_period(grain): index + 1
-            for index, row in enumerate(period_rows)
-        }
-        periods = [str(period) for period, _ in sorted(period_lookup.items(), key=lambda item: item[1])]
-        partial_lookup = {period: bool(value) for period, value in zip(ts["series"].index, ts["series"]["excluded_from_growth"].tolist())}
-        partial = [partial_lookup.get(pd.Period(period, freq=grain), False) for period in periods]
-        period_cases = " ".join(
-            f"WHEN CAST(date_trunc('{grain_sql}', TRY_CAST({date_sql} AS TIMESTAMP)) AS DATE)::VARCHAR = "
-            f"{ql(pd.Timestamp(row[0]).strftime('%Y-%m-%d'))} THEN {index + 1}"
-            for index, row in enumerate(period_rows)
-        )
-        period_expr = f"CASE {period_cases} ELSE 0 END"
-        skipped = int(con.execute(
-            f"SELECT COUNT(*) FROM _dashboard_frame WHERE TRY_CAST({date_sql} AS TIMESTAMP) IS NULL"
-        ).fetchone()[0])
-        grain_name = ts.get("grain_name", "Period")
+    candidates = list(dict.fromkeys([*preferred, *f.dims]))
+    dims = [c for c in candidates if c in df.columns and df[c].nunique(dropna=True) > 1
+            and classify_column_role(c, df[c].dropna().head(100).tolist(), str(df[c].dtype)) not in {"free_text", "lifecycle_status"}][:4]
+    skipped = 0
+    if f.date and ts.get("available"):
+        per = df[f.date].dt.to_period(ts["grain"])
+        lookup = {p: i + 1 for i, p in enumerate(ts["series"].index)}
+        pno = per.map(lookup)
+        mask = pno.notna()
+        skipped = int((~mask).sum())
+        periods = [str(p) for p in ts["series"].index]
+        partial = [bool(x) for x in ts["series"]["excluded_from_growth"].tolist()]
+        grain = ts.get("grain_name", "Period")
     else:
-        periods, partial, grain_name, skipped = ["All"], [False], "Period", 0
-        period_expr = "1"
-
-    metric_expr = f"TRY_CAST({qi(f.metric)} AS DOUBLE)" if f.metric and f.metric in df else None
-    metric_value_alias = "_dashboard_metric_value"
-    agg_expr = metric_value_alias
-    keep_by_dim: list[list[str]] = []
-    for column in dimensions:
-        col = qi(column)
-        weight_expr = f"ABS({metric_expr})" if metric_expr else "1.0"
-        top = con.execute(
-            f"SELECT COALESCE(LEFT(CAST({col} AS VARCHAR), {MAX_LEN}), '(missing)') AS value "
-            f"FROM _dashboard_frame GROUP BY 1 "
-            f"ORDER BY SUM(COALESCE({weight_expr}, 0)) DESC, value LIMIT {TOP_VALUES}"
-        ).fetchall()
-        keep_by_dim.append([str(row[0]) for row in top])
-        options = [*keep_by_dim[-1]]
-        if distinct_by_dimension.get(column, 0) > len(keep_by_dim[-1]):
-            options.append("Other")
-        dim_meta.append({"label": label(column), "values": options})
-
-    dim_count = len(dimensions)
+        pno, mask = pd.Series(1, index=df.index), pd.Series(True, index=df.index)
+        periods, partial, grain = ["All"], [False], "Period"
+    metric = df[f.metric].astype(float) if f.metric else pd.Series(1.0, index=df.index)
+    work = pd.DataFrame({"p": pno.fillna(0).astype(int), "val": metric.fillna(0.0), "n": 1, "nn": metric.notna().astype(int)})
+    dim_meta = []
+    for i in range(4):
+        if i < len(dims):
+            s = _clean_str(df[dims[i]])
+            weight = metric.abs().fillna(0) if f.metric else pd.Series(1.0, index=df.index)
+            order = weight.groupby(s).sum().sort_values(ascending=False)
+            keep = [str(v) for v in order.index[:TOP_VALUES]]
+            work[f"d{i + 1}"] = s.where(s.isin(keep), "Other").astype(str)
+            vals = keep + (["Other"] if len(order) > TOP_VALUES else [])
+            dim_meta.append({"label": label(dims[i]), "values": vals})
+        else:
+            work[f"d{i + 1}"] = "All"
+            dim_meta.append(None)
+    dim_count = len(dims)
     group_cols = ["p", *[f"d{i + 1}" for i in range(4)]]
-    while True:
-        selects = [f"{period_expr} AS p"]
-        for index in range(4):
-            if index < dim_count:
-                col = qi(dimensions[index])
-                labels = ", ".join(ql(value) for value in keep_by_dim[index])
-                selects.append(
-                    f"CASE WHEN COALESCE(LEFT(CAST({col} AS VARCHAR), {MAX_LEN}), '(missing)') "
-                    f"IN ({labels}) THEN COALESCE(LEFT(CAST({col} AS VARCHAR), {MAX_LEN}), '(missing)') "
-                    f"ELSE 'Other' END AS d{index + 1}"
-                )
-            else:
-                selects.append(f"'All' AS d{index + 1}")
-        selects.append(f"{metric_expr or '1.0'} AS {qi(metric_value_alias)}")
-        grouped = con.execute(
-            f"SELECT {', '.join(group_cols)}, SUM(COALESCE({agg_expr}, 0)) AS val, COUNT(*) AS n, "
-            f"{'COUNT(' + qi(metric_value_alias) + ')' if metric_expr else 'COUNT(*)'} AS nn "
-            f"FROM (SELECT {', '.join(selects)} FROM _dashboard_frame) source "
-            f"GROUP BY {', '.join(group_cols)}"
-        ).fetchdf()
-        if len(grouped) <= MAX_CUBE_ROWS or not dim_count:
-            break
+    cube = work.groupby(group_cols, observed=True).agg(val=("val", "sum"), n=("n", "sum"), nn=("nn", "sum")).reset_index()
+    while len(cube) > MAX_CUBE_ROWS and dim_count:
         dim_count -= 1
         dim_meta[dim_count] = None
-    for index in range(dim_count, 4):
-        if index < len(dim_meta):
-            dim_meta[index] = None
-    dim_meta.extend([None] * (4 - len(dim_meta)))
-    cube = grouped.sort_values(group_cols).reset_index(drop=True)
-    con.close()
-    return {
-        "periods": periods, "partial": partial, "grain": grain_name, "dims": dim_meta,
-        "dimension_sources": dimensions[:dim_count], "rows": cube, "skipped_no_date": skipped,
-    }
+        work[f"d{dim_count + 1}"] = "All"
+        cube = work.groupby(group_cols, observed=True).agg(val=("val", "sum"), n=("n", "sum"), nn=("nn", "sum")).reset_index()
+    cube = cube.sort_values(group_cols).reset_index(drop=True)
+    return {"periods": periods, "partial": partial, "grain": grain, "dims": dim_meta, "rows": cube, "skipped_no_date": skipped}
 
 
 def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
@@ -618,11 +550,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
 
     # Enterprise three-tier tabs; the legacy Dashboard/Data/Lists views above stay
     # intact for existing consumers while these sheets provide the governed model.
-    safe_columns = [column for column in ctx.safe_columns if column in ctx.frame.columns
-                    and not str(column).casefold().lstrip("_").startswith("agent_")]
-    sample_count = min(len(ctx.frame), MAX_SAMPLE_ROWS)
-    sample_indices = np.linspace(0, len(ctx.frame) - 1, num=sample_count, dtype=int) if sample_count else []
-    clean_sample = ctx.frame[safe_columns].iloc[sample_indices]
+    safe_columns = [column for column in ctx.safe_columns if column in ctx.frame.columns]
     clean_headers: list[str] = []
     source_for_header: dict[str, str] = {}
     for source_column in safe_columns:
@@ -658,7 +586,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     numeric_format = wb.add_format({"num_format": "#,##0.00"})
     date_format = wb.add_format({"num_format": "yyyy-mm-dd"})
     text_format = wb.add_format({"num_format": "@"})
-    for row_index, record in enumerate(clean_sample.to_dict(orient="records"), start=1):
+    for row_index, record in enumerate(ctx.frame.to_dict(orient="records"), start=1):
         if safe_columns:
             for col_index, header in enumerate(clean_headers):
                 source_column = source_for_header[header]
@@ -679,7 +607,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                     clean_ws.write_string(row_index, col_index, str(value)[:32767], text_format)
         else:
             clean_ws.write_number(row_index, 0, 1)
-    clean_last_row = max(1, len(clean_sample))
+    clean_last_row = max(1, len(ctx.frame))
     clean_ws.add_table(0, 0, clean_last_row, len(clean_headers) - 1, {
         "name": "tbl_CleanData",
         "style": "Table Style Medium 4",
@@ -694,10 +622,12 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         if source not in source_to_clean:
             continue
         role = classify_column_role(source, ctx.frame[source].dropna().head(100).tolist(), str(ctx.frame[source].dtype))
-        if role not in {"free_text", "lifecycle_status"} and source in cube["dimension_sources"]:
+        if role not in {"free_text", "lifecycle_status"} and ctx.frame[source].nunique(dropna=True) > 1:
             dim_sources.append(source)
         if len(dim_sources) >= 4:
             break
+    clean_ref = lambda header: f"tbl_CleanData[{header.replace(']', ']]')}]"  # noqa: E731
+    row_count_ref = clean_ref(count_header)
     input_fmt = wb.add_format({"bold": True, "bg_color": INPUT, "border": 1, "align": "center", "locked": False})
     section_fmt = wb.add_format({"bold": True, "font_color": "#FFFFFF", "bg_color": NAVY})
     card_label_fmt = wb.add_format({"bold": True, "font_color": NAVY, "bg_color": LIGHT, "align": "center", "text_wrap": True, "border": 1})
@@ -710,7 +640,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     executive_ws.set_zoom(90)
     executive_ws.merge_range("B1:M1", f"{ml} executive dashboard · {ctx.run_id}", f_title)
     executive_ws.merge_range("B2:M2", f"Cleaned dataset: {len(ctx.frame):,} rows. Filters update KPIs, chart calculations, and tables.", f_sub)
-    executive_ws.merge_range("B3:M3", "GLOBAL FILTERS · All figures use clean source-currency units", section_fmt)
+    executive_ws.merge_range("B3:M3", "GLOBAL FILTERS · " + ("All figures in " + ctx.currency["code"] if ctx.currency else "All figures are currency-neutral units"), section_fmt)
     executive_ws.write("B4", "Date range" if date_header else "Date range (not available)", f_lbl)
     executive_ws.write("C4", "All", input_fmt)
     executive_ws.write("K4", "Filter mode", f_lbl)
@@ -720,22 +650,12 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     engine_ws.write("G3", "Reset All Filters", text_format)
     executive_ws.data_validation("L4", {"validate": "list", "source": "=KPI_Engine!$G$2:$G$3"})
     if date_header:
+        raw_dates = parse_dates(ctx.frame[f.date]).dropna()
         period_data: list[tuple[str, Any, Any]] = []
         period_frequency = ctx.analysis.timeseries.get("grain", "M")
-        date_sql = '"' + f.date.replace('"', '""') + '"'
-        period_sql = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year"}.get(str(period_frequency).upper(), "month")
-        date_groups = duckdb.connect(database=":memory:")
-        date_groups.register("_clean_frame", ctx.frame)
-        date_ranges = date_groups.execute(
-            f"SELECT date_trunc('{period_sql}', TRY_CAST({date_sql} AS TIMESTAMP)) AS period, "
-            f"MIN(TRY_CAST({date_sql} AS TIMESTAMP)) AS first_date, MAX(TRY_CAST({date_sql} AS TIMESTAMP)) AS last_date "
-            f"FROM _clean_frame WHERE TRY_CAST({date_sql} AS TIMESTAMP) IS NOT NULL GROUP BY 1 ORDER BY 1"
-        ).fetchall()
-        date_groups.close()
-        period_data = [
-            (str(pd.Timestamp(period).to_period(period_frequency)), pd.Timestamp(start).to_pydatetime(), pd.Timestamp(end).to_pydatetime())
-            for period, start, end in date_ranges
-        ]
+        if not raw_dates.empty:
+            period_groups = pd.DataFrame({"date": raw_dates, "period": raw_dates.dt.to_period(period_frequency).astype(str)}).groupby("period")["date"]
+            period_data = [(str(name), values.min().to_pydatetime(), values.max().to_pydatetime()) for name, values in period_groups]
         period_values = ["All", *[row[0] for row in period_data]]
         engine_ws.write_row("H1", ["date_period", "date_start", "date_end"], f_th)
         engine_ws.write("H2", "All", text_format)
@@ -753,8 +673,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         cell = f"C{row}"
         executive_ws.write(f"B{row}", label(source), f_lbl)
         executive_ws.write(cell, "All", input_fmt)
-        cube_dim_index = cube["dimension_sources"].index(source)
-        vals = list(cube["dims"][cube_dim_index]["values"])
+        vals = ctx.frame[source].astype("string").fillna("(missing)").value_counts().index[:100].astype(str).tolist()
         list_col = 11 + dim_index
         list_letter = xlsxwriter.utility.xl_col_to_name(list_col)
         engine_ws.write(0, list_col, f"{source}_values", f_th)
@@ -768,65 +687,54 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         )
 
     engine_ws.write_row("A1", ["calculation", "value", "baseline", "variance_pct", "rows", "valid_values"], f_th)
-    cube_last = max(n_rows + 1, 2)
-    cube_period_ref = f"Data!$B$2:$B${cube_last}"
-    cube_period_no_ref = f"Data!$A$2:$A${cube_last}"
-    cube_value_ref = f"Data!$E$2:$E${cube_last}"
-    cube_rows_ref = f"Data!$F$2:$F${cube_last}"
-    cube_nonnull_ref = f"Data!$G$2:$G${cube_last}"
-    cube_dim_columns = ("C", "D", "H", "I")
-    cube_dim_refs = {
-        source: f"Data!${cube_dim_columns[cube['dimension_sources'].index(source)]}$2:${cube_dim_columns[cube['dimension_sources'].index(source)]}${cube_last}"
-        for source in dim_sources
-    }
-    selected_period = (
-        'IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),"*",Executive_Dashboard!$C$4)'
-    )
-
-    def cube_criteria(
-        *,
-        exclude_source: str | None = None,
-        period_override: tuple[str, str] | None = None,
-        extra: list[str] | None = None,
-    ) -> list[str]:
-        criteria: list[str] = []
-        if period_override is not None:
-            criteria.extend(period_override)
-        elif date_header:
-            criteria.extend([cube_period_ref, selected_period])
-        for source in dim_sources:
-            if source != exclude_source:
-                criteria.extend([cube_dim_refs[source], filter_cells[source]])
-        criteria.extend(extra or [])
-        return criteria
-
-    def aggregate_formula(criteria: list[str]) -> str:
-        suffix = "," + ",".join(criteria) if criteria else ""
-        if not metric_header:
-            return f"SUMIFS({cube_rows_ref}{suffix})"
-        if f.metric_agg == "mean":
-            return f"IFERROR(SUMIFS({cube_value_ref}{suffix})/SUMIFS({cube_nonnull_ref}{suffix}),0)"
-        if f.metric_agg == "count":
-            return f"SUMIFS({cube_nonnull_ref}{suffix})"
-        return f"SUMIFS({cube_value_ref}{suffix})"
-
-    selected_criteria = cube_criteria()
-    value_formula = f"=IFERROR({aggregate_formula(selected_criteria)},0)"
-    rows_formula = f"=IFERROR(SUMIFS({cube_rows_ref}{',' + ','.join(selected_criteria) if selected_criteria else ''}),0)"
-    nonnull_formula = f"=IFERROR(SUMIFS({cube_nonnull_ref}{',' + ','.join(selected_criteria) if selected_criteria else ''}),0)"
-    engine_ws.write_formula("B2", value_formula, numeric_format, headline_all)
-    engine_ws.write_formula("E2", rows_formula, f_kvi, tot_n)
-    engine_ws.write_formula("F2", nonnull_formula, f_kvi, tot_nn)
-    if date_header and period_data:
+    date_criteria: list[str] = []
+    dimension_criteria: list[str] = []
+    if date_header:
         lookup_end = max(2, len(period_data) + 2)
-        previous_period = f"MATCH(Executive_Dashboard!$C$4,$H$2:$H${lookup_end},0)-2"
-        baseline_criteria = cube_criteria(
-            period_override=(cube_period_no_ref, previous_period),
-        )
-        baseline_value = aggregate_formula(baseline_criteria)
+        start_ref = f'IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),DATE(1900,1,1),INDEX($I$2:$I${lookup_end},MATCH(Executive_Dashboard!$C$4,$H$2:$H${lookup_end},0)))'
+        end_ref = f'IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),DATE(9999,12,31),INDEX($J$2:$J${lookup_end},MATCH(Executive_Dashboard!$C$4,$H$2:$H${lookup_end},0)))'
+        date_criteria.extend([f'{clean_ref(date_header)},">="&{start_ref}', f'{clean_ref(date_header)},"<="&{end_ref}'])
+    for source in dim_sources:
+        dimension_criteria.extend([
+            clean_ref(source_to_clean[source]),
+            filter_cells[source],
+        ])
+    criteria = [*date_criteria, *dimension_criteria]
+    criteria_text = "," + ",".join(criteria) if criteria else ""
+    dimension_text = "," + ",".join(dimension_criteria) if dimension_criteria else ""
+    if metric_header:
+        metric_ref = clean_ref(metric_header)
+        aggregate_name = "SUMIFS" if is_sum else "AVERAGEIFS"
+        selected_value = f'{aggregate_name}({metric_ref}{criteria_text})'
+        all_value = f'{aggregate_name}({metric_ref}{dimension_text})'
+        value_formula = (f'=IFERROR(IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),{all_value},{selected_value}),0)'
+                         if date_header else f"=IFERROR({selected_value},0)")
+        selected_nonnull = f'COUNTIFS({metric_ref},"<>"{criteria_text})'
+        all_nonnull = f'COUNTIFS({metric_ref},"<>"{dimension_text})'
+        nonnull_formula = (f'=IFERROR(IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),{all_nonnull},{selected_nonnull}),0)'
+                           if date_header else f"=IFERROR({selected_nonnull},0)")
+    else:
+        selected_value = f'COUNTIFS({row_count_ref},">0"{criteria_text})'
+        all_value = f'COUNTIFS({row_count_ref},">0"{dimension_text})'
+        value_formula = (f'=IFERROR(IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),{all_value},{selected_value}),0)'
+                         if date_header else f"=IFERROR({selected_value},0)")
+        nonnull_formula = value_formula
+        metric_ref = ""
+    engine_ws.write_formula("B2", value_formula, numeric_format, headline_all)
+    selected_count = f'COUNTIFS({row_count_ref},">0"{criteria_text})'
+    all_count = f'COUNTIFS({row_count_ref},">0"{dimension_text})'
+    rows_formula = (f'=IFERROR(IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),{all_count},{selected_count}),0)'
+                    if date_header else f"=IFERROR({selected_count},0)")
+    engine_ws.write_formula("E2", rows_formula, f_kvi, len(ctx.frame))
+    engine_ws.write_formula("F2", nonnull_formula, f_kvi, tot_nn)
+    if date_header and metric_header:
+        dimension_criteria = dimension_criteria.copy()
         baseline_formula = (
-            f'=IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),0,'
-            f'IFERROR({baseline_value},0))'
+            f'=IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),0,IFERROR('
+            f'{"SUMIFS" if is_sum else "AVERAGEIFS"}({metric_ref},'
+            f'{clean_ref(date_header)},">="&({start_ref}-MAX(1,{end_ref}-{start_ref}+1)),'
+            f'{clean_ref(date_header)},"<"&{start_ref}'
+            f'{"," if dimension_criteria else ""}{",".join(dimension_criteria)}),0))'
         )
     else:
         baseline_formula = "=0"
@@ -857,19 +765,11 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
             engine_ws.write_string(row_index - 1, 0, period)
             engine_ws.write_datetime(row_index - 1, 1, start_date, date_format)
             engine_ws.write_datetime(row_index - 1, 2, end_date, date_format)
-            period_no = periods.index(period) + 1
-            trend_criteria = cube_criteria(extra=[
-                cube_period_ref, f"$A{row_index}",
-            ])
-            trend_value = aggregate_formula(trend_criteria)
-            trend_formula = (
-                f'=IF(OR(Executive_Dashboard!$L$4="Reset All Filters",Executive_Dashboard!$C$4="All",'
-                f'Executive_Dashboard!$C$4=$A{row_index}),IFERROR({trend_value},0),"")'
-            )
-            period_rows = rows[rows["p"] == period_no]
-            period_total = float(period_rows["val"].sum())
-            period_nonnull = int(period_rows["nn"].sum())
-            cache_val = period_total if is_sum else period_total / period_nonnull if period_nonnull else 0.0
+            trend_criteria = criteria.copy()
+            trend_criteria.extend([f"{clean_ref(date_header)},\">=\"&B{row_index}", f"{clean_ref(date_header)},\"<=\"&C{row_index}"])
+            trend_formula = f'=IF(OR(B{row_index}>{end_ref},C{row_index}<{start_ref}),"",IFERROR({"SUMIFS" if is_sum else "AVERAGEIFS"}({metric_ref},{",".join(trend_criteria)}),0))'
+            calc = ctx.frame.loc[parse_dates(ctx.frame[f.date]).dt.to_period(period_frequency).astype(str) == period, f.metric]
+            cache_val = _safe_aggregate(calc, is_sum)
             engine_ws.write_formula(row_index - 1, 3, trend_formula, numeric_format, cache_val)
         trend_chart = wb.add_chart({"type": "line"})
         trend_chart.add_series({"name": ml, "categories": ["KPI_Engine", 4, 0, 3 + len(period_data), 0],
@@ -884,26 +784,46 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         chart_row += 17
 
     for dim_index, source in enumerate(dim_sources[:2]):
-        cube_dim_index = cube["dimension_sources"].index(source)
-        cube_dim = f"d{cube_dim_index + 1}"
-        values = (rows.groupby(cube_dim, observed=True)["val"].sum()
-                  .sort_values(ascending=False).head(12).index.astype(str).tolist())
+        dimension_key = source_to_clean[source]
+        values = ctx.frame[source].astype("string").fillna("(missing)").value_counts().index[:12].astype(str).tolist()
         list_col = 14 + dim_index * 3
         label_letter = xlsxwriter.utility.xl_col_to_name(list_col)
+        value_letter = xlsxwriter.utility.xl_col_to_name(list_col + 1)
         engine_ws.write_row(0, list_col, [f"{source}_chart_label", f"{source}_chart_value"], f_th)
         for item_index, value in enumerate(values, start=1):
             engine_ws.write_string(item_index, list_col, value[:MAX_LEN], text_format)
-            chart_criteria = cube_criteria(
-                exclude_source=source,
-                extra=[cube_dim_refs[source], f"{label_letter}{item_index+1}"],
-            )
-            formula = f"=IFERROR({aggregate_formula(chart_criteria)},0)"
-            matching_rows = rows[rows[cube_dim] == value]
-            grouped_total = float(matching_rows["val"].sum())
-            grouped_nonnull = int(matching_rows["nn"].sum())
-            cache_val = (
-                grouped_total if is_sum else grouped_total / grouped_nonnull if grouped_nonnull else 0.0
-            ) if metric_header else float(matching_rows["n"].sum())
+            chart_dimension_criteria: list[str] = []
+            for other_source in dim_sources:
+                if other_source == source:
+                    continue
+                chart_dimension_criteria.extend([
+                    clean_ref(source_to_clean[other_source]),
+                    filter_cells[other_source],
+                ])
+            chart_dimension_criteria.extend([clean_ref(dimension_key), f"{label_letter}{item_index+1}"])
+            chart_criteria = chart_dimension_criteria.copy()
+            if date_header:
+                selected_chart_criteria = [
+                    clean_ref(date_header), f'">="&{start_ref}',
+                    clean_ref(date_header), f'"<="&{end_ref}',
+                    *chart_dimension_criteria,
+                ]
+                if metric_header:
+                    aggregate_name = "SUMIFS" if is_sum else "AVERAGEIFS"
+                    selected_chart_value = f'{aggregate_name}({metric_ref},{",".join(selected_chart_criteria)})'
+                    all_chart_value = f'{aggregate_name}({metric_ref},{",".join(chart_criteria)})'
+                    formula = f'=IFERROR(IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),{all_chart_value},{selected_chart_value}),0)'
+                else:
+                    selected_chart_count = f'COUNTIFS({row_count_ref},">0",{",".join(selected_chart_criteria)})'
+                    all_chart_count = f'COUNTIFS({row_count_ref},">0",{",".join(chart_criteria)})'
+                    formula = f'=IFERROR(IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),{all_chart_count},{selected_chart_count}),0)'
+            elif metric_header:
+                aggregate_name = "SUMIFS" if is_sum else "AVERAGEIFS"
+                formula = f'=IFERROR({aggregate_name}({metric_ref},{",".join(chart_criteria)}),0)'
+            else:
+                formula = f'=IFERROR(COUNTIFS({row_count_ref},">0",{",".join(chart_criteria)}),0)'
+            value = ctx.frame.loc[ctx.frame[source].astype("string").fillna("(missing)") == value]
+            cache_val = _safe_aggregate(value[f.metric], is_sum) if metric_header else float(len(value))
             engine_ws.write_formula(item_index, list_col + 1, formula, numeric_format, cache_val)
         if values:
             dim_chart = wb.add_chart({"type": "bar"})
@@ -920,13 +840,13 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
 
     executive_ws.merge_range(chart_row, 1, chart_row, 12, "FILTERED RECORDS · detailed rows are on Clean_Data", section_fmt)
     executive_ws.merge_range(chart_row + 1, 1, chart_row + 2, 12,
-                             f"Clean_Data contains a representative {len(clean_sample):,}-row sample of {len(ctx.frame):,} cleaned rows. "
-                             "KPI and chart filters use the full-data DuckDB aggregate cube; Clean_Data is a representative row-level sample.", note_fmt)
+                             f"Use the structured, filterable table on Clean_Data to inspect {len(ctx.frame):,} cleaned rows. "
+                             "All KPI and chart formulas use the tbl_CleanData structured table.", note_fmt)
     executive_ws.merge_range(chart_row + 4, 1, chart_row + 4, 12, "GOVERNANCE & RECONCILIATION", section_fmt)
     footer = [
         f"Last refresh (UTC): {ctx.generated_at}",
         f"Data source: {', '.join(Path(name).name for name in ctx.input_files) or 'Uploaded dataset'}",
-        f"Sample size: n = {len(ctx.frame):,} cleaned rows; {int(ctx.source_row_count or len(ctx.frame)):,} raw rows; Clean_Data sample capped at {MAX_SAMPLE_ROWS:,}.",
+        f"Sample size: n = {len(ctx.frame):,} cleaned rows; {int(ctx.source_row_count or len(ctx.frame)):,} raw rows.",
         *ctx.audit_lines(),
         *ctx.assumptions,
     ]

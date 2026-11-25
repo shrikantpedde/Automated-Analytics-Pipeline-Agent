@@ -2,6 +2,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 import pandas as pd
+from src.analytics_guardrails import classify_column_role, is_internal_column
 
 from .quality import quality_metrics
 
@@ -37,7 +38,11 @@ def make_charts(
     chart_titles = chart_titles or {}
     target_label = str(chart_titles.get("target_metric") or "Primary metric")
     distribution_title = str(chart_titles.get("distribution") or f"Review {target_label} dispersion.")
-    numeric = list(frame.select_dtypes(include="number").columns[:4])
+    numeric = [
+        col for col in frame.select_dtypes(include="number").columns
+        if not is_internal_column(str(col))
+        and classify_column_role(str(col), frame[col].dropna().head(100).tolist(), str(frame[col].dtype)) != "identifier"
+    ][:4]
     if numeric:
         fig, axes = plt.subplots(1, len(numeric), figsize=(5 * len(numeric), 3.5), squeeze=False)
         for ax, col in zip(axes[0], numeric):
@@ -49,7 +54,12 @@ def make_charts(
         fig.savefig(path, dpi=140, bbox_inches="tight"); plt.close(fig)
         paths.append(str(path))
     dimensions = chart_titles.get("dimensions") or {}
-    text_columns = list(frame.select_dtypes(include=["object", "string", "category"]).columns)
+    text_columns = [
+        col for col in frame.select_dtypes(include=["object", "string", "category"]).columns
+        if not is_internal_column(str(col))
+        and classify_column_role(str(col), frame[col].dropna().head(100).tolist(), str(frame[col].dtype))
+        not in {"free_text", "identifier", "internal_metadata"}
+    ]
     categories = [column for column in text_columns if column in dimensions][:2]
     if not categories:
         categories = [

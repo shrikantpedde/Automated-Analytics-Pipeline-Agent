@@ -6,6 +6,7 @@ import json
 import re
 import pandas as pd
 
+from .date_parsing import parse_dates
 from .ingest import DataAsset, _quoted
 
 NULL_WORDS = {"", "n/a", "na", "null", "none", "nan", "-", "?"}
@@ -145,7 +146,7 @@ def clean_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[str, Any]]
                         if o_stats["flagged"] > 0:
                             outlier_summary.append({"column": col, **o_stats})
                         continue
-                    date_values = pd.to_datetime(values, errors="coerce", format="mixed", utc=True)
+                    date_values = parse_dates(values, utc=True)
                     date_ratio = float(date_values.notna().sum() / nonnull)
                     date_name = any(word in col.lower() for word in ("date", "time", "created", "updated"))
                     if date_name and date_ratio >= 0.8:

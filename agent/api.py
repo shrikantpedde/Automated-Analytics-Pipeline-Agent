@@ -59,6 +59,7 @@ from agent.emailer import parse_recipients, submit_email
 
 from agent.llm import LLMConfigurationError, LLMUpstreamError, answer_dataset_question, llm_configuration_error, verify_numeric_claims
 from agent.chat_context import (
+    MAX_CONTEXT_CHARS,
     build_variation_summary_sql,
     build_compact_dataset_context,
     build_pipeline_audit_evidence,
@@ -227,7 +228,7 @@ def _read_json(path: Path, default: Any = None) -> Any:
 
 
 def _metadata_fingerprint(run_dir: Path) -> str:
-    names = ("analysis_summary.json", "relational_analysis.json", "model_schema.json", "profile.json", "quality_report.json", "data_quality_scorecard.csv")
+    names = ("analysis_summary.json", "relational_analysis.json", "model_schema.json", "profile.json", "metric_verification.json", "cohort_rfm.json", "quality_report.json", "data_quality_scorecard.csv")
     identity = []
     for name in names:
         path = run_dir / name
@@ -267,6 +268,8 @@ def _cached_ask_run_context(
         "relational_analysis": _read_json(run_dir / "relational_analysis.json", {}) or {},
         "model_schema": _read_json(run_dir / "model_schema.json", {}) or {},
         "profile": _read_json(run_dir / "profile.json", {}) or {},
+        "metric_verification": _read_json(run_dir / "metric_verification.json", {}) or {},
+        "cohort_rfm": _read_json(run_dir / "cohort_rfm.json", {}) or {},
         "quality_report": _read_json(run_dir / "quality_report.json", {}) or {},
     }
 
@@ -329,7 +332,7 @@ def _summary_kpi_facts(summary: dict[str, Any]) -> list[dict[str, Any]]:
     return values
 
 
-_ASK_SQL_SIGNAL = re.compile(
+_ASK_EXECUTIVE_DETAIL_RE = _ASK_SQL_SIGNAL = re.compile(
     r"\b(?:how\s+many|number\s+of|where|with|whose|that|from|in|for|among|above|below|over|under|"
     r"greater\s+than|less\s+than|at\s+least|at\s+most|between|equal(?:s)?|"
     r"by|per|across|within|group(?:ed)?|breakdown|distribution|"
@@ -337,7 +340,8 @@ _ASK_SQL_SIGNAL = re.compile(
     r"count|sum|total|average|avg|mean|median|min(?:imum)?|max(?:imum)?|"
     r"customer(?:s)?|cohort(?:s)?|categor(?:y|ies)|correlation|correlate|compare|compared|comparison|difference|versus|"
     r"segment|segments|filter|filtered|condition|conditions|top|bottom|highest|lowest|"
-    r"anomal(?:y|ies))\b",
+    r"anomal(?:y|ies)|outlier(?:s)?|trend(?:s)?|month|monthly|weekly|quarterly|yearly|"
+    r"risk|risks|return(?:s)?|cancel(?:led|ed|lation)?|refund(?:s)?|churn|missing|null(?:s)?|quality|kpi(?:s)?|rfm)\b",
     re.IGNORECASE,
 )
 
@@ -353,7 +357,8 @@ _ASK_EXECUTIVE_QUERY_DETAIL = re.compile(
     r"count|sum|total|average|avg|mean|median|min(?:imum)?|max(?:imum)?|correlation|correlate|"
     r"compare|compared|comparison|difference|versus|segment(?:s)?|filter(?:ed)?|condition(?:s)?|"
     r"cohort(?:s)?|categor(?:y|ies)|customer(?:s)?|region|state|country|product|channel|"
-    r"top|bottom|highest|lowest)\b",
+    r"top|bottom|highest|lowest|risk|risks|anomal(?:y|ies)|outlier(?:s)?|trend(?:s)?|month|monthly|"
+    r"weekly|quarterly|yearly|return(?:s)?|cancel(?:led|ed|lation)?|refund(?:s)?|churn|missing|null(?:s)?|quality|kpi(?:s)?|rfm)\b",
     re.IGNORECASE,
 )
 
@@ -521,17 +526,112 @@ def _ask_query_context(
             "columns": _ask_schema_columns(compact_context),
             "categorical_samples": context_data.get("categorical_top_values", []),
         }
+    columns = query_schema.get("columns", [])
     payload = {
         "run_id": run_id,
         "table_name": query_schema.get("table_name", "active_dataset"),
-        "columns": query_schema.get("columns", []),
+        "columns": columns,
         "categorical_samples": query_schema.get("categorical_samples", {}),
         "verified_run_summary": context_data.get("summary", {}),
-        "verified_audit_and_kpi_evidence": evidence.get("evidence", []),
+        "verified_audit_and_kpi_evidence": evidence.get("evidence", [])[:10],
         "question": question,
     }
     payload = filter_internal_agent_columns(payload, include_internal="_agent_" in question.casefold())
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(encoded) > MAX_CONTEXT_CHARS:
+        payload["verified_audit_and_kpi_evidence"] = []
+        payload["categorical_samples"] = {}
+        payload["verified_run_summary"] = {}
+        for limit in (256, 128, 64, 32, 16, 8, 4, 2, 1, 0):
+            payload["columns"] = columns[:limit]
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            if len(encoded) <= MAX_CONTEXT_CHARS:
+                break
+    return encoded
+
+
+def _deterministic_chat_fallback(
+    run_id: str,
+    evidence: dict[str, Any] | None,
+    *,
+    reason: str = "The language model is unavailable.",
+    question: str = "",
+) -> dict[str, Any]:
+    """Return a concise answer grounded only in stored or computed run evidence."""
+    items = [
+        item for item in (evidence or {}).get("evidence", [])
+        if isinstance(item, dict) and isinstance(item.get("facts"), dict)
+    ]
+    live = next((item for item in items if item.get("label") == "Live DuckDB analytical query result"), None)
+    selected = live or next(
+        (item for item in items if item.get("facts") and item.get("label") not in {"Pipeline cleaning, deduplication, and row retention audit"}),
+        None,
+    )
+    citations: list[str] = []
+    if selected:
+        evidence_id = str(selected.get("id") or "")
+        if re.fullmatch(r"E\d+", evidence_id):
+            citations.append(evidence_id)
+        facts = selected.get("facts", {})
+        if live is not None and isinstance(facts, dict):
+            try:
+                from agent.chat_context import format_deterministic_analyst_response
+                plan_meta = facts.get("plan") if isinstance(facts.get("plan"), dict) else {
+                    "intent": facts.get("intent"),
+                    "title": facts.get("title"),
+                    "unit_hint": facts.get("unit_hint"),
+                }
+                formatted = format_deterministic_analyst_response(
+                    question or str(facts.get("title") or ""),
+                    query_result=facts,
+                    query_plan=plan_meta,
+                    evidence_id=evidence_id or "E1",
+                    context_data={"currency": (evidence or {}).get("currency")},
+                )
+                if formatted:
+                    return {
+                        "answer": formatted[:4000],
+                        "provider": "deterministic DuckDB fallback",
+                        "model": "duckdb-semantic-planner",
+                        "citations": citations,
+                        "run_id": run_id,
+                        "session_id": run_id,
+                        "evidence": items,
+                        "charts": [],
+                        "insights": [],
+                        "error": None,
+                    }
+            except Exception:
+                logger.exception("Senior analyst table formatter failed in fallback")
+        rows = facts.get("rows") if isinstance(facts, dict) else None
+        if isinstance(rows, list) and rows:
+            facts_text = "; ".join(
+                f"{str(key)[:48]}: {str(value)[:100]}"
+                for key, value in list(rows[0].items())[:8]
+            ) if isinstance(rows[0], dict) else str(rows[0])[:300]
+            detail = "The deterministic DuckDB result reports " + (facts_text or "a matching row") + "."
+        elif isinstance(facts, dict):
+            facts_text = json.dumps(facts, ensure_ascii=False, separators=(",", ":"), default=str)[:420]
+            detail = f"Verified run evidence ({str(selected.get('label') or 'dataset aggregate')[:100]}): {facts_text}."
+        else:
+            detail = "No matching aggregate is available in the verified run evidence."
+        answer = f"{reason} {detail}"
+        if citations:
+            answer += f" [{citations[0]}]"
+    else:
+        answer = f"{reason} No matching pre-computed aggregate was available, so I cannot state a numeric result."
+    return {
+        "answer": answer[:900],
+        "provider": "deterministic DuckDB fallback",
+        "model": None,
+        "citations": citations,
+        "run_id": run_id,
+        "session_id": run_id,
+        "evidence": items,
+        "charts": [],
+        "insights": [],
+        "error": None,
+    }
 
 
 def _ask_repairable_duckdb_error(exc: Exception) -> bool:
@@ -554,61 +654,91 @@ def _ask_live_query(
     evidence: dict[str, Any],
     settings: Settings,
 ) -> dict[str, Any] | None:
-    """Generate, validate, and run an active-run SQL query, repairing SQL errors once."""
+    """Generate, validate, and run an active-run SQL query, falling back deterministically on 429/error."""
+    from agent.chat_context import plan_deterministic_analytical_sql
+
     visible_columns = _ask_schema_columns(compact_context)
     query_schema = compact_context.get("query_schema", {})
     categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
-    if not _ask_requires_dynamic_sql(question, visible_columns, categorical_samples, evidence):
+    requires_sql = _ask_requires_dynamic_sql(question, visible_columns, categorical_samples, evidence)
+    planned = plan_deterministic_analytical_sql(
+        question,
+        visible_columns,
+        compact_context=compact_context,
+        categorical_samples=categorical_samples,
+        evidence=evidence,
+    )
+    if not requires_sql and not planned:
         return None
+    # Preserve static summary behavior when Groq is configured and executive intent lacks analytical detail
+    if not requires_sql and settings.groq_api_key.strip():
+        return None
+
     query_context = _ask_query_context(run_id, question, compact_context, evidence)
+    rate_limited = False
+    sql: str | None = None
+    active_plan: dict[str, Any] | None = planned
+
     try:
         variation_sql = build_variation_summary_sql(question, visible_columns)
         if variation_sql:
-            generated = {"sql": variation_sql}
+            sql = variation_sql
+            active_plan = None
+        elif not settings.groq_api_key.strip():
+            if planned and planned.get("sql"):
+                sql = str(planned["sql"])
+            else:
+                return {"status": "unavailable"}
         else:
             generated = asyncio.run(generate_readonly_sql(question, query_context, settings))
+            sql = generated.get("sql")
+            active_plan = planned
     except ChatProviderError as exc:
-        logger.warning("Groq SQL generation was unavailable for run %s: %s", run_id, str(exc))
-        return {"status": "unavailable"}
-    sql = generated.get("sql")
-    if not sql:
-        return {"status": "not_generated"}
-    try:
-        validated_sql = validate_read_only_analytical_sql(str(sql))
-    except ValueError:
-        logger.warning("Rejected unsafe Groq SQL for run %s", run_id)
-        return {"status": "rejected"}
-    try:
-        result = execute_read_only_analytical_query(
-            dataset_path,
-            validated_sql,
-            columns=visible_columns,
-        )
-    except Exception as first_error:
-        if not _ask_repairable_duckdb_error(first_error):
-            logger.warning("DuckDB analytical query failed for run %s: %s", run_id, str(first_error)[:500])
-            return {"status": "failed"}
+        err_msg = str(exc)
+        rate_limited = "429" in err_msg or "rate" in err_msg.casefold()
+        logger.warning("Groq SQL generation was unavailable for run %s: %s", run_id, err_msg)
+        if planned and planned.get("sql"):
+            sql = str(planned["sql"])
+        else:
+            return {"status": "unavailable", "rate_limited": rate_limited}
+
+    def _run_validated(raw_sql: str) -> dict[str, Any]:
+        validated = validate_read_only_analytical_sql(str(raw_sql))
+        return execute_read_only_analytical_query(dataset_path, validated, columns=visible_columns)
+
+    if sql:
         try:
-            repaired = asyncio.run(generate_readonly_sql(
-                question,
-                query_context,
-                settings,
-                repair_error=str(first_error),
-                previous_sql=validated_sql,
-            ))
-            repaired_sql = repaired.get("sql")
-            if not repaired_sql:
-                return {"status": "failed"}
-            validated_repair = validate_read_only_analytical_sql(str(repaired_sql))
-            result = execute_read_only_analytical_query(
-                dataset_path,
-                validated_repair,
-                columns=visible_columns,
-            )
-        except Exception as repair_error:
-            logger.warning("DuckDB SQL repair failed for run %s: %s", run_id, str(repair_error)[:500])
-            return {"status": "failed"}
-    return {"status": "ok", **result}
+            result = _run_validated(sql)
+            return {"status": "ok", "plan": active_plan, "rate_limited": rate_limited, **result}
+        except ValueError:
+            logger.warning("Rejected unsafe SQL for run %s; trying deterministic planner", run_id)
+        except Exception as first_error:
+            if not variation_sql and settings.groq_api_key.strip() and not rate_limited and _ask_repairable_duckdb_error(first_error):
+                try:
+                    repaired = asyncio.run(generate_readonly_sql(
+                        question,
+                        query_context,
+                        settings,
+                        repair_error=str(first_error),
+                        previous_sql=str(sql),
+                    ))
+                    repaired_sql = repaired.get("sql")
+                    if repaired_sql:
+                        result = _run_validated(str(repaired_sql))
+                        return {"status": "ok", "plan": active_plan, "rate_limited": rate_limited, **result}
+                except ChatProviderError as exc:
+                    rate_limited = rate_limited or ("429" in str(exc) or "rate" in str(exc).casefold())
+                except Exception as repair_error:
+                    logger.warning("DuckDB SQL repair failed for run %s: %s", run_id, str(repair_error)[:500])
+
+    # Final safety fallback: execute deterministic semantic SQL plan if Groq SQL failed/invalid/rejected
+    if planned and planned.get("sql") and planned.get("sql") != sql:
+        try:
+            result = _run_validated(str(planned["sql"]))
+            return {"status": "ok", "plan": planned, "rate_limited": rate_limited, **result}
+        except Exception as plan_err:
+            logger.warning("Deterministic SQL plan execution failed for run %s: %s", run_id, str(plan_err)[:500])
+    return {"status": "failed", "rate_limited": rate_limited}
 
 
 def _safe_relative_path(raw_name: str) -> PurePosixPath:
@@ -684,6 +814,34 @@ def _ask_cache_scope(run_dir: Path) -> tuple[str, str]:
     resolved = run_dir.resolve()
     return str(resolved.parent), resolved.name
 
+_PUBLIC_INTERNAL_RE = re.compile(r"(?:__agent_[a-zA-Z0-9_]*|_source_sheet)", re.IGNORECASE)
+_INTERNAL_META_KEYS = {"source_row_column", "revenue_class_column"}
+
+
+def _sanitize_public_payload(value: Any) -> Any:
+    """Remove internal agent-generated metadata keys and column references from public API JSON."""
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            sk = str(k)
+            if sk in _INTERNAL_META_KEYS or sk.startswith(("__agent_", "_source_")):
+                continue
+            cleaned[k] = _sanitize_public_payload(v)
+        return cleaned
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            if isinstance(item, str) and (item.startswith(("__agent_", "_source_")) or item.strip().casefold() == "internal metadata"):
+                continue
+            out.append(_sanitize_public_payload(item))
+        return out
+    if isinstance(value, str):
+        if value.startswith(("__agent_", "_source_")):
+            return None
+        return _PUBLIC_INTERNAL_RE.sub("", value).strip() if _PUBLIC_INTERNAL_RE.search(value) else value
+    return value
+
+
 def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, Any]:
 
     quality = quality if quality is not None else (_read_json(run_dir / "quality_report.json", {}) or {})
@@ -734,17 +892,17 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
 
         "retention": (rows_kept / rows_in) if rows_in else 0,
 
-        "kpis": eda.get("kpis", {}),
+        "kpis": _sanitize_public_payload(eda.get("kpis", {})),
 
         "currency": (eda.get("relational_analysis") or {}).get("currency"),
 
         "metric_availability": (eda.get("business_analysis") or {}).get("metric_availability", {}),
 
-        "joined_dataset": eda.get("joined_dataset"),
+        "joined_dataset": _sanitize_public_payload(eda.get("joined_dataset")),
 
-        "key_insights": eda.get("key_insights", []),
+        "key_insights": _sanitize_public_payload(eda.get("key_insights", [])),
 
-        "quality": quality,
+        "quality": _sanitize_public_payload(quality),
 
         "files": files,
 
@@ -1532,8 +1690,8 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
     return {
         "available": bool(summary is not None or metric_rows or (relational_analysis or {}).get("executed")),
         "run_id": run_dir.name,
-        "summary": summary,
-        "relational_analysis": relational_analysis,
+        "summary": _sanitize_public_payload(summary),
+        "relational_analysis": _sanitize_public_payload(relational_analysis),
 
         "currency": (relational_analysis or {}).get("currency"),
 
@@ -1546,6 +1704,16 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
             "truncated": truncated,
         },
     }
+
+@app.get("/api/runs/{run_id}/dashboard-model")
+def get_dashboard_model(run_id: str) -> JSONResponse:
+    """Filter-ready model for the React executive dashboard (cube + governance + bounded drill-down records)."""
+    from .dashboard_model import load_dashboard_model
+
+    run_dir = _run_directory(run_id)
+    model = _sanitize_public_payload(load_dashboard_model(run_dir))
+    return JSONResponse(model, headers={"Cache-Control": "no-store"})
+
 
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
@@ -1572,6 +1740,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         return cached
 
     settings = load_settings(PROJECT_ROOT / ".env")
+    evidence: dict[str, Any] = {"evidence": []}
     try:
         metadata_fingerprint = _metadata_fingerprint(run_dir)
         parquet_fingerprint = _parquet_fingerprint(parquet_path)
@@ -1598,6 +1767,8 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         currency = relational.get("currency") if isinstance(relational, dict) else None
         if isinstance(currency, dict) and currency.get("code"):
             evidence["currency"] = currency
+            if isinstance(compact_context.get("context"), dict):
+                compact_context["context"]["currency"] = currency
             if evidence.get("evidence"):
                 evidence["evidence"][0].setdefault("facts", {})["currency_code"] = currency["code"]
         summary_kpis = _summary_kpi_facts(run_context["analysis_summary"])
@@ -1621,15 +1792,126 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 "label": item["label"],
                 "facts": item["facts"],
             })
+        metric_verification = run_context.get("metric_verification") or {}
+        if metric_verification:
+            verification_items: list[dict[str, Any]] = []
+            if isinstance(metric_verification, dict):
+                candidates = metric_verification.get("tables") or {}
+                if isinstance(candidates, dict):
+                    verification_items = [
+                        {
+                            "table": str(name),
+                            "metric_name": value.get("metric_name"),
+                            "reportable": value.get("reportable"),
+                            "status": value.get("status"),
+                            "findings": value.get("findings", [])[:5] if isinstance(value.get("findings"), list) else [],
+                        }
+                        for name, value in candidates.items()
+                        if isinstance(value, dict)
+                    ]
+                if not verification_items:
+                    verification_items = [{
+                        key: metric_verification.get(key)
+                        for key in ("metric_name", "reportable", "status", "findings")
+                        if key in metric_verification
+                    }]
+            evidence.setdefault("evidence", []).append({
+                "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                "label": "Metric verification and reportability",
+                "facts": {"metrics": verification_items[:10]},
+            })
+        cohort_rfm = run_context.get("cohort_rfm") or {}
+        rfm = cohort_rfm.get("rfm") if isinstance(cohort_rfm, dict) else None
+        if isinstance(rfm, dict):
+            evidence.setdefault("evidence", []).append({
+                "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                "label": "Cohort and RFM analysis",
+                "facts": {
+                    "status": cohort_rfm.get("status"),
+                    "reason": cohort_rfm.get("reason"),
+                    "summary": rfm.get("summary"),
+                    "segments": rfm.get("segments"),
+                    "retention": cohort_rfm.get("retention"),
+                    "caveats": cohort_rfm.get("caveats", []),
+                },
+            })
+        try:
+            live_query = await asyncio.to_thread(
+                _ask_live_query,
+                question,
+                run_dir.name,
+                parquet_path.resolve(),
+                compact_context,
+                evidence,
+                settings,
+            )
+        except Exception:
+            logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)
+            live_query = {"status": "failed"}
+        if live_query and live_query.get("status") == "ok":
+            plan_meta = live_query.get("plan") if isinstance(live_query.get("plan"), dict) else {}
+            live_facts: dict[str, Any] = {
+                "columns": live_query.get("columns", []),
+                "rows": live_query.get("rows", []),
+                "truncated": live_query.get("truncated", False),
+            }
+            if plan_meta:
+                live_facts["intent"] = plan_meta.get("intent")
+                live_facts["title"] = plan_meta.get("title")
+                live_facts["unit_hint"] = plan_meta.get("unit_hint")
+            evidence.setdefault("evidence", []).append({
+                "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                "label": "Live DuckDB analytical query result",
+                "facts": live_facts,
+            })
+        evidence = filter_internal_agent_columns(evidence)
         provider_context = context_with_question_evidence(compact_context["context"], evidence)
     except FileNotFoundError:
         return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
-    except Exception as exc:
+    except Exception:
         logger.exception("Could not prepare Ask AI context for run %s", run_dir.name)
-        return _chat_error(422, "evidence_query_failed", f"Could not prepare dataset evidence: {str(exc)[:600]}")
+        try:
+            run_context = _cached_ask_run_context(
+                *_ask_cache_scope(run_dir),
+                str(run_dir),
+                _metadata_fingerprint(run_dir),
+            )
+            summary_kpis = _summary_kpi_facts(run_context.get("analysis_summary") or {})
+            if summary_kpis:
+                evidence["evidence"].append({
+                    "id": "E1",
+                    "label": "Stored analysis summary KPIs",
+                    "facts": {"kpis": summary_kpis},
+                })
+            audit_items = build_pipeline_audit_evidence(
+                run_dir,
+                summary=run_context.get("analysis_summary"),
+                quality=run_context.get("quality_report"),
+                model_schema=run_context.get("model_schema"),
+            )
+            for item in audit_items[:9]:
+                evidence["evidence"].append({
+                    "id": f"E{len(evidence['evidence']) + 1}",
+                    "label": item["label"],
+                    "facts": item["facts"],
+                })
+        except Exception:
+            logger.exception("Could not load stored Ask AI fallback evidence for run %s", run_dir.name)
+        fallback = _deterministic_chat_fallback(
+            run_dir.name,
+            filter_internal_agent_columns(evidence),
+            reason="I could not prepare the full Ask AI context, so I am using stored run evidence.",
+            question=question,
+        )
+        CHAT_RESPONSE_CACHE.set(cache_key, fallback)
+        return fallback
 
     try:
-        result = await route_dataset_chat(question, provider_context, settings)
+        import inspect as _inspect
+        if live_query and live_query.get("rate_limited") and "skip_groq" in _inspect.signature(route_dataset_chat).parameters:
+            result = await route_dataset_chat(question, provider_context, settings, skip_groq=True)
+        else:
+            result = await route_dataset_chat(question, provider_context, settings)
     except ChatProviderError as exc:
         attempts = exc.attempts
         provider_result: dict[str, Any] | None = None
@@ -1645,37 +1927,41 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 )
             except LLMUpstreamError as legacy_error:
                 attempts = [*attempts, *legacy_error.attempts]
-                return _chat_error(
-                    502,
-                    legacy_error.code,
-                    str(legacy_error),
-                    provider_error={
-                        "provider": legacy_error.provider,
-                        "status_code": legacy_error.status_code,
-                        "reason": legacy_error.reason,
-                        "attempts": attempts,
-                    },
+                logger.warning(
+                    "Configured Ask AI provider failed for run %s (%s, HTTP %s); using deterministic evidence.",
+                    run_dir.name,
+                    legacy_error.provider,
+                    legacy_error.status_code,
+                )
+                result = _deterministic_chat_fallback(
+                    run_dir.name,
+                    evidence,
+                    reason="The configured language model is rate-limited or unavailable.",
+                    question=question,
                 )
             except (LLMConfigurationError, ValueError) as legacy_error:
-                return _chat_error(502, "answer_validation_failed", str(legacy_error), provider_error={"attempts": attempts})
+                logger.warning("Ask AI answer generation failed for run %s: %s", run_dir.name, legacy_error)
+                result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
             except Exception as legacy_error:
                 logger.exception("Configured legacy Ask AI provider failed for run %s", run_dir.name)
-                return _chat_error(502, "llm_provider_error", str(legacy_error)[:1000], provider_error={"attempts": attempts})
+                result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
         if provider_result is None:
-            return _chat_error(
-                503,
-                "chat_provider_unavailable",
-                str(exc),
-                provider_error={"attempts": attempts},
+            result = _deterministic_chat_fallback(
+                run_dir.name,
+                evidence,
+                reason="The configured language model is unavailable or rate-limited.",
+                question=question,
             )
-        result = provider_result
+        else:
+            result = provider_result
     except Exception as exc:
         logger.exception("Ask AI provider request failed for run %s", run_dir.name)
-        return _chat_error(502, "llm_provider_error", f"{type(exc).__name__}: {str(exc)[:1000]}")
+        result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
 
     answer = str(result.get("answer") or "").strip()
     if not answer:
-        return _chat_error(502, "empty_answer", "The configured model returned an empty answer. Try rephrasing the question.")
+        result = _deterministic_chat_fallback(run_dir.name, evidence, reason="The configured model returned no answer.", question=question)
+        answer = result["answer"]
     evidence_ids = {str(item.get("id")) for item in evidence.get("evidence", []) if item.get("id")}
     cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
 
@@ -1702,7 +1988,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
 
     # Numeric guard: reject answers with hallucinated numbers not found in evidence.
     # Use allow_rounding=True to permit human-readable K/M/B formatting and normal rounding.
-    if not verify_numeric_claims(answer_without_citations, evidence, allow_rounding=True):
+    if result.get("provider") != "local-deterministic-sql" and not verify_numeric_claims(answer_without_citations, evidence, allow_rounding=True):
         logger.warning("Numeric claim in LLM answer not verified by evidence; keeping the configured LLM answer for run %s", run_dir.name)
 
     payload = {
@@ -1869,14 +2155,20 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     query_result,
                     include_internal="_agent_" in question.casefold(),
                 )
+                plan_meta = query_result.get("plan") if isinstance(query_result.get("plan"), dict) else {}
+                live_facts: dict[str, Any] = {
+                    "columns": query_result.get("columns", []),
+                    "rows": query_result.get("rows", []),
+                    "truncated": query_result.get("truncated", False),
+                }
+                if plan_meta:
+                    live_facts["intent"] = plan_meta.get("intent")
+                    live_facts["title"] = plan_meta.get("title")
+                    live_facts["unit_hint"] = plan_meta.get("unit_hint")
                 evidence.setdefault("evidence", []).append({
                     "id": f"E{len(evidence.get('evidence', [])) + 1}",
                     "label": "Live DuckDB analytical query result",
-                    "facts": {
-                        "columns": query_result.get("columns", []),
-                        "rows": query_result.get("rows", []),
-                        "truncated": query_result.get("truncated", False),
-                    },
+                    "facts": live_facts,
                 })
             provider_context = context_with_question_evidence(compact_context["context"], evidence)
             if (
@@ -1963,7 +2255,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             first_id = sorted(evidence_ids, key=lambda value: int(value[1:]) if value[1:].isdigit() else 999)[0]
             answer = answer.rstrip() + f" [{first_id}]"
             citations = [first_id]
-        if not verify_numeric_claims(answer, evidence, allow_rounding=True):
+        if result.get("provider") != "local-deterministic-sql" and not verify_numeric_claims(answer, evidence, allow_rounding=True):
             logger.warning("Numeric claim in Groq Ask AI answer not verified for run %s", run_dir.name)
             answer = (
                 "I cannot verify a numerical answer from the active run's supplied summary and query results, "
@@ -2090,6 +2382,57 @@ def get_model_schema(run_id: str) -> Any:
 
     if isinstance(value, dict):
         prompt_schema = value
+        profile_doc = _read_json(run_dir / "profile.json", {}) or {}
+        profile_tables = profile_doc.get("tables", {}) if isinstance(profile_doc, dict) else {}
+        semantic_profiles = profile_doc.get("semantic_profiles", {}) if isinstance(profile_doc, dict) else {}
+        from src.analytics_guardrails import classify_column_role, is_internal_column
+
+        def table_profile(table_name: str) -> dict[str, Any]:
+            if isinstance(profile_tables, dict) and isinstance(profile_tables.get(table_name), dict):
+                return profile_tables[table_name]
+            if isinstance(profile_doc.get(table_name), dict):
+                return profile_doc[table_name]
+            return {}
+
+        for table in value.get("tables", []) or []:
+            if not isinstance(table, dict):
+                continue
+            table_name = str(table.get("name") or "")
+            profiled = table_profile(table_name)
+            profile_columns = {
+                str(column.get("name")): column
+                for column in (profiled.get("columns") or [])
+                if isinstance(column, dict) and column.get("name")
+            }
+            semantic = semantic_profiles.get(table_name, {}) if isinstance(semantic_profiles, dict) else {}
+            semantic_columns = {
+                str(column.get("name")): column
+                for column in (semantic.get("columns") or [])
+                if isinstance(column, dict) and column.get("name")
+            } if isinstance(semantic, dict) else {}
+            columns = []
+            for raw_column in table.get("columns", []) or []:
+                if not isinstance(raw_column, dict):
+                    continue
+                column = dict(raw_column)
+                name = str(column.get("name") or "")
+                if is_internal_column(name):
+                    continue
+                stats = profile_columns.get(name, {})
+                semantic_column = semantic_columns.get(name, {})
+                role = semantic_column.get("role") or stats.get("semantic_role") or column.get("semantic_role")
+                if not role:
+                    role = classify_column_role(name, dtype=str(column.get("type") or stats.get("type") or ""))
+                column.update({
+                    "semantic_role": str(role),
+                    "null_percent": stats.get("null_percent", stats.get("null_pct")),
+                    "distinct_count": stats.get("distinct_count", stats.get("distinct")),
+                    "min": stats.get("min"),
+                    "max": stats.get("max"),
+                    "business_meaning": semantic_column.get("meaning") or semantic_column.get("description") or "",
+                })
+                columns.append(column)
+            table["columns"] = columns
         parquet_path = run_dir / "master_analytics.parquet"
         if parquet_path.is_file():
             try:
@@ -2232,7 +2575,7 @@ def get_eda(run_id: str) -> Any:
 
         raise HTTPException(status_code=404, detail="EDA results are not available for this run.")
 
-    return value
+    return _sanitize_public_payload(value)
 
 @app.get("/api/runs/{run_id}/preview/{filename}")
 

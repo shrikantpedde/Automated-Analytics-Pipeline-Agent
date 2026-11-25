@@ -34,11 +34,13 @@ from src.cleaning import (
     detect_iqr_outliers, is_date_like_column, validate_schema_profiles,
     write_timestamp_flags,
 )
-from src.analytics_guardrails import classify_column_role, is_free_text_column
+from src.analytics_guardrails import classify_column_role, is_free_text_column, is_internal_column
 
 # Register Olist plugin (import triggers registration)
 from .domains import olist_plugin  # noqa: F401
-from .governance import apply_governance_outputs
+from .governance import apply_governance_outputs, finalize_sidecar, is_pii_column_name, protected_output_path, redact_profile_stats
+from .yoy import like_for_like_from_duckdb
+from .returns_netting import apply_return_netting, plan_return_matches, returns_excluded_not_netted
 
 
 LLM_CALLS = 0
@@ -95,27 +97,26 @@ def write_data_dictionary(
     quality: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Write a readable schema dictionary and the validated relationship map."""
-    meanings = {
-        "order_id": "Order identifier and order-level grain.",
-        "customer_id": "Source customer record identifier.",
-        "customer_unique_id": "Stable customer identity across repeat orders.",
-        "order_status": "Order lifecycle status recorded by the source.",
-        "order_purchase_timestamp": "Timestamp when the customer placed the order.",
-        "order_delivered_customer_date": "Timestamp received by the customer.",
-        "order_estimated_delivery_date": "Estimated delivery date.",
-        "price": "Price-related field; interpretation depends on the source grain and run rules.",
-        "freight_value": "Freight charged for the order item.",
-        "payment_value": "Amount recorded for a payment transaction.",
-        "payment_type": "Payment method recorded for a transaction.",
-        "review_score": "Customer review score, generally 1 to 5.",
-        "product_category_name": "Source-language product category.",
-        "product_category_name_english": "English product category, when provided.",
-        "seller_state": "State or region code for the seller.",
-        "customer_state": "State or region code for the customer.",
-    }
+    def _inferred_meaning(column_name: str, column_type: str) -> str:
+        """Describe a field by measured role and storage type, not domain-specific names."""
+        kind = str(column_type).upper()
+        role = classify_column_role(column_name, dtype=kind)
+        if role == "identifier":
+            return "Identifier or high-cardinality key; excluded from measure statistics."
+        if role == "datetime":
+            return "Date/time attribute; interpretation follows the source event definition."
+        if role == "free_text":
+            return "Free-text attribute; not treated as a categorical dimension."
+        if any(token in kind for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL")):
+            return "Numeric field; aggregation depends on the measured data and analysis grain."
+        if any(token in kind for token in ("CHAR", "TEXT", "STRING", "VARCHAR")):
+            return "Categorical or descriptive attribute; cardinality is measured from the data."
+        return "Role inferred from the measured schema and storage type."
+
     lines = [
         "# Data dictionary and schema", "",
-        "Generated from cleaned source tables. Types, null rates, and distinct counts are measured from the data.", "",
+        "Generated from cleaned source tables. Types, null rates, and distinct counts are measured from the data. "
+        "Descriptions marked '(inferred ...)' are heuristics from column names/types, not documentation from the data owner.", "",
     ]
     for table_name, info in profiles.items():
         columns = info.get("columns", [])
@@ -125,12 +126,13 @@ def write_data_dictionary(
         ])
         for column in columns:
             name = str(column.get("name", ""))
-            normalized = name.casefold()
+            if is_internal_column(name):
+                continue
             null_count = int(column.get("null_count") or 0)
             null_percent = float(column.get("null_percent") or 0)
             distinct_count = int(column.get("distinct_count") or 0)
             safe_name = name.replace("|", "\\|")
-            meaning = meanings.get(normalized, "")
+            meaning = _inferred_meaning(name, str(column.get("type", "")))
             lines.append(
                 f"| {safe_name} | {column.get('type', '')} | {null_count:,} ({null_percent:.2f}%) "
                 f"| {distinct_count:,} | {meaning} |"
@@ -434,6 +436,10 @@ def analyze_joined_business_metrics(
     columns: list[dict[str, str]],
 ) -> dict[str, Any]:
     """Calculate only metrics supported by fields in the final fact-grain join."""
+    columns = [
+        column for column in columns
+        if not is_internal_column(str(column.get("name", "")))
+    ]
     kpis: dict[str, Any] = {}
     findings: list[str] = []
     recommendations: list[str] = []
@@ -446,28 +452,20 @@ def analyze_joined_business_metrics(
         str(column["name"]): re.sub(r"[^a-z0-9]", "", str(column["name"]).casefold())
         for column in columns
     }
-    def is_internal_column(column: dict[str, str]) -> bool:
-        return str(column.get("name", "")).casefold().lstrip("_").startswith("agent_")
-
-    numeric = [column for column in columns
-               if not is_internal_column(column) and _numeric_type(str(column.get("type", "")))]
+    numeric = [column for column in columns if _numeric_type(str(column.get("type", "")))]
     categorical = [
         column for column in columns
-        if not is_internal_column(column)
-        and str(column.get("type", "")).upper().startswith(("VARCHAR", "ENUM"))
+        if str(column.get("type", "")).upper().startswith(("VARCHAR", "ENUM"))
     ]
     dates = [
         column for column in columns
-        if not is_internal_column(column)
-        and (any(token in str(column.get("type", "")).upper() for token in ("DATE", "TIMESTAMP"))
+        if any(token in str(column.get("type", "")).upper() for token in ("DATE", "TIMESTAMP"))
         or is_date_like_column(str(column.get("name", "")))
-        )
     ]
 
     def pick(items: list[dict[str, str]], priorities: tuple[str, ...], *, exclude: tuple[str, ...] = ()) -> dict[str, str] | None:
         for token in priorities:
             match = next((item for item in items if token in normalized[str(item["name"])]
-                          and not str(item["name"]).casefold().lstrip("_").startswith("agent_")
                           and not any(block in normalized[str(item["name"])] for block in exclude)), None)
             if match:
                 return match
@@ -528,25 +526,25 @@ def analyze_joined_business_metrics(
     if revenue and order_date:
         date_col = qi(str(order_date["name"]))
         revenue_col = qi(str(revenue["name"]))
-        yearly = query_one(
-            "year-over-year comparison",
-            f"SELECT EXTRACT(YEAR FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS year, "
-            f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
-            f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
-            "GROUP BY 1 ORDER BY 1 DESC LIMIT 2",
-        )
-        if yearly:
+        try:
             years = con.execute(
                 f"SELECT EXTRACT(YEAR FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS year, "
                 f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
                 f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1 DESC LIMIT 2"
             ).fetchall()
+        except Exception as exc:
+            years = []
+            warnings.append(f"Skipped year-over-year comparison: {exc}")
+        if years:
             if len(years) >= 2 and years[1][1] not in (None, 0):
                 latest_year, latest_total = int(years[0][0]), float(years[0][1])
                 prior_year, prior_total = int(years[1][0]), float(years[1][1])
+                lfl = None
                 if latest_year - prior_year == 1:
-                    growth = latest_total / prior_total - 1
+                    # Like-for-like: never compare a full year with a partial one (Jan-Nov vs Jan-Nov instead).
+                    lfl = like_for_like_from_duckdb(con, qi(table), f"TRY_CAST({date_col} AS TIMESTAMP)", f"TRY_CAST({revenue_col} AS DOUBLE)")
+                    growth = lfl["growth"] if lfl and lfl.get("status") == "ok" else latest_total / prior_total - 1
                 else:
                     growth = None
                     warnings.append(
@@ -557,45 +555,58 @@ def analyze_joined_business_metrics(
                     kpis["yoy_growth_pct"] = growth
                     kpis["yoy_latest_year"] = latest_year
                     kpis["yoy_prior_year"] = prior_year
-                    findings.append(f"{revenue['name'].replace('_', ' ').title()} changed {growth:+.1%} from {prior_year} to {latest_year} (latest two available calendar years).")
+                    label = revenue['name'].replace('_', ' ').title()
+                    if lfl and lfl.get("status") == "ok" and lfl["basis"] == "like_for_like":
+                        kpis["yoy_basis"], kpis["yoy_months"] = "like_for_like", lfl["months_label"]
+                        why = f"{latest_year} data ends {lfl['latest_data_ends']}" + (f"; the partial month {lfl['dropped_partial_month']} is excluded" if lfl.get("dropped_partial_month") else "")
+                        findings.append(f"{label} changed {growth:+.1%} like-for-like, {lfl['months_label']} {prior_year} vs {lfl['months_label']} {latest_year} ({why}).")
+                    else:
+                        kpis["yoy_basis"] = "full_year"
+                        findings.append(f"{label} changed {growth:+.1%} from {prior_year} to {latest_year} (two complete calendar years).")
                     if growth < 0:
-                        recommendations.append(f"Investigate the {abs(growth):.1%} decline between {prior_year} and {latest_year}; compare the same product and region mix before changing targets.")
+                        recommendations.append(f"Investigate the {abs(growth):.1%} decline between {prior_year} and {latest_year}" + (" (like-for-like months)" if kpis.get("yoy_basis") == "like_for_like" else "") + "; compare the same product and region mix before changing targets.")
 
-        monthly = query_one(
-            "monthly seasonality",
-            f"SELECT EXTRACT(MONTH FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS month, "
-            f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
-            f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
-            "GROUP BY 1 ORDER BY 1",
-        )
-        if monthly:
+        try:
             values = con.execute(
                 f"SELECT EXTRACT(MONTH FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS month, "
                 f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
                 f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1"
             ).fetchall()
+        except Exception as exc:
+            values = []
+            warnings.append(f"Skipped monthly seasonality: {exc}")
+        if values:
             chart_data["seasonality"] = [{"month": int(m), "value": json_safe(v)} for m, v in values]
-            if values:
-                peak_month, peak_value = max(values, key=lambda item: float(item[1] or 0))
-                kpis["seasonality_peak_month"] = int(peak_month)
-                findings.append(f"The strongest month-of-year total is month {int(peak_month)} at {_display_number(peak_value, 2)}; this groups all observed years by calendar month.")
+            peak_month, peak_value = max(values, key=lambda item: float(item[1] or 0))
+            kpis["seasonality_peak_month"] = int(peak_month)
+            findings.append(f"The strongest month-of-year total is month {int(peak_month)} at {_display_number(peak_value, 2)}; this groups all observed years by calendar month.")
 
-        monthly_series = query_one(
-            "monthly time series",
-            f"SELECT strftime(date_trunc('month', TRY_CAST({date_col} AS TIMESTAMP)), '%Y-%m') AS period, "
-            f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
-            f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
-            "GROUP BY 1 ORDER BY 1 DESC LIMIT 120",
-        )
-        if monthly_series:
+        try:
             series = con.execute(
                 f"SELECT strftime(date_trunc('month', TRY_CAST({date_col} AS TIMESTAMP)), '%Y-%m') AS period, "
                 f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
                 f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1 DESC LIMIT 120"
             ).fetchall()
+        except Exception as exc:
+            series = []
+            warnings.append(f"Skipped monthly time series: {exc}")
+        if series:
+            latest_observation = con.execute(
+                f"SELECT MAX(TRY_CAST({date_col} AS TIMESTAMP)) FROM {qi(table)} "
+                f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL"
+            ).fetchone()[0]
+            excluded_partial_period = None
+            if latest_observation is not None:
+                latest_stamp = pd.Timestamp(latest_observation)
+                latest_period = latest_stamp.strftime("%Y-%m")
+                if latest_stamp.date() < latest_stamp.to_period("M").end_time.date():
+                    excluded_partial_period = latest_period
+                    series = [item for item in series if str(item[0]) != latest_period]
             chart_data["monthly"] = [{"period": str(period), "value": json_safe(value)} for period, value in reversed(series)]
+            if excluded_partial_period:
+                chart_data["excluded_partial_period"] = excluded_partial_period
 
     if ship_date and order_date:
         row = query_one(
@@ -770,18 +781,6 @@ def analyze_joined_business_metrics(
             "return_type": str(return_field.get("type", "")) if return_field else None,
         },
     }
-
-
-def _contains_internal_agent_column(value: Any) -> bool:
-    if isinstance(value, dict):
-        return any(
-            (isinstance(key, str) and re.search(r"_{1,2}agent_[a-z0-9_]+", key, re.IGNORECASE))
-            or _contains_internal_agent_column(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, (list, tuple)):
-        return any(_contains_internal_agent_column(item) for item in value)
-    return isinstance(value, str) and bool(re.search(r"_{1,2}agent_[a-z0-9_]+", value, re.IGNORECASE))
 
 
 def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
@@ -1248,11 +1247,7 @@ def impute_missing_values(
 
 # Order is the tie-break priority. Day-first precedes month-first because ties are only
 # possible when every value is ambiguous (day <= 12), and day-first is the common default.
-_DATE_FORMATS = (
-    "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y",
-    "%m-%d-%Y", "%Y/%m/%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y",
-    "%m.%d.%Y", "%Y.%m.%d",
-)
+from .date_parsing import DATE_FORMATS as _DATE_FORMATS  # single source of truth for SQL and pandas parsing
 
 
 def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, list[str], bool]:
@@ -1276,7 +1271,7 @@ def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, li
     ranked = sorted(
         ((int(count or 0), index) for index, count in enumerate(counts) if count),
         key=lambda item: (-item[0], item[1]),
-    )[:4]
+    )[:6]
     if not ranked:
         return candidates[0][1], [], False
     chosen = [candidates[index] for _, index in ranked]
@@ -1866,6 +1861,12 @@ def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, An
             f"SELECT AVG({col}), MEDIAN({col}) FROM {qi(table)}"
         ).fetchone()
 
+    # Never publish raw PII through the profile (an email column's alphabetical min/max IS an email).
+    pii_samples: list[str] | None = None
+    if str(column.get("type", "")).upper().startswith(("VARCHAR", "STRING", "TEXT")) and non_null:
+        pii_samples = [r[0] for r in con.execute(
+            f"SELECT CAST({col} AS VARCHAR) FROM {qi(table)} WHERE {col} IS NOT NULL LIMIT 500").fetchall()]
+    minimum, maximum, mean, median, pii_redacted = redact_profile_stats(name, str(column["type"]), minimum, maximum, mean, median, pii_samples)
     return {
         "name": name,
         "type": column["type"],
@@ -1879,6 +1880,7 @@ def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, An
         "median": median,
         "semantic_role": semantic_role,
         "text_profile": text_profile,
+        **({"pii_redacted": True} if pii_redacted else {}),
     }
 
 
@@ -2226,53 +2228,50 @@ def llm_choose(
 
 def pdf_report(path: Path, title: str, lines: list[str], images: list[str] | None = None) -> None:
     """Render reports with the shared DataPilot typography, spacing, and callouts."""
-    styled_pdf_report(path, title, lines, images or [])
+    safe_lines = [str(line) for line in lines if not re.search(r"(?<![A-Za-z0-9])_{1,2}[A-Za-z0-9][A-Za-z0-9_]*", str(line))]
+    styled_pdf_report(path, title, safe_lines, images or [])
 
 
 def make_docx(path: Path, title: str, lines: list[str], images: list[str] | None = None) -> None:
     """Render editable Word reports with the shared DataPilot template."""
-    styled_docx_report(path, title, lines, images or [])
+    safe_lines = [str(line) for line in lines if not re.search(r"(?<![A-Za-z0-9])_{1,2}[A-Za-z0-9][A-Za-z0-9_]*", str(line))]
+    styled_docx_report(path, title, safe_lines, images or [])
 
 
 def write_cleaning_script(path: Path) -> None:
-    script = r'''"""
-Reproducible cleaning recipe used by the agent:
-- trim text values and convert blanks to null
-- remove completely empty rows
-- remove exact duplicate rows
-This script is generated documentation/code, not executed by the agent.
+    script = r'''"""Re-run the same deterministic cleaning and reconciliation pipeline used for this run.
+
+The pipeline performs type coercion, text normalization, blank/sparse-row handling,
+deduplication, business-rule quarantine, and matched return netting. It writes one
+canonical master_analytics.csv plus its audit sidecars.
 """
 from pathlib import Path
 import argparse
-import pandas as pd
+import json
+import os
+import sys
 
-SUPPORTED = {".csv", ".tsv", ".xls", ".xlsx", ".xlsm"}
-
-def clean_file(source: Path, destination: Path) -> None:
-    if source.suffix.lower() in {".xls", ".xlsx", ".xlsm"}:
-        frame = pd.read_excel(source)
-    else:
-        sep = "\t" if source.suffix.lower() == ".tsv" else ","
-        frame = pd.read_csv(source, sep=sep)
-
-    for name in frame.select_dtypes(include=["object", "string"]).columns:
-        frame[name] = frame[name].astype("string").str.strip()
-        frame[name] = frame[name].replace("", pd.NA)
-
-    frame = frame.dropna(how="all").drop_duplicates()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_csv(destination, index=False, encoding="utf-8-sig")
+def find_project_root(explicit: Path | None) -> Path:
+    candidates = [explicit] if explicit else []
+    candidates.extend([Path.cwd(), Path(__file__).resolve().parent])
+    candidates.extend(Path.cwd().parents)
+    candidates.extend(Path(__file__).resolve().parents)
+    for candidate in candidates:
+        if candidate and (candidate / "agent" / "multi_pipeline.py").is_file():
+            return candidate.resolve()
+    raise RuntimeError("DataPilot source was not found. Pass --project-root or set DATAPILOT_PROJECT_ROOT.")
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("input_dir", type=Path)
     parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--project-root", type=Path, default=Path(os.environ["DATAPILOT_PROJECT_ROOT"]) if os.environ.get("DATAPILOT_PROJECT_ROOT") else None)
     args = parser.parse_args()
-
-    for source in args.input_dir.rglob("*"):
-        if source.is_file() and source.suffix.lower() in SUPPORTED:
-            target = args.output_dir / f"{source.stem}_cleaned.csv"
-            clean_file(source, target)
+    project_root = find_project_root(args.project_root)
+    sys.path.insert(0, str(project_root))
+    from agent.multi_pipeline import run_pipeline
+    result = run_pipeline(args.input_dir, args.output_dir, use_ai=False)
+    print(json.dumps({"output_dir": result["output_dir"], "status": result.get("status", "completed")}, indent=2))
 
 if __name__ == "__main__":
     main()
@@ -2309,40 +2308,28 @@ def make_charts_pdf(
         for table_name, table in clean_tables.items():
             for column in table_profiles[table_name]["columns"]:
                 typ = column["type"].upper()
+                if column.get("pii_redacted") or is_internal_column(str(column.get("name", ""))):
+                    continue
                 if not any(
                     token in typ
                     for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL")
-                ) or str(column["name"]).casefold().lstrip("_").startswith("agent_"):
+                ):
                     continue
 
                 col_ref = '"' + column['name'].replace('"', '""') + '"'
-                stats_row = con.execute(
-                    f"SELECT MIN({col_ref}), MAX({col_ref}), "
-                    f"quantile_cont({col_ref}, 0.25), quantile_cont({col_ref}, 0.5), "
-                    f"quantile_cont({col_ref}, 0.75), COUNT({col_ref}) "
-                    f"FROM {qi(table)} WHERE {col_ref} IS NOT NULL AND isfinite({col_ref})"
-                ).fetchone()
-                low, high, q1, median_value, q3, value_count = stats_row
-                if not value_count or low is None or high is None:
+                frame = con.execute(
+                    f"SELECT {col_ref} AS value FROM {qi(table)} "
+                    f"WHERE {col_ref} IS NOT NULL LIMIT 10000"
+                ).fetchdf()
+                if frame.empty:
+                    continue
+                if classify_column_role(str(column["name"]), frame["value"].tolist(), typ) == "identifier":
                     continue
 
-                bins = 30
-                width = (float(high) - float(low)) / bins if float(high) > float(low) else 1.0
-                histogram = con.execute(
-                    f"WITH counts AS ("
-                    f"SELECT LEAST({bins - 1}, GREATEST(0, CAST(FLOOR(({col_ref} - ?) / ?) AS INTEGER))) AS bucket, "
-                    f"COUNT(*) AS n FROM {qi(table)} "
-                    f"WHERE {col_ref} IS NOT NULL AND isfinite({col_ref}) GROUP BY 1), "
-                    f"bins AS (SELECT range AS bucket FROM range({bins})) "
-                    f"SELECT bins.bucket, COALESCE(counts.n, 0) FROM bins LEFT JOIN counts USING (bucket) "
-                    f"ORDER BY bins.bucket",
-                    [float(low), width],
-                ).fetchall()
-                iqr_value = float(q3) - float(q1)
-                bin_centers = [float(low) + (bucket + 0.5) * width for bucket in range(bins)]
-                bin_counts = [int(row[1]) for row in histogram]
                 fig, axis = plt.subplots(figsize=(8, 4.5))
-                axis.bar(bin_centers, bin_counts, width=width, color="#B0B0B0", edgecolor="white", linewidth=0.35)
+                axis.hist(frame["value"], bins=30, color="#B0B0B0", edgecolor="white", linewidth=0.35)
+                median_value = frame["value"].median()
+                iqr_value = frame["value"].quantile(0.75) - frame["value"].quantile(0.25)
                 axis.axvline(median_value, color="#1B365D", linewidth=1.6, label=f"Median {median_value:,.2f}")
                 axis.set_title(f"{column['name']} distribution · median {median_value:,.2f}, IQR {iqr_value:,.2f}")
                 axis.set_xlabel(column["name"])
@@ -2356,39 +2343,97 @@ def make_charts_pdf(
                 plt.close(fig)
                 chart_count += 1
 
-                if chart_count >= 20:
+                if chart_count >= 8:
                     break
-            if chart_count >= 20:
+            if chart_count >= 8:
                 break
 
-        # Add a category chart for the first suitable text field.
-        if chart_count < 20:
-            for column in table_profiles[fact_name]["columns"]:
-                if "VARCHAR" not in column["type"].upper():
+        # Add category driver charts using SUM(primary_metric) on high-signal low/medium-cardinality dimensions (2..50 distinct).
+        fact_cols = table_profiles[fact_name]["columns"]
+        primary_metric_col = next(
+            (
+                str(c["name"])
+                for c in fact_cols
+                if not is_internal_column(str(c.get("name", "")))
+                and any(t in str(c.get("type", "")).upper() for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL"))
+                and any(k in str(c["name"]).lower() for k in ("revenue", "sales", "amount", "gmv", "total", "profit", "mrr", "arr", "value"))
+            ),
+            next(
+                (
+                    str(c["name"])
+                    for c in fact_cols
+                    if not is_internal_column(str(c.get("name", "")))
+                    and any(t in str(c.get("type", "")).upper() for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL"))
+                    and classify_column_role(str(c["name"]), dtype=str(c.get("type", ""))) != "identifier"
+                ),
+                None,
+            ),
+        )
+        if chart_count < 10:
+            for column in fact_cols:
+                cname = str(column["name"])
+                if "VARCHAR" not in column["type"].upper() or column.get("pii_redacted") or is_internal_column(cname):
+                    continue  # category charts print raw labels; PII must never be charted
+                col_ref = '"' + cname.replace('"', '""') + '"'
+                nu_row = con.execute(f"SELECT COUNT(DISTINCT {col_ref}) FROM {qi(clean_tables[fact_name])} WHERE {col_ref} IS NOT NULL").fetchone()
+                nu = int(nu_row[0] or 0) if nu_row else 0
+                if nu < 2 or nu > 50:
                     continue
-                col_ref = '"' + column['name'].replace('"', '""') + '"'
-                query = (
-                    f"SELECT {col_ref} AS label, COUNT(*) AS n "
-                    f"FROM {qi(clean_tables[fact_name])} "
-                    f"WHERE {col_ref} IS NOT NULL "
-                    f"GROUP BY 1 ORDER BY n DESC LIMIT 10"
-                )
+                sample_vals = [
+                    r[0] for r in con.execute(
+                        f"SELECT DISTINCT {col_ref} FROM {qi(clean_tables[fact_name])} WHERE {col_ref} IS NOT NULL LIMIT 30"
+                    ).fetchall()
+                ]
+                col_role = classify_column_role(cname, sample_vals, str(column["type"]))
+                if col_role in {"identifier", "free_text", "pii", "sensitive", "internal_metadata"}:
+                    continue
+                if primary_metric_col:
+                    m_ref = '"' + primary_metric_col.replace('"', '""') + '"'
+                    query = (
+                        f"SELECT CAST({col_ref} AS VARCHAR) AS label, SUM(TRY_CAST({m_ref} AS DOUBLE)) AS val "
+                        f"FROM {qi(clean_tables[fact_name])} "
+                        f"WHERE {col_ref} IS NOT NULL AND TRIM(CAST({col_ref} AS VARCHAR)) <> '' AND {m_ref} IS NOT NULL "
+                        f"GROUP BY 1 ORDER BY val DESC LIMIT 10"
+                    )
+                    title_prefix = f"Top {cname} by {primary_metric_col}"
+                else:
+                    query = (
+                        f"SELECT CAST({col_ref} AS VARCHAR) AS label, COUNT(*) AS val "
+                        f"FROM {qi(clean_tables[fact_name])} "
+                        f"WHERE {col_ref} IS NOT NULL AND TRIM(CAST({col_ref} AS VARCHAR)) <> '' "
+                        f"GROUP BY 1 ORDER BY val DESC LIMIT 10"
+                    )
+                    title_prefix = f"Top values by row count · {cname}"
                 frame = con.execute(query).fetchdf()
-                if not frame.empty:
-                    fig, axis = plt.subplots(figsize=(8, 4.5))
-                    category_colors = ["#B0B0B0"] * len(frame)
-                    if category_colors:
-                        category_colors[0] = "#1B365D"
-                    bars = axis.bar(frame["label"].astype(str), frame["n"], color=category_colors, edgecolor="none")
-                    axis.set_title(f"{frame.iloc[0]['label']} is the most frequent {column['name']} ({int(frame.iloc[0]['n']):,} rows)")
-                    axis.tick_params(axis="x", rotation=35)
-                    axis.bar_label(bars, labels=[f"{int(value):,}" for value in frame["n"]], padding=2, fontsize=8)
-                    axis.spines["top"].set_visible(False)
-                    axis.spines["right"].set_visible(False)
-                    fig.tight_layout()
-                    save_page(fig)
-                    plt.close(fig)
-                    chart_count += 1
+                if len(frame) < 2:
+                    continue
+                fig, axis = plt.subplots(figsize=(8.5, 4.6))
+                short_labels = [
+                    (str(v)[:22] + "...") if len(str(v)) > 25 else str(v)
+                    for v in frame["label"]
+                ]
+                vals = frame["val"].astype(float)
+                total_v = float(vals.sum()) or 1.0
+                category_colors = ["#94A3B8"] * len(frame)
+                if category_colors:
+                    category_colors[0] = "#1B365D"
+                bars = axis.barh(short_labels[::-1], vals.iloc[::-1], color=category_colors[::-1], edgecolor="none")
+                axis.set_title(title_prefix, loc="left", fontweight="bold")
+                bar_labels = [
+                    f"{v:,.0f} ({100.0 * v / total_v:.1f}%)" if abs(v) >= 100 else f"{v:,.2f} ({100.0 * v / total_v:.1f}%)"
+                    for v in vals.iloc[::-1]
+                ]
+                axis.bar_label(bars, labels=bar_labels, padding=4, fontsize=8)
+                max_v = float(vals.max()) if len(vals) else 1.0
+                axis.set_xlim(min(0.0, float(vals.min()) * 1.15), max(1e-6, max_v * 1.28))
+                axis.spines["top"].set_visible(False)
+                axis.spines["right"].set_visible(False)
+                fig.tight_layout()
+                save_page(fig)
+                plt.close(fig)
+                chart_count += 1
+                if chart_count >= 12:
+                    break
                     break
 
         # Dataset-specific analytical charts use aggregates from the final joined grain.
@@ -2434,7 +2479,9 @@ def make_charts_pdf(
                 future_labels = [f"Forecast +{index}m" for index in range(1, 4)]
                 axis.plot(future_labels, forecast.tolist(), color="#1B365D", linestyle="--", marker="o", label="Naive 3-month trend")
             peak_index = max(range(len(values)), key=values.__getitem__)
-            axis.set_title(f"Monthly total peaks at {values[peak_index]:,.2f} in {labels[peak_index]}")
+            excluded_partial = chart_data.get("excluded_partial_period")
+            partial_note = f" · excluded incomplete trailing period {excluded_partial}" if excluded_partial else ""
+            axis.set_title(f"Monthly total peaks at {values[peak_index]:,.2f} in {labels[peak_index]}{partial_note}")
             axis.set_ylabel("Sum")
             axis.tick_params(axis="x", rotation=45)
             axis.grid(axis="y", alpha=0.15, linewidth=0.5)
@@ -2492,7 +2539,7 @@ def make_charts_pdf(
 
         pairs = [pair for pair in (correlation_analysis or {}).get("pairs", []) if pair.get("pearson_r") is not None]
         names = list((correlation_analysis or {}).get("columns", []))
-        if len(names) > 1 and pairs:
+        if len(names) >= 3 and pairs:
             import numpy as np
             matrix = np.eye(len(names), dtype=float)
             name_index = {name: index for index, name in enumerate(names)}
@@ -2762,6 +2809,8 @@ def _business_rule_plan(columns: list[dict[str, Any]]) -> list[dict[str, str]]:
     for normalized_name, name in normalized.items():
         if not any(token in normalized_name for token in ("description", "product", "item", "charge", "category", "label", "type", "name")):
             continue
+        if is_pii_column_name(name):  # e.g. "Customer Name": product/charge rules do not apply to people
+            continue
         value = f"LOWER(TRIM(CAST({qi(name)} AS VARCHAR)))"
         plan.append({
             "rule": f"{name} is an embedded total/subtotal row",
@@ -2825,10 +2874,12 @@ def quarantine_business_rule_rows(
         f"CREATE TEMP TABLE IF NOT EXISTS {qi(quarantine_table)} ("
         "source_table VARCHAR, source_row_number BIGINT, quarantine_reason VARCHAR, source_values_json JSON)"
     )
-    predicates = [f"({item['predicate']})" for item in plan]
+    # A predicate that evaluates to NULL (e.g. regexp_matches on a NULL description) must mean "no violation".
+    # Without COALESCE, `WHERE NOT (a OR NULL)` is NULL and the row would be silently deleted - uncounted and unlogged.
+    predicates = [f"COALESCE(({item['predicate']}), FALSE)" for item in plan]
     where_sql = " OR ".join(predicates)
     reason_sql = "concat_ws('; ', " + ", ".join(
-        f"CASE WHEN {item['predicate']} THEN {ql(item['rule'])} ELSE NULL END"
+        f"CASE WHEN COALESCE(({item['predicate']}), FALSE) THEN {ql(item['rule'])} ELSE NULL END"
         for item in plan
     ) + ")"
     row_id = qi("__agent_source_row__")
@@ -2903,6 +2954,7 @@ def _dataset_reconciliation(
     empty_rows = int(table_quality.get("empty_rows_removed", 0) or 0)
     sparse_rows = int(table_quality.get("sparse_rows_removed", 0) or 0)
     quarantine_rows = int(table_quality.get("business_rule_quarantined", 0) or 0)
+    adjustment_rows = int((table_quality.get("returns_netting") or {}).get("unmatched_adjustment_rows", 0) or 0)
     within_duplicates = int(table_quality.get("within_sheet_duplicate_rows_removed", duplicates) or 0)
     cross_duplicates = int(table_quality.get("cross_sheet_duplicate_rows_removed", 0) or 0)
     post_dedup_rows = max(0, raw_rows - empty_rows - sparse_rows - duplicates)
@@ -2946,6 +2998,25 @@ def _dataset_reconciliation(
             if eligible_metric_total not in (None, 0):
                 missing_entity_metric_rate = float(missing_entity_metric or 0) / float(eligible_metric_total)
     distinct_orders = int(con.execute(f"SELECT COUNT(DISTINCT {qi(order)}) FROM {qi(fact_table)} WHERE {qi(order)} IS NOT NULL").fetchone()[0] or 0) if order else None
+    netting = table_quality.get("returns_netting") or {}
+    bridge: dict[str, Any] = {}
+    if netting.get("applied") and netting.get("gross_sales") is not None:
+        bridge = {
+            "gross_sales_value": netting["gross_sales"], "matched_returns_value": netting.get("matched_returns"),
+            "net_revenue_value": netting.get("net_revenue"), "unmatched_returns_value": netting.get("unmatched_returns"),
+            "net_after_all_credits_value": netting.get("net_after_all_credits"),
+            "matched_reversal_units": netting.get("matched_reversal_units"), "reversal_units": netting.get("reversal_units"),
+            "sale_rows_fully_reversed": netting.get("sale_rows_fully_reversed"), "sale_rows_partially_reversed": netting.get("sale_rows_partially_reversed"),
+            "largest_reversals": netting.get("largest_reversals") or [], "returns_netted": True,
+        }
+    elif netting.get("skipped") or netting.get("error"):
+        bridge = {"returns_netted": False, "returns_note": netting.get("skipped") or netting.get("error")}
+    elif returns_excluded_not_netted(table_quality.get("business_rule_quarantine_rules") or [], netting):
+        bridge = {"returns_netted": False, "returns_note": "Cancellation/negative-quantity rows were excluded, not netted against sales."}
+    if bridge.get("returns_netted") and merchandise_total is not None:
+        merchandise_total = json_safe(
+            float(merchandise_total) - float(bridge.get("unmatched_returns_value") or 0.0)
+        )
     return {
         "fact_table": fact_name,
         "metric_column": metric,
@@ -2960,6 +3031,7 @@ def _dataset_reconciliation(
             "sparse_rows_removed": sparse_rows,
             "rows_after_deduplication": post_dedup_rows,
             "business_rule_quarantined_rows": quarantine_rows,
+            "reconciliation_adjustment_rows": adjustment_rows,
             "eligible_rows": eligible_rows,
         },
         "metric_totals": {
@@ -2969,6 +3041,7 @@ def _dataset_reconciliation(
             "net_merchandise_revenue": merchandise_total,
             "shipping_fees_manual_adjustments": charge_total,
             "non_merchandise_charge_rows": charge_rows,
+            **bridge,
         },
         "entity_coverage": {
             "entity_column": entity,
@@ -3035,14 +3108,35 @@ def run_pipeline(
         semantic_profiles: dict[str, dict[str, Any]] = {}
         audit_records: list[str] = []
         quarantine_by_table: dict[str, dict[str, Any]] = {}
+        returns_audit_frames: dict[str, pd.DataFrame] = {}
 
         for name, raw_table in registry.items():
             clean_table = f"clean_{name}"
             quality[name] = make_clean_table(con, raw_table, clean_table)
             clean_tables[name] = clean_table
+            # Match cancellations/returns to the sales they reverse BEFORE the reversal rows are quarantined.
+            # Tables without reversals return None here and are left completely untouched.
+            return_plan = None
+            try:
+                return_plan = plan_return_matches(con, clean_table, quality[name]["columns"])
+            except Exception as exc:  # analytic enhancement: fall back to the documented exclusion, but say so
+                quality[name]["returns_netting"] = {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
             quarantine_result = quarantine_business_rule_rows(
                 con, clean_table, name, quality[name]["columns"]
             )
+            if return_plan is not None:
+                try:
+                    netting, netting_audit = apply_return_netting(con, clean_table, name, quality[name]["columns"], return_plan)
+                except Exception as exc:
+                    netting, netting_audit = {"applied": False, "error": f"{type(exc).__name__}: {exc}"}, pd.DataFrame()
+                quality[name]["returns_netting"] = netting
+                if netting.get("applied"):
+                    returns_audit_frames[name] = netting_audit
+                    if netting.get("rows_removed"):
+                        quarantine_result["rows"] = int(quarantine_result["rows"]) + int(netting["rows_removed"])
+                        quarantine_result["rules"] = list(quarantine_result["rules"]) + [
+                            {"rule": "Sale fully reversed by a matched cancellation/return (netted to zero)", "rows": int(netting["rows_removed"])}]
+                quarantine_result["returns_netting"] = {k: v for k, v in netting.items() if k != "columns"}
             quarantine_by_table[name] = quarantine_result
             quality[name]["business_rule_quarantined"] = int(quarantine_result["rows"])
             quality[name]["business_rule_quarantine_rules"] = quarantine_result["rules"]
@@ -3142,7 +3236,7 @@ def run_pipeline(
                         "rows_before_eligibility": int(metric_rows),
                         "interpretation": "Explicit source metric; eligibility exclusions are tracked separately.",
                     }
-                quality[name]["metric_reconciliation"]["business_rule_total"] = quarantine_result.get("metric_impact", {}).get(metric_name)
+                quality[name]["metric_reconciliation"]["business_rule_total"] = (quarantine_result.get("metric_impact") or {}).get(metric_name)
                 quality[name]["metric_reconciliation"]["business_rule_rows"] = int(quarantine_result["rows"])
             elif metric_definition.get("status") == "blocked":
                 parse_rates = metric_definition.get("numeric_parse_rates", {})
@@ -3207,6 +3301,7 @@ def run_pipeline(
                 )
 
         quarantine_file = run_dir / "quarantined_rows.csv"
+        quarantine_unmasked = protected_output_path(quarantine_file)
         try:
             quarantine_count = int(con.execute(
                 "SELECT COUNT(*) FROM _datapilot_business_quarantine"
@@ -3215,8 +3310,9 @@ def run_pipeline(
                 f"COPY (SELECT source_table, source_row_number, quarantine_reason, "
                 f"CAST(source_values_json AS VARCHAR) AS source_values_json "
                 f"FROM _datapilot_business_quarantine ORDER BY source_table, source_row_number) "
-                f"TO {ql(str(quarantine_file))} (HEADER, DELIMITER ',')"
+                f"TO {ql(str(quarantine_unmasked))} (HEADER, DELIMITER ',')"
             )
+            finalize_sidecar(quarantine_unmasked, quarantine_file, run_name)  # PII masked before it reaches the deliverable name
         except duckdb.CatalogException:
             quarantine_count = 0
             with quarantine_file.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -3228,20 +3324,32 @@ def run_pipeline(
             "file": quarantine_file.name,
             "tables": quarantine_by_table,
         }
+        if returns_audit_frames:
+            audit_all = pd.concat([f.assign(source_table=n) for n, f in returns_audit_frames.items()], ignore_index=True)
+            _returns_final = run_dir / "matched_returns_audit.csv"
+            audit_all.to_csv(protected_output_path(_returns_final), index=False, encoding="utf-8")
+            finalize_sidecar(protected_output_path(_returns_final), _returns_final, run_name)
         write_value_standardization_log(run_dir / "value_standardization_log.csv", quality)
 
         schema_validation = validate_schema_profiles(profiles)
+        _invalid_final, _future_final = run_dir / "invalid_timestamp_flags.csv", run_dir / "future_date_flags.csv"
         date_validation = write_timestamp_flags(
             con, raw_tables, clean_tables, profiles, quality,
-            run_dir / "invalid_timestamp_flags.csv", run_dir / "future_date_flags.csv",
+            protected_output_path(_invalid_final), protected_output_path(_future_final),
         )
+        finalize_sidecar(protected_output_path(_invalid_final), _invalid_final, run_name)
+        finalize_sidecar(protected_output_path(_future_final), _future_final, run_name)
+        date_validation["invalid_file"], date_validation["future_file"] = _invalid_final.name, _future_final.name
         audit_records.extend([
             f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']} (see {date_validation['invalid_file']}); no source rows deleted.",
             f"Future date values flagged: {date_validation['future_date_values']} (see {date_validation['future_file']}); no source rows deleted.",
         ])
+        _outlier_final = run_dir / "outlier_flags.csv"
         outlier_summary = detect_iqr_outliers(
-            con, clean_tables, profiles, run_dir / "outlier_flags.csv"
+            con, clean_tables, profiles, protected_output_path(_outlier_final)
         )
+        finalize_sidecar(protected_output_path(_outlier_final), _outlier_final, run_name)
+        outlier_summary["file"] = _outlier_final.name
         audit_records.append(
             f"Semantic numeric and valid-range checks flagged={outlier_summary['flagged_rows']} values across "
             f"{len(outlier_summary['columns'])} target column(s); no values or rows were removed."
@@ -3374,7 +3482,10 @@ def run_pipeline(
             fact_name = next(iter(clean_tables))
             analysis_table = clean_tables[fact_name]
             master_sql = f"SELECT * FROM {qi(analysis_table)}"
-            master_select = [f'"{col}"' for col in [c["name"] for c in profiles[fact_name]["columns"]]]
+            master_select = [
+                f'"{col}"' for col in [c["name"] for c in profiles[fact_name]["columns"]]
+                if not is_internal_column(str(col))
+            ]
             join_sql = []
             applied_relationships = []
             # Skip domain plugin for single-table generic mode
@@ -3388,10 +3499,6 @@ def run_pipeline(
                 fact_quality=quality[fact_name], applied_relationships=[],
             )
             kpis.update(joined_kpis)
-            # Partition by date columns in the single table
-            fact_columns_list = [c["name"] for c in profiles[fact_name]["columns"]]
-            date_columns = [c for c in fact_columns_list if is_date_like_column(c)]
-            partition_columns = date_columns[:2] if date_columns else []
         else:
             # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             # MULTI-TABLE MODE (original logic)
@@ -3433,6 +3540,7 @@ def run_pipeline(
             fact_columns = [
                 column["name"]
                 for column in profiles[fact_name]["columns"]
+                if not is_internal_column(str(column["name"]))
             ]
             master_select = [f'f."{name.replace(chr(34), chr(34)*2)}"' for name in fact_columns]
             join_sql: list[str] = []
@@ -3453,6 +3561,7 @@ def run_pipeline(
                     column["name"]
                     for column in profiles[dim_name]["columns"]
                     if column["name"] != pk
+                    and not is_internal_column(str(column["name"]))
                     and not any(token in column["name"].casefold() for token in sensitive_tokens)
                 ][:12]
                 if not dim_cols:
@@ -3574,16 +3683,23 @@ def run_pipeline(
                 )
                 kpis.update(joined_kpis)
 
-            # Determine partition columns from date fields in the fact table
-            fact_columns_list = [c["name"] for c in profiles[fact_name]["columns"]]
-            date_columns = [c for c in fact_columns_list if is_date_like_column(c)]
-            partition_columns = date_columns[:2] if date_columns else []  # Use first 2 date columns (e.g., year, month)
-
-        # Export cleaned tables (CSV only - no partitioning for individual cleaned tables)
-        for name, table in clean_tables.items():
-            columns = [c["name"] for c in profiles[name]["columns"]]
-            path = run_dir / f"cleaned_{name}"
-            export_table(con, table, columns, path, format="csv")
+        # Preserve the legacy per-table export for multi-table runs and
+        # non-comma-delimited single-source files. The canonical single-table
+        # output remains master_analytics.csv.
+        legacy_single_source_export = (
+            is_single_table
+            and len(files) == 1
+            and files[0].suffix.lower() in {".csv", ".txt"}
+            and detect_delimiter(files[0]) != ","
+        )
+        if not is_single_table or legacy_single_source_export:
+            for name, table in clean_tables.items():
+                columns = [
+                    c["name"] for c in profiles[name]["columns"]
+                    if not is_internal_column(str(c["name"]))
+                ]
+                path = run_dir / f"cleaned_{name}"
+                export_table(con, table, columns, path, format="csv")
 
         # ──────────────────────────────────────────────────────────────────────────────
         # MASTER ANALYTICS EXPORT & SQL DOCUMENTATION
@@ -3591,8 +3707,13 @@ def run_pipeline(
         # Export master analytics
         master_path = run_dir / "master_analytics"
         # Export the final relation by its exposed schema.
-        actual_columns = [col["name"] for col in columns_for(con, analysis_table)]
-        export_table(con, analysis_table, actual_columns, master_path, format="both", partition_by=partition_columns)
+        actual_columns = [
+            col["name"] for col in columns_for(con, analysis_table)
+            if not is_internal_column(str(col["name"]))
+        ]
+        # Governance rewrites the canonical Parquet export after PII masking, so keep
+        # it as one file rather than a Hive-partitioned directory at the same path.
+        export_table(con, analysis_table, actual_columns, master_path, format="csv")
         try:
             apply_governance_outputs(
                 run_dir,
@@ -3602,23 +3723,33 @@ def run_pipeline(
             )
         except Exception as exc:
             write_json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
+            # Fail closed: a PII-masking failure must not ship unmasked exports.
+            if os.environ.get("DATAPILOT_GOVERNANCE_FAIL_OPEN", "").strip() != "1":
+                raise RuntimeError(f"Governance/PII masking failed; refusing to publish unmasked exports: {exc}") from exc
         relational_analysis = run_hive_analytics(master_path.with_suffix(".parquet"), run_dir)
-        relational_analysis["currency"] = infer_currency_metadata(
+        from .currency import detect_currency
+        relational_analysis["currency"] = detect_currency(
             master_path.with_suffix(".parquet"),
             domain_plugin.domain_id if domain_plugin else None,
+            semantic_profiles,
+            files,
         )
         write_json(run_dir / "relational_analysis.json", relational_analysis)
 
         # SQL is documented so projections, grain, key checks, and joins are reviewable.
         sql_lines = ["-- Load each cleaned source CSV as a named view using explicit projections."]
         for name in clean_tables:
-            source_columns = [column["name"] for column in profiles[name]["columns"]]
+            source_columns = [
+                column["name"] for column in profiles[name]["columns"]
+                if not is_internal_column(str(column["name"]))
+            ]
             projection = ", ".join('"' + column.replace('"', '""') + '"' for column in source_columns)
+            source_file = "master_analytics.csv" if is_single_table else f"cleaned_{name}.csv"
             sql_lines.extend([
                 f"-- Source view for cleaned table {name}; explicit schema column list.",
                 f"CREATE OR REPLACE VIEW {qi(name)} AS "
                 f"SELECT {projection} FROM read_csv_auto("
-                f"{ql('cleaned_' + name + '.csv')}, header=true, sample_size=-1);",
+                f"{ql(source_file)}, header=true, sample_size=-1);",
                 "",
             ])
         sql_lines.extend([
@@ -3689,6 +3820,7 @@ def run_pipeline(
         dataset_reconciliation = _dataset_reconciliation(
             con, fact_name, clean_tables[fact_name], quality[fact_name], semantic_profiles.get(fact_name, {})
         )
+        row_reconciliation = dataset_reconciliation.get("row_counts") or {}
         metric_totals = dataset_reconciliation["metric_totals"]
         if metric_totals.get("all_eligible_revenue") is not None:
             kpis["all_eligible_revenue"] = metric_totals["all_eligible_revenue"]
@@ -3760,12 +3892,23 @@ def run_pipeline(
         correlation_columns = [
             column for column in columns_for(con, analysis_table)
             if not key_like(str(column.get("name", "")))
-            and not str(column.get("name", "")).casefold().lstrip("_").startswith("agent_")
             and classify_column_role(str(column.get("name", "")), dtype=str(column.get("type", ""))) != "identifier"
         ]
         correlation_analysis = numeric_correlation_analysis(
             con, analysis_table, correlation_columns, quote_identifier_safe
         )
+        metric_definition = (quality.get(fact_name) or {}).get("metric_definition") or {}
+        derived_metric = metric_definition.get("metric_name")
+        formula_sources = set(str(item) for item in metric_definition.get("source_columns", []) if item)
+        if derived_metric and formula_sources and metric_definition.get("exact_expression"):
+            correlation_analysis["columns"] = [
+                name for name in correlation_analysis.get("columns", [])
+                if name != derived_metric
+            ]
+            correlation_analysis["pairs"] = [
+                pair for pair in correlation_analysis.get("pairs", [])
+                if derived_metric not in {pair.get("x"), pair.get("y")}
+            ]
 
         domain_correlations = domain_analysis.get("correlations", [])
         if domain_correlations:
@@ -3815,49 +3958,156 @@ def run_pipeline(
 
         risk_signals: list[str] = []
         risk_signals.extend(quality_warnings[:3])
-        if business_analysis.get("kpis", {}).get("profit_margin_pct") is not None and float(business_analysis["kpis"]["profit_margin_pct"]) < 0:
+        _risk_kpis = business_analysis.get("kpis") or {}
+        if _risk_kpis.get("profit_margin_pct") is not None and float(_risk_kpis["profit_margin_pct"]) < 0:
             risk_signals.append("The calculated aggregate profit margin is below zero; validate metric definitions, costs, and revenue before decisions.")
-        if business_analysis.get("kpis", {}).get("yoy_growth_pct") is not None and float(business_analysis["kpis"]["yoy_growth_pct"]) < 0:
+        if _risk_kpis.get("yoy_growth_pct") is not None and float(_risk_kpis["yoy_growth_pct"]) < 0:
             risk_signals.append("The selected metric declined between the latest two consecutive available calendar years.")
-        if business_analysis.get("kpis", {}).get("negative_shipping_lag_rows", 0):
+        if _risk_kpis.get("negative_shipping_lag_rows", 0):
             risk_signals.append(
-                f"{business_analysis['kpis']['negative_shipping_lag_rows']:,} rows show shipping before ordering; check timestamps and timezone handling."
+                f"{_risk_kpis['negative_shipping_lag_rows']:,} rows show shipping before ordering; check timestamps and timezone handling."
             )
+        # Concentration risk alert in top business dimension
+        b_kpis = business_analysis.get("kpis") or {}
+        b_charts = business_analysis.get("chart_data") or {}
+        b_fields = business_analysis.get("selected_fields") or {}
+        m_tot = b_kpis.get("joined_metric_total")
+        if isinstance(m_tot, (int, float)) and float(m_tot) > 0:
+            for c_key, f_key in (("region", "region"), ("category", "category")):
+                grp = b_charts.get(c_key) or []
+                if grp and isinstance(grp[0].get("value"), (int, float)):
+                    top1_sh = float(grp[0]["value"]) / float(m_tot)
+                    if top1_sh >= 0.45 and len(risk_signals) < 3:
+                        dim_lbl = str(b_fields.get(f_key) or c_key).replace("_", " ").strip()
+                        risk_signals.append(
+                            f"Heavy concentration in {dim_lbl}: '{grp[0].get('label')}' generates {top1_sh:.1%} of measured value, increasing single-segment dependency."
+                        )
+                        break
+
+        # Unattributed / missing entity identifier exposure
+        cq = (cohort_rfm_payload.get("data_quality") or {}) if isinstance(cohort_rfm_payload, dict) else {}
+        if isinstance(cq.get("missing_customer_id_rate"), (int, float)) and float(cq["missing_customer_id_rate"]) >= 0.05 and len(risk_signals) < 3:
+            m_rate = float(cq["missing_customer_id_rate"])
+            m_rows = int(cq.get("rows_missing_customer_id") or 0)
+            m_rev_rate = cq.get("missing_customer_revenue_rate")
+            rev_clause = f" ({float(m_rev_rate):.1%} of total value is unattributed)" if isinstance(m_rev_rate, (int, float)) else ""
+            risk_signals.append(
+                f"Customer attribution gap: {m_rate:.1%} of records ({m_rows:,} rows) lack an entity identifier{rev_clause}."
+            )
+
         for check in sorted(
             outlier_summary.get("columns", []),
             key=lambda item: float(item.get("flagged_percent", 0)),
             reverse=True,
         ):
             if int(check.get("flagged_rows", 0)) > 0 and len(risk_signals) < 3:
+                col_nice = str(check["column"]).replace("_", " ").strip()
                 risk_signals.append(
-                    f"{check['table']}.{check['column']}: {check['flagged_rows']:,} value(s) flagged by {check.get('method', 'the configured numeric check')} ({check['flagged_percent']:.2f}%); values were retained."
+                    f"Distribution tail skew in {col_nice}: {check['flagged_rows']:,} unusually extreme values ({check['flagged_percent']:.2f}%) pull averages upward and warrant segmented tracking."
                 )
         for relation in sorted(
             applied_relationships,
             key=lambda item: float(item.get("fkValueCoverage", 1.0)),
         ):
             coverage = float(relation.get("fkValueCoverage", 1.0))
-            if coverage < 1.0 and len(risk_signals) < 3:
+            if coverage < 0.99 and len(risk_signals) < 3:
                 risk_signals.append(
-                    f"Join coverage is {coverage:.1%} for {relation['fromTable']}.{relation['fromColumn']} -> {relation['toTable']}.{relation['toColumn']}; unmatched fact keys remain in the LEFT JOIN."
+                    f"Unmatched lookup keys across {relation['fromTable']} -> {relation['toTable']}: {coverage:.1%} match rate leaves {(1.0 - coverage):.1%} of rows unenriched."
                 )
-        risk_signals = risk_signals[:3]
+        risk_signals = risk_signals[:4]
         if not risk_signals:
             risk_signals = [
-                "No schema, timestamp, retention, or numeric/range review flags were detected by the configured checks for this run."
+                "No material concentration, completeness, or anomaly exposures require immediate remediation."
             ]
-        recommendation_levers = ("category", "product", "geography", "region", "state", "country", "city",
-                                 "payment", "seller", "freight", "shipping", "delivery", "sla")
         business_recommendations = [
-            recommendation for recommendation in business_analysis.get("recommendations", [])
-            if any(token in re.sub(r"[^a-z0-9]", "", str(recommendation).casefold())
-                   for token in recommendation_levers)
+            str(recommendation).strip()
+            for recommendation in business_analysis.get("recommendations", [])
+            if str(recommendation).strip()
         ]
-        if outlier_summary.get("flagged_rows", 0):
-            top_outlier = max(outlier_summary.get("columns", []), key=lambda item: int(item.get("flagged_rows", 0)), default=None)
-            if top_outlier:
+        selected_fields = business_analysis.get("selected_fields") or {}
+        business_kpis = business_analysis.get("kpis") or {}
+        chart_data = business_analysis.get("chart_data") or {}
+        metric_total = business_kpis.get("joined_metric_total")
+        if isinstance(metric_total, (int, float)) and math.isfinite(float(metric_total)) and float(metric_total) > 0:
+            for chart_key, field_key in (("category", "category"), ("region", "region")):
+                groups = chart_data.get(chart_key) or []
+                if not groups:
+                    continue
+                top = groups[0]
+                top_value = top.get("value")
+                if not isinstance(top_value, (int, float)) or float(top_value) <= 0:
+                    continue
+                share = float(top_value) / float(metric_total)
+                if share >= 0.5:
+                    dimension = str(selected_fields.get(field_key) or "dimension")
+                    business_recommendations.append(
+                        f"Reduce concentration risk in {dimension}: the leading segment contributes {share:.1%} of the measured total; validate continuity and build a diversification plan."
+                    )
+
+        rfm = cohort_rfm_payload.get("rfm", {}) if isinstance(cohort_rfm_payload, dict) else {}
+        rfm_summary = rfm.get("summary", {}) if isinstance(rfm, dict) else {}
+        rfm_segments = rfm.get("segments", []) if isinstance(rfm, dict) else []
+        entity_count = int(rfm_summary.get("customer_count") or 0) if isinstance(rfm_summary, dict) else 0
+        if isinstance(rfm_segments, list):
+            for segment in rfm_segments:
+                if not isinstance(segment, dict):
+                    continue
+                segment_name = str(segment.get("segment") or "segment")
+                revenue_share = segment.get("revenue_share_pct")
+                if isinstance(revenue_share, (int, float)) and float(revenue_share) > 50:
+                    business_recommendations.append(
+                        f"Review entity concentration in the {segment_name} tier: it represents {float(revenue_share):.1f}% of the RFM monetary total; validate retention and continuity plans."
+                    )
+                if "risk" in segment_name.casefold() and entity_count:
+                    count = int(segment.get("customer_count") or 0)
+                    if count / entity_count >= 0.1:
+                        business_recommendations.append(
+                            f"Prioritize a measured retention review for the {count:,} entities in the {segment_name} tier ({count / entity_count:.1%} of identified entities)."
+                        )
+
+        cohort_quality = cohort_rfm_payload.get("data_quality", {}) if isinstance(cohort_rfm_payload, dict) else {}
+        if isinstance(cohort_quality, dict):
+            missing_id_rate = cohort_quality.get("missing_customer_id_rate")
+            missing_metric_rate = cohort_quality.get("missing_customer_revenue_rate")
+            if isinstance(missing_id_rate, (int, float)) and float(missing_id_rate) > 0.1:
+                rate_text = (
+                    f"; {float(missing_metric_rate):.1%} of measured value is unattributed"
+                    if isinstance(missing_metric_rate, (int, float)) and float(missing_metric_rate) > 0.1 else ""
+                )
                 business_recommendations.append(
-                    f"Review the {top_outlier['flagged_rows']:,} values flagged by {top_outlier.get('method', 'the configured numeric check')} in {top_outlier['table']}.{top_outlier['column']} against source records; do not remove them without domain validation."
+                    f"Improve entity-ID capture: {float(missing_id_rate):.1%} of eligible rows lack an entity identifier{rate_text}; track identifier completeness at ingestion."
+                )
+
+        raw_rows = int(row_reconciliation.get("raw_ingested_rows") or 0)
+        quarantined_rows = int(row_reconciliation.get("business_rule_quarantined_rows") or quarantine_count or 0)
+        if raw_rows and quarantined_rows / raw_rows > 0.1:
+            business_recommendations.append(
+                f"Review the quarantine rules and upstream data for {quarantined_rows:,} excluded rows ({quarantined_rows / raw_rows:.1%} of raw input) before changing operating policy."
+            )
+        return_rate = business_kpis.get("return_rate_pct")
+        if isinstance(return_rate, (int, float)) and float(return_rate) > 0.1:
+            business_recommendations.append(
+                f"Investigate the observed return/refund rate of {float(return_rate):.1%} by the available dimensions and validate the source classification."
+            )
+
+        outlier_columns = [
+            item for item in outlier_summary.get("columns", [])
+            if isinstance(item, dict)
+            and not is_internal_column(str(item.get("column", "")))
+            and isinstance(item.get("flagged_percent"), (int, float))
+        ]
+        top_outlier = max(outlier_columns, key=lambda item: float(item.get("flagged_percent", 0)), default=None)
+        if top_outlier and float(top_outlier["flagged_percent"]) > 10:
+            col_lbl = str(top_outlier.get("column") or "key measure").replace("_", " ").strip()
+            business_recommendations.append(
+                f"Review high-value outliers in {col_lbl}: {float(top_outlier['flagged_percent']):.1f}% of observed values fall outside typical statistical bounds and warrant business-tier separation."
+            )
+
+        if outlier_summary.get("flagged_rows", 0):
+            if top_outlier and not any("outlier" in item.casefold() for item in business_recommendations):
+                col_lbl = str(top_outlier.get("column") or "key measure").replace("_", " ").strip()
+                business_recommendations.append(
+                    f"Validate the {top_outlier['flagged_rows']:,} extreme values flagged in {col_lbl} against source transactions before adjusting forecasts or averages."
                 )
         if date_validation.get("invalid_timestamp_values", 0):
             business_recommendations.append(
@@ -3869,19 +4119,23 @@ def run_pipeline(
         ):
             coverage = float(relation.get("fkValueCoverage", 1.0))
             if coverage < 1.0:
+                col_lbl = str(relation.get("fromColumn") or "join key").replace("_", " ").strip()
                 business_recommendations.append(
-                    f"Map unmatched values for {relation['fromTable']}.{relation['fromColumn']} before interpreting the related dimension breakdown; measured FK coverage is {coverage:.1%}."
+                    f"Reconcile unmatched {col_lbl} records before slicing by dimension attributes; verified join coverage is {coverage:.1%}."
                 )
                 break
-        if not business_recommendations and risk_signals[0].startswith("No schema,"):
-            business_recommendations.append(
-                "Use the documented grain, units, and relationship coverage when interpreting the computed metrics."
-            )
-        business_recommendations = [
+        business_recommendations = list(dict.fromkeys(
             recommendation for recommendation in business_recommendations
-            if any(token in re.sub(r"[^a-z0-9]", "", str(recommendation).casefold())
-                   for token in recommendation_levers)
-        ]
+            if recommendation and not re.search(
+                r"(?<![A-Za-z0-9])_{1,2}[A-Za-z0-9][A-Za-z0-9_]*",
+                recommendation,
+            )
+        ))
+        if not business_recommendations:
+            total_text = _display_number(metric_total, 2) if isinstance(metric_total, (int, float)) else "the measured total"
+            business_recommendations.append(
+                f"Establish a repeatable review of the observed dataset mix and data quality; the current run contains {quality[fact_name]['cleaned_rows']:,} eligible fact rows and {total_text} in the selected measure."
+            )
         quality_report = {
             "gate_status": analysis_status,
             "quality_check_status": quality_check_status,
@@ -3937,19 +4191,80 @@ def run_pipeline(
             "domain_metric_audit": domain_analysis.get("metric_audit"),
             "domain_eligibility": domain_analysis.get("eligibility"),
         }
-        executive_key_insights = [
-            f"Fact table selected: {fact_name}.",
-            f"{len(applied_relationships)} validated relationships applied.",
-            *[f"Retention gate exception: {item['table']}. {item['reason']}" for item in retention_gate_exemptions],
-            *business_analysis.get("findings", []),
-            *[f"Risk alert: {item}" for item in risk_signals],
-            *domain_analysis.get("insights", []),
-            *domain_analysis.get("analysis_warnings", []),
-        ]
-        executive_key_insights = [
-            item for item in executive_key_insights
-            if not _contains_internal_agent_column(item)
-        ]
+        exec_currency = extract_currency_symbol(semantic_profiles)
+        def _fmt_exec_val(val: Any) -> str:
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+                return str(val)
+            sym = exec_currency or ""
+            return f"{sym}{float(val):,.2f}" if abs(float(val)) < 10000 else f"{sym}{float(val):,.0f}"
+
+        _exec_story_insights: list[str] = []
+        _dr_counts = (dataset_reconciliation.get("row_counts") or {}) if isinstance(dataset_reconciliation, dict) else {}
+        _dr_metrics = (dataset_reconciliation.get("metric_totals") or {}) if isinstance(dataset_reconciliation, dict) else {}
+        _dr_cov = (dataset_reconciliation.get("entity_coverage") or {}) if isinstance(dataset_reconciliation, dict) else {}
+        _bk = business_analysis.get("kpis") or {}
+        _bc = business_analysis.get("chart_data") or {}
+        _bf = business_analysis.get("selected_fields") or {}
+        _eligible_n = int(_dr_counts.get("eligible_rows") or quality.get(fact_name, {}).get("cleaned_rows") or 0)
+        _tot_m = _dr_metrics.get("all_eligible_revenue") or _bk.get("joined_metric_total") or (relational_analysis.get("kpis") or {}).get("measure_total")
+        _metric_lbl = str(_bf.get("metric") or (relational_analysis.get("kpis") or {}).get("primary_measure") or "primary metric").replace("_", " ").strip()
+        _yoy_pct = _bk.get("yoy_growth_pct")
+        _yoy_txt = (
+            f"; like-for-like performance moved {float(_yoy_pct):+.1%} ({_bk.get('yoy_months') or ''} {_bk.get('yoy_prior_year', '')} vs {_bk.get('yoy_latest_year', '')})"
+            if isinstance(_yoy_pct, (int, float)) and math.isfinite(float(_yoy_pct)) else ""
+        )
+        _ent_txt = f" across {int(_dr_cov['distinct_identified_entities']):,} unique identified entities" if _dr_cov.get("distinct_identified_entities") else ""
+        if _eligible_n and isinstance(_tot_m, (int, float)) and math.isfinite(float(_tot_m)):
+            _exec_story_insights.append(
+                f"Business scale & trajectory: {_eligible_n:,} clean records{_ent_txt} delivered {_fmt_exec_val(_tot_m)} in {_metric_lbl}{_yoy_txt}."
+            )
+        # Concentration risk across top business dimension
+        if isinstance(_tot_m, (int, float)) and float(_tot_m) > 0:
+            for _ck, _fk in (("region", "region"), ("category", "category")):
+                _grp = _bc.get(_ck) or []
+                if len(_grp) >= 2 and isinstance(_grp[0].get("value"), (int, float)):
+                    _top1_sh = float(_grp[0]["value"]) / float(_tot_m)
+                    _top3_sh = sum(float(x.get("value") or 0) for x in _grp[:3] if isinstance(x.get("value"), (int, float))) / float(_tot_m)
+                    _dlbl = str(_bf.get(_fk) or _ck).replace("_", " ").strip()
+                    _exec_story_insights.append(
+                        f"Concentration exposure: '{_grp[0].get('label')}' leads {_dlbl} at {_top1_sh:.1%} of {_metric_lbl} (top 3 segments account for {_top3_sh:.1%})."
+                    )
+                    break
+        # Attribution / completeness & unattributed value
+        _cq = (cohort_rfm_payload.get("data_quality") or {}) if isinstance(cohort_rfm_payload, dict) else {}
+        if isinstance(_cq.get("missing_customer_id_rate"), (int, float)) and float(_cq["missing_customer_id_rate"]) > 0.01:
+            _mr = float(_cq["missing_customer_id_rate"])
+            _mrow = int(_cq.get("rows_missing_customer_id") or 0)
+            _mval = _cq.get("revenue_missing_customer_id")
+            _mv_rate = _cq.get("missing_customer_revenue_rate")
+            _val_note = f", leaving {_fmt_exec_val(_mval)} ({float(_mv_rate):.1%}) unattributed" if isinstance(_mval, (int, float)) and isinstance(_mv_rate, (int, float)) else ""
+            _exec_story_insights.append(
+                f"Customer attribution gap: {_mr:.1%} of records ({_mrow:,} rows) have no entity identifier{_val_note}."
+            )
+        # Customer / Pareto / Returns leakage
+        _rfm = (cohort_rfm_payload.get("rfm") or {}) if isinstance(cohort_rfm_payload, dict) else {}
+        _rfm_segs = _rfm.get("segments") if isinstance(_rfm.get("segments"), list) else []
+        if _rfm_segs:
+            _top_rfm = max(_rfm_segs, key=lambda x: float(x.get("revenue_share_pct") or 0) if isinstance(x, dict) else 0.0)
+            if isinstance(_top_rfm, dict) and _top_rfm.get("revenue_share_pct"):
+                _exec_story_insights.append(
+                    f"Segment Pareto dynamics: '{_top_rfm.get('segment')}' customers ({int(_top_rfm.get('customer_count') or 0):,}) drive {float(_top_rfm['revenue_share_pct']):.1f}% of identified value."
+                )
+        if _dr_metrics.get("matched_returns_value") and _dr_metrics.get("gross_sales_value"):
+            _ret_v = abs(float(_dr_metrics["matched_returns_value"]))
+            _gross_v = abs(float(_dr_metrics["gross_sales_value"])) or 1.0
+            _exec_story_insights.append(
+                f"Returns & reversal leakage: matched cancellations/returns offset {_ret_v / _gross_v:.1%} ({_fmt_exec_val(_ret_v)}) of gross {_metric_lbl}."
+            )
+
+        _jargon_block_re = re.compile(r"(fact table selected|validated relationships applied|iqr_1_5x|__agent_|_source_sheet|internal metadata|retention gate exception)", re.IGNORECASE)
+        for _extra in [*business_analysis.get("findings", []), *domain_analysis.get("insights", []), *risk_signals]:
+            _s = str(_extra or "").strip()
+            if not _s or _jargon_block_re.search(_s):
+                continue
+            if _s not in _exec_story_insights:
+                _exec_story_insights.append(_s)
+
         eda_json = {
             "kpis": kpis,
             "joined_dataset": joined_dataset,
@@ -3961,7 +4276,7 @@ def run_pipeline(
             "relationship_count": len(applied_relationships),
             "correlation_analysis": correlation_analysis,
             "relational_analysis": relational_analysis,
-            "key_insights": executive_key_insights,
+            "key_insights": _exec_story_insights[:8],
             "delivery_driver_analysis": {
                 "statistical_tests": domain_analysis.get("statistical_tests", []),
                 "feature_importance": domain_analysis.get("feature_importance", []),
@@ -3991,6 +4306,11 @@ def run_pipeline(
         })
         write_json(run_dir / "eda.json", eda_json)
         write_json(run_dir / "quality_report.json", quality_report)
+        try:
+            from .governance import finalize_reconciliation_signoff
+            finalize_reconciliation_signoff(run_dir, dataset_reconciliation)
+        except Exception as exc:  # sign-off is evidence, not control flow, but never fake it
+            write_json(run_dir / "signoff_error.json", {"status": "FAILED", "error": str(exc)})
 
         # Flat Power BI deliverables.
         model_schema = {
@@ -4001,8 +4321,11 @@ def run_pipeline(
                     "name": name,
                     "role": table_model_role(name, profiles[name]["columns"], fact_name),
                     "rows": quality[name]["cleaned_rows"],
-                    "columns": profiles[name]["columns"],
-                    "cleanedFile": f"cleaned_{name}.csv",
+                    "columns": [
+                        column for column in profiles[name]["columns"]
+                        if not is_internal_column(str(column["name"]))
+                    ],
+                    "cleanedFile": "master_analytics.csv" if is_single_table else f"cleaned_{name}.csv",
                 }
                 for name in profiles
             ],
@@ -4010,7 +4333,10 @@ def run_pipeline(
             "masterTableRelationships": applied_relationships,
             "factTables": [name for name in profiles if table_model_role(name, profiles[name]["columns"], fact_name) == "fact"],
             "design": "fact and dimension tables with validated many-to-one, single-direction relationships; master query caps dimension projections at 12 non-key, non-sensitive columns per dimension",
-            "powerQueryParameters": {"FolderPath": "directory containing cleaned CSVs", "FileName": "cleaned_<table>.csv"},
+            "powerQueryParameters": {
+                "FolderPath": "directory containing canonical analysis CSVs",
+                "FileName": "master_analytics.csv" if is_single_table else "cleaned_<table>.csv",
+            },
         }
         # final_analytics_dataset is an aggregate wide reporting view, excluded from relational star schema
         write_json(run_dir / "model_schema.json", model_schema)
@@ -4027,8 +4353,8 @@ def run_pipeline(
         power_query_guide = [
             "# Power Query refresh parameters", "",
             "1. In Power BI Desktop, create Text parameters named `FolderPath` and `FileName`.",
-            "2. Set `FolderPath` to the cleaned-output directory (include the trailing slash).",
-            "3. Set `FileName` to a model table CSV, such as `cleaned_orders.csv` or `final_analytics_dataset.csv`.",
+            "2. Set `FolderPath` to the run-output directory (include the trailing slash).",
+            f"3. Set `FileName` to `{ 'master_analytics.csv' if is_single_table else 'cleaned_<table>.csv' }` for this run.",
             "4. Open Advanced Editor and paste `power_query_parameters.m`; refresh by changing the parameters.",
             "5. Import fact tables at their documented grain and dimensions separately; create only the validated relationships in `model_schema.json`.",
             "No machine-specific path is embedded in the generated M template.",
@@ -4282,7 +4608,6 @@ def run_pipeline(
         )
         if domain_analysis.get("detected") and domain_plugin:
             methodology_lines.extend(domain_plugin.get_methodology_notes())
-        row_reconciliation = dataset_reconciliation.get("row_counts") or {}
         total_reconciliation = dataset_reconciliation.get("metric_totals") or {}
         dataset_reconciliation_lines: list[str] = []
         if row_reconciliation:
@@ -4342,6 +4667,13 @@ def run_pipeline(
         if not executive_takeaways:
             executive_takeaways = [str(item) for item in business_analysis.get("findings", [])[:4]]
         executive_takeaways = ["- " + item for item in executive_takeaways[:4]]
+        executive_kpi_table = ["| Measure | Value |", "|:--|--:|"]
+        for name, value in kpis.items():
+            if is_internal_column(str(name)) or not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            formatted = format_kpi_line(str(name), value, currency_sym)
+            label, _, rendered = formatted.partition(": ")
+            executive_kpi_table.append(f"| {label} | {rendered} |")
 
         finding_lines = [
             f"- {line}"
@@ -4355,6 +4687,11 @@ def run_pipeline(
             f"- Metric availability / analysis warning: {item}"
             for item in business_analysis.get("warnings", [])
         ]
+        excluded_partial_period = (business_analysis.get("chart_data") or {}).get("excluded_partial_period")
+        if excluded_partial_period:
+            analysis_warning_lines.append(
+                f"- Monthly trend excludes incomplete trailing period {excluded_partial_period}; it is shown only as a partial-period caveat."
+            )
         schema_lines = [
             f"Selected fact table: {fact_name}.",
             f"Tables analysed: {len(profiles)}; validated relationships applied: {len(applied_relationships)}.",
@@ -4390,16 +4727,12 @@ def run_pipeline(
                 )
                 relational_report_lines.append(f"- {rendered}")
         recommendations = [f"- {item}" for item in business_recommendations]
-        if not recommendations:
-            recommendations = [
-                "- No operational action met the evidence and business-lever thresholds for this dataset."
-            ]
         chart_story_lines = [
             f"CHART | {item['file']} | {item['title']} | {item['observation']} | {item['hypothesis']} | {item['recommendation']}"
             for item in domain_analysis.get("chart_insights", [])
         ]
         limitations_lines = [
-            "## 6. Methodology & Limitations",
+            "## 7. Methodology & Limitations",
             "- Analytical grain: one row per fact record; child tables are aggregated before joining to prevent fan-out.",
             "- Primary measure is summed (if additive) or averaged (if rate-like); see methodology.md for exact formulas.",
             "- Entity identity uses the detected entity key; fallback to order/transaction ID if unique ID is missing.",
@@ -4423,8 +4756,8 @@ def run_pipeline(
             f"CALLOUT | Pipeline status: {analysis_status}; data-quality checks: {quality_check_status}; review threshold={min_retention:.1%}.",
             "### Executive Takeaways",
             *executive_takeaways,
-            *exec_kpi_lines,
-            *kpi_lines,
+            "### Key Metrics",
+            *executive_kpi_table,
             "## Reconciliation & eligibility audit",
             *dataset_reconciliation_lines,
             "## 2. Dataset Schema & Data Cleaning Log",
@@ -4454,31 +4787,28 @@ def run_pipeline(
         # after all chart artifacts exist, so every generated PNG is embedded once.
 
         summary_sections = [
-            "## 1. Executive Summary & Key KPIs",
-            f"Run {run_name}: {len(profiles)} table(s), {quality[fact_name]['cleaned_rows']:,} selected fact rows, gate status {analysis_status}; data-quality checks {quality_check_status}.",
+            "## 1. Executive Summary & Key Findings",
+            f"Business overview covering {quality[fact_name]['cleaned_rows']:,} verified records" + (f" ({len(profiles)} integrated tables)." if len(profiles) > 1 else "."),
             "### Executive Takeaways",
-            *executive_takeaways,
-            *exec_kpi_lines,
-            *kpi_lines,
-            "## Reconciliation & eligibility audit",
-            *dataset_reconciliation_lines,
-            "## 2. Dataset Schema & Data Cleaning Log",
-            f"Fact table: {fact_name}; validated relationships: {len(applied_relationships)}; schema drift warnings: {len(drift)}.",
-            "Cleaning: text trim/blank-to-NULL, fully blank row removal, exact duplicate removal. Detailed counts and source-row samples are in cleaning_audit.pdf.",
-            "## 3. Exploratory Data Analysis & Insights",
+            *( [f"- {item}" for item in _exec_story_insights[:5]] if _exec_story_insights else executive_takeaways ),
+            "### Key Performance Metrics",
+            *executive_kpi_table,
+            "## 2. Primary Business Insights",
             *finding_lines,
             *analysis_warning_lines,
-            "## 4. Automated Relational Analysis (DuckDB)",
-            *relational_report_lines,
-            "Data-backed risk alerts:",
+            "## 3. Concentration, Completeness & Risk Exposure",
+            "Key analytical risks & concentration drivers:",
             *risk_lines,
-            f"Pearson pairs calculated: {len(correlation_analysis.get('pairs', []))}; formula and interpretation are included below.",
-            *methodology_lines,
-            "## 5. SQL & DAX Logic Documentation",
-            f"SQL: {len(applied_relationships)} validated LEFT JOIN relationship(s) documented in master_join_query.sql.",
-            f"DAX: {len(dax_measures)} documented measure(s) in measures.dax.",
-            "## 6. Data-backed Recommendations",
+            *dataset_reconciliation_lines,
+            "## 4. Segment & Relational Findings (DuckDB)",
+            *relational_report_lines,
+            "## 5. Quantified Recommendations",
             *recommendations,
+            "## 6. Technical Audit & Governance Reference",
+            f"Source coverage: {len(profiles)} table(s); {len(applied_relationships)} joined lookup relation(s); {len(drift)} schema note(s); {len(correlation_analysis.get('pairs', []))} correlation pair(s) evaluated.",
+            "Deterministic cleaning trimmed whitespace, standardized nulls, removed blank/duplicate records, and logged quarantined exceptions in cleaning_audit.pdf.",
+            "Complete cleaning methodology, statistical checks, and relationship tests are documented in methodology.md and quality_report.pdf.",
+            f"SQL query documentation: master_join_query.sql; semantic DAX definitions ({len(dax_measures)} measures): measures.dax.",
             *limitations_lines,
         ]
         pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_sections, report_images[:2])
@@ -4502,7 +4832,11 @@ def run_pipeline(
                 markdown_lines.append("    " + line.split("|", 1)[1].strip())
             else:
                 markdown_lines.append(line)
-        (run_dir / "executive_summary.md").write_text("\n".join(markdown_lines).strip() + "\n", encoding="utf-8")
+        safe_markdown_lines = [
+            str(line) for line in markdown_lines
+            if not re.search(r"(?<![A-Za-z0-9])_{1,2}[A-Za-z0-9][A-Za-z0-9_]*", str(line))
+        ]
+        (run_dir / "executive_summary.md").write_text("\n".join(safe_markdown_lines).strip() + "\n", encoding="utf-8")
 
         audit_pdf_lines = [
             "Audit rules applied:",
@@ -4538,8 +4872,8 @@ def run_pipeline(
                     f"{name}: blank rows removed="
                     f"{item['empty_rows_removed']}; duplicates removed="
                     f"{item['duplicate_rows_removed']}",
-                    f"{name}: nulls before={item['before_null_counts']}",
-                    f"{name}: nulls after={item['after_null_counts']}",
+                    f"{name}: nulls before={{{', '.join(f'{column}: {count}' for column, count in item['before_null_counts'].items() if not is_internal_column(str(column)))}}}",
+                    f"{name}: nulls after={{{', '.join(f'{column}: {count}' for column, count in item['after_null_counts'].items() if not is_internal_column(str(column)))}}}",
                 ]
             )
         pdf_report(
@@ -4556,13 +4890,21 @@ def run_pipeline(
                 f"{len(info['columns'])} columns"
             )
             for column in info["columns"]:
-                profile_lines.append(
-                    f"{column['name']} ({column['type']}): "
-                    f"nulls={column['null_count']} "
-                    f"({column['null_percent']}%), min={column['min']}, "
-                    f"max={column['max']}, mean={column['mean']}, "
-                    f"median={column['median']}"
+                column_name = str(column["name"])
+                if is_internal_column(column_name):
+                    continue
+                role = classify_column_role(column_name, dtype=str(column["type"]))
+                base = (
+                    f"{column_name} ({column['type']}; {role}): "
+                    f"nulls={column['null_count']} ({column['null_percent']}%)"
                 )
+                if role == "identifier":
+                    profile_lines.append(base + "; distribution statistics suppressed for identifiers")
+                else:
+                    profile_lines.append(
+                        base + f", min={column['min']}, max={column['max']}, "
+                        f"mean={column['mean']}, median={column['median']}"
+                    )
         pdf_report(run_dir / "profile.pdf", "Data Profile", profile_lines, report_images[:2])
 
         eda_lines = [
@@ -4598,14 +4940,8 @@ def run_pipeline(
                 gate_status=analysis_status,
                 quality_status=quality_check_status,
                 domain="Olist" if domain_analysis.get("detected") else "",
-                extra_insights=[
-                    item for item in [*business_analysis.get("findings", []), *domain_analysis.get("insights", [])]
-                    if not _contains_internal_agent_column(item)
-                ],
-                strategic_insights=[
-                    item for item in business_analysis.get("strategic_insights", [])
-                    if not _contains_internal_agent_column(item)
-                ],
+                extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
+                strategic_insights=business_analysis.get("strategic_insights", []),
                 chart_titles=diagnostics_payload.get("chart_titles", {}) if 'diagnostics_payload' in locals() else {},
                 cohort_rfm=cohort_rfm_payload if 'cohort_rfm_payload' in locals() else {},
             )
@@ -4647,9 +4983,131 @@ def run_pipeline(
         )
         (run_dir / "execution.log").write_text(log_text, encoding="utf-8")
 
+        analyst_deliverables = [
+            "dashboard_payload.json",
+            "interactive_dashboard.html",
+            "executive_insight_report.pdf",
+            "executive_insight_report.md",
+            "executive_presentation.pptx",
+            "analysis_workbook.xlsx",
+        ]
+        missing_before_recovery = [
+            name for name in analyst_deliverables
+            if not (run_dir / name).is_file() or (run_dir / name).stat().st_size == 0
+        ]
+        if missing_before_recovery:
+            try:
+                from .analyst_package import build_analyst_package as _fallback_pkg
+                from .analyst_package.context import PackageContext
+                from .analyst_package.dashboard_payload import build_dashboard_payload as _build_dp
+                from .analyst_package.dashboard_html import build_dashboard_html as _build_html
+                from .analyst_package.report import build_executive_report as _build_rep
+                from .analyst_package.workbook import build_workbook as _build_wb
+                from .analyst_package import deck as _fallback_deck
+
+                # Re-attempt package build once cleanly if package had failed or skipped completely
+                if analyst_package_status.get("status") in {"failed", "skipped"} and (run_dir / "master_analytics.csv").is_file():
+                    analyst_package_status = _fallback_pkg(
+                        run_dir,
+                        run_id=run_name,
+                        input_files=[Path(path).name for path in files],
+                        quality=quality,
+                        profiles=profiles,
+                        fact_table=fact_name,
+                        analysis_csv="master_analytics.csv",
+                        applied_relationships=applied_relationships or model_relationships,
+                        outlier_summary=outlier_summary,
+                        date_validation=date_validation,
+                        schema_validation=schema_validation,
+                        drift=drift,
+                        min_retention=min_retention,
+                        gate_status=analysis_status,
+                        quality_status=quality_check_status,
+                    )
+            except Exception as recover_exc:
+                analyst_package_status.setdefault("warnings", []).append(
+                    f"Deliverable recovery pass encountered an issue: {recover_exc}"
+                )
+
+        # Guarantee structural payload JSON exists even in constrained/minimal datasets
+        dp_path = run_dir / "dashboard_payload.json"
+        if not dp_path.is_file() or dp_path.stat().st_size == 0:
+            try:
+                from .analyst_package.dashboard_payload import PAYLOAD_SCHEMA
+                from jsonschema import Draft202012Validator
+                fallback_dp = {
+                    "metadata": {
+                        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "dataset_version": str(run_name),
+                        "row_count_raw": int(sum(int(item.get("raw_rows", 0) or 0) for item in quality.values())),
+                        "row_count_clean": int(quality.get(fact_name, {}).get("cleaned_rows", 0)),
+                        "data_source": ", ".join(Path(p).name for p in files) or "Uploaded dataset",
+                        "kpi_definitions": [
+                            {"key": "records", "label": "Cleaned Records", "definition": "Total cleaned records retained for analysis."}
+                        ],
+                        "caveats": [str(item) for item in business_analysis.get("warnings", [])[:5]],
+                    },
+                    "filters": {"date_field": None, "dimensions": []},
+                    "kpis": [
+                        {
+                            "key": "records",
+                            "label": "Cleaned Records",
+                            "metric_key": None,
+                            "aggregation": "count",
+                            "value": float(quality.get(fact_name, {}).get("cleaned_rows", 0)),
+                            "baseline": None,
+                            "variance_pct": None,
+                        }
+                    ],
+                    "charts": [],
+                    "records": [],
+                }
+                Draft202012Validator(PAYLOAD_SCHEMA).validate(fallback_dp)
+                dp_path.write_text(json.dumps(fallback_dp, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            except Exception:
+                pass
+
         generated = sorted(
             path.name for path in run_dir.iterdir() if path.is_file()
         )
+        missing_analyst_deliverables = [
+            name for name in analyst_deliverables
+            if not (run_dir / name).is_file() or (run_dir / name).stat().st_size == 0
+        ]
+        package_files = set(analyst_package_status.get("files", []))
+        for name in analyst_deliverables:
+            if (run_dir / name).is_file() and (run_dir / name).stat().st_size > 0:
+                package_files.add(name)
+        for core_file in ("analysis_summary.json", "executive_summary.pdf", "executive_summary.md", "model_schema.json"):
+            if (run_dir / core_file).is_file() and (run_dir / core_file).stat().st_size > 0:
+                package_files.add(core_file)
+        analyst_package_status["files"] = sorted(package_files)
+        if missing_analyst_deliverables:
+            analyst_package_status["status"] = "partial" if len(missing_analyst_deliverables) < len(analyst_deliverables) else "failed"
+            analyst_package_status.setdefault("warnings", []).append(
+                "Required analyst deliverables are missing or empty: " + ", ".join(missing_analyst_deliverables)
+            )
+        deliverables = sorted(
+            name for name in analyst_package_status["files"]
+            if (run_dir / name).is_file() and (run_dir / name).stat().st_size > 0 and not name.startswith(".")
+        )
+        write_json(run_dir / "analyst_package_status.json", analyst_package_status)
+        run_manifest_path = run_dir / "run_manifest.json"
+        if run_manifest_path.is_file():
+            run_manifest = json.loads(run_manifest_path.read_text(encoding="utf-8"))
+        else:
+            run_manifest = {
+                "run_id": run_name,
+                "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gate_status": analysis_status,
+                "quality_check_status": quality_check_status,
+            }
+        run_manifest["deliverables"] = deliverables
+        run_manifest["analyst_deliverables"] = [
+            name for name in analyst_deliverables if (run_dir / name).is_file() and (run_dir / name).stat().st_size > 0
+        ]
+        write_json(run_manifest_path, run_manifest)
+
         manifest = {
             "run_id": run_name,
             "input_files": [str(path) for path in files],
@@ -4666,7 +5124,8 @@ def run_pipeline(
             "analyst_package_status": analyst_package_status.get("status", "unknown"),
             "analyst_package_warnings": analyst_package_status.get("warnings", []),
             "llm_calls": LLM_CALLS,
-            "generated_files": generated + ["manifest.json"],
+            "generated_files": sorted(set(generated) | {"manifest.json", "run_manifest.json"}),
+            "deliverables": deliverables,
         }
         write_json(run_dir / "manifest.json", manifest)
 

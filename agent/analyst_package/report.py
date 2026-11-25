@@ -1,33 +1,17 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 from pathlib import Path
 from typing import Any
 
 from .context import PackageContext
+from .engine import fmt_num
 from .presentation_format import source_currency_text
 from ..report_styling import build_executive_presentation
 
-_INTERNAL_AGENT_LABEL = re.compile(r"_{1,2}agent_[a-z0-9_]+", re.IGNORECASE)
-
-
-def _public_strategic_insights(ctx: PackageContext) -> list[dict[str, Any]]:
-    """Keep pipeline-internal column labels out of executive-facing deliverables."""
-    def contains_internal(value: Any) -> bool:
-        if isinstance(value, dict):
-            return any(
-                (isinstance(key, str) and _INTERNAL_AGENT_LABEL.search(key)) or contains_internal(item)
-                for key, item in value.items()
-            )
-        if isinstance(value, (list, tuple)):
-            return any(contains_internal(item) for item in value)
-        return isinstance(value, str) and bool(_INTERNAL_AGENT_LABEL.search(value))
-
-    return [
-        insight for insight in ctx.strategic_insights
-        if not contains_internal(insight)
-    ]
+log = logging.getLogger(__name__)
 
 
 def _unique_insights(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -74,13 +58,22 @@ def _headline(ctx: PackageContext) -> str:
     if full_customers is None:
         full_customers = a.customers.get("total_unique") if isinstance(a.customers, dict) else None
 
+    from ..currency import money_text
     parts = []
     if full_revenue is not None:
         val = full_revenue
         if isinstance(val, (int, float)):
-            parts.append(f"{val:,.2f} net revenue")
+            # "net" is only truthful when returns are netted; otherwise say exactly what the figure is.
+            shown = money_text(float(val), ctx.currency)
+            if metric_totals.get("returns_netted") and metric_totals.get("gross_sales_value") is not None:
+                parts.append(f"{shown} net revenue (gross sales {money_text(float(metric_totals['gross_sales_value']), ctx.currency)} "
+                             f"less {money_text(float(metric_totals.get('matched_returns_value') or 0), ctx.currency)} of matched cancellations and returns)")
+            elif metric_totals.get("returns_note"):
+                parts.append(f"{shown} revenue (eligible rows; returns and cancellations excluded, not netted)")
+            else:
+                parts.append(f"{shown} revenue")
         else:
-            parts.append(f"{val} net revenue")
+            parts.append(f"{val} revenue")
 
     if full_orders is not None:
         parts.append(f"across {int(full_orders):,} orders")
@@ -91,7 +84,9 @@ def _headline(ctx: PackageContext) -> str:
     # Data Quality Context
     dq = ctx.overall_dq
     dq_score = dq.get("after", 0.0)
-    dq_text = f"excellent data quality ({dq_score:.1f}/100)" if dq_score >= 90 else f"verified data quality ({dq_score:.1f}/100)"
+    # Never call a score "excellent": the score is completeness-weighted and does not
+    # capture business-rule exclusions or missing identifiers (see the Issues Register).
+    dq_text = f"a data-quality score of {dq_score:.1f}/100 (see Issues Register for open items)"
 
     # Coverage Context
     if a.sampled:
@@ -100,39 +95,19 @@ def _headline(ctx: PackageContext) -> str:
         coverage = f"analyzed over {full_rows:,} eligible records"
 
     headline = ", ".join(parts) if parts else "Dataset analysis complete"
-    return f"{headline} with {dq_text}, {coverage}."
+    result = f"{headline} with {dq_text}, {coverage}."
+    timeseries = getattr(a, "timeseries", None) or {}
+    series = timeseries.get("series")
+    if timeseries.get("available") and series is not None and not series.empty:
+        if "partial" in series and bool(series["partial"].iloc[-1]):
+            result += f" The incomplete trailing period ({series.index[-1]}) is excluded from the main trend."
+    return result
 
 
 def _executive_decisions(ctx: PackageContext) -> list[dict[str, Any]]:
-    """
-    Synthesize Top-3 Executive Decisions from strategic insights.
-    Each decision includes: Decision, Rationale (with financial_impact), Confidence Level, and Next Step.
-    """
-    strategic_insights = _public_strategic_insights(ctx)
-    if not strategic_insights:
-        return []
-
-    decisions = []
-    for i, insight in enumerate(strategic_insights[:3]):
-        headline = insight.get("executive_headline", "Executive Finding")
-        financial_impact = insight.get("financial_impact", "")
-        actionable = insight.get("actionable_recommendation", insight.get("prescriptive_action", ""))
-        obs = insight.get("observation", insight.get("finding", ""))
-        proof = insight.get("statistical_proof", "Deterministic metric")
-
-        # Determine confidence based on proof quality
-        confidence = "High" if "p=" in str(proof).lower() or "ci" in str(proof).lower() else "Medium"
-
-        decision = {
-            "rank": i + 1,
-            "decision": actionable or f"Act on: {headline}",
-            "rationale": f"{obs} | Financial Impact: {financial_impact} | Evidence: {proof}",
-            "confidence": confidence,
-            "next_step": f"Validate with holdout test; implement pilot for {headline.lower()}",
-        }
-        decisions.append(decision)
-
-    return decisions
+    """Top-3 Executive Decisions (always three ranked, de-duplicated decisions)."""
+    from .decisions import build_executive_decisions
+    return build_executive_decisions(ctx, 3)
 
 
 def _causal_guardrails() -> list[str]:
@@ -146,6 +121,43 @@ def _causal_guardrails() -> list[str]:
         "Pre-register primary metric, segment definitions, and stopping rules before launch to avoid p-hacking.",
         "Monitor guardrail metrics (churn, support tickets, refund rate) alongside primary KPI to detect adverse effects early.",
     ]
+
+
+def _cohort_section_lines(ctx: PackageContext) -> list[str]:
+    cohort = ctx.cohort_rfm if isinstance(ctx.cohort_rfm, dict) else {}
+    rfm = cohort.get("rfm") if isinstance(cohort.get("rfm"), dict) else {}
+    summary = rfm.get("summary") if isinstance(rfm.get("summary"), dict) else {}
+    segments = rfm.get("segments") if isinstance(rfm.get("segments"), list) else []
+    if not segments and not summary:
+        return []
+    lines = ["Cohort and RFM analysis"]
+    for label_, key in (
+        ("Identified entities", "customer_count"),
+        ("Observed transactions", "order_count"),
+        ("Verified metric total", "monetary_total"),
+        ("Average transaction value", "average_order_value"),
+    ):
+        value = summary.get(key)
+        if value is not None:
+            lines.append(f"{label_}: {fmt_num(value)}.")
+    for item in segments[:8]:
+        if not isinstance(item, dict):
+            continue
+        parts = [f"{item.get('segment', 'Segment')}: {int(item.get('customer_count') or 0):,} entities"]
+        if item.get("customer_share_pct") is not None:
+            parts.append(f"{float(item['customer_share_pct']):.1f}% of entities")
+        if item.get("revenue_share_pct") is not None:
+            parts.append(f"{float(item['revenue_share_pct']):.1f}% of verified metric")
+        lines.append(" · ".join(parts) + ".")
+    retention = cohort.get("retention") if isinstance(cohort.get("retention"), dict) else {}
+    benchmark = (retention.get("benchmarks") or {}).get("month_1") if isinstance(retention.get("benchmarks"), dict) else None
+    if isinstance(benchmark, dict) and benchmark.get("retention_pct") is not None:
+        lines.append(f"Month-1 cohort retention: {float(benchmark['retention_pct']):.1f}%.")
+    caveats = cohort.get("caveats") if isinstance(cohort.get("caveats"), list) else []
+    lines.extend(f"Caveat: {str(item)}" for item in caveats[:4])
+    if cohort.get("reason"):
+        lines.append(f"Cohort limitation: {cohort['reason']}")
+    return lines
 
 
 def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> None:
@@ -193,10 +205,9 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     ]
 
     # Grounded Strategic Insights Section with Bulleted Bold Lead-Ins
-    strategic_insights = _public_strategic_insights(ctx)
-    if strategic_insights:
+    if ctx.strategic_insights:
         story.append(Paragraph("Key Strategic Insights & Recommendations", H2))
-        for insight in strategic_insights:
+        for insight in ctx.strategic_insights:
             headline = esc(str(insight.get("executive_headline") or "Executive Finding"))
             obs = esc(str(insight.get("observation") or insight.get("finding") or ""))
             impact = esc(str(insight.get("financial_impact") or ""))
@@ -216,7 +227,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     # Top-3 Executive Decision Synthesizer
     decisions = _executive_decisions(ctx)
     if decisions:
-        story.append(Paragraph("Top 3 Executive Decisions", H2))
+        story.append(Paragraph(f"Top {len(decisions)} Executive Decision{'s' if len(decisions) != 1 else ''}", H2))
         for d in decisions:
             decision_text = esc(f"Decision #{d['rank']}: {d['decision']}")
             rationale_text = esc(f"Rationale: {d['rationale']}")
@@ -260,20 +271,30 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         krows.append(["Data Quality Score", f"{o['after']:.1f}/100 ({o['rag']})", f"Was {o['before']:.1f} prior to cleaning."])
     story.append(table(krows, [W * 0.28, W * 0.18, W * 0.54]))
 
-    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
-        story.append(Paragraph("Top Revenue-Generating Products", H2))
-        top_prods = ctx.product_revenue.head(10)
-        prows = [["SKU", "Description", "Revenue", "Units", "Orders", "Share %", "Pareto %"]]
-        for _, pr in top_prods.iterrows():
-            desc_val = str(pr.get("Description", ""))[:32]
-            rev_val = f"{float(pr.get('Total Revenue', 0)):,.2f}"
-            units_val = f"{int(pr.get('Units Sold', 0)):,}"
-            orders_val = f"{int(pr.get('Order Count', 0)):,}"
-            share_val = f"{float(pr.get('Revenue Share %', 0)):.2f}%"
-            pareto_val = f"{float(pr.get('Cumulative Pareto %', 0)):.2f}%"
-            prows.append([str(pr.get("StockCode", "")), desc_val, rev_val, units_val, orders_val, share_val, pareto_val])
-        story.append(table(prows, [W * 0.12, W * 0.38, W * 0.14, W * 0.10, W * 0.08, W * 0.09, W * 0.09]))
-        story.append(Spacer(1, 6))
+    cohort_lines = _cohort_section_lines(ctx)
+    if cohort_lines:
+        story.append(Paragraph(cohort_lines[0], H2))
+        for line in cohort_lines[1:]:
+            story.append(Paragraph(esc(line), B))
+
+    segments = getattr(a, "segments", []) or []
+    if segments:
+        segment = segments[0]
+        top_segments = segment["table"].head(10)
+        if not top_segments.empty:
+            story.append(Paragraph(f"Top segments by {esc(segment['dim'])}", H2))
+            prows = [[
+                str(segment["dim"]), "Primary metric" if a.fields.metric else "Records",
+                "Share", "Cumulative share",
+            ]]
+            for value, row in top_segments.iterrows():
+                prows.append([
+                    str(value), fmt_num(row.get("value")),
+                    f"{float(row.get('share', 0) or 0) * 100:.1f}%",
+                    f"{float(row.get('cum_share', 0) or 0) * 100:.1f}%",
+                ])
+            story.append(table(prows, [W * 0.43, W * 0.22, W * 0.16, W * 0.19]))
+            story.append(Spacer(1, 6))
 
     shown = [c for c in charts if c in set(ctx.chart_files) and (run_dir / c).is_file()]
     if shown:
@@ -318,19 +339,31 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
 
 def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     a = ctx.analysis
+    segments = getattr(a, "segments", []) or []
     charts = list(ctx.chart_files)
-    strategic_insights = _public_strategic_insights(ctx)
     written = []
 
     md = run_dir / "executive_insight_report.md"
     # Build comprehensive markdown with expected sections
+    _section_no = iter(range(1, 100))
+
+    def _sec(title: str) -> str:
+        return f"## {next(_section_no)}. {title}"
+
+    _ts = getattr(a, "timeseries", None) or {}
+    _period = (f"{_ts['first']:%d %b %Y} - {_ts['last']:%d %b %Y}"
+               if _ts.get("available") and _ts.get("first") is not None and _ts.get("last") is not None
+               else "period not determinable (no usable date column)")
+    _rc = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("row_counts") or {}
+    _src_rows = int(_rc.get("raw_ingested_rows") or ctx.source_row_count or a.n_rows)
     lines = [
         "# Executive Insight Report\n",
-        "## 1. Executive Summary",
+        _sec("Executive Summary"),
         f"{_headline(ctx)}\n",
-        "## 2. The answer in brief",
-        f"{_headline(ctx)}\n",
-        "## 3. Core Performance Metrics",
+        _sec("Scope, period and coverage"),
+        f"Period: {_period}. Source rows ingested: {_src_rows:,}. Rows analysed: {int(a.n_rows):,}. "
+        "Row-level tie-out (duplicates, quarantines, eligible rows) is in the metric verification section below and in reconciliation_report.csv.\n",
+        _sec("Core Performance Metrics"),
     ]
     audit_lines = ctx.audit_lines()
     if audit_lines:
@@ -344,16 +377,27 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         lines.append(f"- **Data Quality Score**: {o['after']:.1f}/100 ({o['rag']}) — Was {o['before']:.1f} prior to cleaning.")
     lines.append("")
 
-    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
-        lines.append("## Top Revenue-Generating Products")
-        lines.append("| StockCode | Description | Total Revenue | Units Sold | Order Count | Revenue Share % | Cumulative Pareto % |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
-        for _, pr in ctx.product_revenue.head(15).iterrows():
-            lines.append(f"| {pr.get('StockCode', '')} | {pr.get('Description', '')} | {float(pr.get('Total Revenue', 0)):,.2f} | {int(pr.get('Units Sold', 0)):,} | {int(pr.get('Order Count', 0)):,} | {float(pr.get('Revenue Share %', 0)):.2f}% | {float(pr.get('Cumulative Pareto %', 0)):.2f}% |")
+    cohort_lines = _cohort_section_lines(ctx)
+    if cohort_lines:
+        lines.extend([_sec(cohort_lines[0]), *[f"- {line}" for line in cohort_lines[1:]], ""])
+
+    if segments:
+        segment = segments[0]
+        lines.extend([
+            f"## Top segments by {segment['dim']}",
+            f"| {segment['dim']} | {'Primary metric' if a.fields.metric else 'Records'} | Share | Cumulative share |",
+            "| --- | ---: | ---: | ---: |",
+        ])
+        for value, row in segment["table"].head(15).iterrows():
+            lines.append(
+                f"| {value} | {fmt_num(row.get('value'))} | "
+                f"{float(row.get('share', 0) or 0) * 100:.1f}% | "
+                f"{float(row.get('cum_share', 0) or 0) * 100:.1f}% |"
+            )
         lines.append("")
 
-    lines.append("## 4. What we found")
-    for insight in strategic_insights:
+    lines.append(_sec("What we found"))
+    for insight in ctx.strategic_insights:
         lines.extend([
             f"### {insight.get('executive_headline', 'Executive Finding')}",
             f"**Observation:** {insight.get('observation', '')}",
@@ -366,7 +410,7 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     # Top-3 Executive Decision Synthesizer
     decisions = _executive_decisions(ctx)
     if decisions:
-        lines.append("## 5. Top 3 Executive Decisions")
+        lines.append(_sec(f"Top {len(decisions)} Executive Decision{'s' if len(decisions) != 1 else ''}"))
         for d in decisions:
             lines.extend([
                 f"### Decision #{d['rank']}: {d['decision']}",
@@ -377,90 +421,83 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             ])
 
         # Causal Guardrails & Experiment Design
-        lines.append("## 6. Causal Guardrails & Experiment Design")
+        lines.append(_sec("Causal Guardrails & Experiment Design"))
         for guardrail in _causal_guardrails():
             lines.append(f"- {guardrail}")
         lines.append("")
     else:
-        lines.append("## 5. Visual Analytics")
+        lines.append(_sec("Visual Analytics"))
     for c in charts[:4]:
         lines.append(f"![{Path(c).stem.replace('_', ' ').title()}]({c})")
     lines.append("")
-    lines.append("## 6. Recommendations")
+    lines.append(_sec("Recommendations"))
     for r in ctx.recommendations[:6]:
         lines.append(f"{r['priority']}. **{r['title']}**: {r['action']} — Impact: {r['impact']}, Effort: {r['effort']}, KPI: {r['kpi_to_track']}")
     lines.append("")
-    lines.append("## 7. How much to trust these numbers")
-    lines.append("All metrics are derived from deterministic SQL queries executed against the cleaned dataset. Statistical significance is computed via scipy.stats (Spearman, Pearson, Welch's t-test with 95% CIs). No LLM-generated confidence scores are used.")
+    lines.append(_sec("How much to trust these numbers"))
+    lines.append("Metrics are computed deterministically from the cleaned dataset (SQL/pandas); no LLM-generated figures or confidence scores are used. "
+                 "Tests reported in this pack (trend OLS, Kruskal-Wallis, Pearson/Spearman) show their statistic, p-value and effect size where they appear; "
+                 "anything not shown with a statistic should be read as descriptive only. Row exclusions and their effect on totals are listed in the metric verification section.")
     lines.append("")
     md.write_text(source_currency_text("\n".join(lines)), encoding="utf-8")
     written.append(md.name)
 
+    pdf_path = run_dir / "executive_insight_report.pdf"
     try:
-        pdf_path = run_dir / "executive_insight_report.pdf"
         _pdf(pdf_path, ctx, charts, run_dir)
         written.append(pdf_path.name)
-
         business_pdf = run_dir / "business_report.pdf"
         business_pdf.write_bytes(pdf_path.read_bytes())
         written.append(business_pdf.name)
     except Exception as exc:
-        print(f"PDF build warning: {exc}")
-
-    try:
-        from ..report_styling import docx_report
-        docx_lines = ["## Executive Summary", _headline(ctx)]
-        for insight in strategic_insights:
-            docx_lines.extend([
-                f"### {insight.get('executive_headline')}",
-                f"**Observation:** {insight.get('observation')}",
-                f"**Financial Impact:** {insight.get('financial_impact')}",
-                f"**Actionable Recommendation:** {insight.get('actionable_recommendation')}",
-                f"**Statistical Proof:** {insight.get('statistical_proof')}",
-            ])
-
-        # Top-3 Executive Decisions
-        decisions = _executive_decisions(ctx)
-        if decisions:
-            docx_lines.append("## Top 3 Executive Decisions")
-            for d in decisions:
-                docx_lines.extend([
-                    f"### Decision #{d['rank']}: {d['decision']}",
-                    f"**Rationale:** {d['rationale']}",
-                    f"**Confidence:** {d['confidence']}",
-                    f"**Next Step:** {d['next_step']}",
-                    "",
-                ])
-
-            # Causal Guardrails
-            docx_lines.append("## Causal Guardrails & Experiment Design")
-            for guardrail in _causal_guardrails():
-                docx_lines.append(f"- {guardrail}")
-            docx_lines.append("")
-
-        if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
-            docx_lines.append("## Top Revenue-Generating Products")
-            for _, pr in ctx.product_revenue.head(10).iterrows():
-                docx_lines.append(f"- **{pr.get('StockCode', '')} - {pr.get('Description', '')}**: {float(pr.get('Total Revenue', 0)):,.2f} ({float(pr.get('Revenue Share %', 0)):.2f}% share, {int(pr.get('Units Sold', 0)):,} units across {int(pr.get('Order Count', 0)):,} orders)")
-            docx_lines.append("")
-
-        docx_report(
-            run_dir / "business_report.docx",
-            "Executive Business Report",
-            docx_lines,
-            [run_dir / c for c in charts if (run_dir / c).is_file()],
+        log.exception("Could not build executive insight PDF")
+        ctx.audit.setdefault("artifact_warnings", []).append(
+            f"executive_insight_report.pdf could not be built ({type(exc).__name__}: {exc})."
         )
-        written.append("business_report.docx")
-    except Exception as exc:
-        print(f"DOCX build warning: {exc}")
 
-    # Build Executive Presentation (PPTX)
-    try:
-        pptx_path = run_dir / "executive_presentation.pptx"
-        chart_paths = [run_dir / c for c in charts if (run_dir / c).is_file()]
-        build_executive_presentation(pptx_path, "Executive Insight Presentation", ctx, chart_paths)
-        written.append(pptx_path.name)
-    except Exception as exc:
-        print(f"PPTX build warning: {exc}")
+    from ..report_styling import docx_report
+    docx_lines = ["## Executive Summary", _headline(ctx)]
+    for insight in ctx.strategic_insights:
+        docx_lines.extend([
+            f"### {insight.get('executive_headline')}",
+            f"**Observation:** {insight.get('observation')}",
+            f"**Financial Impact:** {insight.get('financial_impact')}",
+            f"**Actionable Recommendation:** {insight.get('actionable_recommendation')}",
+            f"**Statistical Proof:** {insight.get('statistical_proof')}",
+        ])
+
+    decisions = _executive_decisions(ctx)
+    if decisions:
+        docx_lines.append(f"## Top {len(decisions)} Executive Decision{'s' if len(decisions) != 1 else ''}")
+        for d in decisions:
+            docx_lines.extend([
+                f"### Decision #{d['rank']}: {d['decision']}",
+                f"**Rationale:** {d['rationale']}",
+                f"**Confidence:** {d['confidence']}",
+                f"**Next Step:** {d['next_step']}",
+                "",
+            ])
+        docx_lines.append("## Causal Guardrails & Experiment Design")
+        for guardrail in _causal_guardrails():
+            docx_lines.append(f"- {guardrail}")
+        docx_lines.append("")
+
+    if segments:
+        segment = segments[0]
+        docx_lines.append(f"## Top segments by {segment['dim']}")
+        for value, row in segment["table"].head(10).iterrows():
+            docx_lines.append(
+                f"- **{value}**: {fmt_num(row.get('value'))} "
+                f"({float(row.get('share', 0) or 0) * 100:.1f}% share)"
+            )
+        docx_lines.append("")
+
+    docx_report(
+        run_dir / "business_report.docx",
+        "Executive Business Report",
+        docx_lines,
+        [run_dir / c for c in charts if (run_dir / c).is_file()],
+    )
+    written.append("business_report.docx")
 
     return written

@@ -125,6 +125,29 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         tb(s, x + 0.15, yy + 0.2, 2.6, 0.5, k["name"], size=12, color=MUTED)
         tb(s, x + 0.15, yy + 0.8, 2.6, 0.9, presentation_kpi_display(k), size=30, bold=True, color=NAVY)
 
+    # 3b revenue bridge (only when cancellations/returns were matched and netted)
+    _mt = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    if _mt.get("returns_netted") and _mt.get("gross_sales_value") is not None:
+        from ..currency import money_text, unit_statement
+        s = slide("Net revenue after matched cancellations and returns", "Gross sales less the sales that customers later reversed; unmatched credits are shown separately")
+        bridge = [
+            ("Gross Sales", _mt.get("gross_sales_value")), ("Matched cancellations / returns", -float(_mt.get("matched_returns_value") or 0)),
+            ("Unmatched credit notes", -float(_mt.get("unmatched_returns_value") or 0)),
+            ("Net Merchandise Revenue", _mt.get("net_after_all_credits_value") or _mt.get("net_revenue_value")),
+        ]
+        for i, (name, val) in enumerate(bridge):
+            x = 0.6 + i * 3.1
+            box = s.shapes.add_shape(1, Inches(x), Inches(2.0), Inches(2.9), Inches(2.0))
+            box.fill.solid()
+            box.fill.fore_color.rgb = rgb((0xEF, 0xF6, 0xFF) if name == "Net Revenue" else (0xF7, 0xF8, 0xFA))
+            box.line.color.rgb = rgb((0xD9, 0xDE, 0xE5))
+            tb(s, x + 0.15, 2.2, 2.6, 0.5, name, size=12, color=MUTED)
+            tb(s, x + 0.15, 2.8, 2.6, 0.9, money_text(float(val or 0), ctx.currency, decimals=0), size=24, bold=True, color=NAVY)
+        note = [f"\u2022 {unit_statement(ctx.currency)}"]
+        for item in (_mt.get("largest_reversals") or [])[:3]:
+            note.append(f"\u2022 Reversed: {item.get('sku')} (invoice {item.get('invoice') or 'n/a'}) \u2013 {float(item.get('units') or 0):,.0f} units, {money_text(float(item.get('value') or 0), ctx.currency, decimals=0)}")
+        tb(s, 0.8, 4.4, 11.8, 2.4, note, size=13)
+
     # 4 trend
     if ts.get("available"):
         ser = ts["series"]
@@ -203,44 +226,80 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             bullets.append(f"{n_}: value per record {r.index_vs_avg:.2f}x average")
         tb(s, 8.9, 2.1, 4.1, 4.5, bullets or [""], size=14)
 
-    # 5b top products
-    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
-        pr_df = ctx.product_revenue.head(8)
-        top_sku = str(pr_df.iloc[0]["Description"])
-        top_rev = float(pr_df.iloc[0]["Total Revenue"])
-        top_share = float(pr_df.iloc[0]["Revenue Share %"])
-        top20_share = float(ctx.product_revenue["Revenue Share %"].sum())
-        s = slide(f"Top products: {top_sku[:30]} leads with {top_rev:,.2f} ({top_share:.1f}%)",
-                  f"Top {len(ctx.product_revenue)} products account for {top20_share:.1f}% of total merchandise revenue")
-        hdr = ["SKU", "Description", "Revenue", "Units", "Share", "Pareto"]
-        gt = s.shapes.add_table(len(pr_df) + 1, len(hdr), Inches(0.6), Inches(1.9), Inches(8.2), Inches(0.5 * (len(pr_df) + 1))).table
-        widths = (1.1, 3.1, 1.2, 1.0, 0.9, 0.9)
-        for j, (h, w) in enumerate(zip(hdr, widths)):
-            gt.columns[j].width = Inches(w)
-            c = gt.cell(0, j)
-            c.text = h
-            c.text_frame.paragraphs[0].font.size, c.text_frame.paragraphs[0].font.bold = Pt(11), True
-        for i, (_, row) in enumerate(pr_df.iterrows(), start=1):
-            vals = [
-                str(row.get("StockCode", "")),
-                str(row.get("Description", ""))[:28],
-                f"{float(row.get('Total Revenue', 0)):,.2f}",
-                f"{int(row.get('Units Sold', 0)):,}",
-                f"{float(row.get('Revenue Share %', 0)):.1f}%",
-                f"{float(row.get('Cumulative Pareto %', 0)):.1f}%"
-            ]
-            for j, v in enumerate(vals):
-                c = gt.cell(i, j)
-                c.text = source_currency_text(v)
-                c.text_frame.paragraphs[0].font.size = Pt(10)
-                c.vertical_anchor = MSO_ANCHOR.MIDDLE
-        bullets = [
-            f"Catalog leader: {top_sku} generated {top_rev:,.2f} across {int(pr_df.iloc[0]['Order Count']):,} orders.",
-            f"Concentration: Top 20 SKUs generate {top20_share:.1f}% of total merchandise revenue.",
-            "Demand pattern: High repeat purchase velocity in core home accessories and giftware items.",
-            "Inventory priority: Maintain safety stock and supplier SLAs for top 20 hero SKUs to prevent stockouts."
+    cohort_payload = ctx.cohort_rfm if isinstance(ctx.cohort_rfm, dict) else {}
+    cohort_rfm = cohort_payload.get("rfm") if isinstance(cohort_payload.get("rfm"), dict) else {}
+    cohort_segments = cohort_rfm.get("segments") if isinstance(cohort_rfm.get("segments"), list) else []
+    if cohort_segments:
+        cohort_summary = cohort_rfm.get("summary") if isinstance(cohort_rfm.get("summary"), dict) else {}
+        usable_segments = [item for item in cohort_segments if isinstance(item, dict)]
+        s = slide(
+            "Cohort and RFM overview",
+            f"{int(cohort_summary.get('customer_count') or 0):,} identified entities · {len(usable_segments)} segments",
+        )
+        cd = CategoryChartData()
+        cd.categories = [str(item.get("segment") or "Segment") for item in usable_segments[:8]]
+        cd.add_series("% of entities", [float(item.get("customer_share_pct") or 0) / 100 for item in usable_segments[:8]])
+        cd.add_series("% of metric", [float(item.get("revenue_share_pct") or 0) / 100 for item in usable_segments[:8]])
+        gf = s.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(0.6), Inches(1.9), Inches(8.6), Inches(4.9), cd)
+        style_chart(gf.chart, True)
+        gf.chart.value_axis.tick_labels.number_format = "0%"
+        gf.chart.value_axis.tick_labels.number_format_is_linked = False
+        caveats = cohort_payload.get("caveats") if isinstance(cohort_payload.get("caveats"), list) else []
+        summary_lines = [
+            f"Observed transactions: {int(cohort_summary.get('order_count') or 0):,}",
+            f"Verified metric total: {fmt_num(cohort_summary.get('monetary_total'))}",
+            f"Average transaction value: {fmt_num(cohort_summary.get('average_order_value'))}",
         ]
-        tb(s, 9.0, 2.1, 3.8, 4.5, bullets, size=13)
+        retention = cohort_payload.get("retention") if isinstance(cohort_payload.get("retention"), dict) else {}
+        month_one = (retention.get("benchmarks") or {}).get("month_1") if isinstance(retention.get("benchmarks"), dict) else None
+        if isinstance(month_one, dict) and month_one.get("retention_pct") is not None:
+            summary_lines.append(f"Month-1 retention: {float(month_one['retention_pct']):.1f}%")
+        summary_lines.extend(f"Caveat: {str(item)}" for item in caveats[:3])
+        tb(s, 9.5, 2.1, 3.4, 4.5, summary_lines, size=13)
+
+    # 5b generic segment concentration
+    if a.segments:
+        segment = a.segments[0]
+        segment_table = segment["table"].head(8)
+        if not segment_table.empty:
+            dimension = str(segment["dim"])
+            leading_value = str(segment_table.index[0])
+            leading_share = float(segment_table.iloc[0].get("share", 0) or 0) * 100
+            metric_label = "Primary metric" if a.fields.metric else "Records"
+            s = slide(
+                f"Top {dimension} segment: {leading_value[:30]} ({leading_share:.1f}% share)",
+                f"Segment concentration across {len(segment_table)} leading groups",
+            )
+            headers = [dimension, metric_label, "Share", "Cumulative share"]
+            gt = s.shapes.add_table(
+                len(segment_table) + 1, len(headers), Inches(0.6), Inches(1.9),
+                Inches(8.2), Inches(0.5 * (len(segment_table) + 1)),
+            ).table
+            widths = (3.4, 1.8, 1.4, 1.6)
+            for j, (header, width) in enumerate(zip(headers, widths)):
+                gt.columns[j].width = Inches(width)
+                cell = gt.cell(0, j)
+                cell.text = header
+                cell.text_frame.paragraphs[0].font.size = Pt(11)
+                cell.text_frame.paragraphs[0].font.bold = True
+            for i, (value, row) in enumerate(segment_table.iterrows(), start=1):
+                vals = [
+                    str(value),
+                    fmt_num(row.get("value")),
+                    f"{float(row.get('share', 0) or 0) * 100:.1f}%",
+                    f"{float(row.get('cum_share', 0) or 0) * 100:.1f}%",
+                ]
+                for j, val in enumerate(vals):
+                    cell = gt.cell(i, j)
+                    cell.text = source_currency_text(val)
+                    cell.text_frame.paragraphs[0].font.size = Pt(10)
+                    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            top_share = float(segment_table["share"].fillna(0).sum()) * 100
+            tb(s, 9.0, 2.1, 3.8, 4.5, [
+                f"Highest-contribution segment: {leading_value} ({leading_share:.1f}% share).",
+                f"Top {len(segment_table)} segments account for {top_share:.1f}% of the observed total.",
+                "Shares describe the analyzed dataset and do not establish causal effects.",
+            ], size=13)
 
     # 6 customers or distribution
     cu = a.customers

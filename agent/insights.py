@@ -13,29 +13,6 @@ from .llm import summarize_facts
 logger = logging.getLogger(__name__)
 
 SENSITIVE = ("name", "email", "phone", "address", "ssn", "passport", "token", "password", "birth", "dob")
-_INTERNAL_AGENT_LABEL = re.compile(r"_{1,2}agent_[a-z0-9_]+", re.IGNORECASE)
-
-
-def _contains_internal_agent_label(value: Any) -> bool:
-    if isinstance(value, dict):
-        return any(_contains_internal_agent_label(key) or _contains_internal_agent_label(item) for key, item in value.items())
-    if isinstance(value, (list, tuple)):
-        return any(_contains_internal_agent_label(item) for item in value)
-    return isinstance(value, str) and bool(_INTERNAL_AGENT_LABEL.search(value))
-
-
-def _without_internal_agent_labels(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _without_internal_agent_labels(item)
-            for key, item in value.items()
-            if not (isinstance(key, str) and _INTERNAL_AGENT_LABEL.search(key))
-        }
-    if isinstance(value, list):
-        return [_without_internal_agent_labels(item) for item in value if not _contains_internal_agent_label(item)]
-    if isinstance(value, str) and _INTERNAL_AGENT_LABEL.search(value):
-        return ""
-    return value
 
 
 def action_chart_titles(
@@ -263,10 +240,10 @@ def _get_currency_symbol(semantic_profile: dict[str, Any] | None) -> str:
     metrics = semantic_profile.get("metrics", [])
     for metric in metrics:
         if isinstance(metric, dict):
-            unit = metric.get("unit", "")
+            unit = metric.get("unit") or ""  # unit is None for unitless metrics (e.g. churn flags, scores)
             if unit == "currency":
                 return ""
-            if unit.startswith("currency:"):
+            if isinstance(unit, str) and unit.startswith("currency:"):
                 currency_code = unit.split(":", 1)[1]
                 symbols = {}
                 return symbols.get(currency_code, currency_code)
@@ -336,8 +313,6 @@ def _diagnostic_driver_insights(diagnostics: dict[str, Any], metric: str) -> lis
         if share is None:
             continue
         dimension = str(item.get("dimension", "dimension"))
-        if _INTERNAL_AGENT_LABEL.search(dimension):
-            continue
         coverage = item.get("positive_target_coverage_pct")
         findings = [f"{group} contributes {float(share):.2f}% of positive {metric} within {dimension}."]
         if coverage is not None and item.get("groups_for_80_pct") is not None:
@@ -375,11 +350,9 @@ def build_insights(
     semantic_profile: dict[str, Any] | None = None,
     metric_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    frame = frame.loc[:, [column for column in frame.columns
-                          if not _INTERNAL_AGENT_LABEL.search(str(column))]]
     proofs = calculate_statistical_proofs(frame)
-    semantic_profile = _without_internal_agent_labels(semantic_profile or {})
-    diagnostics = _without_internal_agent_labels(diagnostics or {})
+    semantic_profile = semantic_profile or {}
+    diagnostics = diagnostics or {}
     verification = metric_verification or diagnostics.get("metric_verification") or {}
     if isinstance(verification, dict) and "verification" in verification and "reportable" not in verification:
         verification = verification.get("verification") or {}
@@ -424,7 +397,6 @@ def build_insights(
             "statistical_proof": "Phase 1/2 metric verification audit.",
             "data_caveats": reasons,
         })
-    structured = [item for item in structured if not _contains_internal_agent_label(item)]
 
     # Build chart_titles for downstream consumers
     chart_titles: dict[str, Any] = {}

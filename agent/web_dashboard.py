@@ -16,6 +16,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .date_parsing import parse_dates
+
 SLATE_BLUE = "#1E3A8A"
 DEEP_TEAL = "#0D5C75"
 CHARCOAL = "#1F2937"
@@ -65,7 +67,7 @@ def _prepare_dashboard_data(
 
     if date_col:
         df = df.copy()
-        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+        df[date_col] = parse_dates(df[date_col])
         df["_year_month"] = df[date_col].dt.to_period("M").astype(str)
         df["_year"] = df[date_col].dt.year
         df["_quarter"] = df[date_col].dt.to_period("Q").astype(str)

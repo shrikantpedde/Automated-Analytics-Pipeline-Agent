@@ -33,7 +33,7 @@ EFFORT_FILL = {"Low": "C6F6D5", "Medium": "FEEBC8", "High": "FED7D7"}
 THIN = Side(style="thin", color="D9DEE5")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "Calibri"
-MAX_SAMPLE_ROWS = 5_000
+MAX_SAMPLE_ROWS = 1_000
 
 
 def _clean(v: Any) -> Any:
@@ -640,6 +640,12 @@ def _customers(wb: Workbook, ctx: PackageContext) -> None:
         rr = l0 + 2
         _put(ws, rr, 1, "RFM segments", bold=True, size=12, color=NAVY)
         segment_frame = pd.DataFrame(cohort_rfm["segments"])
+        # Relational RFM reports *_pct columns on a 0-100 scale; the sheet's "0.0%" format
+        # multiplies by 100 again (21.51 -> 2151.0%). Convert to fractions before writing.
+        for _pct_col in [c for c in segment_frame.columns if str(c).lower().endswith(("_pct", "_percent"))]:
+            _vals = pd.to_numeric(segment_frame[_pct_col], errors="coerce")
+            if _vals.notna().any() and float(_vals.abs().max()) <= 100.0:
+                segment_frame[_pct_col] = _vals / 100.0
         first, last = _write_df(ws, segment_frame, rr + 1, 1, wrap_cols={"segment"}, max_width=40)
         _freeze(ws, f"A{rr + 2}")
         _print_setup(ws)
@@ -732,7 +738,7 @@ def _quality_sheets(wb: Workbook, ctx: PackageContext) -> None:
     ws = wb.create_sheet("DQ_Scorecard")
     _tab(ws, "ED8936")
     r = _title(ws, "Data-quality scorecard (before vs after cleaning)",
-               "Score = 35% completeness + 25% validity + 20% uniqueness + 20% consistency. GREEN >= 95, AMBER >= 85, RED below. 'After' completeness excludes imputed cells.")
+               "Score = 35% completeness + 25% validity + 20% uniqueness + 20% consistency. GREEN >= 95, AMBER >= 85, RED below. 'Before' validity counts raw business-rule defects and missing entity keys; 'after' completeness excludes imputed cells and 'after' validity still counts rows without an entity key.")
     sc = ctx.scorecard.copy()
     if not sc.empty:
         for c in [c for c in sc.columns if c.startswith(("completeness", "validity", "uniqueness", "consistency"))]:
@@ -828,10 +834,8 @@ def _sample(wb: Workbook, ctx: PackageContext) -> None:
     _tab(ws, "718096")
     df = ctx.frame[ctx.safe_columns]
     total = len(df)
-    sample_count = min(total, MAX_SAMPLE_ROWS)
-    indices = np.linspace(0, total - 1, num=sample_count, dtype=int) if sample_count else []
-    shown = df.iloc[indices]
-    _title(ws, "Cleaned analysis table (sample)", f"Repeatable representative sample: {len(shown):,} of {total:,} rows, sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
+    shown = df.head(MAX_SAMPLE_ROWS)
+    _title(ws, "Cleaned analysis table (sample)", f"First {len(shown):,} of {total:,} rows, sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
     first, last = _write_df(ws, shown, 4, 1, max_width=32, zebra=False, plain=True)
     _freeze(ws, "A5", f"A4:{get_column_letter(shown.shape[1])}{last}")
     _print_setup(ws)

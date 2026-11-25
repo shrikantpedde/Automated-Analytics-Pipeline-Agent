@@ -19,7 +19,7 @@ from typing import Any
 
 from agent.semantic_profile import profile_dataset
 from src.cleaning import is_date_like_column
-from src.analytics_guardrails import verified_primary_metric
+from src.analytics_guardrails import is_internal_column, verified_primary_metric
 
 _NUMERIC_PREFIXES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UBIGINT", "UINTEGER",
                      "USMALLINT", "UTINYINT", "FLOAT", "DOUBLE", "REAL", "DECIMAL")
@@ -79,7 +79,7 @@ def build_dataset_kpi_cards(
     all_columns = [
         (str(c.get("name", "")), str(c.get("type", "")))
         for c in table_columns
-        if str(c.get("name", "")) and str(c.get("name")) != "__agent_source_row__"
+        if str(c.get("name", "")) and not is_internal_column(str(c.get("name")))
     ]
     if not all_columns:
         return []

@@ -17,6 +17,11 @@ def normalized_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).casefold())
 
 
+def is_internal_column(name: str) -> bool:
+    """Return whether a field is pipeline metadata rather than business data."""
+    return str(name).startswith("_")
+
+
 def verified_primary_metric(
     semantic_profile: dict[str, Any] | None,
     metric_verification: dict[str, Any] | None,
@@ -62,10 +67,14 @@ def verified_primary_metric(
 
 def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: str | None = None) -> str:
     """Classify a column by meaning before applying numeric or segment statistics."""
+    if is_internal_column(name):
+        return "internal_metadata"
     normalized = normalized_name(name)
     if any(token in normalized for token in _FREE_TEXT):
         return "free_text"
-    name_tokens = set(re.findall(r"[a-z]+", str(name).casefold()))
+    name_tokens = set(re.findall(r"[a-z0-9]+", str(name).casefold()))
+    if name_tokens.intersection({"date", "datetime", "time", "timestamp"}):
+        return "datetime"
     if name_tokens.intersection({"lat", "latitude", "lng", "lon", "longitude"}):
         return "geolocation_coordinate"
     if any(token in normalized for token in ("zip", "postalcode", "postcode")):
@@ -77,6 +86,10 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
         or normalized.endswith("id")
         or (normalized.startswith("id") and len(normalized) <= 4)
         or normalized in {"id", "key", "index", "code", "hash"}
+        or (
+            bool(name_tokens.intersection({"invoice", "sku", "number", "reference", "ref"}))
+            and not name_tokens.intersection({"amount", "count", "date", "price", "revenue", "sales", "time", "total", "value"})
+        )
     ):
         return "identifier"
 

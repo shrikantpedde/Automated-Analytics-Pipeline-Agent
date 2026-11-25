@@ -13,12 +13,15 @@ import duckdb
 
 from .relational_analytics import _parquet_files
 
-MAX_CONTEXT_TOKENS = 4000
+import math
+import re
+
+MAX_CONTEXT_TOKENS = 1850
 MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS * 4 - 64
 MAX_SAMPLE_ROWS = 10
 SENSITIVE_NAME_TERMS = (
     "email", "phone", "address", "first_name", "last_name", "customer_name",
-    "full_name", "comment", "review_text", "description", "password", "token",
+    "full_name", "comment", "review_text", "password", "token",
     "ssn", "passport", "birth", "latitude", "longitude", "geolocation",
 )
 IDENTIFIER_NAME = re.compile(r"(^|_)(id|key|uuid|guid|zip|postal|prefix|phone|email)(_|$)|(?:id|key)$", re.I)
@@ -228,6 +231,1118 @@ def execute_read_only_analytical_query(
         connection.close()
 
 
+_SQL_INTERNAL_PREFIXES = ("__", "_source_", "_agent_")
+
+_MEASURE_SYNONYM_PATTERNS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
+    (re.compile(r"\b(revenue|sales|gmv|turnover|income|bookings|arr|mrr|billings)\b"), ("revenue", "sales", "gmv", "amount", "total", "mrr", "arr", "value")),
+    (re.compile(r"\b(profit|margin|ebitda|earnings|net_income)\b"), ("profit", "margin", "ebitda", "income", "net")),
+    (re.compile(r"\b(cost|expense|cogs|spend|freight|shipping|discount)\b"), ("cost", "expense", "spend", "freight", "shipping", "discount")),
+    (re.compile(r"\b(quantity|units|qty|volume|items)\b"), ("quantity", "qty", "units", "volume", "count")),
+    (re.compile(r"\b(price|rate|fee|fare|charge|salary|wage)\b"), ("price", "rate", "charge", "salary", "fee")),
+]
+
+_DIM_SYNONYM_PATTERNS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
+    (re.compile(r"\b(countr(?:y|ies)|nation|market)\b"), ("country", "nation", "market")),
+    (re.compile(r"\b(region|territory|state|province|area|zone)\b"), ("region", "state", "territory", "zone", "area")),
+    (re.compile(r"\b(cit(?:y|ies)|town|branch|location|store)\b"), ("city", "location", "branch", "store")),
+    (re.compile(r"\b(categor(?:y|ies)|segment|group|department|division|line)\b"), ("category", "segment", "department", "division", "line", "type")),
+    (re.compile(r"\b(product|products|item|items|sku|description|merchandise)\b"), ("product", "description", "item", "title", "service", "sku")),
+    (re.compile(r"\b(customer|customers|client|clients|account|accounts|user|users|member|members|patient|patients|buyer|buyers)\b"), ("customer", "client", "account", "user", "member", "patient", "buyer")),
+    (re.compile(r"\b(channel|source|medium|campaign|platform|device)\b"), ("channel", "source", "platform", "device", "campaign")),
+    (re.compile(r"\b(plan|contract|tier|subscription|package|payment)\b"), ("plan", "contract", "tier", "payment", "method")),
+    (re.compile(r"\b(status|state|outcome|churn|attrition)\b"), ("status", "state", "churn", "outcome")),
+]
+
+_STOP_FILTER_WORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "what", "which", "where", "when",
+    "show", "give", "list", "find", "tell", "how", "many", "much", "top", "bottom", "by",
+    "all", "total", "average", "avg", "sum", "mean", "median", "revenue", "sales", "month",
+    "monthly", "year", "yearly", "trend", "data", "dataset", "rate", "share", "percent",
+}
+
+
+def _planner_is_internal(name: str) -> bool:
+    s = str(name or "").strip()
+    lower = s.lower()
+    if not s or lower.startswith("_") or any(lower.startswith(p) for p in _SQL_INTERNAL_PREFIXES):
+        return True
+    try:
+        from src.analytics_guardrails import is_internal_column
+        return bool(is_internal_column(s))
+    except Exception:
+        return False
+
+
+def _planner_role(col_name: str, col_meta: dict[str, Any]) -> str:
+    role = str(col_meta.get("role") or "").strip().lower()
+    if role:
+        return role
+    try:
+        from src.analytics_guardrails import classify_column_role
+        return str(classify_column_role(col_name) or "").lower()
+    except Exception:
+        return ""
+
+
+def _q_ident(name: str) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _q_lit(val: Any) -> str:
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def _norm_tokens(text: str) -> set[str]:
+    raw = re.findall(r"[a-z0-9]+", str(text or "").lower())
+    out: set[str] = set()
+    for tok in raw:
+        out.add(tok)
+        if len(tok) > 4 and tok.endswith("ies"):
+            out.add(tok[:-3] + "y")
+        elif len(tok) > 3 and tok.endswith("s"):
+            out.add(tok[:-1])
+    return out
+
+
+def _col_match_score(q_lower: str, q_tokens: set[str], col_name: str, synonym_groups: list[tuple[re.Pattern[str], tuple[str, ...]]]) -> float:
+    col_lower = col_name.lower()
+    col_norm = re.sub(r"[^a-z0-9]+", " ", col_lower).strip()
+    col_tokens = _norm_tokens(col_norm)
+    score = 0.0
+    if col_norm and re.search(rf"\b{re.escape(col_norm)}\b", q_lower):
+        score += 120.0
+    overlap = len(q_tokens & col_tokens)
+    if overlap:
+        score += 45.0 * overlap
+    for pattern, targets in synonym_groups:
+        if pattern.search(q_lower):
+            for idx, kw in enumerate(targets):
+                if kw in col_norm or kw in col_tokens:
+                    score += max(25.0, 55.0 - idx * 5.0)
+                    break
+    return score
+
+
+def _infer_planner_schema(
+    columns: list[dict[str, Any]],
+    compact_context: dict[str, Any] | None = None,
+    categorical_samples: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_ctx = compact_context if isinstance(compact_context, dict) else {}
+    ctx = raw_ctx.get("context") if isinstance(raw_ctx.get("context"), dict) else raw_ctx
+    top_cats = ctx.get("top_categories", {}) if isinstance(ctx.get("top_categories"), dict) else {}
+    num_sum = ctx.get("numeric_summary", {}) if isinstance(ctx.get("numeric_summary"), dict) else {}
+    cat_top_list = ctx.get("categorical_top_values") if isinstance(ctx.get("categorical_top_values"), list) else []
+    samples = categorical_samples if isinstance(categorical_samples, dict) else {}
+    if not samples and isinstance(raw_ctx.get("query_schema"), dict):
+        samples = raw_ctx["query_schema"].get("categorical_samples", {}) or {}
+
+    summary_block = ctx.get("summary") if isinstance(ctx.get("summary"), dict) else {}
+    primary_metric = str(ctx.get("primary_metric") or summary_block.get("primary_metric") or "").strip()
+    currency_info = ctx.get("currency") if isinstance(ctx.get("currency"), dict) else {}
+    if not currency_info and isinstance(evidence, dict) and isinstance(evidence.get("currency"), dict):
+        currency_info = evidence["currency"]
+    currency_symbol = str(currency_info.get("symbol") or "").strip()
+    if not currency_symbol and currency_info.get("code"):
+        currency_symbol = {"USD": "$", "GBP": "£", "EUR": "€", "INR": "₹", "JPY": "¥", "CAD": "C$", "AUD": "A$", "BRL": "R$"}.get(
+            str(currency_info["code"]).upper(), ""
+        )
+
+    measures: list[dict[str, Any]] = []
+    dimensions: list[dict[str, Any]] = []
+    timestamps: list[dict[str, Any]] = []
+    identifiers: list[dict[str, Any]] = []
+    flag_cols: list[dict[str, Any]] = []
+    all_visible: list[dict[str, Any]] = []
+
+    num_types = ("INT", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "REAL")
+    date_types = ("DATE", "TIMESTAMP", "DATETIME", "TIME")
+    id_re = re.compile(r"(^id$|_id$|^id_|sku|code$|invoice|order_no|customer_id|client_id|user_id|account_id|member_id|patient_id|transaction_id|ticket_id)")
+    date_name_re = re.compile(r"(date|timestamp|created_at|updated_at|invoice_date|order_date|signup|period|month|week|day)")
+    flag_re = re.compile(r"(churn|return|cancel|refund|attrit|void|fraud|default|status|outcome|state|is_)")
+    biz_dim_re = re.compile(r"(country|region|state|city|category|segment|channel|department|division|plan|tier|contract|product|type|gender|industry|payment|shipping|market)")
+    geo_noise_re = re.compile(r"(lat|lon|lng|latitude|longitude|zip|postal)")
+
+    for col in columns:
+        name = str(col.get("name") or "").strip()
+        if not name or _planner_is_internal(name):
+            continue
+        dtype = str(col.get("type") or "").upper()
+        role = _planner_role(name, col)
+        name_snake = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+        card = col.get("cardinality")
+        if card is None and isinstance(top_cats.get(name), dict):
+            card = top_cats[name].get("distinct_count") or top_cats[name].get("cardinality")
+        if card is None and isinstance(samples.get(name), list):
+            sample_list = samples[name]
+            if len(sample_list) >= 2:
+                # categorical_samples only includes columns with 2 <= cardinality <= 50
+                card = len(sample_list) if len(sample_list) < 10 else 25
+        card_int = int(card) if isinstance(card, (int, float)) and not isinstance(card, bool) else None
+
+        meta = {
+            "name": name,
+            "type": dtype,
+            "role": role,
+            "snake": name_snake,
+            "cardinality": card_int,
+            "samples": samples.get(name, []),
+        }
+        all_visible.append(meta)
+
+        is_date_type = any(t in dtype for t in date_types)
+        is_num_type = any(t in dtype for t in num_types)
+        is_bool_type = "BOOL" in dtype
+
+        if is_date_type or role in {"time", "date", "datetime", "timestamp"} or (not is_num_type and date_name_re.search(name_snake) and "day" not in name_snake):
+            # Prefer true DATE/TIMESTAMP columns first
+            meta["date_rank"] = 2 if is_date_type else 1
+            timestamps.append(meta)
+            continue
+
+        if role == "identifier" or (id_re.search(name_snake) and not re.search(r"(amount|total|revenue|price|qty|quantity|count|rate|pct)", name_snake)):
+            identifiers.append(meta)
+            # Customer / entity identifiers can also participate when explicitly queried
+            continue
+
+        if flag_re.search(name_snake):
+            flag_cols.append(meta)
+
+        if is_num_type and not is_bool_type:
+            if geo_noise_re.search(name_snake) or name_snake == "year":
+                continue
+            rank = 0.0
+            if primary_metric and name.lower() == primary_metric.lower():
+                rank += 200.0
+            if re.search(r"(revenue|sales|gmv|amount|mrr|arr|profit|value|income|bookings)", name_snake):
+                rank += 80.0
+            elif re.search(r"(quantity|qty|units|cost|price|spend)", name_snake):
+                rank += 40.0
+            if name in num_sum:
+                rank += 20.0
+            meta["metric_rank"] = rank
+            measures.append(meta)
+            if card_int is not None and 2 <= card_int <= 12 and re.search(r"(rating|tier|level|class|grade|score|flag|churn)", name_snake):
+                dimensions.append(meta)
+            continue
+
+        if role == "free_text":
+            continue
+        if role in {"pii", "sensitive"} or re.search(r"(email|phone|ssn|password|token|address|street)", name_snake):
+            continue
+        if card_int is not None and card_int < 2:
+            continue
+        dim_rank = 0.0
+        if card_int is not None:
+            if 2 <= card_int <= 50:
+                dim_rank += 100.0 - abs(card_int - 10) * 0.5
+            else:
+                dim_rank -= 80.0
+        else:
+            dim_rank += 30.0
+        if biz_dim_re.search(name_snake):
+            dim_rank += 35.0
+        if re.search(r"(description|title|name|comment|note|reason)", name_snake) and (card_int is None or card_int > 50):
+            dim_rank -= 60.0
+        meta["dim_rank"] = dim_rank
+        dimensions.append(meta)
+
+    timestamps.sort(key=lambda x: (-x.get("date_rank", 0), x["name"]))
+    measures.sort(key=lambda x: (-x.get("metric_rank", 0), x["name"]))
+    dimensions.sort(key=lambda x: (-x.get("dim_rank", 0), x["name"]))
+
+    # Rank customer/entity identifier separately from order/invoice identifier
+    cust_ids = sorted(
+        identifiers,
+        key=lambda x: (
+            -(3 if re.search(r"(customer|client|account|user|member|patient|employee)", x["snake"]) else
+              1 if not re.search(r"(invoice|order|line|row|seq|stock|sku)", x["snake"]) else 0),
+            x["name"],
+        ),
+    )
+
+    return {
+        "measures": measures,
+        "dimensions": dimensions,
+        "timestamps": timestamps,
+        "identifiers": cust_ids,
+        "flag_cols": flag_cols,
+        "all_visible": all_visible,
+        "primary_metric": measures[0]["name"] if measures else primary_metric or None,
+        "currency_symbol": currency_symbol,
+    }
+
+
+def _detect_value_filters(
+    q_lower: str,
+    schema: dict[str, Any],
+    exclude_col: str | None = None,
+) -> list[tuple[str, str]]:
+    """Detect explicit categorical filter literals mentioned in the user prompt."""
+    matches_by_col: dict[str, tuple[int, str]] = {}
+    for col in schema.get("dimensions", []):
+        cname = col["name"]
+        if exclude_col and cname == exclude_col:
+            continue
+        for val in col.get("samples") or []:
+            v_str = str(val or "").strip()
+            if len(v_str) < 2 or v_str.lower() in _STOP_FILTER_WORDS:
+                continue
+            if len(v_str) == 2 and v_str.lower() not in {"no", "us", "uk"}:
+                continue
+            if re.search(rf"\b{re.escape(v_str.lower())}\b", q_lower):
+                prev = matches_by_col.get(cname)
+                if prev is None or len(v_str) > prev[0]:
+                    matches_by_col[cname] = (len(v_str), v_str)
+    # Sort longest match first and keep distinct-column filters up to 3 clauses
+    ordered = sorted(
+        ((cname, pair[1], pair[0]) for cname, pair in matches_by_col.items()),
+        key=lambda item: (-item[2], item[0]),
+    )
+    return [(cname, val) for cname, val, _ in ordered[:3]]
+
+
+def _detect_value_filter(q_lower: str, schema: dict[str, Any], exclude_col: str | None = None) -> tuple[str, str] | None:
+    """Detect single best categorical filter literal mentioned in the user prompt."""
+    filters = _detect_value_filters(q_lower, schema, exclude_col=exclude_col)
+    return filters[0] if filters else None
+
+
+def _pick_metric_for_question(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) -> str | None:
+    name, _, _ = _pick_metric_spec(q_lower, q_tokens, schema)
+    return name
+
+
+def _pick_metric_spec(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) -> tuple[str | None, str | None, str]:
+    """Resolve best metric column or derived (quantity * price) SQL expression for the prompt."""
+    measures = schema.get("measures") or []
+    if not measures:
+        return None, None, "Value"
+
+    def _mlabel(col: str) -> str:
+        return re.sub(r"[_\-]+", " ", str(col or "Value")).strip().title()
+
+    best_col = measures[0]["name"]
+    best_raw_score = -1.0
+    best_total = -1.0
+    for idx, m in enumerate(measures):
+        sc = _col_match_score(q_lower, q_tokens, m["name"], _MEASURE_SYNONYM_PATTERNS)
+        total = sc + (5.0 if idx == 0 else 0.0)
+        if total > best_total:
+            best_total = total
+            best_raw_score = sc
+            best_col = m["name"]
+
+    # If the dataset lacks an explicit revenue/sales column but contains both quantity and unit-price
+    # columns (e.g. Online Retail II), compute Quantity * Price automatically when revenue/sales/gmv
+    # or general KPI/breakdown analysis is requested (and user didn't explicitly ask for raw price/qty).
+    has_explicit_revenue = any(
+        re.search(r"(revenue|sales|gmv|turnover|mrr|arr|bookings|amount|total_value|payment_value)", m["snake"])
+        for m in measures
+    )
+    if not has_explicit_revenue:
+        qty_col = next(
+            (m["name"] for m in measures if re.fullmatch(r"(quantity|qty|units|unit_qty|units_sold)", m["snake"])),
+            None,
+        )
+        price_col = next(
+            (m["name"] for m in measures if re.fullmatch(r"(price|unit_price|unitprice|item_price|unit_rate)", m["snake"])),
+            None,
+        )
+        explicitly_asks_qty_or_price = bool(re.search(r"\b(quantity|qty|units|unit\s*price|price)\b", q_lower))
+        asks_revenue_or_exec = bool(
+            re.search(r"\b(revenue|sales|gmv|turnover|risk|risks|kpi|kpis|summary|summarize|overview|rfm|cohort|trend|monthly|return|returns|cancel|cancelled|canceled|cancellation|refund|refunds|leakage)\b", q_lower)
+        )
+        if qty_col and price_col and not explicitly_asks_qty_or_price and (asks_revenue_or_exec or best_raw_score < 40.0):
+            expr = f"(TRY_CAST({_q_ident(qty_col)} AS DOUBLE) * TRY_CAST({_q_ident(price_col)} AS DOUBLE))"
+            return "revenue", expr, "Revenue"
+
+    return best_col, _q_ident(best_col), _mlabel(best_col)
+
+
+def _pick_dimension_for_question(
+    q_lower: str,
+    q_tokens: set[str],
+    schema: dict[str, Any],
+    *,
+    allow_high_card_explicit: bool = True,
+) -> dict[str, Any] | None:
+    candidates: list[dict[str, Any]] = list(schema.get("dimensions") or [])
+    if allow_high_card_explicit:
+        candidates.extend(schema.get("identifiers") or [])
+        for c in schema.get("all_visible") or []:
+            if c not in candidates and c.get("role") in {"free_text", "dimension", "category"}:
+                candidates.append(c)
+
+    # Disambiguate "top <DIMENSION> by <METRIC>" vs "<METRIC> by <DIMENSION>"
+    top_before_by = re.search(
+        r"\b(?:top|bottom|best|worst|leading|highest|lowest|first|rank(?:ed)?)(?:\s+\d{1,2})?\s+(?P<dim_part>.+?)\s+\b(?:by|across|for|per)\b",
+        q_lower,
+    )
+    after_by = re.search(r"\bby\s+(?P<after_part>[a-z0-9_ ]+?)(?:[?!.]|$)", q_lower)
+    dim_part_tokens = _norm_tokens(top_before_by.group("dim_part")) if top_before_by else set()
+    after_part_tokens = _norm_tokens(after_by.group("after_part")) if after_by else set()
+
+    best_explicit: tuple[float, dict[str, Any]] | None = None
+    for c in candidates:
+        sc = _col_match_score(q_lower, q_tokens, c["name"], _DIM_SYNONYM_PATTERNS)
+        c_tokens = _norm_tokens(re.sub(r"[^a-z0-9]+", " ", c["name"].lower()))
+        if dim_part_tokens and c_tokens and (c_tokens & dim_part_tokens):
+            sc += 100.0 * len(c_tokens & dim_part_tokens)
+        elif dim_part_tokens and after_part_tokens and c_tokens and (c_tokens <= after_part_tokens):
+            sc -= 80.0
+        if sc >= 35.0:
+            # Boost low/medium cardinality business dims over huge free-text on close matches
+            card = c.get("cardinality")
+            bonus = 8.0 if (card is not None and 2 <= card <= 50) else 0.0
+            if best_explicit is None or (sc + bonus) > best_explicit[0]:
+                best_explicit = (sc + bonus, c)
+    if best_explicit is not None:
+        return best_explicit[1]
+
+    # Default highest-signal business dimension strictly 2 <= cardinality <= 50 when known
+    dims = schema.get("dimensions") or []
+    bounded = [d for d in dims if d.get("cardinality") is None or 2 <= int(d["cardinality"]) <= 50]
+    return bounded[0] if bounded else (dims[0] if dims else None)
+
+
+def plan_deterministic_analytical_sql(
+    question: str,
+    columns: list[dict[str, Any]],
+    *,
+    compact_context: dict[str, Any] | None = None,
+    categorical_samples: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Plan a valid, read-only DuckDB analytical SQL query from question intent + semantic schema."""
+    q_clean = " ".join(str(question or "").split()).strip()
+    if not q_clean or not columns:
+        return None
+    q_lower = q_clean.lower()
+    q_tokens = _norm_tokens(q_lower)
+
+    schema = _infer_planner_schema(columns, compact_context=compact_context, categorical_samples=categorical_samples, evidence=evidence)
+    if not schema["all_visible"]:
+        return None
+
+    metric, qm, metric_label = _pick_metric_spec(q_lower, q_tokens, schema)
+    timestamps = schema.get("timestamps") or []
+    time_col = timestamps[0]["name"] if timestamps else None
+    identifiers = schema.get("identifiers") or []
+    entity_col = identifiers[0]["name"] if identifiers else None
+    flag_cols = schema.get("flag_cols") or []
+    unit_hint = schema.get("currency_symbol") or ""
+    if metric and re.search(r"(qty|quantity|units|count|age|tenure|days|score|rating)", metric.lower()):
+        unit_hint = ""
+
+    def m_label(col: str | None) -> str:
+        return re.sub(r"[_\-]+", " ", str(col or "Value")).strip().title()
+
+    # 1. Missing / Data Quality Intent
+    if re.search(r"\b(missing|null|nulls|empty|incomplete|completeness|quality|duplicate|duplicates|unattributed)\b", q_lower):
+        inspect_cols = []
+        seen_c: set[str] = set()
+        for bucket in (identifiers[:2], timestamps[:1], schema["measures"][:3], schema["dimensions"][:4]):
+            for item in bucket:
+                if item["name"] not in seen_c:
+                    seen_c.add(item["name"])
+                    inspect_cols.append(item["name"])
+        if not inspect_cols:
+            inspect_cols = [c["name"] for c in schema["all_visible"][:8]]
+        unions = []
+        for cname in inspect_cols[:8]:
+            qc = _q_ident(cname)
+            extra_val = (
+                f", ROUND(COALESCE(SUM(CASE WHEN {qc} IS NULL OR TRIM(CAST({qc} AS VARCHAR)) = '' THEN {qm} ELSE 0 END), 0), 2)"
+                if qm else ", 0.0"
+            )
+            unions.append(
+                f"SELECT {_q_lit(cname)} AS \"Column\", "
+                f"COUNT(*) AS \"Total Rows\", "
+                f"SUM(CASE WHEN {qc} IS NOT NULL AND TRIM(CAST({qc} AS VARCHAR)) <> '' THEN 1 ELSE 0 END) AS \"Populated\", "
+                f"SUM(CASE WHEN {qc} IS NULL OR TRIM(CAST({qc} AS VARCHAR)) = '' THEN 1 ELSE 0 END) AS \"Missing Rows\", "
+                f"ROUND(100.0 * SUM(CASE WHEN {qc} IS NULL OR TRIM(CAST({qc} AS VARCHAR)) = '' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS \"Missing (%)\""
+                f"{extra_val} AS \"Unattributed {metric_label}\" "
+                f"FROM active_dataset"
+            )
+        sql = " ".join(["WITH q AS (", " UNION ALL ".join(unions), ') SELECT * FROM q ORDER BY "Missing Rows" DESC, "Column" ASC'])
+        return {
+            "intent": "missing_quality",
+            "sql": sql,
+            "title": "Data Completeness & Unattributed Impact",
+            "metric": metric,
+            "dimension": None,
+            "time_col": time_col,
+            "grain": None,
+            "top_n": len(inspect_cols[:8]),
+            "unit_hint": unit_hint,
+        }
+
+    # 2. Outliers / Anomalies Intent
+    if qm and re.search(r"\b(outlier|outliers|anomal(?:y|ies)|spike|spikes|extreme|unusual|abnormal|iqr)\b", q_lower):
+        ml = metric_label
+        dim = _pick_dimension_for_question(q_lower, q_tokens, schema, allow_high_card_explicit=False)
+        dim_select = f"COALESCE(CAST({_q_ident(dim['name'])} AS VARCHAR), 'Unassigned')" if dim else "'Overall Dataset'"
+        sql = (
+            f"WITH base AS ("
+            f" SELECT {dim_select} AS segment, {qm} AS val FROM active_dataset WHERE {qm} IS NOT NULL"
+            f"), stats AS ("
+            f" SELECT COUNT(*) AS n_rows,"
+            f" QUANTILE_CONT(val, 0.25) AS q1,"
+            f" QUANTILE_CONT(val, 0.50) AS med,"
+            f" QUANTILE_CONT(val, 0.75) AS q3,"
+            f" COALESCE(SUM(val), 0) AS grand_total FROM base"
+            f"), bounds AS ("
+            f" SELECT *, (q3 - q1) AS iqr,"
+            f" (q3 + 1.5 * (q3 - q1)) AS hi_fence,"
+            f" (q1 - 1.5 * (q3 - q1)) AS lo_fence FROM stats"
+            f"), flagged AS ("
+            f" SELECT base.segment, base.val, b.n_rows, b.grand_total, b.hi_fence, b.lo_fence"
+            f" FROM base CROSS JOIN bounds b"
+            f" WHERE b.iqr > 0 AND (base.val > b.hi_fence OR base.val < b.lo_fence)"
+            f") "
+            f"SELECT segment AS \"{(m_label(dim['name']) if dim else 'Scope')}\", "
+            f"COUNT(*) AS \"Outlier Rows\", "
+            f"ROUND(100.0 * COUNT(*) / NULLIF(MAX(n_rows), 0), 2) AS \"Row Share (%)\", "
+            f"ROUND(SUM(val), 2) AS \"Outlier {ml}\", "
+            f"ROUND(MAX(val), 2) AS \"Peak {ml}\", "
+            f"ROUND(MAX(hi_fence), 2) AS \"Upper IQR Fence\", "
+            f"ROUND(100.0 * SUM(val) / NULLIF(MAX(grand_total), 0), 2) AS \"Value Share (%)\" "
+            f"FROM flagged GROUP BY 1 ORDER BY COUNT(*) DESC, SUM(ABS(val)) DESC LIMIT 10"
+        )
+        return {
+            "intent": "anomalies",
+            "sql": sql,
+            "title": f"{ml} Outlier & Extreme Value Analysis",
+            "metric": metric,
+            "dimension": dim["name"] if dim else None,
+            "time_col": time_col,
+            "grain": None,
+            "top_n": 10,
+            "unit_hint": unit_hint,
+        }
+
+    # 3. Return / Cancellation / Churn Rate Intent
+    if re.search(r"\b(return|returns|cancel|cancelled|canceled|cancellation|refund|refunds|void|chargeback|churn|churned|attrition|leakage|negative)\b", q_lower):
+        ml = metric_label
+        flag_c = flag_cols[0]["name"] if flag_cols else None
+        if flag_c and not re.search(r"\b(negative|reversal)\b", q_lower):
+            qf = _q_ident(flag_c)
+            filters = _detect_value_filters(q_lower, schema, exclude_col=flag_c)
+            filter_sql = " AND ".join(
+                f"LOWER(CAST({_q_ident(fc)} AS VARCHAR)) = LOWER({_q_lit(fv)})"
+                for fc, fv in filters
+            )
+            where_clause = f" WHERE {filter_sql}" if filter_sql else ""
+            val_expr = f", ROUND(COALESCE(SUM({qm}), 0), 2) AS \"Total {ml}\", ROUND(100.0 * COALESCE(SUM({qm}), 0) / NULLIF((SELECT SUM({qm}) FROM active_dataset{where_clause + (' AND ' if where_clause else ' WHERE ')}{qm} IS NOT NULL), 0), 2) AS \"Value Share (%)\"" if qm else ""
+            sql = (
+                f"WITH tot AS (SELECT COUNT(*) AS n_all FROM active_dataset{where_clause}) "
+                f"SELECT COALESCE(CAST({qf} AS VARCHAR), 'Unknown') AS \"{m_label(flag_c)}\", "
+                f"COUNT(*) AS \"Records\", "
+                f"ROUND(100.0 * COUNT(*) / NULLIF((SELECT n_all FROM tot), 0), 2) AS \"Row Rate (%)\""
+                f"{val_expr} "
+                f"FROM active_dataset{where_clause} GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 12"
+            )
+            return {
+                "intent": "return_cancel_rate",
+                "sql": sql,
+                "title": f"{m_label(flag_c)} Rate & Impact Breakdown",
+                "metric": metric,
+                "dimension": flag_c,
+                "time_col": time_col,
+                "grain": None,
+                "top_n": 12,
+                "unit_hint": unit_hint,
+            }
+        if qm:
+            qty_col = next((m["name"] for m in schema["measures"] if re.search(r"(qty|quantity|units)", m["snake"])), None)
+            cond = f"(val < 0 OR qty_v < 0)" if qty_col else f"val < 0"
+            qty_sel = f", {_q_ident(qty_col)} AS qty_v" if qty_col else ""
+            sql = (
+                f"WITH base AS (SELECT {qm} AS val{qty_sel} FROM active_dataset WHERE {qm} IS NOT NULL), "
+                f"classified AS ("
+                f" SELECT CASE WHEN {cond} THEN 'Reversed / Return / Negative' ELSE 'Completed / Positive' END AS bucket, val"
+                f" FROM base"
+                f"), tot AS (SELECT COUNT(*) AS n_all, SUM(ABS(val)) AS abs_all FROM classified) "
+                f"SELECT bucket AS \"Outcome\", COUNT(*) AS \"Records\", "
+                f"ROUND(100.0 * COUNT(*) / NULLIF((SELECT n_all FROM tot), 0), 2) AS \"Row Share (%)\", "
+                f"ROUND(SUM(val), 2) AS \"Net {ml}\", "
+                f"ROUND(SUM(ABS(val)), 2) AS \"Gross Exposure\", "
+                f"ROUND(100.0 * SUM(ABS(val)) / NULLIF((SELECT abs_all FROM tot), 0), 2) AS \"Value Share (%)\" "
+                f"FROM classified GROUP BY 1 ORDER BY COUNT(*) DESC"
+            )
+            return {
+                "intent": "return_cancel_rate",
+                "sql": sql,
+                "title": "Return / Cancellation & Reversal Exposure",
+                "metric": metric,
+                "dimension": None,
+                "time_col": time_col,
+                "grain": None,
+                "top_n": 5,
+                "unit_hint": unit_hint,
+            }
+
+    # 4. Risk Summary Intent
+    if re.search(r"\b(risk|risks|vulnerab|exposure|warning|warnings|alert|alerts|caveat|issue|issues|weakness)\b", q_lower):
+        dim = _pick_dimension_for_question(q_lower, q_tokens, schema, allow_high_card_explicit=False)
+        ctes: list[str] = []
+        selects: list[str] = []
+        if qm and dim:
+            qd = _q_ident(dim["name"])
+            ml = metric_label
+            ctes.append(
+                f"r_conc AS ("
+                f"SELECT 'Concentration Risk' AS \"Risk Area\", "
+                f"'Top ' || {_q_lit(m_label(dim['name']))} || ' (' || COALESCE((SELECT CAST({qd} AS VARCHAR) FROM active_dataset WHERE {qd} IS NOT NULL AND {qm} IS NOT NULL GROUP BY {qd} ORDER BY SUM({qm}) DESC LIMIT 1), 'N/A') || ')' AS \"Indicator\", "
+                f"ROUND(100.0 * COALESCE((SELECT SUM({qm}) FROM active_dataset WHERE {qd} IS NOT NULL AND {qm} IS NOT NULL GROUP BY {qd} ORDER BY SUM({qm}) DESC LIMIT 1), 0) / NULLIF((SELECT SUM({qm}) FROM active_dataset WHERE {qm} IS NOT NULL), 0), 2) AS \"Share (%)\", "
+                f"ROUND(COALESCE((SELECT SUM({qm}) FROM active_dataset WHERE {qd} IS NOT NULL AND {qm} IS NOT NULL GROUP BY {qd} ORDER BY SUM({qm}) DESC LIMIT 1), 0), 2) AS \"Exposure ({ml})\" "
+                f"FROM active_dataset LIMIT 1)"
+            )
+            selects.append("SELECT * FROM r_conc")
+        if entity_col:
+            qe = _q_ident(entity_col)
+            qm_val = f"ROUND(COALESCE(SUM(CASE WHEN {qe} IS NULL OR TRIM(CAST({qe} AS VARCHAR)) = '' THEN {qm} ELSE 0 END), 0), 2)" if qm else "0.0"
+            ctes.append(
+                f"r_unattr AS ("
+                f"SELECT 'Unattributed Records' AS \"Risk Area\", "
+                f"'Missing ' || {_q_lit(m_label(entity_col))} AS \"Indicator\", "
+                f"ROUND(100.0 * SUM(CASE WHEN {qe} IS NULL OR TRIM(CAST({qe} AS VARCHAR)) = '' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS \"Share (%)\", "
+                f"{qm_val} AS \"Exposure ({metric_label})\" FROM active_dataset)"
+            )
+            selects.append("SELECT * FROM r_unattr")
+        if qm:
+            ml = metric_label
+            ctes.append(
+                f"r_neg AS ("
+                f"SELECT 'Reversal / Negative Flow' AS \"Risk Area\", "
+                f"'Negative ' || {_q_lit(ml)} || ' Records' AS \"Indicator\", "
+                f"ROUND(100.0 * SUM(CASE WHEN {qm} < 0 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS \"Share (%)\", "
+                f"ROUND(COALESCE(SUM(CASE WHEN {qm} < 0 THEN ABS({qm}) ELSE 0 END), 0), 2) AS \"Exposure ({ml})\" FROM active_dataset)"
+            )
+            selects.append("SELECT * FROM r_neg")
+            ctes.append(
+                f"r_out AS ("
+                f"WITH mv AS (SELECT {qm} AS val FROM active_dataset WHERE {qm} IS NOT NULL), "
+                f"f AS (SELECT QUANTILE_CONT(val, 0.75) + 1.5 * (QUANTILE_CONT(val, 0.75) - QUANTILE_CONT(val, 0.25)) AS hi FROM mv) "
+                f"SELECT 'Extreme Value Skew' AS \"Risk Area\", "
+                f"'Values Above Upper IQR Fence' AS \"Indicator\", "
+                f"ROUND(100.0 * COALESCE((SELECT COUNT(*) FROM mv CROSS JOIN f WHERE val > hi), 0) / NULLIF((SELECT COUNT(*) FROM active_dataset), 0), 2) AS \"Share (%)\", "
+                f"ROUND(COALESCE((SELECT SUM(val) FROM mv CROSS JOIN f WHERE val > hi), 0), 2) AS \"Exposure ({ml})\" FROM active_dataset LIMIT 1)"
+            )
+            selects.append("SELECT * FROM r_out")
+        if ctes and selects:
+            sql = "WITH " + ", ".join(ctes) + " " + " UNION ALL ".join(selects)
+            return {
+                "intent": "risk_summary",
+                "sql": sql,
+                "title": "Dataset Risk & Concentration Audit",
+                "metric": metric,
+                "dimension": dim["name"] if dim else None,
+                "time_col": time_col,
+                "grain": None,
+                "top_n": len(selects),
+                "unit_hint": unit_hint,
+            }
+
+    # 5. Customer / RFM / Entity Segments Intent
+    if qm and entity_col and (
+        re.search(r"\b(rfm|cohort|loyal|loyalty|champion|hibernat|repeat|retention)\b", q_lower)
+        or (re.search(r"\b(customer|client|account|user|patient|member)s?\s+(segment|segments|tier|tiers|value|distribution)\b", q_lower))
+    ):
+        qe = _q_ident(entity_col)
+        ml = metric_label
+        if time_col:
+            qt = _q_ident(time_col)
+            sql = (
+                f"WITH ts_ref AS (SELECT MAX(TRY_CAST({qt} AS TIMESTAMP)) AS max_ts FROM active_dataset), "
+                f"cust AS ("
+                f" SELECT CAST({qe} AS VARCHAR) AS eid, COUNT(*) AS freq, COALESCE(SUM({qm}), 0) AS monetary,"
+                f" GREATEST(0, COALESCE(DATEDIFF('day', MAX(TRY_CAST({qt} AS TIMESTAMP)), (SELECT max_ts FROM ts_ref)), 0)) AS rec_days"
+                f" FROM active_dataset WHERE {qe} IS NOT NULL AND TRIM(CAST({qe} AS VARCHAR)) <> '' AND {qm} IS NOT NULL GROUP BY 1"
+                f"), scored AS ("
+                f" SELECT *, NTILE(4) OVER (ORDER BY rec_days DESC) AS r_s,"
+                f" NTILE(4) OVER (ORDER BY freq ASC) AS f_s,"
+                f" NTILE(4) OVER (ORDER BY monetary ASC) AS m_s FROM cust"
+                f"), seg AS ("
+                f" SELECT *, CASE"
+                f" WHEN r_s >= 3 AND f_s >= 3 AND m_s >= 3 THEN 'Champions'"
+                f" WHEN f_s >= 3 AND m_s >= 2 THEN 'Loyal High-Frequency'"
+                f" WHEN r_s >= 3 AND f_s <= 2 THEN 'Recent / Promising'"
+                f" WHEN r_s <= 2 AND m_s >= 3 THEN 'At-Risk High Value'"
+                f" WHEN r_s = 1 AND f_s = 1 THEN 'Hibernating / Low-Freq'"
+                f" ELSE 'Mid-Tier Occasional' END AS segment FROM scored"
+                f"), tot AS (SELECT COUNT(*) AS n_ent, SUM(monetary) AS v_ent FROM seg) "
+                f"SELECT segment AS \"Segment\", COUNT(*) AS \"Entities\", "
+                f"ROUND(100.0 * COUNT(*) / NULLIF((SELECT n_ent FROM tot), 0), 2) AS \"Entity Share (%)\", "
+                f"ROUND(SUM(monetary), 2) AS \"Total {ml}\", "
+                f"ROUND(AVG(monetary), 2) AS \"Avg {ml}\", "
+                f"ROUND(AVG(freq), 1) AS \"Avg Freq\", "
+                f"ROUND(AVG(rec_days), 0) AS \"Avg Recency (Days)\", "
+                f"ROUND(100.0 * SUM(monetary) / NULLIF((SELECT v_ent FROM tot), 0), 2) AS \"Value Share (%)\" "
+                f"FROM seg GROUP BY 1 ORDER BY SUM(monetary) DESC"
+            )
+        else:
+            sql = (
+                f"WITH cust AS ("
+                f" SELECT CAST({qe} AS VARCHAR) AS eid, COUNT(*) AS freq, COALESCE(SUM({qm}), 0) AS monetary"
+                f" FROM active_dataset WHERE {qe} IS NOT NULL AND TRIM(CAST({qe} AS VARCHAR)) <> '' AND {qm} IS NOT NULL GROUP BY 1"
+                f"), scored AS ("
+                f" SELECT *, NTILE(4) OVER (ORDER BY monetary ASC) AS tier_num FROM cust"
+                f"), seg AS ("
+                f" SELECT *, CASE tier_num WHEN 4 THEN 'Top Quartile (VIP)' WHEN 3 THEN 'Upper-Mid Tier' WHEN 2 THEN 'Lower-Mid Tier' ELSE 'Occasional / Entry' END AS segment FROM scored"
+                f"), tot AS (SELECT COUNT(*) AS n_ent, SUM(monetary) AS v_ent FROM seg) "
+                f"SELECT segment AS \"Segment\", COUNT(*) AS \"Entities\", "
+                f"ROUND(100.0 * COUNT(*) / NULLIF((SELECT n_ent FROM tot), 0), 2) AS \"Entity Share (%)\", "
+                f"ROUND(SUM(monetary), 2) AS \"Total {ml}\", "
+                f"ROUND(AVG(monetary), 2) AS \"Avg {ml}\", "
+                f"ROUND(AVG(freq), 1) AS \"Avg Freq\", "
+                f"ROUND(100.0 * SUM(monetary) / NULLIF((SELECT v_ent FROM tot), 0), 2) AS \"Value Share (%)\" "
+                f"FROM seg GROUP BY 1 ORDER BY SUM(monetary) DESC"
+            )
+        return {
+            "intent": "rfm_segments",
+            "sql": sql,
+            "title": f"{m_label(entity_col)} Value & RFM Segmentation",
+            "metric": metric,
+            "dimension": entity_col,
+            "time_col": time_col,
+            "grain": None,
+            "top_n": 6,
+            "unit_hint": unit_hint,
+        }
+
+    # 6. Time Trend Intent
+    if time_col and re.search(r"\b(month|monthly|week|weekly|quarter|quarterly|year|yearly|annual|daily|trend|trends|over time|time series|growth|mom|yoy|season|seasonal|peak|trough)\b", q_lower):
+        grain = "month"
+        fmt = "%Y-%m"
+        if re.search(r"\b(year|yearly|annual|yoy)\b", q_lower) and not re.search(r"\bmonth", q_lower):
+            grain, fmt = "year", "%Y"
+        elif re.search(r"\b(quarter|quarterly|qtr)\b", q_lower):
+            grain, fmt = "quarter", "%Y-%m"
+        elif re.search(r"\b(week|weekly)\b", q_lower):
+            grain, fmt = "week", "%Y-%m-%d"
+        elif re.search(r"\b(day|daily)\b", q_lower):
+            grain, fmt = "day", "%Y-%m-%d"
+
+        qt = _q_ident(time_col)
+        filters = _detect_value_filters(q_lower, schema)
+        where_extra = "".join(
+            f" AND LOWER(CAST({_q_ident(fc)} AS VARCHAR)) = LOWER({_q_lit(fv)})"
+            for fc, fv in filters
+        )
+
+        if qm:
+            ml = metric_label
+            period_expr = (
+                f"strftime(DATE_TRUNC('quarter', _ts), '%Y') || '-Q' || CAST(EXTRACT(quarter FROM DATE_TRUNC('quarter', _ts)) AS VARCHAR)"
+                if grain == "quarter" else f"strftime(DATE_TRUNC('{grain}', _ts), '{fmt}')"
+            )
+            sql = (
+                f"WITH base AS ("
+                f" SELECT TRY_CAST({qt} AS TIMESTAMP) AS _ts, {qm} AS _m"
+                f" FROM active_dataset WHERE TRY_CAST({qt} AS TIMESTAMP) IS NOT NULL{where_extra}"
+                f"), agg AS ("
+                f" SELECT DATE_TRUNC('{grain}', _ts) AS _p_ts, {period_expr} AS period,"
+                f" COUNT(*) AS records, ROUND(COALESCE(SUM(_m), 0), 2) AS total_val, ROUND(COALESCE(AVG(_m), 0), 2) AS avg_val"
+                f" FROM base GROUP BY 1, 2"
+                f"), wd AS ("
+                f" SELECT *, LAG(total_val) OVER (ORDER BY _p_ts) AS prev_val, SUM(total_val) OVER () AS g_tot FROM agg"
+                f"), rec AS ("
+                f" SELECT _p_ts, period AS \"Period\", records AS \"Records\", total_val AS \"Total {ml}\", avg_val AS \"Avg {ml}\","
+                f" ROUND(100.0 * (total_val - prev_val) / NULLIF(ABS(prev_val), 0), 2) AS \"Change (%)\","
+                f" ROUND(100.0 * total_val / NULLIF(g_tot, 0), 2) AS \"Share (%)\" FROM wd ORDER BY _p_ts DESC LIMIT 24"
+                f") SELECT \"Period\", \"Records\", \"Total {ml}\", \"Avg {ml}\", \"Change (%)\", \"Share (%)\" FROM rec ORDER BY \"Period\" ASC"
+            )
+        else:
+            sql = (
+                f"WITH base AS (SELECT TRY_CAST({qt} AS TIMESTAMP) AS _ts FROM active_dataset WHERE TRY_CAST({qt} AS TIMESTAMP) IS NOT NULL{where_extra}), "
+                f"agg AS (SELECT DATE_TRUNC('{grain}', _ts) AS _p_ts, strftime(DATE_TRUNC('{grain}', _ts), '{fmt}') AS period, COUNT(*) AS records FROM base GROUP BY 1, 2), "
+                f"rec AS (SELECT _p_ts, period AS \"Period\", records AS \"Records\", ROUND(100.0 * records / NULLIF(SUM(records) OVER (), 0), 2) AS \"Share (%)\" FROM agg ORDER BY _p_ts DESC LIMIT 24) "
+                f"SELECT \"Period\", \"Records\", \"Share (%)\" FROM rec ORDER BY \"Period\" ASC"
+            )
+        return {
+            "intent": "time_trend",
+            "sql": sql,
+            "title": f"{grain.title()} {metric_label} Trend" if qm else f"{grain.title()} Record Volume Trend",
+            "metric": metric,
+            "dimension": filters[0][0] if filters else None,
+            "time_col": time_col,
+            "grain": grain,
+            "top_n": 24,
+            "unit_hint": unit_hint,
+        }
+
+    # 7. Top / Bottom N or Breakdown by Dimension
+    n_match = re.search(r"\b(?:top|bottom|highest|lowest|best|worst|first|largest|smallest)\s+(\d{1,2})\b", q_lower)
+    is_bottom = bool(re.search(r"\b(bottom|lowest|worst|smallest|least|weakest)\b", q_lower))
+    is_top_n = bool(n_match or re.search(r"\b(top|bottom|highest|lowest|best|worst|largest|smallest|leading|most)\b", q_lower))
+    is_breakdown = bool(re.search(r"\b(by|breakdown|break down|per|across|split|compare|comparison|segment|category|mix|distribution|driver|drivers|vary|varies|variation)\b", q_lower))
+
+    dim = _pick_dimension_for_question(q_lower, q_tokens, schema, allow_high_card_explicit=True)
+    if (is_top_n or is_breakdown) and dim is not None:
+        top_n = max(1, min(25, int(n_match.group(1)))) if n_match else (5 if is_top_n else 10)
+        qd = _q_ident(dim["name"])
+        dl = m_label(dim["name"])
+        filters = _detect_value_filters(q_lower, schema, exclude_col=dim["name"])
+        where_parts = [f"{qd} IS NOT NULL", f"TRIM(CAST({qd} AS VARCHAR)) <> ''", f"LOWER(TRIM(CAST({qd} AS VARCHAR))) NOT IN ('nan', 'none', 'null')"]
+        for fc, fv in filters:
+            where_parts.append(f"LOWER(CAST({_q_ident(fc)} AS VARCHAR)) = LOWER({_q_lit(fv)})")
+        where_clause = " AND ".join(where_parts)
+        order_dir = "ASC" if is_bottom else "DESC"
+
+        if qm:
+            ml = metric_label
+            agg_fn = "AVG" if re.search(r"\b(average|avg|mean)\b", q_lower) and not re.search(r"\b(total|sum)\b", q_lower) else "SUM"
+            sql = (
+                f"WITH tot AS (SELECT SUM({qm}) AS g_tot FROM active_dataset WHERE {qm} IS NOT NULL AND {where_clause}), "
+                f"agg AS ("
+                f" SELECT CAST({qd} AS VARCHAR) AS seg, COUNT(*) AS records,"
+                f" ROUND(COALESCE(SUM({qm}), 0), 2) AS sum_val, ROUND(COALESCE(AVG({qm}), 0), 2) AS avg_val"
+                f" FROM active_dataset WHERE {qm} IS NOT NULL AND {where_clause} GROUP BY 1"
+                f") SELECT seg AS \"{dl}\", records AS \"Records\", "
+                f"sum_val AS \"Total {ml}\", avg_val AS \"Avg {ml}\", "
+                f"ROUND(100.0 * sum_val / NULLIF((SELECT g_tot FROM tot), 0), 2) AS \"Share (%)\" "
+                f"FROM agg ORDER BY {'avg_val' if agg_fn == 'AVG' else 'sum_val'} {order_dir} LIMIT {top_n}"
+            )
+        else:
+            sql = (
+                f"WITH tot AS (SELECT COUNT(*) AS n_tot FROM active_dataset WHERE {where_clause}) "
+                f"SELECT CAST({qd} AS VARCHAR) AS \"{dl}\", COUNT(*) AS \"Records\", "
+                f"ROUND(100.0 * COUNT(*) / NULLIF((SELECT n_tot FROM tot), 0), 2) AS \"Share (%)\" "
+                f"FROM active_dataset WHERE {where_clause} GROUP BY 1 ORDER BY COUNT(*) {order_dir} LIMIT {top_n}"
+            )
+        return {
+            "intent": "bottom_n" if is_bottom else ("top_n" if is_top_n else "breakdown"),
+            "sql": sql,
+            "title": f"{'Bottom' if is_bottom else 'Top'} {top_n} {dl} by {metric_label if qm else 'Records'}",
+            "metric": metric,
+            "dimension": dim["name"],
+            "time_col": time_col,
+            "grain": None,
+            "top_n": top_n,
+            "unit_hint": unit_hint,
+        }
+
+    # 8. Overall KPI Summary / Executive Snapshot / Health Check
+    is_kpi_summary_intent = bool(re.search(
+        r"\b(kpi|kpis|summary|summarize|summarise|overview|highlights|executive|profile|"
+        r"snapshot|dashboard|describe|health|overall|about\s+(?:this|the)\s+(?:dataset|data|run|business)|"
+        r"key\s+(?:metrics|findings|stats|numbers))\b",
+        q_lower,
+    ))
+    if not is_kpi_summary_intent:
+        return None
+    dim = _pick_dimension_for_question(q_lower, q_tokens, schema, allow_high_card_explicit=False)
+    kpi_rows: list[str] = ["SELECT 'Total Records' AS \"Metric\", CAST(COUNT(*) AS VARCHAR) AS \"Value\", 'All dataset records analyzed' AS \"Context\" FROM active_dataset"]
+    if entity_col:
+        qe = _q_ident(entity_col)
+        kpi_rows.append(
+            f"SELECT 'Unique {m_label(entity_col)}s' AS \"Metric\", CAST(COUNT(DISTINCT {qe}) AS VARCHAR) AS \"Value\", "
+            f"'Distinct non-null entities' AS \"Context\" FROM active_dataset WHERE {qe} IS NOT NULL"
+        )
+    if time_col:
+        qt = _q_ident(time_col)
+        kpi_rows.append(
+            f"SELECT 'Time Coverage' AS \"Metric\", "
+            f"COALESCE(strftime(MIN(TRY_CAST({qt} AS TIMESTAMP)), '%Y-%m-%d') || ' to ' || strftime(MAX(TRY_CAST({qt} AS TIMESTAMP)), '%Y-%m-%d'), 'N/A') AS \"Value\", "
+            f"'Observed date range' AS \"Context\" FROM active_dataset"
+        )
+    if qm:
+        ml = metric_label
+        kpi_rows.append(
+            f"SELECT 'Total {ml}' AS \"Metric\", CAST(ROUND(COALESCE(SUM({qm}), 0), 2) AS VARCHAR) AS \"Value\", "
+            f"'Net sum across dataset' AS \"Context\" FROM active_dataset"
+        )
+        kpi_rows.append(
+            f"SELECT 'Average {ml}' AS \"Metric\", CAST(ROUND(COALESCE(AVG({qm}), 0), 2) AS VARCHAR) AS \"Value\", "
+            f"'Mean per record' AS \"Context\" FROM active_dataset WHERE {qm} IS NOT NULL"
+        )
+        kpi_rows.append(
+            f"SELECT 'Median {ml}' AS \"Metric\", CAST(ROUND(COALESCE(QUANTILE_CONT({qm}, 0.5), 0), 2) AS VARCHAR) AS \"Value\", "
+            f"'Typical record (P50)' AS \"Context\" FROM active_dataset WHERE {qm} IS NOT NULL"
+        )
+    if qm and dim:
+        qd = _q_ident(dim["name"])
+        kpi_rows.append(
+            f"SELECT 'Leading {m_label(dim['name'])}' AS \"Metric\", "
+            f"COALESCE((SELECT CAST({qd} AS VARCHAR) || ' (' || CAST(ROUND(100.0 * SUM({qm}) / NULLIF((SELECT SUM({qm}) FROM active_dataset WHERE {qm} IS NOT NULL), 0), 1) AS VARCHAR) || '%)' "
+            f"FROM active_dataset WHERE {qd} IS NOT NULL AND {qm} IS NOT NULL GROUP BY {qd} ORDER BY SUM({qm}) DESC LIMIT 1), 'N/A') AS \"Value\", "
+            f"'Top segment share of total' AS \"Context\""
+        )
+    return {
+        "intent": "kpi_summary",
+        "sql": " UNION ALL ".join(kpi_rows),
+        "title": "Executive KPI Summary",
+        "metric": metric,
+        "dimension": dim["name"] if dim else None,
+        "time_col": time_col,
+        "grain": None,
+        "top_n": len(kpi_rows),
+        "unit_hint": unit_hint,
+    }
+
+
+def execute_planned_analytical_query(
+    question: str,
+    parquet_path: str | Path,
+    *,
+    compact_context: dict[str, Any] | None = None,
+    categorical_samples: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
+    columns: list[dict[str, Any]] | None = None,
+    timeout_seconds: float = 5.0,
+    row_limit: int = 30,
+) -> dict[str, Any] | None:
+    """Plan and run deterministic DuckDB analytical SQL for any dataset question."""
+    cols = list(columns or [])
+    if not cols and isinstance(compact_context, dict):
+        qs = compact_context.get("query_schema")
+        if isinstance(qs, dict) and isinstance(qs.get("columns"), list):
+            cols = [c for c in qs["columns"] if isinstance(c, dict)]
+        elif isinstance(compact_context.get("columns"), list):
+            cols = [{"name": str(c), "type": "VARCHAR"} if not isinstance(c, dict) else c for c in compact_context["columns"]]
+    plan = plan_deterministic_analytical_sql(
+        question,
+        cols,
+        compact_context=compact_context,
+        categorical_samples=categorical_samples,
+        evidence=evidence,
+    )
+    if not plan or not plan.get("sql"):
+        return None
+    try:
+        res = execute_read_only_analytical_query(
+            parquet_path,
+            plan["sql"],
+            timeout_seconds=timeout_seconds,
+            row_limit=row_limit,
+            columns=cols,
+        )
+        return {
+            "status": "ok",
+            "sql": plan["sql"],
+            "plan": plan,
+            "columns": res.get("columns", []),
+            "rows": res.get("rows", []),
+            "truncated": bool(res.get("truncated", False)),
+        }
+    except Exception:
+        return None
+
+
+def _fmt_cell(val: Any, col_name: str, unit_hint: str = "") -> str:
+    if val is None or (isinstance(val, float) and not math.isfinite(val)):
+        return "—"
+    c_low = col_name.lower()
+    if isinstance(val, bool):
+        return "Yes" if val else "No"
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        if "%" in col_name or "pct" in c_low or "rate" in c_low or "share" in c_low or "change" in c_low:
+            sign = "+" if "change" in c_low and fval > 0 else ""
+            return f"{sign}{fval:,.2f}%"
+        if any(k in c_low for k in ("records", "rows", "entities", "populated", "missing rows", "outlier rows")):
+            return f"{int(round(fval)):,}"
+        if any(k in c_low for k in ("days", "freq")):
+            return f"{fval:,.1f}" if abs(fval) < 100 and not float(fval).is_integer() else f"{int(round(fval)):,}"
+        prefix = unit_hint if (unit_hint and not any(k in c_low for k in ("count", "qty", "quantity", "units"))) else ""
+        if float(fval).is_integer() and not prefix:
+            return f"{int(fval):,}"
+        return f"{prefix}{fval:,.2f}"
+    # Handle numeric string in kpi_summary Value column nicely
+    s = str(val).strip()
+    return s or "—"
+
+
+def format_deterministic_analyst_response(
+    question: str,
+    *,
+    query_result: dict[str, Any] | None = None,
+    query_plan: dict[str, Any] | None = None,
+    evidence_id: str | None = None,
+    context_data: dict[str, Any] | None = None,
+) -> str | None:
+    """Format verified DuckDB SQL results as an executive Senior Data Analyst Markdown brief."""
+    qr = query_result if isinstance(query_result, dict) else {}
+    cols = [str(c) for c in (qr.get("columns") or []) if not _planner_is_internal(str(c))]
+    rows = qr.get("rows") or []
+    plan = query_plan or (qr.get("plan") if isinstance(qr.get("plan"), dict) else {})
+    intent = str(plan.get("intent") or "").strip()
+    unit_hint = str(plan.get("unit_hint") or "").strip()
+    cite = f" [{evidence_id}]" if evidence_id else ""
+
+    if not unit_hint and isinstance(context_data, dict):
+        cur = context_data.get("currency")
+        if isinstance(cur, dict):
+            unit_hint = str(cur.get("symbol") or "").strip()
+
+    if not cols and isinstance(rows, list) and rows and isinstance(rows[0], dict):
+        cols = [str(k) for k in rows[0].keys() if not _planner_is_internal(str(k))]
+
+    if not cols:
+        return None
+    if not rows:
+        if intent == "anomalies":
+            return (
+                f"**No statistical outliers exceeded the upper or lower threshold bounds for `{plan.get('metric') or 'primary metric'}`.**{cite}\n\n"
+                f"**Key Takeaways:**\n- Distribution values remain within normal statistical bounds across evaluated records{cite}."
+            )
+        return None
+
+    # Normalize dict or list rows cleanly into positional tuples aligned with `cols`
+    norm_rows: list[list[Any]] = []
+    for raw_r in rows:
+        if isinstance(raw_r, dict):
+            norm_rows.append([raw_r.get(c) for c in cols])
+        elif isinstance(raw_r, (list, tuple)):
+            norm_rows.append([raw_r[i] if i < len(raw_r) else None for i in range(len(cols))])
+        else:
+            norm_rows.append([raw_r])
+    rows = norm_rows
+
+    # Build direct answer headline + 1-2 analytical takeaways
+    headline = f"**{plan.get('title') or 'Analytical Summary'}**{cite}"
+    takeaways: list[str] = []
+
+    col_idx = {c: i for i, c in enumerate(cols)}
+    first_row = rows[0] if rows else []
+
+    if intent in {"top_n", "bottom_n", "breakdown"} and len(cols) >= 3:
+        share_col = next((c for c in cols if "Share (%)" in c), None)
+        val_col = next((c for c in cols if c.startswith("Total ") or c.startswith("Avg ")), cols[min(2, len(cols) - 1)])
+        top_name = first_row[0]
+        top_val = _fmt_cell(first_row[col_idx[val_col]], val_col, unit_hint)
+        top_share = f" ({_fmt_cell(first_row[col_idx[share_col]], share_col)})" if share_col else ""
+        verb = "ranks lowest" if intent == "bottom_n" else "leads"
+        headline = f"**{top_name} {verb} `{cols[0]}` at {top_val}{top_share}.**{cite}"
+        if share_col and len(rows) >= 2:
+            top3_share = sum(float(r[col_idx[share_col]] or 0) for r in rows[:min(3, len(rows))] if isinstance(r[col_idx[share_col]], (int, float)))
+            takeaways.append(
+                f"Top {min(3, len(rows))} segment(s) account for **{top3_share:.1f}%** of total {val_col.replace('Total ', '').lower()} across returned groups{cite}."
+            )
+        if len(rows) >= 2 and isinstance(first_row[col_idx[val_col]], (int, float)) and isinstance(rows[1][col_idx[val_col]], (int, float)):
+            v1, v2 = float(first_row[col_idx[val_col]]), float(rows[1][col_idx[val_col]])
+            if v2 > 0 and v1 > v2 and intent != "bottom_n":
+                takeaways.append(f"`{top_name}` outperforms runner-up `{rows[1][0]}` by **{v1 / v2:.1f}x** ({top_val} vs {_fmt_cell(v2, val_col, unit_hint)}){cite}.")
+
+    elif intent == "time_trend":
+        val_col = next((c for c in cols if c.startswith("Total ")), cols[min(2, len(cols) - 1)])
+        chg_col = next((c for c in cols if "Change (%)" in c), None)
+        scored_rows = [r for r in rows if isinstance(r[col_idx[val_col]], (int, float))]
+        if scored_rows:
+            peak_r = max(scored_rows, key=lambda r: float(r[col_idx[val_col]]))
+            trough_r = min(scored_rows, key=lambda r: float(r[col_idx[val_col]]))
+            latest_r = scored_rows[-1]
+            chg_txt = ""
+            if chg_col and isinstance(latest_r[col_idx[chg_col]], (int, float)):
+                chg_txt = f" ({_fmt_cell(latest_r[col_idx[chg_col]], chg_col)} vs prior period)"
+            headline = (
+                f"**{val_col.replace('Total ', '')} peaked in {peak_r[0]} at {_fmt_cell(peak_r[col_idx[val_col]], val_col, unit_hint)}; "
+                f"latest period {latest_r[0]} recorded {_fmt_cell(latest_r[col_idx[val_col]], val_col, unit_hint)}{chg_txt}.**{cite}"
+            )
+            takeaways.append(
+                f"Peak-to-trough spread across {len(scored_rows)} periods runs from **{_fmt_cell(trough_r[col_idx[val_col]], val_col, unit_hint)}** ({trough_r[0]}) to **{_fmt_cell(peak_r[col_idx[val_col]], val_col, unit_hint)}** ({peak_r[0]}){cite}."
+            )
+            if len(scored_rows) >= 2 and float(scored_rows[0][col_idx[val_col]]) > 0:
+                net_chg = 100.0 * (float(latest_r[col_idx[val_col]]) - float(scored_rows[0][col_idx[val_col]])) / abs(float(scored_rows[0][col_idx[val_col]]))
+                takeaways.append(f"End-to-end change from {scored_rows[0][0]} to {latest_r[0]} is **{net_chg:+.1f}%**{cite}.")
+
+    elif intent == "return_cancel_rate":
+        rate_col = next((c for c in cols if "Rate (%)" in c or "Share (%)" in c), None)
+        neg_row = next(
+            (r for r in rows if re.search(r"(return|cancel|reversal|negative|churn|yes|true|void|fail|refund)", str(r[0]).lower())),
+            rows[-1] if len(rows) > 1 else rows[0],
+        )
+        rate_txt = _fmt_cell(neg_row[col_idx[rate_col]], rate_col) if rate_col else ""
+        val_col = next((c for c in cols if "Exposure" in c or "Total " in c or "Net " in c), None)
+        val_txt = f" ({_fmt_cell(neg_row[col_idx[val_col]], val_col, unit_hint)})" if val_col else ""
+        headline = f"**{neg_row[0]} represents {rate_txt} of records{val_txt}.**{cite}"
+        if len(rows) >= 2:
+            takeaways.append(f"Across {sum(int(r[col_idx['Records']]) for r in rows if isinstance(r[col_idx.get('Records', 1)], (int, float))):,} evaluated records, isolating these events highlights gross-to-net leakage clearly{cite}.")
+
+    elif intent == "risk_summary":
+        top_risk = max(rows, key=lambda r: float(r[col_idx["Share (%)"]] or 0) if "Share (%)" in col_idx and isinstance(r[col_idx["Share (%)"]], (int, float)) else 0.0)
+        headline = f"**Highest exposure identified under {top_risk[0]} ({top_risk[1]}: {_fmt_cell(top_risk[col_idx['Share (%)']], 'Share (%)')}).**{cite}"
+        takeaways.append("Addressing the highest concentration and unattributed-record exposures will materially improve forecast stability and downstream reporting accuracy.")
+
+    elif intent == "missing_quality":
+        worst = rows[0]
+        m_pct = _fmt_cell(worst[col_idx["Missing (%)"]], "Missing (%)") if "Missing (%)" in col_idx else ""
+        headline = f"**Highest missingness occurs in `{worst[0]}` with {_fmt_cell(worst[col_idx['Missing Rows']], 'Missing Rows')} missing rows ({m_pct}).**{cite}"
+        unattr_col = next((c for c in cols if c.startswith("Unattributed ")), None)
+        if unattr_col and isinstance(worst[col_idx[unattr_col]], (int, float)) and float(worst[col_idx[unattr_col]]) != 0:
+            takeaways.append(f"Records missing `{worst[0]}` leave **{_fmt_cell(worst[col_idx[unattr_col]], unattr_col, unit_hint)}** in unattributed {unattr_col.replace('Unattributed ', '').lower()}{cite}.")
+
+    elif intent == "rfm_segments":
+        headline = f"**{first_row[0]} drives the largest segment share at {_fmt_cell(first_row[col_idx.get('Value Share (%)', cols[-1])], 'Share (%)')} ({_fmt_cell(first_row[col_idx.get('Entities', cols[1])], 'Entities')} entities).**{cite}"
+        at_risk = next((r for r in rows if "at-risk" in str(r[0]).lower() or "hibernating" in str(r[0]).lower()), None)
+        if at_risk and "Value Share (%)" in col_idx:
+            takeaways.append(f"`{at_risk[0]}` still holds **{_fmt_cell(at_risk[col_idx['Value Share (%)']], 'Value Share (%)')}** of total value—prime candidates for targeted retention outreach{cite}.")
+
+    elif intent == "anomalies":
+        total_out = sum(int(r[col_idx["Outlier Rows"]] or 0) for r in rows if "Outlier Rows" in col_idx and isinstance(r[col_idx["Outlier Rows"]], (int, float)))
+        headline = f"**Detected {total_out:,} extreme outlier records led by `{first_row[0]}`.**{cite}"
+        if "Upper IQR Fence" in col_idx:
+            takeaways.append(f"Values exceeding the upper statistical fence ({_fmt_cell(first_row[col_idx['Upper IQR Fence']], 'Upper IQR Fence', unit_hint)}) skew averages upward; track median alongside mean{cite}.")
+
+    elif intent == "kpi_summary":
+        val_map = {str(r[0]): str(r[1]) for r in rows if len(r) >= 2}
+        rec_raw = val_map.get("Total Records", "")
+        try:
+            rec_s = f"{int(float(rec_raw.replace(',', ''))):,}" if rec_raw else ""
+        except Exception:
+            rec_s = rec_raw
+        tot_k = next((k for k in val_map if k.startswith("Total ") and k != "Total Records"), None)
+        tot_s = val_map.get(tot_k, "") if tot_k else ""
+        lead_k = next((k for k in val_map if k.startswith("Leading ")), None)
+        lead_s = f"; leading segment is **{val_map[lead_k]}**" if lead_k else ""
+        if tot_k and tot_s:
+            try:
+                num_v = float(tot_s.replace(",", ""))
+                tot_fmt = _fmt_cell(num_v, tot_k, unit_hint)
+            except Exception:
+                tot_fmt = tot_s
+            headline = f"**Dataset spans {rec_s} records with {tot_k.lower()} of {tot_fmt}{lead_s}.**{cite}"
+
+    # Render Markdown table (max 12 rows for crisp chat readability)
+    display_rows = rows[:12]
+    headers = "| " + " | ".join(cols) + " |"
+    aligns = []
+    for c in cols:
+        c_low = c.lower()
+        is_num_col = (
+            c_low in {"records", "rows", "entities", "populated", "missing rows", "outlier rows"}
+            or "%" in c
+            or any(c.startswith(p) for p in ("Total ", "Avg ", "Peak ", "Net ", "Gross ", "Outlier ", "Exposure", "Upper ", "Unattributed "))
+        )
+        aligns.append("---:" if is_num_col else ":---")
+    sep = "| " + " | ".join(aligns) + " |"
+
+    body_lines = []
+    for r in display_rows:
+        cells = []
+        for idx, c in enumerate(cols):
+            raw_v = r[idx] if idx < len(r) else None
+            # Format numeric strings in KPI Value column too
+            if c == "Value" and isinstance(raw_v, str) and idx > 0 and str(r[0]).lower().startswith(("total ", "average ", "median ")):
+                try:
+                    raw_v_num = float(raw_v.replace(",", ""))
+                    cells.append(_fmt_cell(raw_v_num, str(r[0]), unit_hint if str(r[0]) != "Total Records" else ""))
+                    continue
+                except Exception:
+                    pass
+            cells.append(_fmt_cell(raw_v, c, unit_hint).replace("|", "\\|"))
+        body_lines.append("| " + " | ".join(cells) + " |")
+
+    sections = [headline, "", headers, sep, *body_lines]
+    if takeaways:
+        sections.extend(["", "**Key Takeaways:**", *[f"- {t}" for t in takeaways[:2]]])
+    return "\n".join(sections)
+
+
 def build_variation_summary_sql(
     question: str,
     columns: list[dict[str, str]],
@@ -320,14 +1435,14 @@ def filter_internal_agent_columns(value: Any, *, include_internal: bool = False)
         return {
             key: filter_internal_agent_columns(item)
             for key, item in value.items()
-            if not str(key).casefold().startswith("_agent_")
+            if not str(key).startswith("_")
         }
     if isinstance(value, list):
         return [filter_internal_agent_columns(item) for item in value]
     if isinstance(value, tuple):
         return [filter_internal_agent_columns(item) for item in value]
-    if isinstance(value, str) and "_agent_" in value.casefold():
-        return re.sub(r"_agent_[A-Za-z0-9_]*", "[internal field]", value, flags=re.IGNORECASE)
+    if isinstance(value, str) and re.search(r"(?<![A-Za-z0-9])_[A-Za-z0-9][A-Za-z0-9_]*", value):
+        return "[internal field]"
     return value
 
 
@@ -342,44 +1457,104 @@ def _profile_columns(profile: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _compact_payload(payload: dict[str, Any]) -> str:
-    """Keep the prompt context under the configured token budget, even for wide schemas."""
-    encode = lambda: json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    """Keep serialized model context below 2,200 estimated tokens, including wide schemas."""
+    def encode() -> str:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+    def compact_values(value: Any, *, depth: int = 0) -> Any:
+        if isinstance(value, float):
+            return round(value, 4) if math.isfinite(value) else None
+        if isinstance(value, dict):
+            if depth >= 5:
+                return {}
+            return {
+                str(key)[:96]: compact_values(item, depth=depth + 1)
+                for key, item in list(value.items())[:16]
+            }
+        if isinstance(value, list):
+            return [compact_values(item, depth=depth + 1) for item in value[:MAX_SAMPLE_ROWS]]
+        if isinstance(value, str):
+            return value[:160]
+        return value
+
+    original_schema_count = len(payload.get("schema", []))
+    payload["sample_rows"] = compact_values(payload.get("sample_rows", [])[:MAX_SAMPLE_ROWS])
+    payload["numeric_statistics"] = compact_values(payload.get("numeric_statistics", [])[:12])
+    payload["categorical_top_values"] = compact_values(payload.get("categorical_top_values", [])[:8])
+    schema = payload.get("schema", [])
+    payload["schema"] = [[str(item[0])[:96], str(item[1])[:40]] for item in schema if isinstance(item, list) and len(item) >= 2]
     text = encode()
     if len(text) <= MAX_CONTEXT_CHARS:
         return text
 
-    payload["numeric_statistics"] = payload["numeric_statistics"][:12]
-    payload["sample_rows"] = payload["sample_rows"][:MAX_SAMPLE_ROWS]
-    for row in payload["sample_rows"]:
-        for key in list(row)[6:]:
-            row.pop(key, None)
-    text = encode()
-    if len(text) <= MAX_CONTEXT_CHARS:
-        return text
-
-    # For unusually wide inputs preserve all column names/types, while compressing
-    # per-column null information and non-schema evidence first.
-    for item in payload["schema"]:
-        if len(item) > 2:
-            item[:] = item[:2]
-    payload["numeric_statistics"] = payload["numeric_statistics"][:8]
-    payload["sample_rows"] = payload["sample_rows"][:MAX_SAMPLE_ROWS]
-    text = encode()
-    if len(text) > MAX_CONTEXT_CHARS:
-        max_schema_chars = MAX_CONTEXT_CHARS - (len(text) - len(json.dumps(payload["schema"], ensure_ascii=False, separators=(",", ":"))))
-        schema_budget = max(64, max_schema_chars)
-        kept: list[list[Any]] = []
-        for entry in payload["schema"]:
-            kept.append(entry)
-            if len(json.dumps(kept, ensure_ascii=False, separators=(",", ":"))) > schema_budget:
-                kept.pop()
-                break
-        payload["omitted_schema_columns"] = max(0, len(payload["schema"]) - len(kept))
-        payload["schema"] = kept
+    payload["sample_rows"] = []
+    payload["categorical_top_values"] = []
+    payload["numeric_statistics"] = payload["numeric_statistics"][:6]
+    payload["summary"] = compact_values(payload.get("summary", {}))
+    payload["model_schema"] = compact_values(payload.get("model_schema", {}))
+    payload["available_columns"] = [str(column)[:96] for column in payload.get("available_columns", [])[:100]]
+    for limit in (100, 50, 20, 10, 5, 1, 0):
+        payload["schema"] = payload["schema"][:limit]
+        payload["available_columns"] = payload["available_columns"][:limit]
         text = encode()
-    if len(text) > MAX_CONTEXT_CHARS:
-        raise ValueError("The dataset schema is too wide to fit the 2,500-token Ask AI context limit. Reduce the column count and retry.")
-    return text
+        if len(text) <= MAX_CONTEXT_CHARS:
+            omitted = max(0, original_schema_count - len(payload["schema"]))
+            if omitted:
+                payload["omitted_schema_columns"] = omitted
+                text = encode()
+            if len(text) <= MAX_CONTEXT_CHARS:
+                return text
+
+    # Progressive trimming: shed secondary metadata BEFORE touching question_evidence / live SQL!
+    if isinstance(payload.get("summary"), dict):
+        payload["summary"].pop("key_insights", None)
+    payload["model_schema"] = {}
+    payload["numeric_statistics"] = []
+    text = encode()
+    if len(text) <= MAX_CONTEXT_CHARS:
+        return text
+
+    q_ev = payload.get("question_evidence")
+    if isinstance(q_ev, list):
+        live_ev = [item for item in q_ev if isinstance(item, dict) and item.get("label") == "Live DuckDB analytical query result"]
+        kpi_ev = [item for item in q_ev if isinstance(item, dict) and item.get("label") == "Stored analysis summary KPIs"]
+        other_ev = [item for item in q_ev if item not in live_ev and item not in kpi_ev]
+        for ev_limit in (8, 5, 3, 1, 0):
+            # Prefer live DuckDB result + stored KPIs + trailing (most specific) question evidence
+            tail = other_ev[-ev_limit:] if ev_limit > 0 else []
+            payload["question_evidence"] = [*kpi_ev[:1], *tail, *live_ev[:1]]
+            text = encode()
+            if len(text) <= MAX_CONTEXT_CHARS:
+                return text
+
+    # Final bounded summary while strictly preserving live DuckDB result & currency metadata.
+    live_ev_final: list[Any] = []
+    if isinstance(payload.get("question_evidence"), list):
+        for item in payload["question_evidence"]:
+            if isinstance(item, dict) and item.get("label") == "Live DuckDB analytical query result":
+                f_copy = dict(item.get("facts") or {})
+                if isinstance(f_copy.get("rows"), list):
+                    f_copy["rows"] = f_copy["rows"][:6]
+                live_ev_final.append({**item, "facts": f_copy})
+                break
+    minimal: dict[str, Any] = {
+        "row_count": payload.get("row_count"),
+        "column_count": payload.get("column_count", original_schema_count),
+        "available_columns": [str(column)[:48] for column in payload.get("available_columns", [])[:5]],
+        "schema": payload.get("schema", [])[:5],
+        "omitted_schema_columns": max(0, original_schema_count - min(original_schema_count, 5)),
+    }
+    if payload.get("currency"):
+        minimal["currency"] = payload["currency"]
+    if live_ev_final:
+        minimal["question_evidence"] = live_ev_final
+    encoded = json.dumps(minimal, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(encoded) > MAX_CONTEXT_CHARS:
+        minimal.pop("currency", None)
+        minimal["available_columns"] = []
+        minimal["schema"] = []
+        encoded = json.dumps(minimal, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return encoded
 
 
 def build_pipeline_audit_evidence(
@@ -654,6 +1829,8 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         "Executive summary findings, top categories, and payment breakdowns",
         "Monthly revenue time-series with peak and trough periods",
         "RFM customer segmentation summary",
+        "Metric verification and reportability",
+        "Cohort and RFM analysis",
     }
     summary_evidence = [
         item for item in other_evidence
@@ -665,32 +1842,55 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
     ]
     preserved = [*summary_evidence[:15], *question_evidence[: max(0, 15 - len(summary_evidence))]]
     prioritized = [*preserved[:15], *live_results[:1]]
+    def compact_fact(value: Any, key: str = "") -> Any:
+        if isinstance(value, float):
+            return round(value, 4) if math.isfinite(value) else None
+        if isinstance(value, str):
+            if key == "top_5_entities":
+                if len(value) <= 600:
+                    return value
+                try:
+                    parsed = json.loads(value)
+                    if isinstance(parsed, list):
+                        trimmed = [
+                            {
+                                "entity": str(item.get("entity", ""))[:28],
+                                "total": round(float(item.get("total", 0)), 4)
+                                if isinstance(item.get("total"), (int, float)) else item.get("total"),
+                            }
+                            for item in parsed[:5]
+                            if isinstance(item, dict)
+                        ]
+                        return json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+                return value[:600]
+            return value[:120]
+        if isinstance(value, dict):
+            return {str(k)[:80]: compact_fact(item, str(k)) for k, item in list(value.items())[:14]}
+        if isinstance(value, list):
+            return [compact_fact(item, key) for item in value[:MAX_SAMPLE_ROWS]]
+        return value
+
     for item in prioritized:
         if not isinstance(item, dict):
             continue
         facts = item.get("facts", {})
+        if isinstance(facts, dict) and isinstance(facts.get("rows"), list):
+            facts = {**facts, "rows": facts["rows"][:MAX_SAMPLE_ROWS]}
         if isinstance(facts, dict) and isinstance(facts.get("groups"), list):
-            facts = {**facts, "groups": facts["groups"][:5]}
-        compact_evidence.append({"id": item.get("id"), "label": item.get("label"), "facts": facts})
+            facts = {**facts, "groups": facts["groups"][:MAX_SAMPLE_ROWS]}
+        compact_evidence.append({
+            "id": str(item.get("id") or "")[:12],
+            "label": str(item.get("label") or "")[:100],
+            "facts": compact_fact(facts),
+        })
     payload = {**context, "question_evidence": compact_evidence}
     if any(item.get("label") == "Categorical value counts and percentages" for item in compact_evidence):
         payload.pop("categorical_top_values", None)
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(encoded) <= MAX_CONTEXT_CHARS:
-        return encoded
-    payload["sample_rows"] = payload.get("sample_rows", [])[:3]
+    payload["sample_rows"] = payload.get("sample_rows", [])[:MAX_SAMPLE_ROWS]
     payload["numeric_statistics"] = payload.get("numeric_statistics", [])[:8]
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(encoded) <= MAX_CONTEXT_CHARS:
-        return encoded
-    payload["sample_rows"] = []
-    payload["numeric_statistics"] = payload.get("numeric_statistics", [])[:4]
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(encoded) > MAX_CONTEXT_CHARS:
-        encoded = _compact_payload(payload)
-    if len(encoded) > MAX_CONTEXT_CHARS:
-        raise ValueError("The dataset and question evidence exceed the Ask AI context limit.")
-    return encoded
+    return _compact_payload(payload)
 
 
 def build_compact_dataset_context(
@@ -726,7 +1926,7 @@ def build_compact_dataset_context(
         safe_columns = [
             column for column in all_columns
             if not _sensitive(column["name"])
-            and (include_internal_columns or not column["name"].casefold().startswith("_agent_"))
+            and (include_internal_columns or not column["name"].startswith("_"))
         ]
         row_count = int(connection.execute("SELECT COUNT(*) FROM _chat_source").fetchone()[0])
 
@@ -842,13 +2042,24 @@ def build_compact_dataset_context(
             ]
         else:
             summary_kpis = []
-        summary_insights = summary_data.get("key_insights") or summary_data.get("insights") or []
+        raw_insights = summary_data.get("key_insights") or summary_data.get("insights") or []
+        clean_insights: list[str] = []
+        if isinstance(raw_insights, list):
+            for item in raw_insights[:5]:
+                if isinstance(item, dict):
+                    t = str(item.get("title") or "").strip()
+                    f = str(item.get("finding") or "").strip()
+                    msg = f"{t}: {f}".strip(": ") if (t or f) else ""
+                else:
+                    msg = str(item or "").strip()
+                if msg:
+                    clean_insights.append(msg[:180])
         summary_context = {
             "run_id": summary_data.get("run_id"),
             "rows_analyzed": summary_data.get("rows_analyzed", summary_data.get("rows_analysed")),
             "fact_table": summary_data.get("fact_table") or (summary_data.get("fields") or {}).get("fact_table"),
             "kpis": summary_kpis,
-            "key_insights": [str(item)[:240] for item in summary_insights[:5] if str(item).strip()] if isinstance(summary_insights, list) else [],
+            "key_insights": clean_insights,
         }
         schema_data = model_schema or {}
         relational_schema = {

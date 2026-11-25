@@ -227,6 +227,9 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
             apply_governance_outputs(run_dir, run_id=stamp, input_files=[src], master_csv="master_analytics.csv")
         except Exception as exc:
             _json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
+            import os as _os
+            if _os.environ.get("DATAPILOT_GOVERNANCE_FAIL_OPEN", "").strip() != "1":
+                raise RuntimeError(f"Governance/PII masking failed; refusing to publish unmasked exports: {exc}") from exc
 
         # Prepare quality and profiles for the analyst package
         quality_dict = {"orders": {

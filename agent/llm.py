@@ -353,6 +353,14 @@ def _fact_numeric_values(value: Any, prefix: str = ""):
             yield from _fact_numeric_values(json.loads(value), prefix)
         except json.JSONDecodeError:
             return
+    elif isinstance(value, str) and ".rows[" in prefix and prefix.rsplit(".", 1)[-1] == "Value":
+        for match in re.finditer(r"(?<![A-Za-z0-9_.-])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?=[%)\s,]|$)", value):
+            try:
+                num = Decimal(match.group(1).replace(",", ""))
+                if num.is_finite():
+                    yield (prefix, num)
+            except InvalidOperation:
+                continue
 
 
 def _variation_entity_identifiers(value: Any):

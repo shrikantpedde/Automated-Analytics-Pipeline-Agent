@@ -19,7 +19,7 @@ from .context import PackageContext
 from .dashboard_payload import create_dashboard_payload
 from .engine import fmt_num, fmt_pct, label
 from agent.insights import strategic_memo_fields
-from src.analytics_guardrails import classify_column_role
+from src.analytics_guardrails import classify_column_role, is_internal_column
 
 MAX_CUBE_ROWS = 30_000
 TOP_VALUES = 12
@@ -47,7 +47,9 @@ def build_cube(ctx: PackageContext) -> dict[str, Any]:
     dims = [
         d for d in f.dims[:3]
         if d in df.columns
-        and classify_column_role(d, df[d].dropna().head(100).tolist(), str(df[d].dtype)) != "lifecycle_status"
+        and not is_internal_column(str(d))
+        and classify_column_role(d, df[d].dropna().head(100).tolist(), str(df[d].dtype))
+        not in {"identifier", "internal_metadata", "free_text", "lifecycle_status"}
     ]
 
     # Keep rows without a usable timestamp in a separate aggregate. They belong in all-time
@@ -553,7 +555,7 @@ let ki=pts.length-1;hit.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')ki
 host.appendChild(svg);}
 function barChart(host,items,d){host.replaceChildren();const top=items.slice(0,10);if(!top.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));return;}
 const selectedTotal=items.reduce((sum,item)=>sum+(Number(item.v)||0),0),selectedAverage=items.length?selectedTotal/items.length:0;
-const W=host.clientWidth||420,rowH=26,m={l:Math.min(150,Math.max(70,Math.max(...top.map(t=>t.name.length))*6.2)),r:56,t:18,b:18},H=top.length*rowH+m.t+m.b;
+const W=host.clientWidth||420,rowH=28,m={l:Math.min(170,Math.max(88,Math.max(...top.map(t=>t.name.length))*6.4)),r:82,t:18,b:18},H=top.length*rowH+m.t+m.b;
 const hi=niceMax(Math.max(...top.map(t=>t.v),0)),svg=sv('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':`${M.metric} by ${C.dims[d].label}`});const x=v=>m.l+Math.max(0,v)/hi*(W-m.l-m.r);
 svg.appendChild(sv('text',{x:m.l,y:12,style:'font-size:10px;font-weight:600;fill:var(--text-2)'},`${C.dims[d].label} (Segments)`));
 svg.appendChild(sv('text',{x:W-m.r,y:H-4,'text-anchor':'end',style:'font-size:10px;font-weight:600;fill:var(--text-2)'},`${M.metric} →`));
@@ -648,27 +650,8 @@ def _bluf_html(ctx: PackageContext) -> str:
 
 def _executive_decisions_html(ctx: PackageContext) -> str:
     """Generate HTML for Top-3 Executive Decisions and Causal Guardrails."""
-    if not ctx.strategic_insights:
-        return ""
-
-    decisions = []
-    for i, insight in enumerate(ctx.strategic_insights[:3]):
-        headline = insight.get("executive_headline", "Executive Finding")
-        financial_impact = insight.get("financial_impact", "")
-        actionable = insight.get("actionable_recommendation", insight.get("prescriptive_action", ""))
-        obs = insight.get("observation", insight.get("finding", ""))
-        proof = insight.get("statistical_proof", "Deterministic metric")
-
-        confidence = "High" if "p=" in str(proof).lower() or "ci" in str(proof).lower() else "Medium"
-
-        decisions.append({
-            "rank": i + 1,
-            "decision": actionable or f"Act on: {headline}",
-            "rationale": f"{obs} | Financial Impact: {financial_impact} | Evidence: {proof}",
-            "confidence": confidence,
-            "next_step": f"Validate with holdout test; implement pilot for {headline.lower()}",
-        })
-
+    from .decisions import build_executive_decisions
+    decisions = build_executive_decisions(ctx, 3)
     if not decisions:
         return ""
 

@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
 import pandas as pd
+from src.analytics_guardrails import is_internal_column
+
+log = logging.getLogger(__name__)
 
 
 PII_NAME_TOKENS = (
@@ -103,19 +108,98 @@ def enforce_iso_formats(frame: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def detect_pii_columns(frame: pd.DataFrame) -> list[str]:
-    pii: list[str] = []
+# Strong name signals. These win over the "protected identifier" shortcut, so a column called
+# ``email_id`` or ``phone_no`` is PII even though it contains the token "id"/"no".
+_PII_STRONG_NAME = re.compile(
+    r"(?:^|_)(?:e_?mail|phone|mobile|msisdn|ssn|aadhaar|aadhar|passport|credit_card|card_number|"
+    r"ip_address|street|surname|forename|given_name|family_name|dob|date_of_birth|birth_?date|"
+    r"contact_(?:no|number|num)|pan_(?:no|number|card)|pan)(?:_|$)"
+    r"|(?:^|_)(?:first|middle|last|full|customer|cust|client|person|employee|patient|student|contact|user|member|guest|passenger)_?name(?:_|$)"
+    r"|(?:^|_)address(?:_line_?\d?|_1|_2)?$|^address(?:_|$)"
+)
+# Descriptors of a PII-ish word are not PII themselves (address_type, email_domain, phone_flag ...).
+_PII_NAME_EXEMPT = re.compile(r"(?:_type|_flag|_count|_status|_category|_domain|_valid|_verified|_present|_length|_hash|_masked|_kind)$")
+_PHONE_STRICT = re.compile(r"^\s*(?:(?:\+\d{1,3}[ .-]?)?(?:\(?\d{2,4}\)?[ .-]?)\d{3,4}[ .-]?\d{3,4}|\+?\d{1,3}[ .-]?\d{5}[ .-]?\d{5})\s*$")
+_IPV4_STRICT = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$")
+
+
+def _luhn_ok(digits: str) -> bool:
+    if not digits.isascii() or not digits.isdigit() or not 13 <= len(digits) <= 19:
+        return False
+    total, flip = 0, False
+    for ch in reversed(digits):
+        d = int(ch)
+        if flip:
+            d *= 2
+            d -= 9 if d > 9 else 0
+        total += d
+        flip = not flip
+    return total % 10 == 0
+
+
+def _value_pii_kind(values: list[str]) -> str | None:
+    """Return the PII kind if a sample of string values is dominated by PII patterns."""
+    if not values:
+        return None
+    n = len(values)
+    share = lambda pred: sum(1 for v in values if pred(v)) / n  # noqa: E731
+    if share(lambda v: bool(EMAIL_RE.fullmatch(v.strip()))) >= 0.2:
+        return "email"
+    if any(EMAIL_RE.search(v) for v in values):  # a single address inside free text is still personal data
+        return "email-in-text"
+    if sum(1 for v in values if _FREE_TEXT_PHONE.search(v) and len(v) > 12) >= max(2, int(0.01 * n)):
+        return "phone-in-text"
+    if share(lambda v: bool(SSN_RE.fullmatch(v.strip()))) >= 0.2:
+        return "ssn"
+    if share(lambda v: bool(PAN_RE.fullmatch(v.strip()))) >= 0.2:
+        return "pan"
+    if share(lambda v: bool(re.fullmatch(r"\d{4}[ -]\d{4}[ -]\d{4}", v.strip()))) >= 0.2:
+        return "aadhaar"
+    if share(lambda v: _luhn_ok(re.sub(r"[ -]", "", v.strip())) and re.fullmatch(r"[\d -]+", v.strip()) is not None) >= 0.8:
+        return "card"
+    if share(lambda v: bool(_IPV4_STRICT.fullmatch(v.strip()))) >= 0.3:
+        return "ip"
+    # Phones need a "+" or separators; a bare 10-15 digit run is far more often an order/ID number.
+    if share(lambda v: bool(_PHONE_STRICT.fullmatch(v)) and (any(c in v for c in "+-. ()"))) >= 0.5:
+        return "phone"
+    return None
+
+
+def pii_column_report(frame: pd.DataFrame) -> list[dict[str, str]]:
+    """Detect PII columns and say why. Name signals apply to any dtype; value signals to text-like columns."""
+    found: list[dict[str, str]] = []
     for column in frame.columns:
-        if _is_protected_column(column) or not _is_text_column(frame[column]):
-            continue
         name = snake_case(column).lower()
-        if any(re.search(rf"(?:^|_){re.escape(token)}(?:_|$)", name) for token in PII_NAME_TOKENS):
-            pii.append(str(column))
+        if _PII_NAME_EXEMPT.search(name):
             continue
-        values = frame[column].dropna()
-        if any("@" in value for value in values):
-            pii.append(str(column))
-    return pii
+        if _PII_STRONG_NAME.search(name):
+            found.append({"column": str(column), "detection": "column-name", "kind": "name-pattern"})
+            continue
+        series = frame[column]
+        if _is_protected_column(column) or pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series) \
+                or pd.api.types.is_datetime64_any_dtype(series):
+            continue
+        sample = series.dropna()
+        if sample.empty:
+            continue
+        sample = sample.head(2000) if len(sample) <= 2000 else sample.sample(2000, random_state=7)
+        strings = [v for v in sample.tolist() if isinstance(v, str)]
+        if len(strings) / len(sample) < 0.95:
+            continue
+        kind = _value_pii_kind(strings)
+        if kind:
+            found.append({"column": str(column), "detection": "value-pattern", "kind": kind})
+    return found
+
+
+def detect_pii_columns(frame: pd.DataFrame) -> list[str]:
+    return [item["column"] for item in pii_column_report(frame)]
+
+
+def _pseudonymous_id_columns(frame: pd.DataFrame, pii: list[str]) -> list[str]:
+    """Customer/user identifiers are pseudonymous personal data under GDPR-style regimes; disclose, do not hide."""
+    pattern = re.compile(r"(?:^|_)(?:customer|cust|client|user|member|patient|employee|account|subscriber)_?(?:id|key|no|number)(?:_|$)")
+    return [str(c) for c in frame.columns if str(c) not in pii and pattern.search(snake_case(c))]
 
 
 def mask_pii_value(value: object, salt: str) -> object:
@@ -175,61 +259,93 @@ def apply_governance_outputs(
     """Normalize, PII-mask, version, and assert the canonical business handoff exports."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    date_tag = datetime.now(timezone.utc).strftime("%Y%m%d")
     raw_checksums = preserve_raw_baseline(input_files, run_dir)
 
     csv_path = run_dir / master_csv
-    frame = pd.read_csv(csv_path, encoding="utf-8") if csv_path.exists() else pd.DataFrame()
+    frame = pd.read_csv(csv_path, encoding="utf-8", low_memory=False) if csv_path.exists() else pd.DataFrame()
     frame = normalize_headers(frame)
     frame = enforce_iso_formats(frame)
+    frame = frame.loc[:, [column for column in frame.columns if not is_internal_column(str(column))]]
 
     pii_columns = detect_pii_columns(frame)
-    salt = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    # run_id alone is public (it is in file names and the manifest), so on its own it is a weak salt.
+    salt, salt_source = pii_salt(run_id)
+    pii_report = pii_column_report(frame)
+    pseudonymous_ids = _pseudonymous_id_columns(frame, pii_columns)
     masked = frame.copy(deep=True)
-    for column in pii_columns:
-        masked[column] = masked[column].map(lambda value, s=salt: mask_pii_value(value, s))
 
-    csv_path.write_text("", encoding="utf-8") if not masked.empty else None
+    def _mask_any(value: object, s: str = salt) -> object:
+        if value is None or pd.isna(value):
+            return ""
+        return mask_pii_value(value if isinstance(value, str) else str(value), s)
+
+    scrub_cols = {item["column"] for item in pii_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+
+    def _scrub_any(value: object, s: str = salt) -> object:
+        if value is None or pd.isna(value):
+            return ""
+        return _scrub_text(value if isinstance(value, str) else str(value), s)
+
+    for column in pii_columns:
+        masked[column] = masked[column].map(_scrub_any if column in scrub_cols else _mask_any)
+
     if not masked.empty:
-        masked.to_csv(csv_path, index=False, encoding="utf-8")
+        # Atomic replace: never truncate the only copy of the master export before the new one is on disk.
+        tmp_path = csv_path.with_suffix(".csv.tmp")
+        masked.to_csv(tmp_path, index=False, encoding="utf-8")
+        os.replace(tmp_path, csv_path)
+        parquet_path = run_dir / "master_analytics.parquet"
+        parquet_fd, parquet_tmp_name = tempfile.mkstemp(prefix=".master_analytics.", suffix=".parquet.tmp", dir=run_dir)
+        os.close(parquet_fd)
+        parquet_tmp_path = Path(parquet_tmp_name)
         try:
-            masked.to_parquet(run_dir / "master_analytics.parquet", index=False, engine="pyarrow", compression="snappy")
-        except Exception:
-            pass
-        cleaned_name = f"cleaned_{snake_case(run_dir.name)}_v1_{date_tag}"
-        masked.to_csv(run_dir / f"{cleaned_name}.csv", index=False, encoding="utf-8")
-        try:
-            masked.to_parquet(run_dir / f"{cleaned_name}.parquet", index=False, engine="pyarrow", compression="snappy")
-        except Exception:
-            pass
+            with parquet_tmp_path.open("wb") as parquet_file:
+                # SAFE_PARQUET_CAST
+                for _col in masked.columns:
+                    if not (pd.api.types.is_numeric_dtype(masked[_col]) or pd.api.types.is_bool_dtype(masked[_col]) or pd.api.types.is_datetime64_any_dtype(masked[_col])):
+                        masked[_col] = masked[_col].map(lambda v: None if pd.isna(v) else str(v)).astype("string")
+                masked.to_parquet(parquet_file, index=False, engine="pyarrow", compression="snappy")
+            os.replace(parquet_tmp_path, parquet_path)
+        except Exception as exc:
+            parquet_tmp_path.unlink(missing_ok=True)
+            log.exception("Could not write privacy-masked master_analytics.parquet")
+            raise RuntimeError("Could not write privacy-masked master_analytics.parquet") from exc
 
     # Apply the same protection to canonical table exports that may contain PII.
     for export_path in run_dir.glob("cleaned_*.csv"):
         try:
-            export = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8"))
+            export = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", low_memory=False))
         except Exception:
             continue
         protected = export.copy(deep=True)
         # Restore strict numeric types in canonical exports after DuckDB/CSV round trips.
         for column in protected.columns:
-            if pd.api.types.is_object_dtype(protected[column]):
+            if column not in pii_columns and pd.api.types.is_object_dtype(protected[column]):
                 parsed = pd.to_numeric(protected[column], errors="coerce")
                 non_null = protected[column].notna().sum()
                 if non_null and parsed.notna().sum() / non_null >= 0.95:
                     protected[column] = parsed
-        export_pii = detect_pii_columns(protected)
-        for column in export_pii:
+        export_report = pii_column_report(protected)
+        export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+        for column in [item["column"] for item in export_report]:
             if column in protected.columns:
-                protected[column] = protected[column].map(lambda value, s=salt: mask_pii_value(value, s))
+                protected[column] = protected[column].map(_scrub_any if column in export_scrub else _mask_any)
                 if column not in pii_columns:
                     pii_columns.append(column)
         protected.to_csv(export_path, index=False, encoding="utf-8")
 
-    pii_audit = pd.DataFrame([
-        {"column": column, "detection": "column-name-or-value-pattern", "action": "masked_or_hashed",
+    detail = {item["column"]: item for item in pii_report}
+    audit_rows = [
+        {"column": column, "detection": detail.get(column, {}).get("detection", "column-name-or-value-pattern"),
+         "kind": detail.get(column, {}).get("kind", ""), "action": "masked_or_hashed",
          "business_rule": "PII excluded or protected in business handoff"}
         for column in pii_columns
-    ])
+    ] + [
+        {"column": column, "detection": "column-name", "kind": "pseudonymous-identifier",
+         "action": "retained_unmasked", "business_rule": "Pseudonymous ID kept for joins/RFM; treat as personal data and confirm lawful basis before sharing"}
+        for column in pseudonymous_ids
+    ]
+    pii_audit = pd.DataFrame(audit_rows, columns=["column", "detection", "kind", "action", "business_rule"])
     privacy_path = run_dir / "Privacy_&_PII_Audit.csv"
     pii_audit.to_csv(privacy_path, index=False, encoding="utf-8")
     manifest = {
@@ -240,6 +356,8 @@ def apply_governance_outputs(
         "pipeline_version": "enterprise-governance-v1",
         "input_sha256": raw_checksums,
         "pii_columns": pii_columns,
+        "pseudonymous_id_columns": pseudonymous_ids,
+        "masking": {"method": "sha256-salted-truncated", "salt_source": salt_source},
         "raw_baseline_directory": "raw/",
         "row_count": int(len(frame)),
         "column_count": int(len(frame.columns)),
@@ -249,25 +367,17 @@ def apply_governance_outputs(
                   f"- Dataset owner: Data Owners / Pipeline Operator",
                   f"- Recommended refresh: On source refresh",
                   "", "| Column | Detection | Action |", "|---|---|---|"]
-    if pii_columns:
-        privacy_md.extend(
-            f"| {column} | column-name-or-value-pattern | masked_or_hashed |" for column in pii_columns
-        )
+    if audit_rows:
+        privacy_md.extend(f"| {row['column']} | {row['detection']} ({row['kind']}) | {row['action']} |" for row in audit_rows)
     else:
-        privacy_md.append("| No PII detected | N/A | N/A |")
+        privacy_md.append("| No direct PII detected by name or value patterns | N/A | N/A |")
+    privacy_md.extend(["", f"- Masking salt source: {salt_source}",
+                       "- Detection is heuristic (column names + value patterns on a sample). It cannot prove the absence of PII in free text; review before external sharing."])
     (run_dir / "privacy_pii_audit.md").write_text("\n".join(privacy_md) + "\n", encoding="utf-8")
 
-    signoff = pd.DataFrame([{
-        "run_id": run_id,
-        "utc_timestamp": manifest["utc_timestamp"],
-        "raw_rows": int(len(frame)),
-        "retained_rows": int(len(frame)),
-        "duplicate_rows": 0,
-        "quarantined_rows": 0,
-        "reconciliation_status": "PASS",
-        "currency_format": "#,##0.00",
-    }])
-    signoff.to_csv(run_dir / "metric_reconciliation_signoff.csv", index=False, encoding="utf-8")
+    # Placeholder only. The real row/metric tie-out is written by finalize_reconciliation_signoff()
+    # once the pipeline has computed it; until then the status must not claim PASS.
+    _write_signoff(run_dir, run_id=run_id, utc_timestamp=manifest["utc_timestamp"], master_rows=int(len(frame)), reconciliation=None)
     (run_dir / "run_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
     for generated in run_dir.iterdir():
@@ -283,3 +393,236 @@ def apply_governance_outputs(
         "utc_timestamp": manifest["utc_timestamp"],
         "row_count": int(len(frame)),
     }
+
+
+def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_rows: int | None,
+                   reconciliation: dict | None) -> dict[str, object]:
+    """Write metric_reconciliation_signoff.csv from REAL counts; never a hard-coded PASS."""
+    rc = (reconciliation or {}).get("row_counts") or {}
+    mt = (reconciliation or {}).get("metric_totals") or {}
+    row: dict[str, object] = {
+        "run_id": run_id, "utc_timestamp": utc_timestamp, "raw_rows": None, "duplicate_rows": None,
+        "blank_or_sparse_rows": None, "quarantined_rows": None, "eligible_rows": None,
+        "master_export_rows": master_rows, "metric_raw_total": mt.get("raw_normalized_total"),
+        "metric_after_dedup": mt.get("after_deduplication_total"), "metric_eligible_total": mt.get("all_eligible_revenue"),
+        "gross_sales": mt.get("gross_sales_value"), "matched_returns": mt.get("matched_returns_value"),
+        "net_revenue": mt.get("net_revenue_value"), "unmatched_returns": mt.get("unmatched_returns_value"),
+        "net_after_all_credits": mt.get("net_after_all_credits_value"),
+        "gross_eligible_sales": mt.get("gross_sales_value"),
+        "matched_returns_credits": mt.get("matched_returns_value"),
+        "unmatched_credit_notes": mt.get("unmatched_returns_value"),
+        "net_merchandise_revenue": mt.get("net_merchandise_revenue"),
+        "non_merchandise_shipping_fees": mt.get("shipping_fees_manual_adjustments"),
+        "reconciliation_adjustment_rows": rc.get("reconciliation_adjustment_rows", 0),
+        "eligible_minus_raw_net": None, "returns_netted": "UNKNOWN", "reconciliation_status": "NOT_VERIFIED",
+        "status_reason": "Row/metric reconciliation was not supplied to the governance step.",
+        "currency_format": "#,##0.00",
+    }
+    if rc.get("raw_ingested_rows") is not None:
+        raw = int(rc.get("raw_ingested_rows") or 0)
+        dup = int(rc.get("duplicate_rows_removed") or 0)
+        blank = int(rc.get("blank_rows_removed") or 0) + int(rc.get("sparse_rows_removed") or 0)
+        quar = int(rc.get("business_rule_quarantined_rows") or 0)
+        adjustments = int(rc.get("reconciliation_adjustment_rows") or 0)
+        elig = int(rc.get("eligible_rows") or 0)
+        row.update({"raw_rows": raw, "duplicate_rows": dup, "blank_or_sparse_rows": blank,
+                    "quarantined_rows": quar, "eligible_rows": elig})
+        problems = []
+        if raw - dup - blank - quar + adjustments != elig:
+            problems.append(
+                f"raw-duplicates-blank-quarantined+reconciliation-adjustments="
+                f"{raw - dup - blank - quar + adjustments:,} != eligible={elig:,}"
+            )
+        if master_rows is not None and master_rows != elig:
+            problems.append(f"master export rows {master_rows:,} != eligible rows {elig:,}")
+        after, eligible_total = mt.get("after_deduplication_total"), mt.get("all_eligible_revenue")
+        if after is not None and eligible_total is not None:
+            delta = float(eligible_total) - float(after)
+            row["eligible_minus_raw_net"] = round(delta, 2)
+            # Eligible > raw net means negative rows were dropped, not netted: headline is gross of returns.
+            row["returns_netted"] = "NO" if abs(delta) > 0.01 else "YES"
+        if mt.get("returns_netted") is True:
+            row["returns_netted"] = "YES"
+            gross, matched = mt.get("gross_sales_value"), mt.get("matched_returns_value")
+            net = mt.get("net_after_all_credits_value")
+            unmatched = float(mt.get("unmatched_returns_value") or 0)
+            if None not in (gross, matched, net) and abs(float(gross) - float(matched) - unmatched - float(net)) > 0.01:
+                problems.append(
+                    f"gross {float(gross):,.2f} - matched returns {float(matched):,.2f} - "
+                    f"unmatched credits {unmatched:,.2f} != net merchandise revenue {float(net):,.2f}"
+                )
+        elif mt.get("returns_netted") is False:
+            row["returns_netted"] = "NO"
+        elif mt.get("returns_netted") is None and not mt.get("returns_note") and abs(float(row["eligible_minus_raw_net"] or 0)) <= 0.01:
+            row["returns_netted"] = "NOT_APPLICABLE"
+        row["reconciliation_status"] = "FAIL" if problems else "PASS"
+        row["status_reason"] = "; ".join(problems) if problems else (
+            "Row counts tie out. " + (
+                "Matched and unmatched credits were netted: Gross Eligible Sales - Matched Returns/Credits - "
+                "Unmatched Credit Notes = Net Merchandise Revenue."
+                if row["returns_netted"] == "YES" and mt.get("returns_netted") is True else
+                "Eligible revenue differs from raw net revenue: returns/cancellations were excluded, not netted."
+                if row["returns_netted"] == "NO" else "Eligible revenue equals raw net revenue."))
+    pd.DataFrame([row]).to_csv(run_dir / "metric_reconciliation_signoff.csv", index=False, encoding="utf-8")
+    return row
+
+
+def finalize_reconciliation_signoff(run_dir: Path, dataset_reconciliation: dict | None) -> dict[str, object]:
+    """Re-write the sign-off with the pipeline's real reconciliation (call after quality_report.json exists)."""
+    run_dir = Path(run_dir)
+    manifest_path = run_dir / "run_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+    result = _write_signoff(run_dir, run_id=str(manifest.get("run_id") or run_dir.name),
+                            utc_timestamp=str(manifest.get("utc_timestamp") or utc_now()),
+                            master_rows=manifest.get("row_count"), reconciliation=dataset_reconciliation)
+    rc = (dataset_reconciliation or {}).get("row_counts") or {}
+    if rc and manifest_path.is_file():
+        manifest["raw_row_count"] = rc.get("raw_ingested_rows")
+        manifest["reconciliation_status"] = result.get("reconciliation_status")
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return result
+
+
+# --------------------------------------------------------------------------------------------------
+# Sidecar exports (quarantined_rows.csv, outlier_flags.csv, invalid_timestamp_flags.csv, future_date_flags.csv)
+# These carry row snapshots / raw values and were previously written unmasked. They are written to a temporary
+# ``*.unmasked.tmp`` path and only the protected copy ever reaches the deliverable file name.
+# --------------------------------------------------------------------------------------------------
+
+_SIDECAR_VALUE_COLUMNS = ("value", "q1", "q3", "iqr", "lower_bound", "upper_bound", "original_value", "raw_value", "invalid_value")
+_SIDECAR_NAME_COLUMNS = ("column_name", "column")
+
+
+def pii_salt(run_id: str) -> tuple[str, str]:
+    """Salt for PII hashing and its provenance label (shared by the master export and every sidecar)."""
+    pepper = os.environ.get("DATAPILOT_PII_PEPPER", "")
+    salt = hashlib.sha256((run_id + pepper).encode("utf-8")).hexdigest()
+    return salt, ("run_id+DATAPILOT_PII_PEPPER" if pepper else "run_id_only (weak: set DATAPILOT_PII_PEPPER)")
+
+
+def is_pii_column_name(name: object) -> bool:
+    key = snake_case(name)
+    return bool(_PII_STRONG_NAME.search(key)) and not _PII_NAME_EXEMPT.search(key)
+
+
+# Phone numbers inside free text: international (+CC ...), grouped Indian (99999 88888), US (555-123-4567), bare 10-digit mobiles.
+_FREE_TEXT_PHONE = re.compile(
+    r"(?<![\d.])(?:\+\d{1,3}[ -]?\d[\d -]{7,12}\d|\d{5}[ -]\d{5}|\d{3}[ -]\d{3}[ -]\d{4}|[6-9]\d{9})(?![\d.])"
+)
+
+
+def _scrub_text(text: str, salt: str) -> str:
+    """Mask PII patterns that appear inside free text, leaving the surrounding text intact."""
+    def sub(pattern: re.Pattern[str], value: str) -> str:
+        return pattern.sub(lambda m: str(mask_pii_value(m.group(0), salt)), value)
+    out = text
+    if "@" in out:
+        out = sub(EMAIL_RE, out)
+    out = sub(SSN_RE, out)
+    out = sub(PAN_RE, out)
+    out = sub(_FREE_TEXT_PHONE, out)
+    return out
+
+
+def scrub_pii_text(value: object) -> object:
+    """Salt-free pattern redaction for places that only need to hide PII (profile min/max, samples)."""
+    if not isinstance(value, str):
+        return value
+    return _scrub_text(value, "profile-redaction")
+
+
+def redact_profile_stats(name: str, column_type: str, minimum: object, maximum: object, mean: object = None, median: object = None,
+                         sample_values: list[str] | None = None) -> tuple[object, object, object, object, bool]:
+    """Profile min/max/mean/median must never expose raw PII (an email column's alphabetical min IS an email)."""
+    flagged = is_pii_column_name(name)
+    if not flagged and sample_values:
+        flagged = _value_pii_kind([v for v in sample_values if isinstance(v, str)]) is not None
+    if flagged:
+        return "[redacted: PII]", "[redacted: PII]", None, None, True
+    return scrub_pii_text(minimum), scrub_pii_text(maximum), mean, median, False
+
+
+def _protect_snapshot(raw: str, salt: str) -> str:
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return _scrub_text(str(raw), salt)  # not JSON: still strip embedded patterns
+    if not isinstance(data, dict):
+        return _scrub_text(str(raw), salt)
+    cleaned: dict[str, object] = {}
+    for key, value in data.items():
+        if value is None:
+            cleaned[key] = None
+        elif is_pii_column_name(key):
+            cleaned[key] = mask_pii_value(value if isinstance(value, str) else str(value), salt)
+        elif isinstance(value, str):
+            cleaned[key] = _scrub_text(value, salt)
+        else:
+            cleaned[key] = value
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+def protected_output_path(final_path: Path) -> Path:
+    """Where to write the UNMASKED version before protection; never the deliverable path."""
+    final_path = Path(final_path)
+    return final_path.with_name(final_path.name + ".unmasked.tmp")
+
+
+def protect_sidecar_csv(src: Path, dest: Path, run_id: str, *, chunksize: int = 100_000) -> dict[str, int]:
+    """Mask PII in a sidecar CSV and atomically write it to ``dest``. Raises on any failure (fail closed)."""
+    src, dest = Path(src), Path(dest)
+    salt, _ = pii_salt(run_id)
+    tmp = dest.with_name(dest.name + ".protect.tmp")
+    stats = {"rows": 0, "masked_cells": 0}
+    try:
+        try:
+            header = list(pd.read_csv(src, nrows=0, dtype=str).columns)
+        except pd.errors.EmptyDataError:
+            dest.write_text("", encoding="utf-8")
+            return stats
+        name_col = next((c for c in header if c in _SIDECAR_NAME_COLUMNS), None)
+        value_cols = [c for c in header if c in _SIDECAR_VALUE_COLUMNS]
+        wrote_header = False
+        for chunk in pd.read_csv(src, dtype=str, keep_default_na=False, chunksize=chunksize):
+            if "source_values_json" in chunk.columns:
+                before = chunk["source_values_json"]
+                chunk["source_values_json"] = before.map(lambda v: _protect_snapshot(v, salt) if v else v)
+                stats["masked_cells"] += int((before != chunk["source_values_json"]).sum())
+            if name_col and value_cols:
+                hit = chunk[name_col].map(is_pii_column_name)
+                if hit.any():
+                    for col in value_cols:
+                        chunk.loc[hit, col] = chunk.loc[hit, col].map(lambda v: mask_pii_value(v, salt) if v else v)
+                    stats["masked_cells"] += int(hit.sum()) * len(value_cols)
+            for col in chunk.columns:
+                if col in {"source_values_json"} or col in value_cols and name_col:
+                    continue
+                series = chunk[col]
+                if series.str.contains("@", regex=False).any():
+                    chunk[col] = series.map(lambda v: _scrub_text(v, salt) if v else v)
+            chunk.to_csv(tmp, mode="a", header=not wrote_header, index=False, encoding="utf-8")
+            wrote_header = True
+            stats["rows"] += len(chunk)
+        if not wrote_header:  # header-only file
+            pd.DataFrame(columns=header).to_csv(tmp, index=False, encoding="utf-8")
+        os.replace(tmp, dest)
+        return stats
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        dest.unlink(missing_ok=True)
+        raise
+    finally:
+        src.unlink(missing_ok=True)  # the unmasked intermediate never survives, success or failure
+
+
+def finalize_sidecar(raw_path: Path, final_path: Path, run_id: str) -> dict[str, int] | None:
+    """Protect ``raw_path`` -> ``final_path``. Fail closed unless DATAPILOT_GOVERNANCE_FAIL_OPEN=1."""
+    raw_path = Path(raw_path)
+    if not raw_path.exists():
+        return None
+    try:
+        return protect_sidecar_csv(raw_path, final_path, run_id)
+    except Exception:
+        if os.environ.get("DATAPILOT_GOVERNANCE_FAIL_OPEN", "").strip() == "1":
+            return None
+        raise

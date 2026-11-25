@@ -6,6 +6,7 @@ import duckdb
 import pytest
 
 from agent.chat_context import (
+    MAX_CONTEXT_CHARS,
     build_variation_summary_sql,
     build_compact_dataset_context,
     context_with_question_evidence,
@@ -294,3 +295,60 @@ def test_context_keeps_live_query_result_when_evidence_is_capped():
     labels = [item["label"] for item in context["question_evidence"]]
     assert len(labels) == 16
     assert "Live DuckDB analytical query result" in labels
+
+
+@pytest.mark.parametrize(("status_code", "api_key"), [(413, "configured"), (429, "configured"), (429, "")])
+def test_chat_returns_200_with_bounded_context_when_provider_fails(tmp_path, monkeypatch, status_code, api_key):
+    from fastapi.testclient import TestClient
+
+    from agent import api
+    from agent.config import Settings
+    from agent.llm_router import ChatProviderError
+
+    run_id = "run_20261124_004137"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    parquet_path = run_dir / "master_analytics.parquet"
+    connection = duckdb.connect(database=":memory:")
+    try:
+        columns = ", ".join(f"{index} AS field_{index}" for index in range(300))
+        connection.execute(f"CREATE TABLE wide AS SELECT {columns}")
+        connection.execute(f"COPY wide TO '{parquet_path.as_posix()}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+    (run_dir / "analysis_summary.json").write_text(
+        json.dumps({"kpis": [{"name": "Verified records", "value": 2}]}),
+        encoding="utf-8",
+    )
+    (run_dir / "relational_analysis.json").write_text("{}", encoding="utf-8")
+    (run_dir / "model_schema.json").write_text("{}", encoding="utf-8")
+    (run_dir / "profile.json").write_text(json.dumps({"tables": {}}), encoding="utf-8")
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(groq_api_key=api_key))
+    monkeypatch.setattr(api, "llm_configuration_error", lambda _settings: None if api_key else "Missing Groq key")
+    monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
+        "row_count": 1,
+        "evidence": [{"id": "E1", "label": "Verified row count", "facts": {"row_count": 1}}],
+    })
+
+    async def provider_failure(_question, context, _settings):
+        assert len(context) <= MAX_CONTEXT_CHARS
+        raise ChatProviderError(f"upstream HTTP {status_code}", [{"status_code": status_code}])
+
+    monkeypatch.setattr(api, "route_dataset_chat", provider_failure)
+    monkeypatch.setattr(api, "answer_dataset_question", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("provider unavailable")))
+    api.CHAT_RESPONSE_CACHE.clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+
+    response = TestClient(api.app).post(
+        "/api/chat",
+        json={"run_id": run_id, "question": "How many rows are there?"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["provider"] == "deterministic DuckDB fallback"
+    assert "row_count" in response.json()["answer"]
+    assert response.json()["citations"] == ["E1"]

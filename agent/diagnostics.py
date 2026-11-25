@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .date_parsing import parse_dates
 from .semantic_profile import profile_dataset
 from .verification import MetricEvidence, verify_metric
 from src.analytics_guardrails import verified_primary_metric
@@ -187,10 +188,7 @@ def _is_identifier(series: pd.Series, column: Any) -> bool:
 
 
 def _parse_datetime(values: pd.Series) -> pd.Series:
-    try:
-        return pd.to_datetime(values, errors="coerce", utc=True, format="mixed")
-    except (TypeError, ValueError):
-        return pd.to_datetime(values, errors="coerce", utc=True)
+    return parse_dates(values, utc=True)
 
 
 def _infer_datetime_columns(frame: pd.DataFrame, identifiers: set[Any]) -> dict[Any, pd.Series]:
@@ -901,7 +899,7 @@ def run_diagnostics(
             payload["concentration"] = _concentration_summary(frame, target, dimensions, identifiers)
             payload["dimensions"] = _dimension_summaries(frame, target, dimensions, identifiers)
         else:
-            payload["trend"] = {"available": False, "reason": payload.get("metric_block", {}).get("reason", "No verified metric was selected.")}
+            payload["trend"] = {"available": False, "reason": (payload.get("metric_block") or {}).get("reason", "No verified metric was selected.")}
             payload["concentration"] = {"available": False, "reason": "No verified metric was selected."}
             payload["dimensions"] = {}
 
@@ -933,8 +931,8 @@ def run_diagnostics(
             payload["warnings"].append("Numerical driver tests were unavailable or had insufficient nonconstant pairs.")
         if target is not None and not payload["categorical_drivers"] and categorical_tests:
             payload["warnings"].append("Categorical driver tests had insufficient groups or sample sizes.")
-        if payload["negative_margin_traps"].get("available") is False:
-            payload["warnings"].append(payload["negative_margin_traps"].get("reason", "Negative-margin analysis was unavailable."))
+        if (payload.get("negative_margin_traps") or {}).get("available") is False:
+            payload["warnings"].append((payload.get("negative_margin_traps") or {}).get("reason", "Negative-margin analysis was unavailable."))
     except Exception as exc:
         logger.exception("Diagnostics failed for the cleaned dataset")
         payload["status"] = "error"
