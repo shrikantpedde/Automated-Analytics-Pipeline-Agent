@@ -23,6 +23,9 @@ SYMBOLS: dict[str, tuple[str, str]] = {
     "£": ("GBP", "high"), "€": ("EUR", "high"), "₹": ("INR", "high"), "R$": ("BRL", "high"),
     "$": ("USD", "low"), "¥": ("JPY", "low"),
 }
+CODE_SYMBOLS = {"GBP": "£", "EUR": "€", "INR": "₹", "BRL": "R$", "JPY": "¥", "USD": "$",
+                "CAD": "C$", "AUD": "A$", "CHF": "CHF", "CNY": "¥", "MXN": "MX$", "SEK": "kr",
+                "NZD": "NZ$", "ZAR": "R", "SGD": "S$", "AED": "د.إ"}
 _WORDS = {"sterling": "GBP", "pounds": "GBP", "rupees": "INR", "rupee": "INR", "euros": "EUR", "dollars": "USD"}
 
 
@@ -113,6 +116,24 @@ def detect_currency(
     if found:
         return found
     return currency_from_excel_formats([Path(p) for p in (input_files or [])])
+
+
+def dashboard_currency(currency: dict[str, Any] | None = None) -> dict[str, str]:
+    """Resolve the shared dashboard/report currency; configured code wins, USD is the documented fallback."""
+    import os
+
+    configured = os.environ.get("DATAPILOT_CURRENCY", "").strip().upper()
+    code = configured if configured in KNOWN_CODES else str((currency or {}).get("code") or "USD").upper()
+    if code not in KNOWN_CODES:
+        code = "USD"
+    result = {
+        "code": code,
+        "locale": KNOWN_CODES[code],
+        "symbol": str(CODE_SYMBOLS.get(code, code) if configured else (currency or {}).get("symbol") or CODE_SYMBOLS.get(code, code)),
+        "source": str((currency or {}).get("source") or ("declared via DATAPILOT_CURRENCY" if configured else "default currency (DATAPILOT_CURRENCY unset)")),
+        "confidence": str((currency or {}).get("confidence") or ("high" if configured or currency else "low")),
+    }
+    return result
 
 
 def money_text(value: float | int | None, currency: dict[str, Any] | str | None, *, decimals: int = 2) -> str:

@@ -210,10 +210,19 @@ def _cover(wb: Workbook, ctx: PackageContext, index: list[tuple[str, str, str]])
     _put(ws, 2, 2, "DataPilot AI - Analysis Workbook", bold=True, size=22, color=NAVY)
     _put(ws, 3, 2, "Analyst-grade deliverable generated from the raw upload", size=11, color=SLATE, italic=True)
     a = ctx.analysis
+    eligible_rows = int((ctx.audit.get("eligibility") or {}).get("eligible_rows_analyzed") or ctx.source_row_count or a.n_rows)
+    analysis_coverage = (a.n_rows / eligible_rows * 100) if eligible_rows else 0.0
+    scope_text = (
+        f"Analysis frame: {a.n_rows:,} of {eligible_rows:,} eligible rows ({analysis_coverage:.1f}%)."
+        if a.sampled or a.n_rows != eligible_rows else
+        f"Full-table analysis frame: {a.n_rows:,} of {eligible_rows:,} eligible rows (100.0%)."
+    )
+    if a.n_rows > 200_000:
+        scope_text += " Correlation statistics use a deterministic sample capped at 200,000 paired rows; pair-specific n is shown in the Correlation sheet."
     info = [
         ("Run ID", ctx.run_id), ("Generated", ctx.generated_at), ("Source files", ", ".join(Path(p).name for p in ctx.input_files)[:300] or "n/a"),
         ("Fact table", ctx.fact_table or "n/a"),
-        ("Rows analysed", f"{a.n_rows:,} ({ctx.source_row_count:,} source rows, {100 if not a.sampled else round(a.n_rows / ctx.source_row_count * 100, 1)}% analysed)" + (" (limited - see Assumptions)" if a.sampled else " (100% full dataset)")),
+        ("Rows analysed", scope_text),
         ("Primary measure", f"{label(a.fields.metric)} ({'sum' if a.fields.metric_agg == 'sum' else 'average'})" if a.fields.metric else "none detected"),
         ("Time axis", a.fields.date or "none detected"), ("Pipeline gate", ctx.gate_status),
         ("Data-quality score", (f"{ctx.overall_dq.get('after'):.1f} / 100 ({ctx.overall_dq.get('rag')}); {ctx.overall_dq.get('before'):.1f} before cleaning"
@@ -537,7 +546,7 @@ def _top_products(wb: Workbook, ctx: PackageContext) -> str | None:
             column=1,
             value=(
                 f"Reconciliation note: Excluded {excl_count:,} non-merchandise accounting/fee/postage lines "
-                f"(e.g. POST, DOT, M, D, BANK CHARGES, AMAZONFEE, CRUK, S) totaling {excl_total:,.2f} from merchandise SKU rankings."
+                f"as classified by the pipeline, totaling {excl_total:,.2f} from merchandise rankings."
             ),
         )
         note_cell.font = Font(name=FONT, size=9, italic=True, color=SLATE)
@@ -568,7 +577,7 @@ def _correlation(wb: Workbook, ctx: PackageContext) -> None:
         return
     ws = wb.create_sheet("Correlation")
     _tab(ws, BLUE)
-    r = _title(ws, "Correlation of numeric measures", "Pearson (linear) and Spearman (rank) coefficients. Correlation is not causation; |r|>0.98 usually means a derived column.")
+    r = _title(ws, "Correlation of numeric measures", "Pearson (linear) and Spearman (rank) coefficients use a deterministic sample capped at 200,000 rows when needed. Pair-specific n is shown below. Correlation is not causation; |r|>0.98 usually means a derived column.")
     p = c["pearson"].copy()
     p.index.name = "Pearson r"
     first, last = _write_df(ws, p, r, index=True, zebra=False)
@@ -696,6 +705,151 @@ def _customers(wb: Workbook, ctx: PackageContext) -> None:
             for cell in row:
                 cell.number_format = "0%"
     _print_setup(ws)
+
+
+def _senior_analysis_sheets(wb: Workbook, ctx: PackageContext) -> list[str]:
+    """Render optional high-signal modules only when their evidence is available."""
+    created: list[str] = []
+    analysis = ctx.analysis
+    if not analysis.whale_vs_core.empty:
+        ws = wb.create_sheet("Whale_vs_Core_Split")
+        _tab(ws, BLUE)
+        r = _title(
+            ws, "Whale vs. core concentration split",
+            "Entity-level totals where an entity key is available; otherwise record-level totals. Top 5% includes the top 1% cohort.",
+        )
+        first, last = _write_df(
+            ws, analysis.whale_vs_core, r, 1,
+            pct_cols={"share_of_population", "share_of_positive_metric"},
+            int_cols={"entities_or_records"},
+        )
+        for name in ("metric_total", "mean_metric", "skewness", "population_metric_total"):
+            if name in analysis.whale_vs_core.columns:
+                col = analysis.whale_vs_core.columns.get_loc(name) + 1
+                for row in range(first, last + 1):
+                    ws.cell(row=row, column=col).number_format = "#,##0.00"
+        _freeze(ws, f"A{r + 1}")
+        _print_setup(ws)
+        created.append("Whale_vs_Core_Split")
+
+    cohort = analysis.customers.get("cohort_retention")
+    if isinstance(cohort, pd.DataFrame) and not cohort.empty:
+        ws = wb.create_sheet("Cohort_Retention")
+        _tab(ws, BLUE)
+        r = _title(
+            ws, "Cohort retention matrix",
+            "Each cell is the share of an identified entity cohort active at the stated period age; incomplete calendar periods are blank.",
+        )
+        retention = cohort.copy()
+        retention.index = retention.index.astype(str)
+        retention.index.name = "cohort_period"
+        sizes = analysis.customers.get("cohort_sizes")
+        retention.insert(0, "cohort_size", [int(sizes.get(str(index), 0) or 0) if isinstance(sizes, pd.Series) else 0 for index in retention.index])
+        retention.columns = ["cohort_size", *[f"period_{int(column)}" for column in cohort.columns]]
+        pct_cols = {column for column in retention.columns if column.startswith("period_")}
+        first, last = _write_df(ws, retention, r, 1, index=True, int_cols={"cohort_size"}, pct_cols=pct_cols)
+        if len(pct_cols):
+            ws.conditional_formatting.add(
+                f"C{first}:{get_column_letter(2 + len(pct_cols))}{last}",
+                ColorScaleRule(start_type="num", start_value=0, start_color="FED7D7", mid_type="num", mid_value=0.5, mid_color="FEEBC8", end_type="num", end_value=1, end_color="C6F6D5"),
+            )
+        _freeze(ws, f"B{r + 1}")
+        _print_setup(ws)
+        created.append("Cohort_Retention")
+
+    if not analysis.basket_analysis.empty:
+        ws = wb.create_sheet("Basket_Analysis")
+        _tab(ws, BLUE)
+        r = _title(
+            ws, "Market basket co-occurrence",
+            "Exact transaction-level Support, directional Confidence, and Lift. Only item pairs with Lift > 1.0 are shown; co-occurrence is not causation.",
+        )
+        first, last = _write_df(
+            ws, analysis.basket_analysis, r, 1,
+            pct_cols={"support", "confidence_a_to_b", "confidence_b_to_a"},
+            int_cols={"cooccurrence_count", "transaction_count"},
+        )
+        if "lift" in analysis.basket_analysis.columns:
+            lift_col = analysis.basket_analysis.columns.get_loc("lift") + 1
+            for row in range(first, last + 1):
+                ws.cell(row=row, column=lift_col).number_format = "0.00"
+        _freeze(ws, f"A{r + 1}")
+        _print_setup(ws)
+        created.append("Basket_Analysis")
+
+    if not analysis.recurring_revenue_bridge.empty:
+        ws = wb.create_sheet("Recurring_Revenue_Bridge")
+        _tab(ws, BLUE)
+        r = _title(
+            ws, "Recurring revenue movement bridge",
+            "Monthly movement by detected entity: Opening + New + Expansion + Contraction + Churned = Closing. Logo and net revenue retention are reported separately.",
+        )
+        first, last = _write_df(
+            ws, analysis.recurring_revenue_bridge, r, 1,
+            pct_cols={"logo_retention", "net_revenue_retention"},
+        )
+        for row in range(first, last + 1):
+            for col in range(2, 8):
+                ws.cell(row=row, column=col).number_format = "#,##0.00"
+        _freeze(ws, f"A{r + 1}")
+        _print_setup(ws)
+        created.append("Recurring_Revenue_Bridge")
+
+    if not analysis.classification_segments.empty:
+        ws = wb.create_sheet("Target_Event_Rates")
+        _tab(ws, BLUE)
+        r = _title(
+            ws, "Target/event rate by segment",
+            f"Detected binary target: {analysis.classification_target}; event class: {analysis.classification_positive_value}. Rates use rows with a non-missing target and segment.",
+        )
+        first, last = _write_df(
+            ws, analysis.classification_segments, r, 1,
+            pct_cols={"event_rate", "baseline_event_rate"},
+            int_cols={"rows", "events"},
+        )
+        if "lift" in analysis.classification_segments.columns:
+            lift_col = analysis.classification_segments.columns.get_loc("lift") + 1
+            for row in range(first, last + 1):
+                ws.cell(row=row, column=lift_col).number_format = "0.00x"
+        _freeze(ws, f"A{r + 1}")
+        _print_setup(ws)
+        created.append("Target_Event_Rates")
+
+    if not analysis.association_ranking.empty:
+        ws = wb.create_sheet("Cramers_V_Associations")
+        _tab(ws, BLUE)
+        r = _title(
+            ws, "Categorical association with target",
+            f"Bias-corrected Cramér's V against detected target {analysis.classification_target}; association is descriptive, not causal.",
+        )
+        first, last = _write_df(ws, analysis.association_ranking, r, 1, int_cols={"rows", "segments"})
+        if "cramers_v" in analysis.association_ranking.columns:
+            col = analysis.association_ranking.columns.get_loc("cramers_v") + 1
+            for row in range(first, last + 1):
+                ws.cell(row=row, column=col).number_format = "0.00"
+        _freeze(ws, f"A{r + 1}")
+        _print_setup(ws)
+        created.append("Cramers_V_Associations")
+
+    if not analysis.risk_decile_lift.empty:
+        ws = wb.create_sheet("Risk_Decile_Lift")
+        _tab(ws, BLUE)
+        r = _title(
+            ws, "Risk/propensity score decile lift",
+            "Observed event rates by descending score decile. Lift compares each decile with the full eligible target event rate.",
+        )
+        first, last = _write_df(
+            ws, analysis.risk_decile_lift, r, 1,
+            pct_cols={"event_rate", "baseline_event_rate"}, int_cols={"decile", "rows", "events"},
+        )
+        if "lift" in analysis.risk_decile_lift.columns:
+            col = analysis.risk_decile_lift.columns.get_loc("lift") + 1
+            for row in range(first, last + 1):
+                ws.cell(row=row, column=col).number_format = "0.00x"
+        _freeze(ws, f"A{r + 1}")
+        _print_setup(ws)
+        created.append("Risk_Decile_Lift")
+    return created
 
 
 def _insights_and_recs(wb: Workbook, ctx: PackageContext) -> None:
@@ -860,7 +1014,8 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
     wb.remove(wb.active)
     used: set[str] = {"Cover", "Executive_Summary", "KPI_Summary", "Trend", "Crosstab", "Correlation", "Distribution", "Customers", "Insights",
                       "Recommendations", "DQ_Scorecard", "Column_Quality", "Cleaning_Log", "Issues_Register", "Data_Dictionary",
-                      "Reconciliation", "Assumptions", "Clean_Data_Sample"}
+                      "Reconciliation", "Assumptions", "Clean_Data_Sample", "Whale_vs_Core_Split", "Cohort_Retention", "Basket_Analysis", "Recurring_Revenue_Bridge",
+                      "Target_Event_Rates", "Cramers_V_Associations", "Risk_Decile_Lift"}
     _exec_summary(wb, ctx)
     _kpis(wb, ctx)
     _trend(wb, ctx)
@@ -872,6 +1027,7 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
     _correlation(wb, ctx)
     _distribution(wb, ctx)
     _customers(wb, ctx)
+    senior_sheets = _senior_analysis_sheets(wb, ctx)
     _insights_and_recs(wb, ctx)
     _quality_sheets(wb, ctx)
     _reference_sheets(wb, ctx)
@@ -894,11 +1050,20 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
         "Reconciliation": "Independent tie-out checks of key totals.",
         "Assumptions": "Method, assumptions and limitations.",
         "Clean_Data_Sample": "First rows of the cleaned analysis table (PII removed).",
+        "Whale_vs_Core_Split": "Top 1%, cumulative top 5%, and remaining population concentration split.",
+        "Cohort_Retention": "Period-over-period retention matrix by first-activity cohort.",
+        "Basket_Analysis": "Transaction-level item co-occurrence with support, confidence, and lift.",
+        "Recurring_Revenue_Bridge": "Monthly new, expansion, contraction, and churn bridge with logo and net revenue retention.",
+        "Target_Event_Rates": "Observed event rate by the highest-volume detected segments.",
+        "Cramers_V_Associations": "Bias-corrected categorical association ranking against the detected target.",
+        "Risk_Decile_Lift": "Observed target event rate and lift by descending risk or propensity score decile.",
     }
     for name in seg_names:
         desc[name] = "Breakdown of the primary measure by this dimension (Pareto, index vs average, significance test)."
     if prod_sheet:
         desc[prod_sheet] = "Top 20 revenue-generating products (SKU, description, units, orders, revenue share and cumulative Pareto)."
+    for sheet in senior_sheets:
+        desc.setdefault(sheet, "Additional senior analyst module routed from detected dataset roles.")
     _cover(wb, ctx, [(sheet, desc.get(sheet, ""), "") for sheet in wb.sheetnames])
     wb.properties.title = f"DataPilot AI analysis workbook - {ctx.run_id}"
     wb.properties.creator = "DataPilot AI"

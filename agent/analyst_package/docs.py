@@ -82,11 +82,13 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
 
     def add(check: str, expected: float | None, actual: float | None, note: str, tol: float = 1e-6, info: bool = False) -> None:
         if expected is None or actual is None:
-            out.append({"check": check, "expected": expected, "actual": actual, "difference": None, "status": "INFO", "note": note})
+            # A row without two comparable values is not a reconciliation check.
             return
-        diff = actual - expected
-        ok = abs(diff) <= max(0.01, tol * abs(expected))
-        out.append({"check": check, "expected": expected, "actual": actual, "difference": diff, "status": "INFO" if info else ("PASS" if ok else "FAIL"), "note": note})
+        expected_value = round(float(expected), 2)
+        actual_value = round(float(actual), 2)
+        diff = round(actual_value - expected_value, 2)
+        ok = abs(diff) < 0.01
+        out.append({"check": check, "expected": expected_value, "actual": actual_value, "difference": diff, "status": "PASS" if ok else "FAIL", "note": note})
 
     n = len(df)
     eligibility = ctx.audit.get("eligibility") or {}
@@ -146,7 +148,7 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         add("Merchandise + charges + unmatched credits = all-eligible revenue",
             float(metric_totals["all_eligible_revenue"]),
             float(metric_totals["net_merchandise_revenue"]) + float(metric_totals.get("shipping_fees_manual_adjustments") or 0) + unmatched_bridge,
-            "Exact non-merchandise codes and unmatched credit notes are separated from product sales and reconcile to the eligible fact total.", tol=1e-9)
+            "Eligible merchandise plus tagged non-merchandise charges and unmatched credits tie to the full eligible fact total.", tol=1e-9)
     _full_segs = (((ctx.cohort_rfm or {}).get("rfm") or {}).get("segments")) or []
     _risk_full = next((s for s in _full_segs if str(s.get("segment")) == "At Risk"), None)
     _seg_tbl = (ctx.analysis.customers or {}).get("segments") if isinstance(ctx.analysis.customers, dict) else None
@@ -167,9 +169,6 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             f"{int(metric_totals.get('sale_rows_fully_reversed') or 0):,} sale lines reversed in full, {int(metric_totals.get('sale_rows_partially_reversed') or 0):,} in part).", info=True)
         add("Net Revenue = Gross Sales - Matched Returns", gross_sales - matched, net_rev,
             "Revenue after netting matched cancellations/returns; this is the figure every KPI, chart and dashboard uses.", tol=0.01)
-        if metric_totals.get("all_eligible_revenue") is not None:
-            add("Net Revenue = all-eligible revenue in analysis table", net_rev, float(metric_totals["all_eligible_revenue"]),
-                "The analysis table already holds net revenue; no further adjustment is applied downstream.", tol=0.01)
         add("Unmatched returns / credits (no traceable original sale)", unmatched, unmatched,
             "Reversal value that could not be matched to a sale in the data (e.g. original sold before the data window, or no customer id). "
             "Reported, not netted: Net after all credits = Net Revenue - this line.", info=True)
@@ -262,23 +261,24 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         shipping_fees = metric_totals.get("shipping_fees_manual_adjustments") or 0
         all_eligible = metric_totals.get("all_eligible_revenue")
 
-        if gross is not None and net is not None:
-            gross_val = float(gross) if gross is not None else 0.0
+        if net is not None:
             net_val = float(net) if net is not None else 0.0
             shipping_val = float(shipping_fees) if shipping_fees else 0.0
 
-            # Reconciliation: merchandise_total + shipping_adjustments should equal all_eligible_revenue
+            # The fact-table eligible headline retains unmatched credits as a separate
+            # bridge item; omitting them creates a material false variance.
             if all_eligible is not None:
                 all_eligible_val = float(all_eligible)
-                computed_total = net_val + shipping_val
-                add("Merchandise + charges = all-eligible revenue",
+                unmatched_val = float(metric_totals.get("unmatched_returns_value") or 0.0)
+                computed_total = net_val + shipping_val + unmatched_val
+                add("Gross eligible merchandise + unmatched credits + non-merchandise charges = net reconciled revenue",
                     all_eligible_val, computed_total,
-                    f"Net merchandise revenue: {net_val:,.2f}; shipping/fees/adjustments: {shipping_val:,.2f}; total: {all_eligible_val:,.2f}",
+                    f"Net merchandise revenue: {net_val:,.2f}; shipping/fees/adjustments: {shipping_val:,.2f}; unmatched credits: {unmatched_val:,.2f}; total: {all_eligible_val:,.2f}",
                     tol=0.01)
 
             # For datasets with negative quantities (returns/cancellations):
             # Check if net_merchandise > gross (happens when negative qty treated as credit)
-            if net_val > gross_val and not metric_totals.get("returns_netted"):
+            if gross is not None and net_val > float(gross) and not metric_totals.get("returns_netted"):
                 # Eligible revenue ABOVE the raw total means the quarantined rows (returns,
                 # cancellations, non-positive prices) had a NET NEGATIVE value and were
                 # removed rather than netted. The headline is therefore gross of returns.
@@ -287,9 +287,9 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
                                    f"the eligible figure is {all_eligible_val - float(after_dedup):+,.2f} versus that."
                                    if after_dedup is not None and all_eligible is not None else "")
                 add("Eligible revenue exceeds raw net revenue (returns removed, not netted)",
-                    net_val, gross_val,
-                    f"Eligible merchandise revenue ({net_val:,.2f}) is higher than the raw normalized total ({gross_val:,.2f}) "
-                    f"by {net_val - gross_val:,.2f} because quarantined rows carried a net negative value and were EXCLUDED, "
+                    net_val, float(gross),
+                    f"Eligible merchandise revenue ({net_val:,.2f}) is higher than the raw normalized total ({float(gross):,.2f}) "
+                    f"by {net_val - float(gross):,.2f} because quarantined rows carried a net negative value and were EXCLUDED, "
                     f"not credited against sales. The headline revenue is therefore 'gross sales excluding returns', not net revenue.{after_dedup_txt}",
                     info=True)
 

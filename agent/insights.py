@@ -235,18 +235,21 @@ def _impact_scenarios(facts: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _get_currency_symbol(semantic_profile: dict[str, Any] | None) -> str:
     """Extract currency symbol from semantic profile metrics."""
-    if not semantic_profile:
-        return ""
-    metrics = semantic_profile.get("metrics", [])
+    import os
+    from .currency import CODE_SYMBOLS, KNOWN_CODES
+
+    configured_code = os.environ.get("DATAPILOT_CURRENCY", "").strip().upper()
+    if configured_code in KNOWN_CODES:
+        return CODE_SYMBOLS.get(configured_code, configured_code)
+    metrics = (semantic_profile or {}).get("metrics", [])
     for metric in metrics:
         if isinstance(metric, dict):
             unit = metric.get("unit") or ""  # unit is None for unitless metrics (e.g. churn flags, scores)
-            if unit == "currency":
-                return ""
+            currency_code = ""
             if isinstance(unit, str) and unit.startswith("currency:"):
-                currency_code = unit.split(":", 1)[1]
-                symbols = {}
-                return symbols.get(currency_code, currency_code)
+                currency_code = currency_code or unit.split(":", 1)[1].strip().upper()
+            if currency_code in KNOWN_CODES:
+                return CODE_SYMBOLS.get(currency_code, currency_code)
     return ""
 
 
@@ -263,8 +266,10 @@ def _build_deterministic_insights(facts: dict[str, Any], proofs: dict[str, Any])
     at_risk = next((s for s in segments if s.get("segment") in ("At Risk", "At-Risk")), None)
     at_risk_scenario = scenarios.get("at_risk_recovery_1pct")
 
-    welch_proof = proofs.get("welch_ttest_delivery", {}).get("formatted_proof", "Deterministic Welch's t-test over historical order records.")
-    corr_proof = proofs.get("delivery_review_impact", {}).get("formatted_proof", "Spearman rank correlation computed across full order sample.")
+    identified_accounts = sum(
+        int(segment.get("customer_count", segment.get("customers", 0)) or 0)
+        for segment in segments if isinstance(segment, dict)
+    )
 
     if at_risk and at_risk_scenario:
         recency = _round_val(at_risk.get("average_recency_days"))
@@ -275,22 +280,11 @@ def _build_deterministic_insights(facts: dict[str, Any], proofs: dict[str, Any])
         base_amount = at_risk_scenario.get("base_amount", 0)
         results.append({
             "executive_headline": f"At-Risk customer segment accounts for {at_risk['revenue_share_pct']:.2f}% of total monetary value across {cust_cnt:,} accounts.",
-            "observation": f"Measured 100% on SQL data: {cust_cnt:,} At-Risk customers hold {currency_sym} {monetary:,.2f} total GMV with average recency of {recency:,.1f} days and frequency of {freq:,.1f} orders.",
-            "financial_impact": f"{currency_sym} {est_amount:,.2f} calculated loss exposure (1.00% conservative reactivation scenario on {currency_sym} {base_amount:,.2f} baseline).",
+            "observation": f"The segment contains {cust_cnt:,} identified accounts with {currency_sym} {monetary:,.2f} in observed historical value; average recency is {recency:,.1f} days and frequency is {freq:,.1f} orders.",
+            "financial_impact": f"At-risk revenue exposure: {currency_sym} {base_amount:,.2f}. Illustrative 1% reactivation upside: {currency_sym} {est_amount:,.2f}; this is a scenario, not a realized loss.",
             "actionable_recommendation": "Deploy targeted re-engagement offers exclusively to high-monetary At-Risk accounts with randomized holdout groups.",
-            "statistical_proof": corr_proof,
-            "data_caveats": [f"Sample size: {cust_cnt:,} accounts. Reactivation rate is a 1% sensitivity assumption."],
-        })
-
-    ttest_data = proofs.get("welch_ttest_delivery")
-    if ttest_data:
-        results.append({
-            "executive_headline": f"Late deliveries depress customer review scores by an average of {ttest_data['mean_difference']:.2f} points (p < 0.001).",
-            "observation": f"On-time order mean review score is {ttest_data['mean_ontime']:.2f} vs {ttest_data['mean_late']:.2f} for late orders.",
-            "financial_impact": f"Statistically verified review score degradation gap of {ttest_data['mean_difference']:.2f} points directly impacts repeat purchase propensity.",
-            "actionable_recommendation": "Enforce strict SLA monitoring on bottleneck delivery routes exceeding 5-day variance thresholds.",
-            "statistical_proof": ttest_data["formatted_proof"],
-            "data_caveats": ["Analysis compares on-time vs late delivery order review scores across verified timestamp records."],
+            "statistical_proof": f"RFM quantile segmentation across {identified_accounts:,} identified accounts.",
+            "data_caveats": [f"At-risk segment size: {cust_cnt:,} accounts. The 1% reactivation rate is an illustrative sensitivity assumption."],
         })
 
     return results[:5]
@@ -382,6 +376,14 @@ def build_insights(
     else:
         result = summarize_facts(facts, settings, fallback_insights, business_context)
         structured = list(result.structured_insights)
+        # Preserve the deterministic interpretation of a modeled sensitivity scenario
+        # even when an LLM paraphrases the surrounding narrative.
+        verified_risk = next((item for item in fallback_insights if "RFM quantile segmentation" in item.get("statistical_proof", "")), None)
+        if verified_risk:
+            for item in structured:
+                if "at-risk" in str(item.get("executive_headline", "")).casefold():
+                    item["financial_impact"] = verified_risk["financial_impact"]
+                    item["statistical_proof"] = verified_risk["statistical_proof"]
     target = (diagnostics.get("target_metric") or {}).get("column") or primary_metric
     structured.extend(_diagnostic_driver_insights(diagnostics, str(target or "")))
     if metric_blocked:

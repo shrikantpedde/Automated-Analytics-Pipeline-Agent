@@ -15,6 +15,7 @@ import remarkGfm from "remark-gfm";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { Badge, Button, Card, ProgressBar } from "./components/ui";
 import { api, apiUrl } from "./services/api";
+import { fmtExact } from "./dashboard/engine";
 
 type View = "overview" | "preview" | "model" | "dashboard" | "deliverables";
 type LocalFile = File & { webkitRelativePath?: string; relativePath?: string };
@@ -198,6 +199,8 @@ type DashboardPayload = {
     row_count_raw: number;
     row_count_clean: number;
     data_source: string;
+    currency_code: string;
+    currency_symbol: string;
     kpi_definitions: Array<{ key: string; label: string; definition: string }>;
     caveats: string[];
   };
@@ -248,12 +251,14 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
     Object.keys(item).sort().join(",") === expected.slice().sort().join(",");
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)
     || !filters || typeof filters !== "object" || Array.isArray(filters)) return false;
-  if (!exactKeys(metadata, ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "kpi_definitions", "caveats"])
+  if (!exactKeys(metadata, ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "currency_code", "currency_symbol", "kpi_definitions", "caveats"])
     || typeof metadata.generated_at !== "string" || !Number.isFinite(Date.parse(metadata.generated_at))
     || typeof metadata.dataset_version !== "string"
     || !Number.isInteger(metadata.row_count_raw) || Number(metadata.row_count_raw) < 0
     || !Number.isInteger(metadata.row_count_clean) || Number(metadata.row_count_clean) < 0
     || typeof metadata.data_source !== "string"
+    || typeof metadata.currency_code !== "string" || !/^[A-Z]{3}$/.test(metadata.currency_code)
+    || typeof metadata.currency_symbol !== "string"
     || !Array.isArray(metadata.kpi_definitions) || !stringArray(metadata.caveats)) return false;
   if (!metadata.kpi_definitions.every((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
@@ -455,6 +460,20 @@ export default function App() {
   );
   const fileRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const jobPollTimersRef = useRef<Set<number>>(new Set());
+  const scheduleJobPoll = useCallback((callback: () => void) => {
+    const timer = window.setTimeout(() => {
+      jobPollTimersRef.current.delete(timer);
+      callback();
+    }, 1500);
+    jobPollTimersRef.current.add(timer);
+  }, []);
+  const clearJobPolls = useCallback(() => {
+    jobPollTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+    jobPollTimersRef.current.clear();
+  }, []);
+
+  useEffect(() => () => clearJobPolls(), [clearJobPolls]);
 
   // Start with an empty workspace; only load a run after an explicit upload.
   useEffect(() => {
@@ -486,19 +505,24 @@ export default function App() {
         if (!cancelled) setDashboardError(failure instanceof Error ? failure.message : "Dashboard metrics could not be loaded.");
       })
       .finally(() => { if (!cancelled) setDashboardBusy(false); });
-    api<unknown>(`/api/runs/${encodeURIComponent(run.run_id)}/files/dashboard_payload.json`)
-      .then((value) => {
-        if (cancelled) return;
-        if (!isDashboardPayload(value)) throw new Error("The dashboard payload did not match the supported schema.");
-        setDashboardPayload(value);
-        setDashboardPayloadError("");
-      })
-      .catch((failure) => {
-        if (!cancelled) {
-          setDashboardPayload(null);
-          setDashboardPayloadError(failure instanceof Error ? failure.message : "The structured dashboard payload could not be loaded.");
-        }
-      });
+    if (run.files.some((file) => file.name === "dashboard_payload.json")) {
+      api<unknown>(`/api/runs/${encodeURIComponent(run.run_id)}/files/dashboard_payload.json`)
+        .then((value) => {
+          if (cancelled) return;
+          if (!isDashboardPayload(value)) throw new Error("The dashboard payload did not match the supported schema.");
+          setDashboardPayload(value);
+          setDashboardPayloadError("");
+        })
+        .catch((failure) => {
+          if (!cancelled) {
+            setDashboardPayload(null);
+            setDashboardPayloadError(failure instanceof Error ? failure.message : "The structured dashboard payload could not be loaded.");
+          }
+        });
+    } else {
+      setDashboardPayload(null);
+      setDashboardPayloadError("");
+    }
     return () => { cancelled = true; };
   }, [run?.run_id, run?.files?.length]);
 
@@ -607,6 +631,7 @@ export default function App() {
 
   const startAnalysis = () => {
     if (!files.length || busy || uploading) return;
+    clearJobPolls();
     if (files.length > 100 || files.some((file) => file.size > 200 * 1024 * 1024) || files.reduce((total, file) => total + file.size, 0) > 1024 * 1024 * 1024) {
       setError("The selection exceeds the 100-file, 200 MB-per-file, or 1 GB-per-run upload limit.");
       return;
@@ -628,10 +653,11 @@ export default function App() {
       try {
         const status = await api<{ exports_status?: string }>("/api/jobs/" + jobId);
         if (status.exports_status === "ready") {
+          clearJobPolls();
           const refreshed = await api<Run>("/api/runs/" + encodeURIComponent(runId));
           setRun((current) => current?.run_id === runId ? refreshed : current);
         } else if (status.exports_status === "building") {
-          window.setTimeout(() => void refreshCompletedRun(jobId, runId), 1200);
+          scheduleJobPoll(() => void refreshCompletedRun(jobId, runId));
         }
       } catch {
         // Core analysis remains available; artifact refresh is best-effort after server restarts.
@@ -643,6 +669,7 @@ export default function App() {
         const job = await api<{ status: string; message: string; result?: Run; exports_status?: string }>("/api/jobs/" + jobId);
         setRunMessage(job.message);
         if (job.status === "completed" && job.result) {
+          clearJobPolls();
           setRun(job.result);
           setPreview(null);
           setPreviewFile("");
@@ -656,11 +683,12 @@ export default function App() {
           return;
         }
         if (job.status === "failed") {
+          clearJobPolls();
           setError(job.message);
           setBusy(false);
           return;
         }
-        window.setTimeout(() => void poll(jobId), 1200);
+        scheduleJobPoll(() => void poll(jobId));
       } catch (failure) {
         // Server may have restarted (uvicorn --reload). Try loading the latest run from /api/runs.
         try {
@@ -683,6 +711,7 @@ export default function App() {
           // Both paths failed — show the original error
         }
         setError(failure instanceof Error ? failure.message : "Could not read the run status.");
+        clearJobPolls();
         setBusy(false);
       }
     };
@@ -2302,8 +2331,9 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
   const activeFilters = Boolean(yearFilter || dateStart || dateEnd || Object.values(dimensionFilters).some(Boolean));
   const rowsForChart = useCallback((dimension?: string) => payload.records.filter((record) =>
     filterMatches(record, dimension) && dateMatches(record)), [dateMatches, filterMatches, payload.records]);
-  const formatValue = (value: number | null | undefined) => {
+  const formatValue = (value: number | null | undefined, monetary = false) => {
     if (value === null || value === undefined || !Number.isFinite(value)) return "Not available";
+    if (monetary) return fmtExact(value, payload.metadata.currency_code, payload.metadata.currency_symbol);
     return new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
   };
   const toggleDimension = (dimension: string, value: string) => {
@@ -2537,7 +2567,7 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
                 aria-pressed={yearFilter === periodKey(label, chart.period_grain).slice(0, 4)}
                 onClick={() => { const year = periodKey(label, chart.period_grain).slice(0, 4); if (/^\d{4}$/.test(year)) { setYearFilter(yearFilter === year ? "" : year); setPage(0); } }}
                 onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); const year = periodKey(label, chart.period_grain).slice(0, 4); if (/^\d{4}$/.test(year)) { setYearFilter(yearFilter === year ? "" : year); setPage(0); } } }}>
-                <title>{`${series.label} · ${label}: ${formatValue(value)}`}</title>
+                <title>{`${series.label} · ${label}: ${formatValue(value, series.key === primaryMetric?.metric_key && primaryMetric.aggregation !== "count")}`}</title>
                 <circle cx={x(index)} cy={y(value)} r="5" fill={color} stroke="var(--bg-card)" strokeWidth="2" />
               </g>;
             })}
@@ -2576,14 +2606,15 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
         const x = item.value < 0 ? zero - width : zero;
         const selected = dimensionFilters[chart.dimension!] === item.label;
         const share = total ? item.value / total * 100 : 0;
-        const tooltip = `${item.label}: ${formatValue(item.value)} · ${share.toFixed(1)}% share`;
+        const monetary = primaryMetric?.aggregation !== "count";
+        const tooltip = `${item.label}: ${formatValue(item.value, monetary)} · ${share.toFixed(1)}% share`;
         return <g key={item.label} role="button" tabIndex={0} aria-pressed={selected}
           onClick={() => toggleDimension(chart.dimension!, item.label)}
           onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggleDimension(chart.dimension!, item.label); } }}>
           <title>{tooltip}</title>
           <text x="0" y={index * 38 + 19}>{item.label.slice(0, 25)}</text>
           <rect x={x} y={index * 38 + 4} width={width} height={barHeight} rx="4" fill={color} opacity={selected ? 1 : .86} />
-          <text x="525" y={index * 38 + 19}>{formatValue(item.value)}</text>
+          <text x="525" y={index * 38 + 19}>{formatValue(item.value, monetary)}</text>
           <text x="620" y={index * 38 + 19} textAnchor="end">{share.toFixed(1)}%</text>
         </g>;
       })}
@@ -2613,14 +2644,14 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
           const value = stats[key];
           if (typeof value !== "number" || !Number.isFinite(value)) return null;
           const marker = x(value);
-          return <g key={key}><title>{`${key === "median" ? "Median" : key.toUpperCase()}: ${formatValue(value)}`}</title>
+          return <g key={key}><title>{`${key === "median" ? "Median" : key.toUpperCase()}: ${formatValue(value, chart.metric_key === primaryMetric?.metric_key && primaryMetric.aggregation !== "count")}`}</title>
             <line x1={marker} x2={marker} y1="28" y2="207" stroke={["#0072B2", "#D55E00", "#009E73"][index]} strokeWidth="2" strokeDasharray="5 4" />
           </g>;
         })}
-        <text x="48" y="235">{formatValue(min)}</text><text x="608" y="235" textAnchor="end">{formatValue(max)}</text>
+        <text x="48" y="235">{formatValue(min, chart.metric_key === primaryMetric?.metric_key && primaryMetric.aggregation !== "count")}</text><text x="608" y="235" textAnchor="end">{formatValue(max, chart.metric_key === primaryMetric?.metric_key && primaryMetric.aggregation !== "count")}</text>
       </svg>
       <div className="payload-quantiles">{(["min", "p25", "median", "p75", "max"] as const).map((key) =>
-        <span key={key}>{key === "median" ? "Median" : key.toUpperCase()} <strong>{formatValue(stats[key])}</strong></span>)}</div>
+        <span key={key}>{key === "median" ? "Median" : key.toUpperCase()} <strong>{formatValue(stats[key], chart.metric_key === primaryMetric?.metric_key && primaryMetric.aggregation !== "count")}</strong></span>)}</div>
     </>;
   };
 
@@ -2661,7 +2692,9 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
     <section className="interactive-payload-dashboard" aria-label="Interactive filtered dashboard">
       <div className="dashboard-section-title">
         <div><span className="eyebrow">FILTERED DECISION VIEW</span><h2>Clean data · live calculations · presentation</h2></div>
-        <span>n = {filteredRows.length.toLocaleString()} of {payload.metadata.row_count_clean.toLocaleString()}</span>
+        <span>{activeFilters
+          ? `${filteredRows.length.toLocaleString()} rows in the selected drill-down slice`
+          : `${payload.metadata.row_count_clean.toLocaleString()} cleaned rows`}</span>
       </div>
       <div className="interactive-dashboard-controls" role="group" aria-label="Global dashboard filters">
         {payload.filters.dimensions.map((dimension) => (
@@ -2691,8 +2724,8 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
       {filteredRows.length === 0 ? <div className="dashboard-chart-empty" role="status">No data available for selected filters</div> : <>
         <div className="payload-kpi-grid">
           {kpiValues.map((kpi) => <Card className="payload-kpi-card" key={kpi.key}>
-            <span>{kpi.label}</span><strong>{formatValue(kpi.current)}</strong>
-            <small>Baseline: {formatValue(kpi.baseline)} · Variance: {kpi.variance === null ? "Not available" : `${(kpi.variance * 100).toFixed(1)}%`}</small>
+            <span>{kpi.label}</span><strong>{formatValue(kpi.current, kpi.aggregation !== "count")}</strong>
+            <small>Baseline: {formatValue(kpi.baseline, kpi.aggregation !== "count")} · Variance: {kpi.variance === null ? "Not available" : `${(kpi.variance * 100).toFixed(1)}%`}</small>
           </Card>)}
         </div>
         <div className="payload-chart-grid">

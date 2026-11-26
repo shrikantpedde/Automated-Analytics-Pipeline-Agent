@@ -132,6 +132,37 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
     """Verify headline KPIs match full DuckDB totals."""
     issues = []
 
+    reconciliation_rows = getattr(context, "reconciliation", None) or []
+    for row in reconciliation_rows:
+        if not isinstance(row, dict):
+            continue
+        difference = row.get("difference")
+        if row.get("status") == "FAIL" or (
+            isinstance(difference, (int, float)) and abs(float(difference)) >= 0.01
+        ):
+            issues.append(
+                f"Reconciliation check failed: {row.get('check', '(unnamed check)')} "
+                f"(difference={difference}; expected={row.get('expected')}; actual={row.get('actual')})."
+            )
+
+    reconciliation_path = run_dir / "reconciliation_report.csv"
+    if reconciliation_path.is_file():
+        try:
+            recon = pd.read_csv(reconciliation_path)
+            for row in recon.to_dict(orient="records"):
+                difference = pd.to_numeric(row.get("difference"), errors="coerce")
+                if str(row.get("status", "")).upper() == "FAIL" or (
+                    pd.notna(difference) and abs(float(difference)) >= 0.01
+                ):
+                    message = (
+                        f"Reconciliation CSV failed: {row.get('check', '(unnamed check)')} "
+                        f"(difference={row.get('difference')})."
+                    )
+                    if message not in issues:
+                        issues.append(message)
+        except (OSError, UnicodeError, pd.errors.ParserError) as exc:
+            issues.append(f"Could not audit reconciliation_report.csv: {exc}")
+
     # Load analysis_summary.json for reported KPIs
     summary_path = run_dir / "analysis_summary.json"
     if not summary_path.exists():
@@ -161,6 +192,19 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
         p90 = float(series.quantile(0.9))
 
         for kpi in kpis:
+            # A run may expose valid secondary totals (freight, cost, quantity,
+            # etc.). Reconcile each only against its own source columns; comparing
+            # every "Total ..." KPI with the primary measure creates false FAILs.
+            raw_sources = kpi.get("source_columns")
+            if isinstance(raw_sources, str):
+                source_columns = {item.strip() for item in raw_sources.split(",") if item.strip()}
+            elif isinstance(raw_sources, list):
+                source_columns = {str(item).strip() for item in raw_sources if str(item).strip()}
+            else:
+                source_columns = set()
+            if source_columns and metric_col not in source_columns:
+                continue
+
             # Only compare KPIs that match the aggregation type
             kpi_def = kpi.get("definition", "").lower()
             kpi_name = kpi.get("name", "").lower()

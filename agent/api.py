@@ -454,6 +454,40 @@ def _ask_result_fallback(query_result: dict[str, Any], evidence_id: str) -> str:
     return f"The live DuckDB query returned {', '.join(values)} [{evidence_id}]."
 
 
+def _enrich_entity_labels(run_dir: Path, result: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Add canonical descriptive labels next to identifier values in query results."""
+    if not isinstance(result, dict) or not isinstance(result.get("rows"), list):
+        return result
+    lookup_path = run_dir / "entity_label_lookups.json"
+    try:
+        lookups = json.loads(lookup_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return result
+    if not isinstance(lookups, dict):
+        return result
+    enriched_rows = []
+    for raw_row in result["rows"]:
+        if not isinstance(raw_row, dict):
+            enriched_rows.append(raw_row)
+            continue
+        row = dict(raw_row)
+        key_lookup = {str(key).casefold(): key for key in row}
+        for identifier_column, labels in lookups.items():
+            if not isinstance(labels, dict):
+                continue
+            actual_key = key_lookup.get(str(identifier_column).casefold())
+            if actual_key is None:
+                continue
+            label_key = f"{actual_key}_label"
+            if label_key in row or row[actual_key] is None:
+                continue
+            descriptive = labels.get(str(row[actual_key]).strip())
+            if descriptive:
+                row[label_key] = str(descriptive)
+        enriched_rows.append(row)
+    return {**result, "rows": enriched_rows}
+
+
 _ASK_QUERY_DEFERRAL = re.compile(
     r"\b(?:if you (?:run|were to run)|you (?:can|could|should) run (?:a )?query|"
     r"does not include a pre[- ]computed|pre[- ]computed .{0,80}(?:not available|not included|missing)|"
@@ -1648,6 +1682,8 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
 
     summary = _read_json(run_dir / "analysis_summary.json")
     relational_analysis = _read_json(run_dir / "relational_analysis.json")
+    from .currency import dashboard_currency
+    currency = dashboard_currency((relational_analysis or {}).get("currency"))
     quality = _read_json(run_dir / "quality_report.json", {}) or {}
     missing_values_handled = sum(
         int(check.get("missing_filled", 0) or 0)
@@ -1693,7 +1729,9 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
         "summary": _sanitize_public_payload(summary),
         "relational_analysis": _sanitize_public_payload(relational_analysis),
 
-        "currency": (relational_analysis or {}).get("currency"),
+        "currency": currency,
+        "currency_code": currency["code"],
+        "currency_symbol": currency["symbol"],
 
         "metric_availability": (quality.get("business_analysis") or {}).get("metric_availability", {}),
         "missing_values_handled": missing_values_handled,
@@ -1849,6 +1887,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
             logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)
             live_query = {"status": "failed"}
         if live_query and live_query.get("status") == "ok":
+            live_query = _enrich_entity_labels(run_dir, live_query)
             plan_meta = live_query.get("plan") if isinstance(live_query.get("plan"), dict) else {}
             live_facts: dict[str, Any] = {
                 "columns": live_query.get("columns", []),
@@ -1989,7 +2028,15 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     # Numeric guard: reject answers with hallucinated numbers not found in evidence.
     # Use allow_rounding=True to permit human-readable K/M/B formatting and normal rounding.
     if result.get("provider") != "local-deterministic-sql" and not verify_numeric_claims(answer_without_citations, evidence, allow_rounding=True):
-        logger.warning("Numeric claim in LLM answer not verified by evidence; keeping the configured LLM answer for run %s", run_dir.name)
+        logger.warning("Rejected an LLM answer with numeric claims not verified by active-run evidence for run %s", run_dir.name)
+        result = _deterministic_chat_fallback(
+            run_dir.name,
+            filter_internal_agent_columns(evidence),
+            reason="The configured model returned a numerical claim that could not be verified.",
+            question=question,
+        )
+        answer = str(result.get("answer") or "I cannot verify a numerical answer from the active run's evidence.").strip()
+        cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
 
     payload = {
         "answer": answer,
@@ -2128,13 +2175,16 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     "error": None,
                 }
 
-            query_result = _ask_live_query(
-                question,
-                run_dir.name,
-                dataset_path,
-                compact_context,
-                evidence,
-                settings,
+            query_result = _enrich_entity_labels(
+                run_dir,
+                _ask_live_query(
+                    question,
+                    run_dir.name,
+                    dataset_path,
+                    compact_context,
+                    evidence,
+                    settings,
+                ),
             )
             if unsupported_metric:
                 answer = _ask_out_of_schema_answer(unsupported_metric, columns)
@@ -2257,11 +2307,16 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             citations = [first_id]
         if result.get("provider") != "local-deterministic-sql" and not verify_numeric_claims(answer, evidence, allow_rounding=True):
             logger.warning("Numeric claim in Groq Ask AI answer not verified for run %s", run_dir.name)
-            answer = (
-                "I cannot verify a numerical answer from the active run's supplied summary and query results, "
-                "so I won’t report an unverified figure."
-            )
-            citations = []
+            live_evidence = next((item for item in evidence.get("evidence", []) if item.get("label") == "Live DuckDB analytical query result"), None)
+            if query_result and query_result.get("status") == "ok" and live_evidence:
+                answer = _ask_result_fallback(query_result, str(live_evidence.get("id") or "E1"))
+                result = {**result, "provider": "deterministic DuckDB fallback", "model": None}
+                citations = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+            else:
+                safe = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
+                answer = str(safe.get("answer") or "I cannot verify a numerical answer from the active run's evidence.")
+                result = {**result, **safe}
+                citations = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
         answer = filter_internal_agent_columns(
             answer,
             include_internal="_agent_" in question.casefold(),

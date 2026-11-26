@@ -530,6 +530,11 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
         prod_data = ctx.product_revenue[[c for c in prod_cols if c in ctx.product_revenue.columns]]
         _csv_safe(prod_data).to_csv(prod_path, index=False, encoding="utf-8")
         written.append("product_revenue.csv")
+    if ctx.entity_label_lookups:
+        (run_dir / "entity_label_lookups.json").write_text(
+            json.dumps(ctx.entity_label_lookups, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
 
     existing_outputs: dict[str, bool] = {}
     for filename in ("category_revenue.csv", "category_performance.csv"):
@@ -862,6 +867,9 @@ def build_analyst_package(
         # Use full data for product revenue when available (df_full has correct totals)
         product_revenue=compute_product_revenue(df_full if df_full is not None else frame, analysis.fields, top_n=20),
     )
+    ctx.entity_label_lookups = dict(
+        (getattr(ctx.product_revenue, "attrs", {}) or {}).get("entity_label_lookups") or {}
+    )
 
     # Build strategic insights from analysis if not provided
     if not ctx.strategic_insights:
@@ -934,9 +942,11 @@ def build_analyst_package(
                     fact_total = float(fact_merch)
                     share = (report_total / fact_total * 100.0) if fact_total else 0.0
                     if report_total > fact_total + 0.01:
+                        from ..currency import money_text
                         status["warnings"].append(
-                            f"Product revenue mismatch: report shows ${report_total:,.2f} vs "
-                            f"fact-table merchandise total ${fact_total:,.2f} (diff: ${report_total - fact_total:,.2f})"
+                            f"Product revenue mismatch: report shows {money_text(report_total, ctx.currency)} vs "
+                            f"fact-table merchandise total {money_text(fact_total, ctx.currency)} "
+                            f"(diff: {money_text(report_total - fact_total, ctx.currency)})"
                         )
                     else:
                         status.setdefault("product_revenue_share", share)

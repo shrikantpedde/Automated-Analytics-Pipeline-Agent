@@ -22,15 +22,19 @@ export function fmtCompact(v: number | null | undefined, currency?: string | nul
   }
 }
 
-export function fmtExact(v: number | null | undefined, currency?: string | null): string {
+export function fmtExact(v: number | null | undefined, currency?: string | null, currencySymbol?: string | null): string {
   if (!finite(v)) return "\u2014";
   try {
-    return new Intl.NumberFormat("en", {
+    const formatter = new Intl.NumberFormat("en", {
       maximumFractionDigits: 2,
       ...(currency ? { style: "currency", currency } : {}),
-    }).format(v);
+    });
+    if (currency && currencySymbol) {
+      return formatter.formatToParts(v).map((part) => part.type === "currency" ? currencySymbol : part.value).join("");
+    }
+    return formatter.format(v);
   } catch {
-    return `${currency ? currency + " " : ""}${v.toLocaleString("en", { maximumFractionDigits: 2 })}`;
+    return `${currencySymbol || currency || ""}${v.toLocaleString("en", { maximumFractionDigits: 2 })}`;
   }
 }
 

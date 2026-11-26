@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import re
+from itertools import combinations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -528,15 +529,44 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
 # --------------------------------------------------------------------------------------
 # Products
 # --------------------------------------------------------------------------------------
-_NON_MERCHANDISE_CODES = frozenset({
-    "POST", "DOT", "M", "D", "C2", "S", "B", "PADS", "CRUK",
-    "BANK CHARGES", "ADJUST", "ADJUST2", "AMAZONFEE", "SAMPLES", "MANUAL",
-})
-_NON_MERCHANDISE_DESCS = frozenset({
-    "POSTAGE", "DOTCOM POSTAGE", "MANUAL", "DISCOUNT", "CARRIAGE",
-    "BANK CHARGES", "AMAZON FEE", "CRUK COMMISSION", "SAMPLES",
-    "ADJUST BAD DEBT", "PADS TO MATCH ALL CUSHIONS",
-})
+def _semantic_name_tokens(column: Any) -> set[str]:
+    """Tokenize a schema label without losing PascalCase/camelCase words."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(column))
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return set(re.findall(r"[a-z0-9]+", spaced.casefold()))
+
+
+def _entity_label_lookup(frame: pd.DataFrame, id_column: str) -> tuple[str | None, dict[str, str]]:
+    """Select the strongest same-table descriptive label for an item identifier."""
+    label_terms = {"name", "label", "title", "description", "display"}
+    best_column: str | None = None
+    best_labels: dict[str, str] = {}
+    best_score = -1.0
+    ids = frame[id_column]
+    for column in frame.columns:
+        if column == id_column or not _semantic_name_tokens(column).intersection(label_terms):
+            continue
+        role = classify_column_role(str(column), frame[column].dropna().head(50).tolist(), str(frame[column].dtype))
+        if role not in {"free_text", "categorical", "identifier", "business_lever"}:
+            continue
+        labels = frame[[id_column, column]].copy()
+        labels[column] = labels[column].astype("string").str.strip()
+        labels = labels.dropna(subset=[id_column, column])
+        labels = labels[labels[column].ne("")]
+        if labels.empty:
+            continue
+        modes = labels.groupby(id_column, sort=False)[column].agg(
+            lambda values: values.value_counts().sort_values(ascending=False, kind="stable").index[0]
+        )
+        coverage = float(modes.index.nunique()) / max(1, int(ids.nunique(dropna=True)))
+        consistency = float(labels.groupby(id_column, sort=False)[column].apply(
+            lambda values: values.value_counts().max() / max(1, len(values))
+        ).mean())
+        score = coverage * consistency
+        if score > best_score:
+            best_score, best_column = score, str(column)
+            best_labels = {str(key): str(value) for key, value in modes.items()}
+    return best_column, best_labels
 
 
 def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int = 20) -> pd.DataFrame:
@@ -551,8 +581,27 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
     def _tok(name: str) -> str:
         return re.sub(r"[^a-z0-9]", "", str(name).casefold())
 
-    stock_col = next((c for c in frame.columns if _tok(c) in {"stockcode", "itemcode", "productcode", "sku", "skucode", "productid"}), None)
-    desc_col = next((c for c in frame.columns if _tok(c) in {"description", "productdescription", "itemdescription", "productname", "itemname", "product"}), None)
+    item_terms = {"product", "item", "sku", "article", "service", "offering", "asset", "stock", "inventory", "catalog", "catalogue"}
+    name_terms = {"name", "label", "title", "description", "display"}
+
+    id_candidates = []
+    for column in frame.columns:
+        tokens = _semantic_name_tokens(column)
+        role = classify_column_role(str(column), frame[column].dropna().head(50).tolist(), str(frame[column].dtype))
+        if role in {"identifier", "categorical"} and tokens.intersection(item_terms) and (
+            role == "identifier" or "id" in tokens or "key" in tokens
+        ):
+            id_candidates.append(column)
+    stock_col = id_candidates[0] if id_candidates else None
+    desc_candidates = []
+    for column in frame.columns:
+        if column == stock_col:
+            continue
+        tokens = _semantic_name_tokens(column)
+        role = classify_column_role(str(column), frame[column].dropna().head(50).tolist(), str(frame[column].dtype))
+        if role in {"free_text", "categorical", "identifier", "business_lever"} and tokens.intersection(name_terms):
+            desc_candidates.append(column)
+    desc_col = desc_candidates[0] if desc_candidates else None
 
     if not stock_col and not desc_col:
         return pd.DataFrame(columns=cols)
@@ -566,12 +615,14 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
     revenue_class = next((c for c in df.columns if c == "__agent_revenue_class"), None)
     if revenue_class:
         excluded_mask = excluded_mask | (df[revenue_class] == "non_merchandise_charge")
-    if stock_col and stock_col in df.columns:
-        stock_upper = df[stock_col].astype("string").str.strip().str.upper()
-        excluded_mask = excluded_mask | stock_upper.isin(_NON_MERCHANDISE_CODES).fillna(False)
     if desc_col and desc_col in df.columns:
-        desc_upper = df[desc_col].astype("string").str.strip().str.upper()
-        excluded_mask = excluded_mask | desc_upper.isin(_NON_MERCHANDISE_CODES | _NON_MERCHANDISE_DESCS).fillna(False)
+        # Detect non-product line labels from their accounting/service meaning,
+        # independent of the source system's product-code vocabulary.
+        charge_label = df[desc_col].astype("string").str.contains(
+            r"\b(postage|shipping|freight|fee|fees|charge|charges|commission|adjustment|adjustments|discount|manual|sample|samples|carriage)\b",
+            case=False, regex=True, na=False,
+        )
+        excluded_mask = excluded_mask | charge_label
 
     excluded_count = int(excluded_mask.sum())
     excluded_total = 0.0
@@ -582,16 +633,15 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
 
     group_col = stock_col or desc_col
 
-    # Clean description: uppercase and trimmed
+    # Normalize presentation whitespace while retaining source label casing.
     if desc_col and desc_col in df.columns:
-        df[desc_col] = df[desc_col].astype("string").str.strip().str.upper()
+        df[desc_col] = df[desc_col].astype("string").str.strip()
 
-    # StockCode to Description mapping using mode
+    # Persist a canonical ID -> most frequent cleaned label mapping before any
+    # high-cardinality text fields are omitted from compact dashboard records.
     desc_map = {}
     if stock_col and desc_col and stock_col in df.columns and desc_col in df.columns:
-        valid_desc = df[df[desc_col].notna() & (df[desc_col] != "") & (df[desc_col] != "<NA>")]
-        if not valid_desc.empty:
-            desc_map = valid_desc.groupby(stock_col)[desc_col].agg(lambda s: s.mode().iloc[0] if not s.empty else "(Unknown)").to_dict()
+        _, desc_map = _entity_label_lookup(df, stock_col)
 
     qty_col = next((c for c in df.columns if any(tok in _tok(c) for tok in ("quantity", "qty", "units"))), None)
     order_col = getattr(fields, "order", None) if fields else None
@@ -655,6 +705,10 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
     out["metric"] = "Total Revenue"
     out.attrs["non_merchandise_excluded_total"] = round(excluded_total, 2)
     out.attrs["non_merchandise_excluded_count"] = excluded_count
+    out.attrs["entity_label_lookups"] = (
+        {str(stock_col): {str(key): str(value) for key, value in desc_map.items()}}
+        if stock_col and desc_map else {}
+    )
     return out
 
 
@@ -789,8 +843,10 @@ def correlations(df: pd.DataFrame, f: Fields, max_cols: int = 10) -> dict[str, A
         cols = [f.metric] + cols[: max_cols - 1]
     if len(cols) < 2:
         return {"available": False}
+    source_rows = len(df)
     sub = df[cols].astype(float)
-    if len(sub) > 200_000:
+    sampled = len(sub) > 200_000
+    if sampled:
         sub = sub.sample(200_000, random_state=7)
     sub = sub.loc[:, sub.std(skipna=True) > 0]
     cols = list(sub.columns)
@@ -817,7 +873,8 @@ def correlations(df: pd.DataFrame, f: Fields, max_cols: int = 10) -> dict[str, A
                           "strength": strength, "possibly_derived": derived,
                           "eligible_for_test": not derived, "exclusion_reason": reason})
     pairs.sort(key=lambda p: -abs(p["pearson"]))
-    return {"available": True, "columns": cols, "pearson": pear, "spearman": spear, "pairs": pairs}
+    return {"available": True, "columns": cols, "pearson": pear, "spearman": spear, "pairs": pairs,
+            "sampled": sampled, "source_rows": source_rows, "sample_rows": len(sub)}
 
 
 # --------------------------------------------------------------------------------------
@@ -1244,6 +1301,256 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------------------
+# Senior concentration, basket, and subscription modules
+# --------------------------------------------------------------------------------------
+def whale_core_split(df: pd.DataFrame, f: Fields) -> pd.DataFrame:
+    """Profile concentration at entity grain when available, otherwise row grain."""
+    if not f.metric or f.metric not in df.columns:
+        return pd.DataFrame()
+    values = pd.to_numeric(df[f.metric], errors="coerce")
+    if f.entity and f.entity in df.columns:
+        work = pd.DataFrame({"entity": df[f.entity], "metric": values}).dropna(subset=["entity", "metric"])
+        grouped = work.groupby("entity", sort=False)["metric"].sum(min_count=1).dropna()
+        grain = "identified entities"
+    else:
+        grouped = values.dropna().reset_index(drop=True)
+        grain = "records"
+    grouped = pd.to_numeric(grouped, errors="coerce").dropna()
+    if len(grouped) < 20:
+        return pd.DataFrame()
+    skew = float(grouped.skew())
+    sorted_values = grouped.sort_values(ascending=False, kind="stable")
+    top1_n = max(1, int(math.ceil(len(sorted_values) * 0.01)))
+    top5_n = max(top1_n, int(math.ceil(len(sorted_values) * 0.05)))
+    total = float(sorted_values.sum())
+    positive_total = float(sorted_values[sorted_values > 0].sum())
+    top1_share = float(sorted_values.head(top1_n).clip(lower=0).sum() / positive_total) if positive_total else 0.0
+    if not (skew > 3.0 or top1_share > 0.15):
+        return pd.DataFrame()
+
+    def result_row(name: str, series: pd.Series) -> dict[str, Any]:
+        return {
+            "cohort": name, "entities_or_records": int(len(series)),
+            "share_of_population": float(len(series) / len(sorted_values)),
+            "metric_total": float(series.sum()),
+            "share_of_positive_metric": float(series.clip(lower=0).sum() / positive_total) if positive_total else None,
+            "mean_metric": float(series.mean()) if len(series) else None,
+            "grain": grain, "skewness": skew, "population_metric_total": positive_total if positive_total else total,
+        }
+    return pd.DataFrame([
+        result_row("Top 1%", sorted_values.head(top1_n)),
+        result_row("Top 5% (inclusive)", sorted_values.head(top5_n)),
+        result_row("Remaining 95%", sorted_values.iloc[top5_n:]),
+    ])
+
+
+def basket_pairs(df: pd.DataFrame, f: Fields, *, top_n: int = 25) -> pd.DataFrame:
+    """Calculate exact item co-occurrence metrics from detected transaction fields."""
+    if not (f.entity and f.date and f.entity in df and f.date in df):
+        return pd.DataFrame()
+    item_terms = {"product", "item", "sku", "article", "service", "offering", "asset", "stock", "inventory"}
+    candidates = []
+    for column in df.columns:
+        if column in {f.entity, f.date, f.order, f.metric}:
+            continue
+        tokens = _semantic_name_tokens(column)
+        role = classify_column_role(str(column), df[column].dropna().head(50).tolist(), str(df[column].dtype))
+        if tokens.intersection(item_terms) and role in {"identifier", "categorical"}:
+            candidates.append(column)
+    if not candidates:
+        return pd.DataFrame()
+    item_col = candidates[0]
+    label_column, item_labels = _entity_label_lookup(df, item_col)
+    transaction_key = f.order if f.order and f.order in df else None
+    columns = [f.entity, f.date, item_col] + ([transaction_key] if transaction_key else [])
+    transactions = df[columns].dropna(subset=[f.entity, f.date, item_col]).copy()
+    if transactions.empty:
+        return pd.DataFrame()
+    if label_column and item_labels:
+        transactions[item_col] = transactions[item_col].map(
+            lambda value: f"{value} — {item_labels.get(str(value), '')}".rstrip(" —")
+        )
+    if transaction_key:
+        baskets = transactions.groupby(transaction_key, sort=False)[item_col].agg(lambda values: sorted(set(map(str, values))))
+    else:
+        # With no explicit transaction key, exact entity/timestamp pairs are the
+        # narrowest defensible observed basket grain; do not merge across dates.
+        baskets = transactions.groupby([f.entity, f.date], sort=False)[item_col].agg(
+            lambda values: sorted(set(map(str, values)))
+        )
+    basket_count = int(len(baskets))
+    if basket_count < 2:
+        return pd.DataFrame()
+    item_counts: dict[str, int] = {}
+    pair_counts: dict[tuple[str, str], int] = {}
+    for basket in baskets:
+        for item in basket:
+            item_counts[item] = item_counts.get(item, 0) + 1
+        for pair in combinations(basket, 2):
+            pair_counts[pair] = pair_counts.get(pair, 0) + 1
+    rows = []
+    for (item_a, item_b), count in pair_counts.items():
+        support = count / basket_count
+        support_a, support_b = item_counts[item_a] / basket_count, item_counts[item_b] / basket_count
+        lift = support / (support_a * support_b) if support_a and support_b else 0.0
+        if lift <= 1.0:
+            continue
+        rows.append({
+            "item_a": item_a, "item_b": item_b, "cooccurrence_count": count,
+            "support": support, "confidence_a_to_b": count / item_counts[item_a],
+            "confidence_b_to_a": count / item_counts[item_b], "lift": lift,
+            "transaction_count": basket_count,
+        })
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values(
+        ["lift", "support", "cooccurrence_count"], ascending=False, kind="stable"
+    ).head(top_n).reset_index(drop=True)
+
+
+def subscription_revenue_bridge(df: pd.DataFrame, f: Fields, domain: str) -> pd.DataFrame:
+    """Monthly entity revenue movement; only routed for detected SaaS/subscription data."""
+    domain_key = re.sub(r"[^a-z0-9]+", "_", domain.casefold()).strip("_")
+    if not any(token in domain_key for token in ("saas", "subscription")) or not (f.entity and f.date and f.metric):
+        return pd.DataFrame()
+    work = df[[f.entity, f.date, f.metric]].dropna(subset=[f.entity, f.date]).copy()
+    work["_period"] = work[f.date].dt.to_period("M")
+    values = pd.to_numeric(work[f.metric], errors="coerce")
+    monthly = work.assign(_value=values).groupby(["_period", f.entity], observed=True)["_value"].sum(min_count=1).unstack(fill_value=0)
+    if monthly.empty:
+        return pd.DataFrame()
+    monthly = monthly.reindex(pd.period_range(monthly.index.min(), monthly.index.max(), freq="M"), fill_value=0)
+    rows = []
+    previous = pd.Series(0.0, index=monthly.columns)
+    for period, current in monthly.iterrows():
+        aligned_previous = previous.reindex(current.index, fill_value=0)
+        new = float(current[(aligned_previous == 0) & (current > 0)].sum())
+        expansion = float((current - aligned_previous)[(current > aligned_previous) & (aligned_previous > 0)].sum())
+        contraction = float((current - aligned_previous)[(current < aligned_previous) & (current > 0)].sum())
+        churned = float(-aligned_previous[(aligned_previous > 0) & (current == 0)].sum())
+        retained_opening = float(aligned_previous[aligned_previous > 0].sum())
+        rows.append({
+            "period": str(period), "opening_mrr": float(aligned_previous.sum()), "new_mrr": new,
+            "expansion_mrr": expansion, "contraction_mrr": contraction, "churned_mrr": churned,
+            "closing_mrr": float(current.sum()),
+            "logo_retention": float((current > 0).sum() / max(1, (aligned_previous > 0).sum())),
+            "net_revenue_retention": float(current[aligned_previous > 0].sum() / retained_opening) if retained_opening else None,
+        })
+        previous = current
+    return pd.DataFrame(rows)
+
+
+def classification_modules(
+    df: pd.DataFrame,
+    f: Fields,
+    semantic_profile: dict[str, Any] | None = None,
+) -> tuple[str | None, Any, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build event-rate, association, and score-decile tables from a detected binary target."""
+    profile_columns = {
+        str(column.get("name")): str(column.get("role") or "").casefold()
+        for column in (semantic_profile or {}).get("columns", []) if isinstance(column, dict)
+    }
+    target_terms = {"target", "outcome", "event", "label", "class", "churn", "fraud", "default"}
+    target_column = None
+    positive_value: Any = None
+    for column in df.columns:
+        values = df[column].dropna()
+        if values.nunique() != 2:
+            continue
+        roles = {token for token in re.findall(r"[a-z0-9]+", profile_columns.get(str(column), ""))}
+        if not (_semantic_name_tokens(column).intersection(target_terms) or roles.intersection({"target", "outcome", "event", "binary_target", "class_label"})):
+            continue
+        target_column = str(column)
+        observed = list(values.unique())
+        if pd.api.types.is_bool_dtype(values.dtype):
+            positive_value = True
+        elif pd.api.types.is_numeric_dtype(values.dtype):
+            positive_value = max(observed)
+        else:
+            normalized = {str(value).casefold(): value for value in observed}
+            positive_value = next(
+                (normalized[token] for token in ("yes", "true", "positive", "event", "churned", "fraud", "default", "1") if token in normalized),
+                sorted(observed, key=lambda value: str(value).casefold())[-1],
+            )
+        break
+    if not target_column:
+        empty = pd.DataFrame()
+        return None, None, empty, empty.copy(), empty.copy()
+
+    target = df[target_column].eq(positive_value)
+    usable = target.notna() & df[target_column].notna()
+    event_rate = float(target.loc[usable].mean()) if usable.any() else None
+    segment_rows: list[dict[str, Any]] = []
+    association_rows: list[dict[str, Any]] = []
+    candidate_dims = list(dict.fromkeys([*f.dims, *df.columns]))
+    for column in candidate_dims:
+        if column not in df.columns or column == target_column or is_sensitive(str(column)):
+            continue
+        values = df[column]
+        role = classify_column_role(str(column), values.dropna().head(100).tolist(), str(values.dtype))
+        if role in {"identifier", "free_text", "internal_metadata", "sensitive", "pii", "datetime"}:
+            continue
+        n_values = int(values.dropna().nunique())
+        if n_values < 2 or n_values > 50:
+            continue
+        valid = df.loc[usable & values.notna(), [column]].copy()
+        valid["_event"] = target.loc[valid.index].astype(int)
+        if not valid.empty:
+            grouped = valid.groupby(column, dropna=True, observed=True)["_event"].agg(["size", "sum", "mean"])
+            for segment, row in grouped.sort_values("size", ascending=False).head(10).iterrows():
+                segment_rows.append({
+                    "target": target_column, "event_value": str(positive_value), "dimension": str(column),
+                    "segment": str(segment), "rows": int(row["size"]), "events": int(row["sum"]),
+                    "event_rate": float(row["mean"]), "baseline_event_rate": event_rate,
+                    "lift": float(row["mean"] / event_rate) if event_rate else None,
+                })
+        if sps is not None and len(valid) >= 2:
+            try:
+                contingency = pd.crosstab(values.loc[usable], target.loc[usable])
+                if contingency.shape[0] >= 2 and contingency.shape[1] >= 2:
+                    chi2 = float(sps.chi2_contingency(contingency, correction=False)[0])
+                    n_obs = float(contingency.to_numpy().sum())
+                    rows_n, cols_n = contingency.shape
+                    phi2 = chi2 / n_obs
+                    correction = ((cols_n - 1) * (rows_n - 1)) / max(n_obs - 1, 1)
+                    phi2_corrected = max(0.0, phi2 - correction)
+                    rows_corrected = rows_n - ((rows_n - 1) ** 2) / max(n_obs - 1, 1)
+                    cols_corrected = cols_n - ((cols_n - 1) ** 2) / max(n_obs - 1, 1)
+                    denom = min(cols_corrected - 1, rows_corrected - 1)
+                    association_rows.append({
+                        "target": target_column, "dimension": str(column), "cramers_v": math.sqrt(phi2_corrected / denom) if denom > 0 else 0.0,
+                        "rows": int(n_obs), "segments": int(rows_n),
+                    })
+            except (ValueError, ZeroDivisionError):
+                continue
+
+    score_terms = {"risk", "propensity", "probability", "score", "prediction"}
+    score_column = next((
+        column for column in df.columns
+        if column != target_column and pd.api.types.is_numeric_dtype(df[column])
+        and df[column].nunique(dropna=True) >= 10
+        and _semantic_name_tokens(column).intersection(score_terms)
+    ), None)
+    decile_rows: list[dict[str, Any]] = []
+    if score_column and event_rate is not None:
+        work = pd.DataFrame({"score": pd.to_numeric(df[score_column], errors="coerce"), "event": target.astype(float)}).dropna()
+        if len(work) >= 10:
+            work["decile"] = pd.qcut(work["score"].rank(method="first"), q=min(10, len(work)), labels=False) + 1
+            grouped = work.groupby("decile", observed=True)["event"].agg(["size", "sum", "mean"])
+            for decile, row in grouped.sort_index(ascending=False).iterrows():
+                decile_rows.append({
+                    "score": str(score_column), "decile": int(decile), "rows": int(row["size"]),
+                    "events": int(row["sum"]), "event_rate": float(row["mean"]),
+                    "baseline_event_rate": event_rate, "lift": float(row["mean"] / event_rate) if event_rate else None,
+                })
+    return (
+        target_column, positive_value, pd.DataFrame(segment_rows),
+        pd.DataFrame(association_rows).sort_values("cramers_v", ascending=False).reset_index(drop=True) if association_rows else pd.DataFrame(),
+        pd.DataFrame(decile_rows),
+    )
+
+
+# --------------------------------------------------------------------------------------
 # Orchestrated analysis + insights
 # --------------------------------------------------------------------------------------
 @dataclass
@@ -1265,6 +1572,14 @@ class Analysis:
     notes: list[str]
     totals: dict[str, Any]
     metric_block_reason: str | None = None
+    whale_vs_core: pd.DataFrame = field(default_factory=pd.DataFrame)
+    basket_analysis: pd.DataFrame = field(default_factory=pd.DataFrame)
+    recurring_revenue_bridge: pd.DataFrame = field(default_factory=pd.DataFrame)
+    classification_target: str | None = None
+    classification_positive_value: Any = None
+    classification_segments: pd.DataFrame = field(default_factory=pd.DataFrame)
+    association_ranking: pd.DataFrame = field(default_factory=pd.DataFrame)
+    risk_decile_lift: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 def _kpi(key: str, name: str, value: Any, display: str, definition: str, formula: str, source: str, unit: str = "", grain: str = "") -> dict[str, Any]:
@@ -1316,6 +1631,13 @@ def analyze(
     dist = distribution(df, f)
     corr = correlations(df, f)
     cust = customer_analysis(df, f)
+    concentration = whale_core_split(df, f)
+    baskets = basket_pairs(df, f)
+    domain = str((semantic_profile or {}).get("domain") or "")
+    recurring_bridge = subscription_revenue_bridge(df, f, domain)
+    target_column, positive_value, target_segments, association_ranking, risk_deciles = classification_modules(
+        df, f, semantic_profile
+    )
 
     # ---- Statistical hypothesis tests -------------------------------------------------
     hypothesis_test_results = []
@@ -1526,6 +1848,10 @@ def analyze(
         fields=f, n_rows=n, n_cols=df.shape[1], sampled=sampled, kpis=kpis, timeseries=ts, segments=segs, cross=cross,
         dist=dist, corr=corr, customers=cust, missing=miss, insights=[], recommendations=[], notes=notes,
         totals={"metric_total": total, "records": total_rows, "distinct_orders": distinct_orders, "total_rows": total_rows}, metric_block_reason=f.metric_block_reason,
+        whale_vs_core=concentration, basket_analysis=baskets, recurring_revenue_bridge=recurring_bridge,
+        classification_target=target_column, classification_positive_value=positive_value,
+        classification_segments=target_segments, association_ranking=association_ranking,
+        risk_decile_lift=risk_deciles,
     )
     analysis.insights = build_insights(analysis)
     analysis.recommendations = build_recommendations(analysis)
@@ -1666,15 +1992,80 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         strong = [p for p in c["pairs"] if abs(p["pearson"]) >= 0.5][:3]
         for p in strong:
             tag = " (near-duplicate measure; probably derived)" if p["possibly_derived"] else ""
+            sample_note = (
+                f"Spearman rank correlation from a deterministic {c['sample_rows']:,}-row sample "
+                f"of {c['source_rows']:,} source rows; {p['n']:,} paired observations."
+                if c.get("sampled") else
+                f"Spearman rank correlation across {p['n']:,} paired observations from the full analysis table."
+            )
             add("Correlation", f"{label(p['x'])} and {label(p['y'])} move together (r={p['pearson']:+.2f})",
-                f"Pearson r={p['pearson']:+.2f}, Spearman ρ={p['spearman']:+.2f} over {p['n']:,} paired rows ({p['strength']}){tag}.",
+                f"Pearson r={p['pearson']:+.2f}, Spearman ρ={p['spearman']:+.2f} ({p['strength']}); {sample_note}{tag}",
                 "Correlation is not causation - use this to pick hypotheses to test, not to claim a driver.", "Correlation", 45 + 10 * abs(p["pearson"]), "Medium")
+
+    if not a.whale_vs_core.empty:
+        top = a.whale_vs_core.iloc[0]
+        add("Concentration", "Whale vs. core concentration split",
+            f"At {top['grain']} grain, the top 1% cohort holds {fmt_pct(float(top['share_of_positive_metric'] or 0), 1)} of positive {ml.lower()} "
+            f"(metric skewness {float(top['skewness']):.2f}); the workbook compares the top 1%, top 5%, and remaining population.",
+            "Set concentration limits and resilience plans using entity-level totals; validate exposure before changing policy.",
+            "Whale_vs_Core_Split", 72, "High")
+    if not a.basket_analysis.empty:
+        pair = a.basket_analysis.iloc[0]
+        add("Basket analysis", f"{pair['item_a']} and {pair['item_b']} co-occur above independence",
+            f"The pair appears in {fmt_pct(float(pair['support']), 1)} of {int(pair['transaction_count']):,} transactions; "
+            f"lift is {float(pair['lift']):.2f} and confidence is {fmt_pct(float(pair['confidence_a_to_b']), 1)} from the first item to the second.",
+            "Use observed co-occurrence to test bundles or placement; it does not establish causal cross-sell effects.",
+            "Basket_Analysis", 68, "Medium")
+    if not a.recurring_revenue_bridge.empty:
+        latest = a.recurring_revenue_bridge.iloc[-1]
+        add("Subscription bridge", f"Latest monthly recurring revenue closes at {fmt_num(latest['closing_mrr'])}",
+            f"{latest['period']} bridge: opening {fmt_num(latest['opening_mrr'])}, new {fmt_num(latest['new_mrr'])}, "
+            f"expansion {fmt_num(latest['expansion_mrr'])}, contraction {fmt_num(latest['contraction_mrr'])}, "
+            f"churned {fmt_num(latest['churned_mrr'])}, closing {fmt_num(latest['closing_mrr'])}.",
+            "Track logo retention separately from net revenue retention when reviewing recurring revenue movement.",
+            "Recurring_Revenue_Bridge", 70, "Medium")
+
+    if not a.classification_segments.empty:
+        observed = a.classification_segments.sort_values(
+            ["event_rate", "rows"], ascending=[False, False], kind="stable"
+        ).iloc[0]
+        add(
+            "Target analysis", f"Highest observed event rate: {observed['dimension']} = {observed['segment']}",
+            f"The segment has {int(observed['events']):,} events among {int(observed['rows']):,} rows, an observed rate of {fmt_pct(float(observed['event_rate']))} versus {fmt_pct(float(observed['baseline_event_rate']))} overall for target {observed['target']}.",
+            "Treat this as a segment to validate with owners; the observational rate does not establish cause.",
+            "Target_Event_Rates", 68, "Medium",
+        )
+    if not a.association_ranking.empty:
+        strongest = a.association_ranking.iloc[0]
+        add(
+            "Target analysis", f"Strongest categorical association: {strongest['dimension']}",
+            f"Bias-corrected Cramér's V is {float(strongest['cramers_v']):.2f} across {int(strongest['rows']):,} complete rows for target {strongest['target']}.",
+            "Use the ranking to prioritize stratified review; association alone does not identify a causal driver.",
+            "Cramers_V_Associations", 63, "Medium",
+        )
+    if not a.risk_decile_lift.empty:
+        top_decile = a.risk_decile_lift.iloc[0]
+        add(
+            "Target analysis", f"Highest score decile event lift: {float(top_decile['lift']):.2f}x",
+            f"Score {top_decile['score']} decile {int(top_decile['decile'])} has {int(top_decile['events']):,} events among {int(top_decile['rows']):,} rows; event rate is {fmt_pct(float(top_decile['event_rate']))} versus {fmt_pct(float(top_decile['baseline_event_rate']))} overall.",
+            "Validate calibration and stability before using the score for operational decisions.",
+            "Risk_Decile_Lift", 64, "Medium",
+        )
 
     cu = a.customers
     if cu.get("available"):
         ent_plur = entity_label(f.entity).lower() if f.entity else "customers"
         ent_sing = entity_label(f.entity, False).lower() if f.entity else "customer"
         ord_plur = entity_label(f.order).lower() if f.order else "records"
+        retention = cu.get("cohort_retention")
+        if retention is not None and not retention.empty:
+            first_cohort = str(retention.index[0])
+            cohort_sizes = cu.get("cohort_sizes")
+            cohort_size = int(cohort_sizes.get(first_cohort, 0) or 0) if isinstance(cohort_sizes, pd.Series) else 0
+            add("Cohort retention", "Period-over-period cohort retention matrix is available",
+                f"The cohort matrix compares first-activity cohorts across periods; the earliest displayed cohort began with {cohort_size:,} identified entities.",
+                "Compare retention by cohort age and investigate structural changes in onboarding or recurring engagement.",
+                "Cohort_Retention", 65, "Medium")
         is_commerce = any(tok in (f.metric or "").lower() + (f.order or "").lower() for tok in ("order", "invoice", "revenue", "sales", "gmv", "purchase"))
         entity_category = "Customers" if "customer" in ent_plur or is_commerce else entity_label(f.entity)
         add(entity_category, f"Repeat {ent_sing} rate is {fmt_pct(cu['repeat_rate'])}",
@@ -1697,12 +2088,27 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
     miss = a.missing
     bad = miss[(miss["missing_pct"] >= 0.2) & (miss["missing"] > 0)].head(5)
     if len(bad):
+        rows = []
+        for item in bad.itertuples():
+            missing_count = int(item.missing)
+            total_count = int(a.n_rows)
+            present_count = max(0, total_count - missing_count)
+            rows.append(
+                f"Column {item.column} has {fmt_pct(item.missing_pct, 1)} missing values "
+                f"({missing_count:,} of {total_count:,} rows); analyses that require this field "
+                f"use {present_count:,} non-missing rows."
+            )
         add("Data caveat", f"{len(bad)} column(s) are more than 20% empty",
-            "; ".join(f"{r.column} ({fmt_pct(r.missing_pct, 0)})" for r in bad.itertuples()) + ".",
+            " ".join(rows),
             "Analyses depending on these columns cover only part of the data; improve capture at source.", "Quality", 63, "High")
 
     out.sort(key=lambda i: -i["priority"])
     for i, item in enumerate(out, 1):
+        finding = str(item.get("finding") or "").strip()
+        if len(finding) < 35:
+            item["finding"] = finding.rstrip(" .") + ". Review the source evidence before acting."
+        elif re.search(r"\([^()]*\d+(?:\.\d+)?%\)\.?$", finding):
+            item["finding"] = finding.rstrip(" .") + "; see the accompanying counts and denominator."
         item["id"] = f"INS-{i:02d}"
     return out
 

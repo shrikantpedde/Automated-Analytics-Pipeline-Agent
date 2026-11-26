@@ -31,7 +31,7 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": [
         "available", "run_id", "reason", "meta", "cube", "period_bounds", "dim_keys",
-        "date_key", "currency", "kpi_definitions", "records", "governance",
+        "date_key", "currency", "currency_code", "currency_symbol", "kpi_definitions", "records", "governance",
     ],
     "additionalProperties": False,
     "properties": {
@@ -99,6 +99,8 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
         },
         "dim_keys": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
         "date_key": {"type": ["string", "null"]},
+        "currency_code": {"type": "string", "pattern": "^[A-Z]{3}$"},
+        "currency_symbol": {"type": "string"},
         "currency": {
             "oneOf": [
                 {"type": "null"},
@@ -205,6 +207,8 @@ def _unavailable_model(run_id: str, reason: str) -> dict[str, Any]:
         "dim_keys": {},
         "date_key": None,
         "currency": None,
+        "currency_code": "USD",
+        "currency_symbol": "$",
         "kpi_definitions": [],
         "records": {
             "columns": [], "rows": [], "held": 0, "truncated": False,
@@ -448,7 +452,14 @@ def load_dashboard_model(run_dir: Path, *, max_records: int | None = None) -> di
         dim_keys[str(dim.get("key"))] = candidate if (candidate in record_columns or candidate in payload_keys) else None
 
     relational = _read_json(run_dir / "relational_analysis.json") or {}
-    currency = relational.get("currency") if isinstance(relational, dict) else None
+    found_currency = relational.get("currency") if isinstance(relational, dict) else None
+    if not isinstance(found_currency, dict) or not found_currency.get("code"):
+        found_currency = {
+            "code": gov_meta.get("currency_code"),
+            "symbol": gov_meta.get("currency_symbol"),
+        }
+    from .currency import dashboard_currency
+    currency = dashboard_currency(found_currency if isinstance(found_currency, dict) else None)
 
     records = _records(payload, max_records) if payload.get("records") is not None else {"columns": [], "rows": [], "held": 0, "truncated": False}
     model = {
@@ -460,7 +471,9 @@ def load_dashboard_model(run_dir: Path, *, max_records: int | None = None) -> di
         "period_bounds": _period_bounds([str(p) for p in cube.get("periods") or []]),
         "dim_keys": dim_keys,
         "date_key": filters.get("date_field"),
-        "currency": currency if isinstance(currency, dict) else None,
+        "currency": currency,
+        "currency_code": currency["code"],
+        "currency_symbol": currency["symbol"],
         "kpi_definitions": gov_meta.get("kpi_definitions") or [],
         "records": {**records, "total_clean_rows": gov_meta.get("row_count_clean"), "unavailable_reason": records_reason},
         "governance": {

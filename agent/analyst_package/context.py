@@ -36,6 +36,7 @@ class PackageContext:
     extra_insights: list[dict[str, Any]] = field(default_factory=list)   # pipeline/domain findings (e.g. Olist)
     strategic_insights: list[dict[str, Any]] = field(default_factory=list)
     product_revenue: pd.DataFrame = field(default_factory=pd.DataFrame)
+    entity_label_lookups: dict[str, dict[str, str]] = field(default_factory=dict)
     chart_titles: dict[str, Any] = field(default_factory=dict)
     cohort_rfm: dict[str, Any] = field(default_factory=dict)
     chart_files: list[str] = field(default_factory=list)
@@ -45,9 +46,10 @@ class PackageContext:
 
     @property
     def currency(self) -> dict[str, Any] | None:
-        """Detected currency ({code, source, confidence}) or None -> show currency-neutral units."""
+        """Shared reporting currency ({code, symbol, source, confidence})."""
         found = (self.audit or {}).get("currency")
-        return found if isinstance(found, dict) and found.get("code") else None
+        from ..currency import dashboard_currency
+        return dashboard_currency(found if isinstance(found, dict) else None)
 
     def audit_lines(self) -> list[str]:
         """Human-readable formula, eligibility, and verification audit for every renderer."""

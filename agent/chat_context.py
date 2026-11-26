@@ -12,11 +12,9 @@ from typing import Any
 import duckdb
 
 from .relational_analytics import _parquet_files
+from src.analytics_guardrails import classify_column_role
 
-import math
-import re
-
-MAX_CONTEXT_TOKENS = 1850
+MAX_CONTEXT_TOKENS = 1400
 MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS * 4 - 64
 MAX_SAMPLE_ROWS = 10
 SENSITIVE_NAME_TERMS = (
@@ -1510,23 +1508,16 @@ def build_variation_summary_sql(
 
     metric_sql = _qi(metric)
     dimension_sql = _qi(dimension)
-    dim_low = dimension.casefold()
-    is_descriptive_dim = not bool(re.search(r"(invoice|order|customer|client|user|patient|employee|id$)", dim_low))
+    dimension_metadata = next((column for column in columns if str(column.get("name")) == dimension), {})
+    dimension_sample = dimension_metadata.get("sample")
+    dimension_values = dimension_sample if isinstance(dimension_sample, list) else ([dimension_sample] if dimension_sample is not None else [])
+    dimension_role = classify_column_role(
+        dimension, dimension_values, str(dimension_metadata.get("type") or ""),
+    )
+    is_descriptive_dim = dimension_role in {"free_text", "categorical", "geographic_identifier", "lifecycle_status"}
     if is_descriptive_dim:
-        non_merch_codes = (
-            "'POST', 'DOT', 'M', 'D', 'C2', 'S', 'B', 'PADS', 'CRUK', "
-            "'BANK CHARGES', 'ADJUST', 'ADJUST2', 'AMAZONFEE', 'SAMPLES', 'MANUAL', "
-            "'POSTAGE', 'DOTCOM POSTAGE', 'DISCOUNT', 'CARRIAGE', 'AMAZON FEE', 'CRUK COMMISSION', 'ADJUST BAD DEBT'"
-        )
-        stock_col = next(
-            (str(c.get("name")) for c in columns if re.sub(r"[^a-z0-9]", "", str(c.get("name") or "").casefold()) in {"stockcode", "itemcode", "productcode", "sku", "skucode"}),
-            None,
-        )
-        stock_cond = (
-            f"UPPER(TRIM(CAST({_qi(stock_col)} AS VARCHAR))) IN ({non_merch_codes}) OR "
-            if stock_col and stock_col != dimension else ""
-        )
-        non_merch_pred = f"({stock_cond}UPPER(TRIM(CAST({dimension_sql} AS VARCHAR))) IN ({non_merch_codes}))"
+        charge_label_pattern = "(?i)(postage|shipping|freight|fee|fees|charge|charges|commission|adjustment|discount|manual|sample|samples|carriage)"
+        non_merch_pred = f"regexp_matches(CAST({dimension_sql} AS VARCHAR), '{charge_label_pattern}')"
         merch_extra = f"""
         , merch_totals AS (
             SELECT CAST({dimension_sql} AS VARCHAR) AS entity,
@@ -1642,7 +1633,7 @@ def _profile_columns(profile: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _compact_payload(payload: dict[str, Any]) -> str:
-    """Keep serialized model context below 2,200 estimated tokens, including wide schemas."""
+    """Keep serialized model context below the configured 1,400-token estimate."""
     def encode() -> str:
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -2086,7 +2077,7 @@ def build_compact_dataset_context(
     model_schema: dict[str, Any] | None = None,
     include_internal_columns: bool = False,
 ) -> dict[str, Any]:
-    """Return compact JSON with schema, nulls, measure stats, category counts, and 10 rows."""
+    """Return compact JSON with schema, nulls, measure stats, and category counts."""
     source_path = Path(parquet_path)
     if source_path.is_file() and source_path.suffix.casefold() == ".csv" and not source_path.is_symlink():
         files = [source_path.resolve()]
@@ -2199,21 +2190,9 @@ def build_compact_dataset_context(
                 ],
             ])
 
-        preferred_sample_columns = sorted(
-            safe_columns,
-            key=lambda column: (
-                0 if any(term in column["name"].casefold() for term in ("revenue", "gmv", "payment", "freight", "category", "state", "region", "date", "type", "method")) else 1,
-                column["name"].casefold(),
-            ),
-        )[:8]
+        # Keep raw examples out of model prompts. Verified aggregates, schema roles,
+        # and categorical top values provide the needed context without row leakage.
         sample_rows: list[dict[str, Any]] = []
-        if preferred_sample_columns and row_count:
-            projection = ",".join(_qi(column["name"]) for column in preferred_sample_columns)
-            sample = connection.execute(
-                f"SELECT {projection} FROM _chat_source USING SAMPLE reservoir({MAX_SAMPLE_ROWS} ROWS) REPEATABLE (42)"
-            ).fetchall()
-            names = [column["name"] for column in preferred_sample_columns]
-            sample_rows = [{name: _json_value(value) for name, value in zip(names, row)} for row in sample]
 
         summary_data = summary or {}
         raw_kpis = summary_data.get("kpis") or []
@@ -2275,7 +2254,7 @@ def build_compact_dataset_context(
             "sample_rows": sample_rows[:MAX_SAMPLE_ROWS],
             "summary": summary_context,
             "model_schema": relational_schema,
-            "privacy": "Sensitive-value columns were excluded from the schema context, aggregates, categories, and row sample.",
+            "privacy": "Raw rows and sensitive-value columns were excluded from the model context.",
         }
         if not include_internal_columns:
             payload = filter_internal_agent_columns(payload)
@@ -2288,7 +2267,7 @@ def build_compact_dataset_context(
             "context": json.loads(compact_json),
             "context_json": compact_json,
             "estimated_tokens": (len(compact_json) + 3) // 4,
-            "sample_rows": len(sample_rows[:MAX_SAMPLE_ROWS]),
+            "sample_rows": 0,
             "query_schema": {
                 "table_name": "active_dataset",
                 "columns": [

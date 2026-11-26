@@ -26,7 +26,7 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
     "properties": {
         "metadata": {
             "type": "object",
-            "required": ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "kpi_definitions", "caveats"],
+            "required": ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "currency_code", "currency_symbol", "kpi_definitions", "caveats"],
             "additionalProperties": False,
             "properties": {
                 "generated_at": {"type": "string", "format": "date-time"},
@@ -34,6 +34,8 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
                 "row_count_raw": {"type": "integer", "minimum": 0},
                 "row_count_clean": {"type": "integer", "minimum": 0},
                 "data_source": {"type": "string"},
+                "currency_code": {"type": "string", "pattern": "^[A-Z]{3}$"},
+                "currency_symbol": {"type": "string"},
                 "kpi_definitions": {"type": "array", "items": {"$ref": "#/$defs/kpi_definition"}},
                 "caveats": {"type": "array", "items": {"type": "string"}},
             },
@@ -361,6 +363,8 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "row_count_raw": int(ctx.source_row_count or len(frame)),
             "row_count_clean": int(len(frame)),
             "data_source": source_name,
+            "currency_code": str((ctx.currency or {}).get("code") or "USD"),
+            "currency_symbol": str((ctx.currency or {}).get("symbol") or "$"),
             "kpi_definitions": definitions,
             "caveats": caveats,
         },

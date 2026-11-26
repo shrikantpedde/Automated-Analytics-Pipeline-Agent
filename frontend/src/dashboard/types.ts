@@ -102,6 +102,8 @@ export interface DashboardModel {
   dim_keys: Record<string, string | null>;
   date_key: string | null;
   currency: CurrencyInfo | null;
+  currency_code: string;
+  currency_symbol: string;
   kpi_definitions: KpiDefinition[];
   records: RecordsBlock;
   governance: Governance;
@@ -280,16 +282,26 @@ export function normalizeDashboardModel(value: unknown): DashboardModel {
     ? Object.fromEntries(Object.entries(reconciliationSource).map(([key, item]) =>
       [key, item === null ? undefined : String(item)]))
     : null;
-  const currencySource = asRecord(source.currency);
-  const currency: CurrencyInfo | null = currencySource
-    ? {
-      ...(typeof currencySource.code === "string" ? { code: currencySource.code } : {}),
-      ...(typeof currencySource.locale === "string" ? { locale: currencySource.locale } : {}),
-      ...(typeof currencySource.source === "string" ? { source: currencySource.source } : {}),
-      ...(typeof currencySource.symbol === "string" ? { symbol: currencySource.symbol } : {}),
-      ...(currencySource.confidence === "high" || currencySource.confidence === "low" ? { confidence: currencySource.confidence } : {}),
+  const currencySource = asRecord(source.currency) ?? {};
+  const currencyCodeValue = typeof source.currency_code === "string" ? source.currency_code
+    : typeof currencySource?.code === "string" ? currencySource.code : "USD";
+  const localeCurrencySymbol = () => {
+    try {
+      return new Intl.NumberFormat("en", { style: "currency", currency: currencyCodeValue })
+        .formatToParts(0).find((part) => part.type === "currency")?.value || currencyCodeValue;
+    } catch {
+      return currencyCodeValue;
     }
-    : null;
+  };
+  const currencySymbolValue = typeof source.currency_symbol === "string" ? source.currency_symbol
+    : typeof currencySource?.symbol === "string" ? currencySource.symbol : localeCurrencySymbol();
+  const currency: CurrencyInfo = {
+    code: currencyCodeValue,
+    ...(typeof currencySource.locale === "string" ? { locale: currencySource.locale } : {}),
+    ...(typeof currencySource.source === "string" ? { source: currencySource.source } : {}),
+    symbol: currencySymbolValue,
+    ...(currencySource.confidence === "high" || currencySource.confidence === "low" ? { confidence: currencySource.confidence } : {}),
+  };
 
   const meta: ModelMeta = {
     metric: stringValue(metaSource.metric, available ? undefined : "Records"),
@@ -345,6 +357,8 @@ export function normalizeDashboardModel(value: unknown): DashboardModel {
     dim_keys: dimKeys,
     date_key: typeof source.date_key === "string" ? source.date_key : null,
     currency,
+    currency_code: currencyCodeValue,
+    currency_symbol: currencySymbolValue,
     kpi_definitions: kpiDefinitions,
     records: {
       columns, rows: recordRows, held,

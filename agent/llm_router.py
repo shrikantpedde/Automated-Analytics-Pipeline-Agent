@@ -69,6 +69,10 @@ class ChatProviderError(RuntimeError):
         return self.message
 
 
+class OllamaUnavailable(RuntimeError):
+    """Ollama is offline or the configured model is not installed."""
+
+
 class TTLResponseCache:
     """Thread-safe bounded cache keyed by SHA-256(session_id + normalized question)."""
 
@@ -286,8 +290,26 @@ async def generate_readonly_sql(
 
 
 async def _ollama_answer(question: str, context_json: str, settings: Settings) -> tuple[str, str]:
+    model_name = settings.ollama_chat_model.strip() or "qwen2.5-coder"
+    base_url = settings.ollama_chat_base_url.rstrip("/")
+    timeout = httpx.Timeout(connect=1.5, read=25.0, write=10.0, pool=3.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            tags_response = await client.get(base_url + "/api/tags")
+            tags_response.raise_for_status()
+            tags_body = tags_response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise OllamaUnavailable("Ollama is offline or its model list is unavailable.") from exc
+    installed = {
+        str(item.get("name") or item.get("model") or "").strip()
+        for item in (tags_body.get("models", []) if isinstance(tags_body, dict) else [])
+        if isinstance(item, dict)
+    }
+    configured_base = model_name.split(":", 1)[0]
+    if not any(name == model_name or name.split(":", 1)[0] == configured_base for name in installed):
+        raise OllamaUnavailable(f"Ollama model {model_name!r} is not installed.")
     payload = {
-        "model": settings.ollama_chat_model.strip() or "qwen2.5-coder",
+        "model": model_name,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps({"question": question, "dataset_context": json.loads(context_json)}, ensure_ascii=False)},
@@ -297,9 +319,8 @@ async def _ollama_answer(question: str, context_json: str, settings: Settings) -
         "keep_alive": "10m",
         "options": {"temperature": 0.1, "num_ctx": 4096},
     }
-    timeout = httpx.Timeout(connect=3.0, read=25.0, write=10.0, pool=3.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(settings.ollama_chat_base_url.rstrip("/") + "/api/chat", json=payload)
+        response = await client.post(base_url + "/api/chat", json=payload)
     if response.is_error:
         raise httpx.HTTPStatusError(f"Ollama HTTP {response.status_code}: {response.reason_phrase}", request=response.request, response=response)
     try:
@@ -556,7 +577,7 @@ def _variation_summary_sentence(item: dict[str, Any]) -> str | None:
             excl_cnt = row.get("excluded_non_merchandise_count")
             if isinstance(excl_cnt, (int, float)) and excl_cnt > 0:
                 lines.append(
-                    f"- **Reconciliation Note:** Non-merchandise accounting/postage codes (`POST`, `DOT`, `M`, `D`, `BANK CHARGES`, `AMAZONFEE`, `CRUK`, `S`, etc.) "
+                    "- **Reconciliation Note:** Source rows classified as non-merchandise accounting or service charges "
                     f"covering {int(excl_cnt):,} rows (**{_format_metric(excl_total)}**) were excluded from merchandise product rankings [{item['id']}]."
                 )
             return "\n".join(lines)
@@ -1035,6 +1056,20 @@ async def route_dataset_chat(
     skip_groq: bool = False,
 ) -> dict[str, str]:
     """Try Groq first, optionally Ollama, then local evidence as an offline fallback."""
+    if context_json:
+        try:
+            payload = json.loads(context_json)
+            if isinstance(payload, dict):
+                from .chat_context import MAX_CONTEXT_CHARS, _compact_payload
+
+                has_sample_rows = isinstance(payload.get("sample_rows"), list) and bool(payload["sample_rows"])
+                if len(context_json) > MAX_CONTEXT_CHARS or has_sample_rows:
+                    # Enforce the compact, row-free context for oversized/direct
+                    # callers while preserving already bounded evidence verbatim.
+                    payload["sample_rows"] = []
+                    context_json = _compact_payload(payload)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
     attempts: list[dict[str, Any]] = []
     configured_model = settings.groq_model.strip() or os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
     groq_models = tuple(dict.fromkeys((configured_model, *GROQ_MODEL_FALLBACKS)))
@@ -1097,6 +1132,8 @@ async def route_dataset_chat(
         try:
             answer, model = await _ollama_answer(question, context_json, settings)
             return {"answer": answer, "provider": "ollama", "model": model}
+        except OllamaUnavailable as exc:
+            attempts.append({"provider": "ollama", "status_code": None, "reason": str(exc)[:200]})
         except Exception as exc:
             logger.warning("Ollama chat fallback failed: %s", str(exc)[:500])
             status_code = _provider_status(exc)

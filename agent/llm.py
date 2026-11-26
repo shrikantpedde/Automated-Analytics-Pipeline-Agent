@@ -385,7 +385,7 @@ def _variation_entity_identifiers(value: Any):
 
 
 def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: bool = True) -> bool:
-    """Strict verification: Every number mentioned in the generated text must exist in facts or be bounded by 2% tolerance.
+    """Strict verification: every numeric claim must match a fact at its displayed precision.
 
     Performs semantic matching: numeric claims must match facts with semantically related keys.
     """
@@ -437,14 +437,38 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
                 matching_values.append(value)
                 semantic_context = True
 
-        # A currency-prefixed claim is grounded against every monetary fact in the dataset
-        # when the surrounding text names a fact key, OR when the claim is an approximate
-        # magnitude (k/m/b scale) rather than a precise figure.
-        has_scale = bool(match.group("scale"))
-        if match.group("currency") and (semantic_context or has_scale):
-            for _key_path, value in known:
-                if value not in matching_values:
-                    matching_values.append(value)
+        # Currency claims must match a monetary fact, never a nearby count that happens
+        # to share the same sentence. Keep a semantic money match narrow; when the text
+        # omits a metric label, allow only one unambiguous monetary value from evidence.
+        if match.group("currency"):
+            money_terms = {
+                "revenue", "sales", "amount", "price", "cost", "spend", "profit",
+                "gmv", "mrr", "arr", "fee", "charge", "balance", "exposure",
+                "income", "expense",
+            }
+            def is_monetary_key(key_path: str) -> bool:
+                tokens = set(re.findall(r"[a-z0-9]+", key_path.casefold()))
+                leaf = re.sub(r"\[\d+\]", "", key_path.rsplit(".", 1)[-1]).casefold()
+                return bool(tokens & money_terms) or leaf in {"total", "sum"}
+
+            semantic_money_values = [
+                value for key_path, value in known
+                if value in matching_values and is_monetary_key(key_path)
+            ]
+            matching_values = semantic_money_values
+            monetary_values = [
+                value for key_path, value in known
+                if bool(set(re.findall(r"[a-z0-9]+", key_path.casefold())) & money_terms)
+            ]
+            if not monetary_values:
+                # Keep compatibility with compact evidence that names its sole
+                # monetary aggregate simply `total` (and has no other total fields).
+                monetary_values = [
+                    value for key_path, value in known
+                    if re.sub(r"\[\d+\]", "", key_path.rsplit(".", 1)[-1]).casefold() in {"total", "sum"}
+                ]
+            if not matching_values and (semantic_context or bool(match.group("scale"))) and len(set(monetary_values)) == 1:
+                matching_values.extend(monetary_values)
 
         # If we have semantic matches, verify against those specific values
         if matching_values:
@@ -453,13 +477,22 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
             if match.group("percent") and any(claim / Decimal(100) == value for value in matching_values):
                 continue
             if allow_rounding:
-                rel_tolerance = Decimal("0.02")
+                # Permit only ordinary display rounding. The old blanket 2% band
+                # allowed a nearby but materially different metric (for example,
+                # 101 against evidence of 100) to pass as verified.
+                displayed_places = len((match.group("number").split(".", 1) + [""])[1])
+                displayed_step = Decimal(10) ** -displayed_places
+                displayed_step *= {
+                    "k": Decimal(1_000), "thousand": Decimal(1_000),
+                    "m": Decimal(1_000_000), "million": Decimal(1_000_000),
+                    "b": Decimal(1_000_000_000), "billion": Decimal(1_000_000_000),
+                }.get(scale, Decimal(1))
                 matched = False
                 for value in matching_values:
-                    if value == 0:
-                        continue
-                    check_claim = claim / Decimal(100) if match.group("percent") else claim
-                    if abs(check_claim - value) / abs(value) <= rel_tolerance:
+                    candidates = [(claim, displayed_step)]
+                    if match.group("percent"):
+                        candidates.append((claim / Decimal(100), displayed_step / Decimal(100)))
+                    if any(abs(candidate - value) <= step / Decimal(2) for candidate, step in candidates):
                         matched = True
                         break
                 if matched:
@@ -639,7 +672,7 @@ def answer_dataset_question(
     system_prompt = """You are DataPilot's Q&A assistant. Answer the question using ONLY the provided evidence.
 
     Rules:
-    1. Every numeric claim in your answer must exactly match a value in the evidence (2% tolerance allowed)
+    1. Every numeric claim must match a value in the evidence; allow only rounding implied by the digits shown, and omit any figure that cannot be verified.
     2. Cite evidence IDs in square brackets like [E1, E2] for every claim
     3. Never compute ratios or multiples in your head if they are not explicitly provided in the evidence; report the exact verified figures directly.
     4. Return JSON only: {"answer": "...", "citations": ["E1", "E2"], "model": "..."}"""
