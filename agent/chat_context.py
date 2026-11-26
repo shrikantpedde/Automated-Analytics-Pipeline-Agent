@@ -304,7 +304,28 @@ def _norm_tokens(text: str) -> set[str]:
     return out
 
 
+_FUZZY_STOPWORDS = frozenset({
+    "which", "what", "when", "where", "with", "from", "have", "produced", "generate", "generated",
+    "least", "most", "highest", "lowest", "best", "worst", "top", "bottom", "largest", "smallest",
+    "year", "month", "quarter", "week", "daily", "during", "over", "time", "show", "give", "list",
+    "compare", "across", "average", "total", "mean", "many", "much", "their", "this", "that", "there",
+    "revenue", "sales", "amount", "profit", "price", "value", "orders", "records", "count",
+})
+
+
+def _extract_year_filters(q_lower: str) -> list[int]:
+    """Extract explicit 4-digit year filters like 'in the year 2011' or 'in 2011'."""
+    years: list[int] = []
+    for m in re.finditer(r"\b(?:in\s+(?:the\s+)?year|for\s+(?:the\s+)?year|during(?:\s+the\s+year)?|year|in|for|during)\s+((?:19|20)\d{2})\b", q_lower):
+        yr = int(m.group(1))
+        if yr not in years:
+            years.append(yr)
+    return years
+
+
 def _col_match_score(q_lower: str, q_tokens: set[str], col_name: str, synonym_groups: list[tuple[re.Pattern[str], tuple[str, ...]]]) -> float:
+    from difflib import SequenceMatcher
+
     col_lower = col_name.lower()
     col_norm = re.sub(r"[^a-z0-9]+", " ", col_lower).strip()
     col_tokens = _norm_tokens(col_norm)
@@ -314,6 +335,19 @@ def _col_match_score(q_lower: str, q_tokens: set[str], col_name: str, synonym_gr
     overlap = len(q_tokens & col_tokens)
     if overlap:
         score += 45.0 * overlap
+    elif col_tokens:
+        fuzzy_best = 0.0
+        for qt in q_tokens:
+            if len(qt) < 4 or qt in _FUZZY_STOPWORDS:
+                continue
+            for ct in col_tokens:
+                if len(ct) < 4:
+                    continue
+                ratio = SequenceMatcher(None, qt, ct).ratio()
+                if ratio >= 0.78 and ratio > fuzzy_best:
+                    fuzzy_best = ratio
+        if fuzzy_best >= 0.78:
+            score += 46.0 * fuzzy_best
     for pattern, targets in synonym_groups:
         if pattern.search(q_lower):
             for idx, kw in enumerate(targets):
@@ -725,9 +759,57 @@ def plan_deterministic_analytical_sql(
         }
 
     # 3. Return / Cancellation / Churn Rate Intent
-    if re.search(r"\b(return|returns|cancel|cancelled|canceled|cancellation|refund|refunds|void|chargeback|churn|churned|attrition|leakage|negative)\b", q_lower):
+    if re.search(r"\b(return|returns|cancel|cancelled|canceled|cancellation|refund|refunds|void|chargeback|churn|churned|attrition|leakage|negative|default|readmission)\b", q_lower):
         ml = metric_label
         flag_c = flag_cols[0]["name"] if flag_cols else None
+        if not flag_c:
+            flag_c = next(
+                (m["name"] for m in schema["measures"] if re.search(r"(churn|attrit|default|readmit|cancel|return)", m["snake"])),
+                None,
+            )
+        explicit_dim = _pick_dimension_for_question(q_lower, q_tokens, schema, allow_high_card_explicit=True)
+        has_dim_cue = bool(
+            explicit_dim
+            and flag_c
+            and explicit_dim["name"] != flag_c
+            and re.search(r"\b(by|across|compare|which|highest|lowest|top|bottom|per)\b", q_lower)
+            and _col_match_score(q_lower, q_tokens, explicit_dim["name"], _DIM_SYNONYM_PATTERNS) >= 35.0
+        )
+        if flag_c and has_dim_cue and not re.search(r"\b(negative|reversal)\b", q_lower):
+            qf = _q_ident(flag_c)
+            qd = _q_ident(explicit_dim["name"])
+            dl = m_label(explicit_dim["name"])
+            fl = m_label(flag_c)
+            filters = _detect_value_filters(q_lower, schema, exclude_col=explicit_dim["name"])
+            where_parts = [f"{qd} IS NOT NULL", f"TRIM(CAST({qd} AS VARCHAR)) <> ''"]
+            for fc, fv in filters:
+                if fc != flag_c:
+                    where_parts.append(f"LOWER(CAST({_q_ident(fc)} AS VARCHAR)) = LOWER({_q_lit(fv)})")
+            where_clause = " AND ".join(where_parts)
+            pos_expr = (
+                f"(LOWER(TRIM(CAST({qf} AS VARCHAR))) IN ('yes', 'y', 'true', '1', 'churned', 'canceled', 'cancelled', 'returned', 'default', 'defaulted', 'left', 'attrited') "
+                f"OR COALESCE(TRY_CAST({qf} AS DOUBLE), 0) > 0)"
+            )
+            order_dir = "ASC" if re.search(r"\b(lowest|least|bottom|best|smallest)\b", q_lower) else "DESC"
+            val_col = f", ROUND(COALESCE(SUM({qm}), 0), 2) AS \"Total {ml}\"" if (qm and explicit_dim["name"] != metric and flag_c != metric) else ""
+            sql = (
+                f"SELECT CAST({qd} AS VARCHAR) AS \"{dl}\", COUNT(*) AS \"Records\", "
+                f"SUM(CASE WHEN {pos_expr} THEN 1 ELSE 0 END) AS \"Positive {fl}\", "
+                f"ROUND(100.0 * SUM(CASE WHEN {pos_expr} THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS \"{fl} Rate (%)\""
+                f"{val_col} "
+                f"FROM active_dataset WHERE {where_clause} GROUP BY 1 ORDER BY \"{fl} Rate (%)\" {order_dir}, COUNT(*) DESC LIMIT 12"
+            )
+            return {
+                "intent": "flag_rate_by_dimension",
+                "sql": sql,
+                "title": f"{fl} Rate by {dl}",
+                "metric": flag_c,
+                "dimension": explicit_dim["name"],
+                "time_col": time_col,
+                "grain": None,
+                "top_n": 12,
+                "unit_hint": "",
+            }
         if flag_c and not re.search(r"\b(negative|reversal)\b", q_lower):
             qf = _q_ident(flag_c)
             filters = _detect_value_filters(q_lower, schema, exclude_col=flag_c)
@@ -914,8 +996,16 @@ def plan_deterministic_analytical_sql(
             "unit_hint": unit_hint,
         }
 
+    year_filters = _extract_year_filters(q_lower)
+    n_match = re.search(r"\b(?:top|bottom|highest|lowest|best|worst|first|largest|smallest)\s+(\d{1,2})\b", q_lower)
+    is_bottom = bool(re.search(r"\b(bottom|lowest|worst|smallest|least|weakest)\b", q_lower))
+    is_top_n = bool(n_match or is_bottom or re.search(r"\b(top|bottom|highest|lowest|best|worst|largest|smallest|leading|most)\b", q_lower))
+    is_breakdown = bool(re.search(r"\b(by|breakdown|break down|per|across|split|compare|comparison|segment|category|mix|distribution|driver|drivers|vary|varies|variation)\b", q_lower))
+    # Do not let "in the year 2011" trigger Time Trend when the user asks for top/least/breakdown by a business dimension
+    explicit_non_time_cue = bool(year_filters and (is_top_n or is_breakdown) and not re.search(r"\b(month|monthly|week|weekly|quarter|quarterly|daily|trend|trends|over time|time series|growth|mom|yoy)\b", q_lower))
+
     # 6. Time Trend Intent
-    if time_col and re.search(r"\b(month|monthly|week|weekly|quarter|quarterly|year|yearly|annual|daily|trend|trends|over time|time series|growth|mom|yoy|season|seasonal|peak|trough)\b", q_lower):
+    if time_col and not explicit_non_time_cue and re.search(r"\b(month|monthly|week|weekly|quarter|quarterly|year|yearly|annual|daily|trend|trends|over time|time series|growth|mom|yoy|season|seasonal|peak|trough)\b", q_lower):
         grain = "month"
         fmt = "%Y-%m"
         if re.search(r"\b(year|yearly|annual|yoy)\b", q_lower) and not re.search(r"\bmonth", q_lower):
@@ -933,6 +1023,9 @@ def plan_deterministic_analytical_sql(
             f" AND LOWER(CAST({_q_ident(fc)} AS VARCHAR)) = LOWER({_q_lit(fv)})"
             for fc, fv in filters
         )
+        if year_filters:
+            yr_list = ", ".join(str(y) for y in year_filters)
+            where_extra += f" AND EXTRACT(YEAR FROM TRY_CAST({qt} AS TIMESTAMP)) IN ({yr_list})"
 
         if qm:
             ml = metric_label
@@ -976,11 +1069,6 @@ def plan_deterministic_analytical_sql(
         }
 
     # 7. Top / Bottom N or Breakdown by Dimension
-    n_match = re.search(r"\b(?:top|bottom|highest|lowest|best|worst|first|largest|smallest)\s+(\d{1,2})\b", q_lower)
-    is_bottom = bool(re.search(r"\b(bottom|lowest|worst|smallest|least|weakest)\b", q_lower))
-    is_top_n = bool(n_match or re.search(r"\b(top|bottom|highest|lowest|best|worst|largest|smallest|leading|most)\b", q_lower))
-    is_breakdown = bool(re.search(r"\b(by|breakdown|break down|per|across|split|compare|comparison|segment|category|mix|distribution|driver|drivers|vary|varies|variation)\b", q_lower))
-
     dim = _pick_dimension_for_question(q_lower, q_tokens, schema, allow_high_card_explicit=True)
     if (is_top_n or is_breakdown) and dim is not None:
         top_n = max(1, min(25, int(n_match.group(1)))) if n_match else (5 if is_top_n else 10)
@@ -990,12 +1078,26 @@ def plan_deterministic_analytical_sql(
         where_parts = [f"{qd} IS NOT NULL", f"TRIM(CAST({qd} AS VARCHAR)) <> ''", f"LOWER(TRIM(CAST({qd} AS VARCHAR))) NOT IN ('nan', 'none', 'null')"]
         for fc, fv in filters:
             where_parts.append(f"LOWER(CAST({_q_ident(fc)} AS VARCHAR)) = LOWER({_q_lit(fv)})")
+        if year_filters and time_col:
+            qt = _q_ident(time_col)
+            yr_list = ", ".join(str(y) for y in year_filters)
+            where_parts.append(f"TRY_CAST({qt} AS TIMESTAMP) IS NOT NULL AND EXTRACT(YEAR FROM TRY_CAST({qt} AS TIMESTAMP)) IN ({yr_list})")
         where_clause = " AND ".join(where_parts)
         order_dir = "ASC" if is_bottom else "DESC"
 
         if qm:
             ml = metric_label
-            agg_fn = "AVG" if re.search(r"\b(average|avg|mean)\b", q_lower) and not re.search(r"\b(total|sum)\b", q_lower) else "SUM"
+            metric_meta = next((m for m in schema.get("measures") or [] if m["name"] == metric), None)
+            is_rate_metric = bool(
+                (metric and re.search(r"(rate|ratio|pct|percent|percentage|score|rating|margin|discount|delay|duration|days|tenure|ltv|dti|age|unit_?price|avg|average|mean)", metric.lower()))
+                or (metric_meta and metric_meta.get("cardinality") == 2)
+            )
+            if re.search(r"\b(total|sum)\b", q_lower):
+                agg_fn = "SUM"
+            elif re.search(r"\b(average|avg|mean|rate|ratio)\b", q_lower) or is_rate_metric:
+                agg_fn = "AVG"
+            else:
+                agg_fn = "SUM"
             sql = (
                 f"WITH tot AS (SELECT SUM({qm}) AS g_tot FROM active_dataset WHERE {qm} IS NOT NULL AND {where_clause}), "
                 f"agg AS ("
@@ -1157,6 +1259,15 @@ def _fmt_cell(val: Any, col_name: str, unit_hint: str = "") -> str:
     return s or "—"
 
 
+def _humanize_sql_header(name: str) -> str:
+    s = str(name or "").strip()
+    if not s:
+        return "Value"
+    if " " in s or "(" in s or "%" in s:
+        return s
+    return re.sub(r"[_\-]+", " ", s).strip().title()
+
+
 def format_deterministic_analyst_response(
     question: str,
     *,
@@ -1167,7 +1278,7 @@ def format_deterministic_analyst_response(
 ) -> str | None:
     """Format verified DuckDB SQL results as an executive Senior Data Analyst Markdown brief."""
     qr = query_result if isinstance(query_result, dict) else {}
-    cols = [str(c) for c in (qr.get("columns") or []) if not _planner_is_internal(str(c))]
+    raw_cols = [str(c) for c in (qr.get("columns") or []) if not _planner_is_internal(str(c))]
     rows = qr.get("rows") or []
     plan = query_plan or (qr.get("plan") if isinstance(qr.get("plan"), dict) else {})
     intent = str(plan.get("intent") or "").strip()
@@ -1179,10 +1290,10 @@ def format_deterministic_analyst_response(
         if isinstance(cur, dict):
             unit_hint = str(cur.get("symbol") or "").strip()
 
-    if not cols and isinstance(rows, list) and rows and isinstance(rows[0], dict):
-        cols = [str(k) for k in rows[0].keys() if not _planner_is_internal(str(k))]
+    if not raw_cols and isinstance(rows, list) and rows and isinstance(rows[0], dict):
+        raw_cols = [str(k) for k in rows[0].keys() if not _planner_is_internal(str(k))]
 
-    if not cols:
+    if not raw_cols:
         return None
     if not rows:
         if intent == "anomalies":
@@ -1192,20 +1303,34 @@ def format_deterministic_analyst_response(
             )
         return None
 
-    # Normalize dict or list rows cleanly into positional tuples aligned with `cols`
+    cols = [_humanize_sql_header(c) for c in raw_cols]
+
+    # Normalize dict or list rows cleanly into positional tuples aligned with `raw_cols`
     norm_rows: list[list[Any]] = []
     for raw_r in rows:
         if isinstance(raw_r, dict):
-            norm_rows.append([raw_r.get(c) for c in cols])
+            norm_rows.append([raw_r.get(c) for c in raw_cols])
         elif isinstance(raw_r, (list, tuple)):
-            norm_rows.append([raw_r[i] if i < len(raw_r) else None for i in range(len(cols))])
+            norm_rows.append([raw_r[i] if i < len(raw_r) else None for i in range(len(raw_cols))])
         else:
             norm_rows.append([raw_r])
     rows = norm_rows
 
     # Build direct answer headline + 1-2 analytical takeaways
-    headline = f"**{plan.get('title') or 'Analytical Summary'}**{cite}"
-    takeaways: list[str] = []
+    if len(rows) == 1 and not intent:
+        summary_pairs = [
+            f"**{cols[idx]}:** {_fmt_cell(rows[0][idx], cols[idx], unit_hint)}"
+            for idx in range(len(cols))
+            if rows[0][idx] is not None
+        ]
+        headline = f"**Query Summary**{cite}" if not plan.get("title") else f"**{plan.get('title')}**{cite}"
+        if summary_pairs:
+            takeaways = [" · ".join(summary_pairs[:4]) + f"{cite}."]
+        else:
+            takeaways = []
+    else:
+        headline = f"**{plan.get('title') or 'Analytical Summary'}**{cite}"
+        takeaways = []
 
     col_idx = {c: i for i, c in enumerate(cols)}
     first_row = rows[0] if rows else []
@@ -1385,6 +1510,66 @@ def build_variation_summary_sql(
 
     metric_sql = _qi(metric)
     dimension_sql = _qi(dimension)
+    dim_low = dimension.casefold()
+    is_descriptive_dim = not bool(re.search(r"(invoice|order|customer|client|user|patient|employee|id$)", dim_low))
+    if is_descriptive_dim:
+        non_merch_codes = (
+            "'POST', 'DOT', 'M', 'D', 'C2', 'S', 'B', 'PADS', 'CRUK', "
+            "'BANK CHARGES', 'ADJUST', 'ADJUST2', 'AMAZONFEE', 'SAMPLES', 'MANUAL', "
+            "'POSTAGE', 'DOTCOM POSTAGE', 'DISCOUNT', 'CARRIAGE', 'AMAZON FEE', 'CRUK COMMISSION', 'ADJUST BAD DEBT'"
+        )
+        stock_col = next(
+            (str(c.get("name")) for c in columns if re.sub(r"[^a-z0-9]", "", str(c.get("name") or "").casefold()) in {"stockcode", "itemcode", "productcode", "sku", "skucode"}),
+            None,
+        )
+        stock_cond = (
+            f"UPPER(TRIM(CAST({_qi(stock_col)} AS VARCHAR))) IN ({non_merch_codes}) OR "
+            if stock_col and stock_col != dimension else ""
+        )
+        non_merch_pred = f"({stock_cond}UPPER(TRIM(CAST({dimension_sql} AS VARCHAR))) IN ({non_merch_codes}))"
+        merch_extra = f"""
+        , merch_totals AS (
+            SELECT CAST({dimension_sql} AS VARCHAR) AS entity,
+                   COUNT(*)::BIGINT AS records,
+                   SUM(TRY_CAST({metric_sql} AS DOUBLE)) AS entity_total,
+                   AVG(TRY_CAST({metric_sql} AS DOUBLE)) AS avg_val
+            FROM active_dataset
+            WHERE {dimension_sql} IS NOT NULL
+              AND TRIM(CAST({dimension_sql} AS VARCHAR)) <> ''
+              AND TRY_CAST({metric_sql} AS DOUBLE) IS NOT NULL
+              AND NOT {non_merch_pred}
+            GROUP BY {dimension_sql}
+        ),
+        merch_sum AS (SELECT COALESCE(SUM(entity_total), 0.0) AS merch_tot FROM merch_totals),
+        top_10_merch AS (
+            SELECT entity, records, entity_total, avg_val,
+                   ROUND(100.0 * entity_total / NULLIF((SELECT merch_tot FROM merch_sum), 0), 2) AS share_pct
+            FROM merch_totals
+            ORDER BY entity_total DESC, entity
+            LIMIT 10
+        ),
+        excl_stats AS (
+            SELECT COUNT(*)::BIGINT AS excluded_count,
+                   ROUND(COALESCE(SUM(TRY_CAST({metric_sql} AS DOUBLE)), 0.0), 2) AS excluded_total
+            FROM active_dataset
+            WHERE {dimension_sql} IS NOT NULL
+              AND TRY_CAST({metric_sql} AS DOUBLE) IS NOT NULL
+              AND {non_merch_pred}
+        )"""
+        merch_select = """,
+               (SELECT COALESCE(
+                   TO_JSON(LIST(
+                       STRUCT_PACK(entity := entity, records := records, total := entity_total, avg := avg_val, share_pct := share_pct)
+                       ORDER BY entity_total DESC, entity
+                   )),
+                   '[]'
+               ) FROM top_10_merch) AS top_10_entities,
+               (SELECT excluded_count FROM excl_stats) AS excluded_non_merchandise_count,
+               (SELECT excluded_total FROM excl_stats) AS excluded_non_merchandise_total"""
+    else:
+        merch_extra = ""
+        merch_select = ""
+
     return f"""
         WITH entity_totals AS (
             SELECT CAST({dimension_sql} AS VARCHAR) AS entity,
@@ -1409,7 +1594,7 @@ def build_variation_summary_sql(
             FROM entity_totals
             ORDER BY entity_total DESC, entity
             LIMIT 5
-        )
+        ){merch_extra}
         SELECT {_ql(metric)} AS measure,
                {_ql(dimension)} AS dimension,
                distribution.*,
@@ -1422,7 +1607,7 @@ def build_variation_summary_sql(
                        '[]'
                    )
                    FROM top_entities
-               ) AS top_5_entities
+               ) AS top_5_entities{merch_select}
         FROM distribution
     """
 

@@ -1653,9 +1653,9 @@ def make_clean_table(
     # minority of a table whose typical row is mostly filled, so naturally sparse tables are safe.
     sparse_rows = 0
     sparse_predicate = "FALSE"
-    if len(names) >= 6:
+    if len(names) >= 4:
         filled = " + ".join(f'CASE WHEN "{name.replace(chr(34), dq)}" IS NOT NULL THEN 1 ELSE 0 END' for name in names)
-        threshold = int(0.25 * len(names))
+        threshold = max(1, int(0.25 * len(names)))
         typical, candidates = con.execute(
             f"SELECT MEDIAN(filled), COUNT(*) FILTER (WHERE filled > 0 AND filled <= {threshold}) "
             f"FROM (SELECT {filled} AS filled FROM {qi(normalized)})"
@@ -2807,19 +2807,26 @@ def _business_rule_plan(columns: list[dict[str, Any]]) -> list[dict[str, str]]:
             })
 
     for normalized_name, name in normalized.items():
-        if not any(token in normalized_name for token in ("description", "product", "item", "charge", "category", "label", "type", "name")):
-            continue
-        if is_pii_column_name(name):  # e.g. "Customer Name": product/charge rules do not apply to people
+        is_subtotal_dim = any(
+            token in normalized_name
+            for token in (
+                "description", "product", "item", "charge", "category", "label", "type", "name",
+                "department", "region", "country", "state", "carrier", "segment", "channel",
+                "branch", "facility", "warehouse", "group", "tier", "grade", "team", "division",
+            )
+        )
+        if not is_subtotal_dim or is_pii_column_name(name):
             continue
         value = f"LOWER(TRIM(CAST({qi(name)} AS VARCHAR)))"
         plan.append({
             "rule": f"{name} is an embedded total/subtotal row",
-            "predicate": f"regexp_matches({value}, '^(grand\\s+)?(sub)?total$')",
+            "predicate": f"regexp_matches({value}, '^(grand\\s+)?(sub-?)?total$|^sub-?total$|^note:|^(source|footnote|disclaimer):')",
         })
-        plan.append({
-            "rule": f"{name} identifies a non-product adjustment row",
-            "predicate": f"regexp_matches({value}, '^(postage|shipping|bank charges?|discounts?|adjustments?|fees?)$')",
-        })
+        if any(token in normalized_name for token in ("description", "product", "item", "charge", "category", "label", "type", "name")):
+            plan.append({
+                "rule": f"{name} identifies a non-product adjustment row",
+                "predicate": f"regexp_matches({value}, '^(postage|shipping|bank charges?|discounts?|adjustments?|fees?)$')",
+            })
 
     order_dates = [
         (norm, name) for norm, name in normalized.items()

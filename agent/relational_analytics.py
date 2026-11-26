@@ -659,7 +659,11 @@ def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
         # Deduplicate preserving priority order, then pick first with 2 <= cardinality <= 50
         seen_dim_names: set[str] = set()
         ordered_dims = [c for c in dim_candidates if not (c["name"] in seen_dim_names or seen_dim_names.add(c["name"]))]
+        from src.analytics_guardrails import classify_column_role
+
         for cand in ordered_dims:
+            if classify_column_role(cand["name"], dtype=cand.get("type")) in {"free_text", "identifier", "internal_metadata", "pii", "sensitive"}:
+                continue
             try:
                 cd_row = connection.execute(
                     f"SELECT COUNT(DISTINCT {_qi(cand['name'])}) FROM _hive_fact WHERE {_qi(cand['name'])} IS NOT NULL"
@@ -676,6 +680,8 @@ def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
                 if cand.get("type", "").upper() in {"VARCHAR", "STRING", "TEXT"} and not _is_identifier(cand["name"]):
                     cname_low = cand["name"].casefold()
                     if re.search(r"description|comment|notes?|title|address|email|phone|url", cname_low):
+                        continue
+                    if classify_column_role(cand["name"], dtype=cand.get("type")) in {"free_text", "identifier", "internal_metadata", "pii", "sensitive"}:
                         continue
                     try:
                         cd_row = connection.execute(

@@ -528,6 +528,20 @@ def _top_products(wb: Workbook, ctx: PackageContext) -> str | None:
         ch.y_axis.delete = False
         ws.add_chart(ch, f"I{r}")
 
+    excl_total = float((getattr(ctx.product_revenue, "attrs", {}) or {}).get("non_merchandise_excluded_total") or 0.0)
+    excl_count = int((getattr(ctx.product_revenue, "attrs", {}) or {}).get("non_merchandise_excluded_count") or 0)
+    if excl_count > 0:
+        note_row = last + 2
+        note_cell = ws.cell(
+            row=note_row,
+            column=1,
+            value=(
+                f"Reconciliation note: Excluded {excl_count:,} non-merchandise accounting/fee/postage lines "
+                f"(e.g. POST, DOT, M, D, BANK CHARGES, AMAZONFEE, CRUK, S) totaling {excl_total:,.2f} from merchandise SKU rankings."
+            ),
+        )
+        note_cell.font = Font(name=FONT, size=9, italic=True, color=SLATE)
+
     _freeze(ws, f"C{r + 1}")
     _print_setup(ws)
     return "Top_Products"

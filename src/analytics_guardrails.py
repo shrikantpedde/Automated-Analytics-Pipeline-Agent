@@ -72,8 +72,12 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
     normalized = normalized_name(name)
     if any(token in normalized for token in _FREE_TEXT):
         return "free_text"
-    name_tokens = set(re.findall(r"[a-z0-9]+", str(name).casefold()))
-    if name_tokens.intersection({"date", "datetime", "time", "timestamp"}):
+    split_name = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
+    name_tokens = set(re.findall(r"[a-z0-9]+", split_name.casefold()))
+    dtype_upper = str(dtype or "").upper()
+    if name_tokens.intersection({"date", "datetime", "time", "timestamp"}) or any(
+        tok in dtype_upper for tok in ("DATE", "TIME", "TIMESTAMP")
+    ):
         return "datetime"
     if name_tokens.intersection({"lat", "latitude", "lng", "lon", "longitude"}):
         return "geolocation_coordinate"

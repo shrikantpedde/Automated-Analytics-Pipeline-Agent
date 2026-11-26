@@ -515,6 +515,52 @@ def _variation_summary_sentence(item: dict[str, Any]) -> str | None:
 
     dimension = str(row.get("dimension") or "entity").replace("_", " ")
     measure = str(row.get("measure") or "metric").replace("_", " ")
+
+    top_10_raw = row.get("top_10_entities")
+    if top_10_raw is not None:
+        if isinstance(top_10_raw, str):
+            try:
+                top_10 = json.loads(top_10_raw)
+            except json.JSONDecodeError:
+                top_10 = []
+        else:
+            top_10 = top_10_raw if isinstance(top_10_raw, list) else []
+        if top_10:
+            dim_title = dimension.title()
+            meas_title = measure.title()
+            lines = [
+                f"**Top 10 {dim_title} Items by {meas_title} (across {entity_count} distinct values)** [{item['id']}]",
+                "",
+                f"| {dim_title} | Records | Total {meas_title} | Average {meas_title} | Share (%) |",
+                "|---|---:|---:|---:|---:|",
+            ]
+            for entry in top_10[:10]:
+                if not isinstance(entry, dict):
+                    continue
+                ent = str(entry.get("entity") or "").strip().replace("|", "\\|")
+                rec_s = _format_metric(entry.get("records")) or "—"
+                tot_s = _format_metric(entry.get("total")) or "—"
+                avg_s = _format_metric(entry.get("avg")) or "—"
+                sh_v = entry.get("share_pct")
+                sh_s = f"{float(sh_v):.2f}%" if isinstance(sh_v, (int, float)) else "—"
+                lines.append(f"| {ent} | {rec_s} | {tot_s} | {avg_s} | {sh_s} |")
+            med_s = _format_metric(row.get("median_entity_total"))
+            avg_dist_s = _format_metric(row.get("average_entity_total"))
+            max_s = _format_metric(row.get("maximum_entity_total"))
+            lines.extend([
+                "",
+                "**Distribution Takeaways:**",
+                f"- Across all {entity_count} distinct `{dimension}` values, median total is **{med_s or '—'}**, mean is **{avg_dist_s or '—'}**, and maximum is **{max_s or '—'}** [{item['id']}].",
+            ])
+            excl_total = row.get("excluded_non_merchandise_total")
+            excl_cnt = row.get("excluded_non_merchandise_count")
+            if isinstance(excl_cnt, (int, float)) and excl_cnt > 0:
+                lines.append(
+                    f"- **Reconciliation Note:** Non-merchandise accounting/postage codes (`POST`, `DOT`, `M`, `D`, `BANK CHARGES`, `AMAZONFEE`, `CRUK`, `S`, etc.) "
+                    f"covering {int(excl_cnt):,} rows (**{_format_metric(excl_total)}**) were excluded from merchandise product rankings [{item['id']}]."
+                )
+            return "\n".join(lines)
+
     statistics = [
         ("minimum entity total", "minimum_entity_total"),
         ("first quartile entity total", "first_quartile_entity_total"),
@@ -596,8 +642,9 @@ def deterministic_local_answer(question: str, context_json: str) -> str | None:
             for name, value in row.items():
                 if str(name).startswith("_"):
                     continue
+                label = re.sub(r"[_\-]+", " ", str(name)).strip().title() if "_" in str(name) or str(name).islower() else str(name)
                 display = _format_metric(value) if isinstance(value, (int, float)) else str(value)
-                cells.append(f"{name}: {display}")
+                cells.append(f"{label}: {display}")
             if cells:
                 rendered_rows.append(", ".join(cells))
         if rendered_rows:
@@ -1082,16 +1129,15 @@ async def route_dataset_chat(
                 "title": facts.get("title"),
                 "unit_hint": facts.get("unit_hint"),
             }
-            if plan_meta.get("intent") or len(facts.get("rows") or []) > 1:
-                formatted = format_deterministic_analyst_response(
-                    question,
-                    query_result=facts,
-                    query_plan=plan_meta,
-                    evidence_id=str(live_item.get("id") or "E1"),
-                    context_data=ctx_obj if isinstance(ctx_obj, dict) else None,
-                )
-                if formatted:
-                    return {"answer": formatted, "provider": "local-deterministic-sql", "model": "duckdb-semantic-planner"}
+            formatted = format_deterministic_analyst_response(
+                question,
+                query_result=facts,
+                query_plan=plan_meta,
+                evidence_id=str(live_item.get("id") or "E1"),
+                context_data=ctx_obj if isinstance(ctx_obj, dict) else None,
+            )
+            if formatted:
+                return {"answer": formatted, "provider": "local-deterministic-sql", "model": "duckdb-semantic-planner"}
     except Exception:
         logger.exception("Senior analyst SQL response formatter failed")
 

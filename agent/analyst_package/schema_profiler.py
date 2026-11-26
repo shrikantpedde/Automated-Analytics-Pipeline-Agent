@@ -72,6 +72,14 @@ DOMAIN_INDICATORS = {
         "grain": "transaction",
         "entity_types": ["account", "cost_center", "project", "vendor", "dimension", "segment"],
         "dimensions": ["account_name", "cost_center", "project", "segment", "fiscal_year"]
+    },
+    "banking_lending": {
+        "tables": ["loan", "application", "borrower", "credit", "collateral", "payment", "default", "recovery", "portfolio", "underwriting"],
+        "columns": ["loan_id", "application_id", "borrower_id", "credit_score", "fico", "loan_amount", "principal", "interest_rate", "apr", "term", "installment", "ltv", "dti", "collateral_value", "delinquent", "default", "prepayment", "origination_date", "maturity_date", "disbursement_date", "repayment_date", "outstanding_balance", "mortgage_type"],
+        "metrics": ["default_rate", "delinquency_rate", "recovery_rate", "net_charge_off", "provision", "npl_ratio", "avg_credit_score", "avg_ltv", "portfolio_yield", "loss_given_default"],
+        "grain": "loan",
+        "entity_types": ["borrower", "loan", "application", "portfolio", "branch"],
+        "dimensions": ["loan_type", "term", "credit_grade", "branch", "origination_year"]
     }
 }
 
@@ -244,7 +252,8 @@ def _select_date_axis(df: pd.DataFrame, domain: str, date_cols: list[str]) -> st
         "support_ticket": ["created", "opened", "first_response", "resolved", "closed"],
         "marketing_campaign": ["impression", "click", "conversion", "date", "touchpoint"],
         "supply_chain_logistics": ["pickup", "delivery", "ship", "receipt", "order"],
-        "finance_accounting": ["transaction", "posting", "period", "date", "due", "payment"]
+        "finance_accounting": ["transaction", "posting", "period", "date", "due", "payment"],
+        "banking_lending": ["origination", "disbursement", "application", "repayment", "transaction", "date"],
     }
 
     prefs = date_prefs.get(domain, ["order", "purchase", "transaction", "date", "created", "event"])
@@ -272,7 +281,8 @@ def _select_entity_id(df: pd.DataFrame, domain: str, id_cols: list[str]) -> str 
         "support_ticket": ["customer", "client", "requester", "contact"],
         "marketing_campaign": ["lead", "prospect", "contact", "account"],
         "supply_chain_logistics": ["supplier", "vendor", "carrier", "warehouse"],
-        "finance_accounting": ["vendor", "customer", "counterparty", "account"]
+        "finance_accounting": ["vendor", "customer", "counterparty", "account"],
+        "banking_lending": ["borrower", "applicant", "customer", "client", "account"],
     }
 
     prefs = entity_prefs.get(domain, ["customer", "client", "user", "account", "member", "patient", "employee"])

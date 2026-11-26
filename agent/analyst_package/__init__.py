@@ -42,7 +42,7 @@ from .dashboard_html import build_dashboard_html
 from .dashboard_payload import build_dashboard_payload
 from .docs import (reconciliation_markdown, analysis_sql, build_assumptions, build_dictionary, deliverables_index, kpi_definitions, lineage_md, make_charts,
                    reconcile)
-from .engine import (Analysis, analyze, as_jsonable, compute_product_revenue, detect_fields, impact_effort_lines, is_sensitive)
+from .engine import (Analysis, analyze, as_jsonable, compute_product_revenue, detect_fields, entity_label, impact_effort_lines, is_sensitive, label)
 from .quality import audit_issues, cleaning_log, column_quality, issues_register, overall_score, table_scorecard
 from .excel_dashboard import build_excel_dashboard
 from .notebook import build_notebook
@@ -811,9 +811,10 @@ def build_analyst_package(
             audit_context["rfm_block"] = analysis.customers.get("block_reason")
         elif not audit_context.get("metric_reportable", True) and analysis.fields.entity and analysis.fields.date:
             reason = "; ".join(item.get("message", "Metric verification failed.") for item in audit_context.get("hard_blocks", []))
-            audit_context["rfm_block"] = "RFM monetary analysis was blocked because its primary metric is not reportable. " + (reason or "Resolve the primary metric verification block.")
+            seg_prefix = "RFM" if not (domain or semantic_profile.get("domain")) or (domain or semantic_profile.get("domain")) in {"retail", "ecommerce"} else "Entity cohort"
+            audit_context["rfm_block"] = f"{seg_prefix} monetary analysis was blocked because its primary metric is not reportable. " + (reason or "Resolve the primary metric verification block.")
         elif isinstance(cohort_payload, dict) and cohort_payload.get("status") == "blocked":
-            audit_context["rfm_block"] = cohort_payload.get("reason") or cohort_payload.get("metric_block") or "RFM was blocked by verification."
+            audit_context["rfm_block"] = cohort_payload.get("reason") or cohort_payload.get("metric_block") or "Cohort analysis was blocked by verification."
         rfm_caveats = []
         if isinstance(cohort_payload, dict):
             rfm_caveats.extend(str(item) for item in cohort_payload.get("caveats", []) or [])
@@ -831,8 +832,10 @@ def build_analyst_package(
             missing_rate = float(analysis.customers.get("missing_entity_rate", 0))
             missing_revenue = float(analysis.customers.get("missing_entity_metric") or 0)
             revenue_rate = analysis.customers.get("missing_entity_metric_rate")
-            revenue_text = f"; excluded revenue was {missing_revenue:,.2f} source-currency units ({float(revenue_rate):.1%} of total revenue)" if revenue_rate is not None else f"; excluded revenue was {missing_revenue:,.2f} source-currency units"
-            rfm_caveats.append(f"Excluded {missing_rows:,} of {analysis.n_rows:,} rows ({missing_rate:.1%}) with missing customer IDs{revenue_text}. RFM includes identified customers only.")
+            ent_plur = entity_label(analysis.fields.entity).lower() if analysis.fields.entity else "customers"
+            metric_word = label(analysis.fields.metric).lower() if analysis.fields.metric else "metric value"
+            revenue_text = f"; excluded {metric_word} was {missing_revenue:,.2f} source-currency units ({float(revenue_rate):.1%} of total)" if revenue_rate is not None else f"; excluded {metric_word} was {missing_revenue:,.2f} source-currency units"
+            rfm_caveats.append(f"Excluded {missing_rows:,} of {analysis.n_rows:,} rows ({missing_rate:.1%}) with missing {ent_plur[:-1]} IDs{revenue_text}. Segmentation includes identified {ent_plur} only.")
         if rfm_caveats:
             audit_context["rfm_caveats"] = list(dict.fromkeys(rfm_caveats))
     except Exception as exc:  # the analysis itself failed: nothing else can be built
@@ -849,7 +852,7 @@ def build_analyst_package(
         generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         input_files=list(input_files or []),
         analysis=analysis, frame=frame, safe_columns=[c for c in frame.columns if not is_internal_column(str(c)) and not is_sensitive(c)], gate_status=gate_status or "n/a",
-        quality_status=quality_status or "n/a", fact_table=fact_table, domain=domain, relationships=list(applied_relationships or []),
+        quality_status=quality_status or "n/a", fact_table=fact_table, domain=domain or str(semantic_profile.get("domain") or ""), relationships=list(applied_relationships or []),
         source_row_count=source_row_count,
         table_rows={t: (int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)) for t, q in quality.items()},
         strategic_insights=list(strategic_insights or []),

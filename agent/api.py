@@ -2420,9 +2420,25 @@ def get_model_schema(run_id: str) -> Any:
                     continue
                 stats = profile_columns.get(name, {})
                 semantic_column = semantic_columns.get(name, {})
-                role = semantic_column.get("role") or stats.get("semantic_role") or column.get("semantic_role")
-                if not role:
-                    role = classify_column_role(name, dtype=str(column.get("type") or stats.get("type") or ""))
+                col_type = str(column.get("type") or stats.get("type") or "")
+                stats_role = str(stats.get("semantic_role") or "").strip().lower()
+                sem_role = str(semantic_column.get("role") or "").strip().lower()
+                classified_role = classify_column_role(name, dtype=col_type)
+                if sem_role == "metric":
+                    role = "numeric_measure"
+                elif stats_role in {
+                    "free_text", "identifier", "datetime", "numeric_measure",
+                    "internal_metadata", "pii", "sensitive", "bounded_ordinal",
+                    "geographic_identifier", "geolocation_coordinate",
+                }:
+                    role = stats_role
+                elif classified_role in {
+                    "free_text", "identifier", "datetime", "internal_metadata",
+                    "pii", "sensitive", "numeric_measure",
+                }:
+                    role = classified_role
+                else:
+                    role = sem_role or stats_role or column.get("semantic_role") or classified_role
                 column.update({
                     "semantic_role": str(role),
                     "null_percent": stats.get("null_percent", stats.get("null_pct")),

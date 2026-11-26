@@ -528,6 +528,17 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
 # --------------------------------------------------------------------------------------
 # Products
 # --------------------------------------------------------------------------------------
+_NON_MERCHANDISE_CODES = frozenset({
+    "POST", "DOT", "M", "D", "C2", "S", "B", "PADS", "CRUK",
+    "BANK CHARGES", "ADJUST", "ADJUST2", "AMAZONFEE", "SAMPLES", "MANUAL",
+})
+_NON_MERCHANDISE_DESCS = frozenset({
+    "POSTAGE", "DOTCOM POSTAGE", "MANUAL", "DISCOUNT", "CARRIAGE",
+    "BANK CHARGES", "AMAZON FEE", "CRUK COMMISSION", "SAMPLES",
+    "ADJUST BAD DEBT", "PADS TO MATCH ALL CUSHIONS",
+})
+
+
 def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int = 20) -> pd.DataFrame:
     """Compute true Product / SKU performance breakdown for Top N products.
 
@@ -547,9 +558,27 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
         return pd.DataFrame(columns=cols)
 
     df = frame.copy()
+    metric = getattr(fields, "metric", None) if fields else None
+    if not metric or metric not in df.columns:
+        metric = next((c for c in df.columns if _tok(c) in {"revenue", "totalamount", "linetotal", "sales", "gmv", "price"}), None)
+
+    excluded_mask = pd.Series(False, index=df.index)
     revenue_class = next((c for c in df.columns if c == "__agent_revenue_class"), None)
     if revenue_class:
-        df = df[df[revenue_class] != "non_merchandise_charge"]
+        excluded_mask = excluded_mask | (df[revenue_class] == "non_merchandise_charge")
+    if stock_col and stock_col in df.columns:
+        stock_upper = df[stock_col].astype("string").str.strip().str.upper()
+        excluded_mask = excluded_mask | stock_upper.isin(_NON_MERCHANDISE_CODES).fillna(False)
+    if desc_col and desc_col in df.columns:
+        desc_upper = df[desc_col].astype("string").str.strip().str.upper()
+        excluded_mask = excluded_mask | desc_upper.isin(_NON_MERCHANDISE_CODES | _NON_MERCHANDISE_DESCS).fillna(False)
+
+    excluded_count = int(excluded_mask.sum())
+    excluded_total = 0.0
+    if excluded_count > 0 and metric and metric in df.columns:
+        excluded_total = float(pd.to_numeric(df.loc[excluded_mask, metric], errors="coerce").fillna(0.0).sum())
+    if 0 < excluded_count < len(df):
+        df = df.loc[~excluded_mask].copy()
 
     group_col = stock_col or desc_col
 
@@ -563,10 +592,6 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
         valid_desc = df[df[desc_col].notna() & (df[desc_col] != "") & (df[desc_col] != "<NA>")]
         if not valid_desc.empty:
             desc_map = valid_desc.groupby(stock_col)[desc_col].agg(lambda s: s.mode().iloc[0] if not s.empty else "(Unknown)").to_dict()
-
-    metric = getattr(fields, "metric", None) if fields else None
-    if not metric or metric not in df.columns:
-        metric = next((c for c in df.columns if _tok(c) in {"revenue", "totalamount", "linetotal", "sales", "gmv", "price"}), None)
 
     qty_col = next((c for c in df.columns if any(tok in _tok(c) for tok in ("quantity", "qty", "units"))), None)
     order_col = getattr(fields, "order", None) if fields else None
@@ -628,6 +653,8 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
     out["segment"] = out["StockCode"]
     out["dataset_dimension"] = "product"
     out["metric"] = "Total Revenue"
+    out.attrs["non_merchandise_excluded_total"] = round(excluded_total, 2)
+    out.attrs["non_merchandise_excluded_count"] = excluded_count
     return out
 
 
@@ -1131,7 +1158,7 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     missing_entity_metric_rate = missing_entity_metric / total_metric if pd.notna(missing_entity_metric) and total_metric else None
     if identified_entities < 100:
         out.update(hard_block=True, block_reason=(
-            f"Customer analysis is blocked because only {identified_entities:,} distinct non-null {f.entity} values are available; "
+            f"{entity_label(f.entity, False)} segmentation is blocked because only {identified_entities:,} distinct non-null {f.entity} values are available; "
             "at least 100 are required for stable segmentation."
         ), missing_entity_rows=missing_entity_rows, missing_entity_rate=missing_entity_rate,
             identified_entities=identified_entities, missing_entity_metric=missing_entity_metric,
@@ -1332,14 +1359,16 @@ def analyze(
                          f"{'SUM' if f.metric_agg == 'sum' else 'AVG'}({f.metric})", f.metric, "amount", grain_txt))
         # Add total_gmv alias expected by report_builder
         if f.metric_agg == "sum":
+            ord_scope = entity_label(f.order).lower() if f.order else "records"
             kpis.append(_kpi("total_gmv", f"Total {ml}", total, fmt_num(total),
-                             f"Sum of {f.metric} across all validated orders.",
+                             f"Sum of {f.metric} across all validated {ord_scope}.",
                              f"SUM({f.metric})", f.metric, "amount", grain_txt))
         if f.metric_agg == "sum" and f.order:
-            # avg_order_value uses DISTINCT order count, not row count
+            # avg_order_value uses DISTINCT order/record-key count, not raw line count
+            ord_label = entity_label(f.order, False)
             avg_order_value = total / distinct_orders if distinct_orders else None
-            kpis.append(_kpi("avg_order_value", f"Average {ml} per Order", avg_order_value,
-                             fmt_num(avg_order_value), "Total measure divided by distinct order count.",
+            kpis.append(_kpi("avg_order_value", f"Average {ml} per {ord_label}", avg_order_value,
+                             fmt_num(avg_order_value), f"Total measure divided by distinct {ord_label.lower()} count.",
                              f"SUM({f.metric}) / COUNT(DISTINCT {f.order})", f.metric, "amount"))
         elif f.metric_agg == "sum":
             avg = total / total_rows if total_rows else None
@@ -1370,8 +1399,11 @@ def analyze(
         kpis.append(_kpi("unique_customers", f"Distinct {entity_label(f.entity)}", cu, f"{cu:,}", "Unique entities in the analysis table.",
                          f"COUNT(DISTINCT {f.entity})", f.entity, "count"))
         if cust.get("available"):
-            kpis.append(_kpi("repeat_rate", "Repeat Customer Rate", cust["repeat_rate"], fmt_pct(cust["repeat_rate"]),
-                             "Share of customers with two or more orders.", "customers with frequency >= 2 / all customers",
+            ent_sing = entity_label(f.entity, False)
+            ent_plur_low = entity_label(f.entity, True).lower()
+            ord_plur_low = entity_label(f.order, True).lower() if f.order else "records"
+            kpis.append(_kpi("repeat_rate", f"Repeat {ent_sing} Rate", cust["repeat_rate"], fmt_pct(cust["repeat_rate"]),
+                             f"Share of {ent_plur_low} with two or more {ord_plur_low}.", f"{ent_plur_low} with frequency >= 2 / all {ent_plur_low}",
                              f"{f.entity}, {f.order or 'rows'}", "ratio"))
 
     # Add orders KPI (distinct order count) expected by report_builder
@@ -1424,9 +1456,10 @@ def analyze(
                 kpis.append(_kpi("hhi", f"Concentration (HHI) - {label(s0['dim'])}", s0["hhi"], f"{s0['hhi']:.3f}",
                                  "Herfindahl index: 1/N = perfectly even, 1 = a single segment.", "SUM(share^2)", s0["dim"], "index"))
             # Add top_category_gmv
+            metric_tag = "GMV" if any(tok in (f.metric or "").lower() for tok in ("gmv", "revenue", "sales")) else ml
             top_gmv = float(t0.iloc[0]["measure_total"]) if "measure_total" in t0.columns else None
             if top_gmv is not None:
-                kpis.append(_kpi("top_category_gmv", f"Top {label(s0['dim'])} GMV", top_gmv, fmt_num(top_gmv),
+                kpis.append(_kpi("top_category_gmv", f"Top {label(s0['dim'])} {metric_tag}", top_gmv, fmt_num(top_gmv),
                                  f"{ml} contribution of the top {label(s0['dim'])}.", "segment sum", s0["dim"], "amount"))
             # Add bottom_category: the real lowest entity from the FULL table (never the "Other (N more)" bucket
             # or the "(missing)" placeholder).
@@ -1440,7 +1473,7 @@ def analyze(
                                  f"Lowest {ml.lower()} {label(s0['dim'])} (of {int(s0.get('n_segments', len(named0)))} {(label(s0['dim']).lower()[:-1] + 'ies') if label(s0['dim']).lower().endswith('y') else label(s0['dim']).lower() + 's'}).", f"argmin by {s0['dim']}", s0["dim"], "text"))
                 bottom_gmv = float(t0.iloc[-1]["measure_total"] if "measure_total" in t0.columns else t0.iloc[-1]["value"]) if ("measure_total" in t0.columns or "value" in t0.columns) else None
                 if bottom_gmv is not None:
-                    kpis.append(_kpi("bottom_category_gmv", f"Bottom {label(s0['dim'])} GMV", bottom_gmv, fmt_num(bottom_gmv),
+                    kpis.append(_kpi("bottom_category_gmv", f"Bottom {label(s0['dim'])} {metric_tag}", bottom_gmv, fmt_num(bottom_gmv),
                                      f"{ml} contribution of the lowest {label(s0['dim'])}.", "segment sum", s0["dim"], "amount"))
                     kpis.append(_kpi("bottom_category_share", f"Bottom {label(s0['dim'])} Share",
                                      float(t0.iloc[-1]["share"]) if "share" in t0.columns else 0.0,
@@ -1464,8 +1497,9 @@ def analyze(
         # quarterly_baseline = average of last 4 quarters (12 months / 3)
         # Approximate using t12m / 4
         if ts.get("t12m") is not None:
-            kpis.append(_kpi("quarterly_baseline", "Quarterly Revenue Baseline", ts["t12m"] / 4, fmt_num(ts["t12m"] / 4),
-                             "Average quarterly revenue (trailing 12 months / 4).", "SUM(last 12M) / 4", f.date or "", "amount"))
+            baseline_label = "Quarterly Revenue Baseline" if any(tok in (f.metric or "").lower() for tok in ("gmv", "revenue", "sales")) else f"Quarterly {ml} Baseline"
+            kpis.append(_kpi("quarterly_baseline", baseline_label, ts["t12m"] / 4, fmt_num(ts["t12m"] / 4),
+                             f"Average quarterly {ml.lower()} (trailing 12 months / 4).", "SUM(last 12M) / 4", f.date or "", "amount"))
             kpis.append(_kpi("quarterly_variance_pct", "Quarterly Variance %", ts["t12m_growth"], fmt_pct(ts["t12m_growth"], signed=True),
                              "Trailing 12-month growth as proxy for QoQ variance.", "(SUM(last 12M) / SUM(prior 12M)) - 1", f.date or "", "ratio"))
 
@@ -1521,7 +1555,9 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         distinct_orders = a.totals.get("distinct_orders")
         n_rows = a.n_rows
         if f.order and distinct_orders:
-            grain = f"{distinct_orders:,} distinct {label(f.order).lower()}s across {n_rows:,} transaction lines"
+            is_commerce = any(tok in (f.metric or "").lower() + (f.order or "").lower() for tok in ("order", "invoice", "revenue", "sales", "gmv", "purchase"))
+            unit_noun = "transaction lines" if is_commerce else "records"
+            grain = f"{distinct_orders:,} distinct {entity_label(f.order).lower()} across {n_rows:,} {unit_noun}"
         elif records:
             grain = f"{records:,} records"
         else:
@@ -1636,22 +1672,27 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
 
     cu = a.customers
     if cu.get("available"):
-        add("Customers", f"Repeat customer rate is {fmt_pct(cu['repeat_rate'])}",
-            f"{cu['customers']:,} customers placed {cu['avg_orders_per_customer']:.2f} orders on average; the top 10% of customers account for "
+        ent_plur = entity_label(f.entity).lower() if f.entity else "customers"
+        ent_sing = entity_label(f.entity, False).lower() if f.entity else "customer"
+        ord_plur = entity_label(f.order).lower() if f.order else "records"
+        is_commerce = any(tok in (f.metric or "").lower() + (f.order or "").lower() for tok in ("order", "invoice", "revenue", "sales", "gmv", "purchase"))
+        entity_category = "Customers" if "customer" in ent_plur or is_commerce else entity_label(f.entity)
+        add(entity_category, f"Repeat {ent_sing} rate is {fmt_pct(cu['repeat_rate'])}",
+            f"{cu['customers']:,} {ent_plur} recorded {cu['avg_orders_per_customer']:.2f} {ord_plur} on average; the top 10% of {ent_plur} account for "
             f"{fmt_pct(cu['top10pct_revenue_share'], 0) if cu.get('top10pct_revenue_share') is not None else 'n/a'} of value.",
-            "Use this repeat-purchase rate as the baseline for retention experiments. This dataset does not establish acquisition economics because campaign or marketing spend is not measured.", "Customers",
+            "Use this repeat rate as the baseline for retention experiments. This dataset does not establish acquisition economics because campaign or marketing spend is not measured.", entity_category,
             82 if cu["repeat_rate"] < 0.2 else 60)
         seg = cu["segments"]
         if "At Risk" in seg.index and seg.loc["At Risk", "revenue_share"] >= 0.05:
-            add("Customers", f"At-risk customers hold {fmt_pct(seg.loc['At Risk', 'revenue_share'], 0)} of customer value",
-                f"{int(seg.loc['At Risk', 'customers']):,} previously frequent customers have not purchased recently (avg {seg.loc['At Risk', 'avg_recency_days']:.0f} days).",
-                "Cheapest revenue to protect: they already know the product.", "Customers", 75)
+            add(entity_category, f"At-risk {ent_plur} hold {fmt_pct(seg.loc['At Risk', 'revenue_share'], 0)} of {ent_sing} value",
+                f"{int(seg.loc['At Risk', 'customers']):,} previously active {ent_plur} have had no recent activity (avg {seg.loc['At Risk', 'avg_recency_days']:.0f} days).",
+                f"Priority segment to retain or re-engage before {ml.lower()} drops further.", entity_category, 75)
         ret = cu.get("cohort_retention")
         if ret is not None and 1 in ret.columns and ret[1].notna().sum():
             m1 = float(ret[1].mean())
-            add("Customers", f"Month-1 cohort retention averages {fmt_pct(m1)}",
-                f"Across {int(ret[1].notna().sum())} cohorts, {fmt_pct(m1)} of customers return in the month after their first purchase.",
-                "Benchmark retention actions against this baseline.", "Customers", 58)
+            add(entity_category, f"Month-1 cohort retention averages {fmt_pct(m1)}",
+                f"Across {int(ret[1].notna().sum())} cohorts, {fmt_pct(m1)} of {ent_plur} remain active in the month after their first observed {entity_label(f.order, False).lower() if f.order else 'record'}.",
+                "Benchmark retention actions against this baseline.", entity_category, 58)
 
     miss = a.missing
     bad = miss[(miss["missing_pct"] >= 0.2) & (miss["missing"] > 0)].head(5)
@@ -1765,19 +1806,33 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
 
     cu = a.customers
     if cu.get("available"):
+        ent_plur = entity_label(f.entity).lower() if f.entity else "customers"
+        ent_sing = entity_label(f.entity, False).lower() if f.entity else "customer"
+        is_commerce = any(tok in (f.metric or "").lower() + (f.order or "").lower() for tok in ("order", "invoice", "revenue", "sales", "gmv", "purchase"))
         if cu["repeat_rate"] < 0.2:
-            add("Build a repeat-purchase programme", f"Only {fmt_pct(cu['repeat_rate'])} of customers buy twice. Test post-purchase journeys, loyalty incentives and replenishment reminders aimed at the second order.",
-                "Low repeat rate.", "High", "Medium", "CRM / Marketing", "Repeat customer rate; month-1 retention", "Customers")
+            if is_commerce:
+                add("Build a repeat-purchase programme", f"Only {fmt_pct(cu['repeat_rate'])} of {ent_plur} transact twice. Test post-purchase journeys, loyalty incentives and replenishment reminders aimed at the second order.",
+                    "Low repeat rate.", "High", "Medium", "CRM / Marketing", f"Repeat {ent_sing} rate; month-1 retention", "Customers")
+            else:
+                add(f"Improve repeat {ent_sing} retention", f"Only {fmt_pct(cu['repeat_rate'])} of {ent_plur} appear more than once. Audit cohort follow-up workflows and test targeted retention interventions.",
+                    "Low repeat rate.", "High", "Medium", "Operations / Retention", f"Repeat {ent_sing} rate; month-1 retention", "Customers")
         seg = cu["segments"]
         if "At Risk" in seg.index and seg.loc["At Risk", "revenue_share"] >= 0.05:
-            add("Run a win-back campaign for at-risk customers", f"Target the {int(seg.loc['At Risk', 'customers']):,} at-risk customers ({fmt_pct(seg.loc['At Risk', 'revenue_share'], 0)} of customer value) with an offer; hold out a control group to measure uplift.",
-                "High-value customers are drifting away.", "High", "Low", "CRM / Marketing", "Reactivation rate", "Customers")
+            add(f"Run a win-back programme for at-risk {ent_plur}", f"Target the {int(seg.loc['At Risk', 'customers']):,} at-risk {ent_plur} ({fmt_pct(seg.loc['At Risk', 'revenue_share'], 0)} of {ent_sing} value) with a tailored intervention; hold out a control group to measure uplift.",
+                f"High-value {ent_plur} are becoming inactive.", "High", "Low", "CRM / Operations", "Reactivation rate", "Customers")
 
+    _common_levers = (
+        "category", "product", "region", "state", "province", "country", "city", "payment",
+        "seller", "freight", "shipping", "delivery", "sla", "service", "specialty", "provider",
+        "payer", "portfolio", "fund", "instrument", "branch", "facility", "warehouse", "route",
+        "carrier", "supplier", "vendor", "plan", "tier", "department", "channel", "campaign",
+        "diagnosis", "program", "segment", "market", "territory", "grade", "loan", "attrition",
+        "tenure", "severity", "insurance", "term", "readmission", "cohort", "retention",
+    )
     c = a.corr
     if c.get("available"):
-        lever_tokens = ("category", "product", "region", "state", "province", "country", "city", "payment", "seller", "freight", "shipping", "delivery", "sla", "service", "specialty", "provider", "payer", "portfolio", "fund", "instrument", "branch", "facility", "warehouse", "route", "carrier", "supplier", "vendor", "plan", "tier", "department", "channel", "campaign", "diagnosis", "program", "segment", "market", "territory")
         p = next((p for p in c["pairs"] if abs(p["pearson"]) >= 0.5 and p.get("eligible_for_test")
-                  and any(token in compact(p["x"] + p["y"]) for token in lever_tokens)), None)
+                  and any(token in compact(p["x"] + p["y"]) for token in _common_levers)), None)
         if p:
             add(f"Test the link between {label(p['x'])} and {label(p['y'])}", "Design a controlled experiment or a regression with confounders before acting on this relationship.",
                 f"They correlate at r={p['pearson']:+.2f}; causality is unproven.", "Low", "Medium", "Analytics", "Experiment uplift", "Correlation")
@@ -1788,8 +1843,7 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
             "Large missing shares limit what can be analysed.", "Medium", "Medium", "Data engineering / System owners", "Completeness %", "Quality")
 
     # Keep action suggestions tied to operating levers with a measured field behind them.
-    lever_tokens = ("category", "product", "region", "state", "province", "country", "city", "payment", "seller", "freight", "shipping", "delivery", "sla", "service", "specialty", "provider", "payer", "portfolio", "fund", "instrument", "branch", "facility", "warehouse", "route", "carrier", "supplier", "vendor", "plan", "tier", "department", "channel", "campaign", "diagnosis", "program", "segment", "market", "territory")
-    recs = [r for r in recs if any(token in compact(" ".join(str(r.get(k, "")) for k in ("title", "action", "kpi_to_track", "evidence"))) for token in lever_tokens)]
+    recs = [r for r in recs if any(token in compact(" ".join(str(r.get(k, "")) for k in ("title", "action", "kpi_to_track", "evidence"))) for token in _common_levers)]
     rank = {"High": 3, "Medium": 2, "Low": 1}
     recs.sort(key=lambda r: (-(rank[r["impact"]] * 2 - rank[r["effort"]]), r["title"]))
     for i, r in enumerate(recs, 1):

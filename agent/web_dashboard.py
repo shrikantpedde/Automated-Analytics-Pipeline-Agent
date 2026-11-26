@@ -86,16 +86,27 @@ def _prepare_dashboard_data(
         num_cols = df.select_dtypes(include=[np.number]).columns
         metric_col = num_cols[0] if len(num_cols) > 0 else df.columns[0]
 
-    dim_cols = [
-        c for c in df.columns
-        if c not in [metric_col, date_col, "_year_month", "_year", "_quarter"]
-        and not pd.api.types.is_numeric_dtype(df[c])
-    ]
+    from src.analytics_guardrails import classify_column_role, is_internal_column
+
+    dim_cols = []
+    for c in df.columns:
+        if c in [metric_col, date_col, "_year_month", "_year", "_quarter"] or is_internal_column(str(c)):
+            continue
+        if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c]):
+            continue
+        series = df[c]
+        nu = int(series.dropna().nunique())
+        if nu < 2 or nu > 50:
+            continue
+        role = classify_column_role(str(c), series.dropna().head(50).tolist(), str(series.dtype))
+        if role in {"free_text", "identifier", "internal_metadata", "datetime", "pii", "sensitive"}:
+            continue
+        dim_cols.append(c)
 
     dim_options = {}
     for col in dim_cols[:10]:
         unique_vals = df[col].dropna().unique()
-        if len(unique_vals) <= 100:
+        if len(unique_vals) <= 50:
             dim_options[col] = sorted([str(v) for v in unique_vals])
 
     monthly_data = []

@@ -2778,6 +2778,43 @@ function KpiCard({
   );
 }
 
+type CanonicalSemanticRole = "Identifier" | "Measure" | "Timestamp" | "Free Text" | "Dimension";
+
+function classifySemanticRole(column: {
+  name?: string;
+  type?: string;
+  semantic_role?: string;
+  distinct_count?: number | null;
+}): CanonicalSemanticRole {
+  const role = String(column.semantic_role || "").trim().toLowerCase();
+  const sqlType = String(column.type || "").trim().toUpperCase();
+  const isNumericSql = /^(BIGINT|INT|INTEGER|DOUBLE|FLOAT|DECIMAL|NUMERIC|REAL|HUGEINT|SMALLINT|TINYINT)/.test(sqlType);
+  const isDateSql = /^(DATE|DATETIME|TIMESTAMP)/.test(sqlType);
+  if (role.includes("ident") || role.includes("key")) return "Identifier";
+  if (role.includes("date") || role.includes("time") || isDateSql) return "Timestamp";
+  if (role.includes("measure") || role.includes("numeric") || role === "metric") return "Measure";
+  if (role.includes("free") || role.includes("text")) return "Free Text";
+  if (
+    isNumericSql
+    && !role.includes("bounded")
+    && !role.includes("ordinal")
+    && !role.includes("geo")
+    && !role.includes("segment")
+    && !role.includes("lever")
+  ) {
+    return "Measure";
+  }
+  if (
+    !isNumericSql
+    && column.distinct_count != null
+    && column.distinct_count > 100
+    && /desc|comment|note|title|reason|narrative|summary|feedback|review/.test(String(column.name || "").toLowerCase())
+  ) {
+    return "Free Text";
+  }
+  return "Dimension";
+}
+
 // ── Data Model Diagram Component ──────────────────────────────────────────────
 function DataModelBox({
   run, schema, goModel
@@ -2795,14 +2832,16 @@ function DataModelBox({
     if (tables.length === 1 && rels.length === 0) {
       const table = tables[0];
       const groups = new Map<string, string[]>();
+      const pluralGroup: Record<CanonicalSemanticRole, string> = {
+        Measure: "Measures",
+        Dimension: "Dimensions",
+        Timestamp: "Timestamps",
+        Identifier: "Identifiers",
+        "Free Text": "Free text",
+      };
       for (const column of table.columns || []) {
         if (isInternalFieldName(column.name)) continue;
-        const role = String(column.semantic_role || "").toLowerCase();
-        const group = role.includes("ident") || role.includes("key") ? "Identifiers"
-          : role.includes("measure") || role.includes("numeric") ? "Measures"
-          : role.includes("date") || role.includes("time") ? "Timestamps"
-          : role.includes("text") || role.includes("free") ? "Free text"
-          : "Dimensions";
+        const group = pluralGroup[classifySemanticRole(column)];
         groups.set(group, [...(groups.get(group) || []), column.name]);
       }
       const order = ["Measures", "Dimensions", "Timestamps", "Identifiers", "Free text"];
@@ -3161,14 +3200,7 @@ function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; bu
   );
   const diagram = apiUrl("/api/runs/" + encodeURIComponent(run.run_id) + "/model-diagram");
   const hasDiagram = run.files.some((file) => file.name === "model_schema.png");
-  const semanticRole = (column: NonNullable<SchemaTable["columns"]>[number]) => {
-    const role = String(column.semantic_role || "").toLowerCase();
-    if (role.includes("ident") || role.includes("key")) return "Identifier";
-    if (role.includes("measure") || role.includes("numeric")) return "Measure";
-    if (role.includes("date") || role.includes("time")) return "Timestamp";
-    if (role.includes("free")) return "Free Text";
-    return "Dimension";
-  };
+  const semanticRole = (column: NonNullable<SchemaTable["columns"]>[number]) => classifySemanticRole(column);
 
   const roleCounts = businessColumns.reduce<Record<string, number>>((acc, col) => {
     const r = semanticRole(col);

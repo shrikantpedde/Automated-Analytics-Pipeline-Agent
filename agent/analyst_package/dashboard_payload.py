@@ -306,20 +306,46 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "values": values,
             "total_value": total_value,
         })
+    if len(charts) == 1 and filter_dims:
+        single_dim = filter_dims[0]
+        source = next((name for name, key in key_map.items() if key == single_dim["key"]), None)
+        if source is not None:
+            valid_mask = frame[source].notna() & (frame[source].astype("string").str.strip() != "")
+            order_col = fields.order if getattr(fields, "order", None) and fields.order in frame.columns else None
+            if valid_mask.any():
+                seg_series = frame.loc[valid_mask, source].astype("string")
+                if order_col:
+                    vol_groups = frame.loc[valid_mask, order_col].groupby(seg_series).nunique().sort_values(ascending=False)
+                    vol_label = "Order Volume"
+                else:
+                    vol_groups = seg_series.value_counts().sort_values(ascending=False)
+                    vol_label = "Record Volume"
+                if len(vol_groups) >= 2:
+                    vol_total = _number(vol_groups.sum()) or 0.0
+                    disp_vol = vol_groups.head(10)
+                    charts.append({
+                        "key": f"{single_dim['key']}_volume_breakdown",
+                        "title": f"Top {single_dim['label']} by {vol_label}",
+                        "dimension": single_dim["key"],
+                        "labels": [str(v) for v in disp_vol.index],
+                        "values": [_number(v) or 0.0 for v in disp_vol.to_list()],
+                        "total_value": vol_total,
+                    })
     if date_key and metric_values is not None:
         dates = parse_dates(frame[fields.date])
-        timeline = pd.DataFrame({"date": dates, "value": metric_values}).dropna(subset=["date"])
+        timeline = pd.DataFrame({"date": dates, "value": metric_values}).dropna(subset=["date", "value"])
         if not timeline.empty:
             timeline["period"] = timeline["date"].dt.to_period(ctx.analysis.timeseries.get("grain", "M")).astype(str)
-            grouped = timeline.groupby("period")["value"].agg(agg)
-            charts.append({
-                "key": "metric_trend",
-                "title": f"Track {metric_label} over time",
-                "dimension": date_key,
-                "labels": grouped.index.tolist(),
-                "values": [_number(value) or 0.0 for value in grouped.to_list()],
-                "total_value": _number(grouped.sum()) or 0.0,
-            })
+            grouped = timeline.groupby("period")["value"].agg(agg).dropna()
+            if not grouped.empty:
+                charts.append({
+                    "key": "metric_trend",
+                    "title": f"Track {metric_label} over time",
+                    "dimension": date_key,
+                    "labels": grouped.index.tolist(),
+                    "values": [_number(value) or 0.0 for value in grouped.to_list()],
+                    "total_value": _number(grouped.sum()) or 0.0,
+                })
 
     caveats = list(dict.fromkeys([*ctx.audit_lines(), *ctx.assumptions]))
     if ctx.analysis.sampled:

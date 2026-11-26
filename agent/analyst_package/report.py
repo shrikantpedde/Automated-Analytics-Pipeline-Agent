@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .context import PackageContext
-from .engine import fmt_num
+from .engine import entity_label, fmt_num, label
 from .presentation_format import source_currency_text
 from ..report_styling import build_executive_presentation
 
@@ -59,6 +59,14 @@ def _headline(ctx: PackageContext) -> str:
         full_customers = a.customers.get("total_unique") if isinstance(a.customers, dict) else None
 
     from ..currency import money_text
+    metric_col = getattr(f, "metric", None)
+    order_col = getattr(f, "order", None)
+    entity_col = getattr(f, "entity", None)
+    metric_name_lower = str(metric_col or "").lower()
+    is_commerce_metric = not metric_col or any(tok in metric_name_lower for tok in ("revenue", "sales", "gmv", "turnover"))
+    metric_phrase = "revenue" if is_commerce_metric else label(metric_col).lower()
+    order_phrase = entity_label(order_col).lower() if order_col else "orders"
+    entity_phrase = entity_label(entity_col).lower() if entity_col else "customers"
     parts = []
     if full_revenue is not None:
         val = full_revenue
@@ -69,17 +77,17 @@ def _headline(ctx: PackageContext) -> str:
                 parts.append(f"{shown} net revenue (gross sales {money_text(float(metric_totals['gross_sales_value']), ctx.currency)} "
                              f"less {money_text(float(metric_totals.get('matched_returns_value') or 0), ctx.currency)} of matched cancellations and returns)")
             elif metric_totals.get("returns_note"):
-                parts.append(f"{shown} revenue (eligible rows; returns and cancellations excluded, not netted)")
+                parts.append(f"{shown} {metric_phrase} (eligible rows; returns and cancellations excluded, not netted)")
             else:
-                parts.append(f"{shown} revenue")
+                parts.append(f"{shown} {metric_phrase}")
         else:
-            parts.append(f"{val} revenue")
+            parts.append(f"{val} {metric_phrase}")
 
     if full_orders is not None:
-        parts.append(f"across {int(full_orders):,} orders")
+        parts.append(f"across {int(full_orders):,} {order_phrase}")
 
     if full_customers is not None:
-        parts.append(f"from {int(full_customers):,} unique customers")
+        parts.append(f"from {int(full_customers):,} unique {entity_phrase}")
 
     # Data Quality Context
     dq = ctx.overall_dq
@@ -116,10 +124,10 @@ def _causal_guardrails() -> list[str]:
     """
     return [
         "All relationships reported are associative, not causal. Observational data cannot establish causality without controlled experimentation.",
-        "Confounding variables (seasonality, marketing spend, pricing changes, customer segment shifts) may influence observed patterns.",
+        "Confounding variables (seasonality, operational shifts, mix changes, segment shifts) may influence observed patterns.",
         "Recommended experiment design: A/B test with randomized holdout groups (minimum 10% holdout, 95% power, 4-week minimum run).",
         "Pre-register primary metric, segment definitions, and stopping rules before launch to avoid p-hacking.",
-        "Monitor guardrail metrics (churn, support tickets, refund rate) alongside primary KPI to detect adverse effects early.",
+        "Monitor guardrail metrics (secondary quality, volume, and cost metrics) alongside primary KPI to detect adverse effects early.",
     ]
 
 
@@ -282,9 +290,11 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         segment = segments[0]
         top_segments = segment["table"].head(10)
         if not top_segments.empty:
-            story.append(Paragraph(f"Top segments by {esc(segment['dim'])}", H2))
+            dim_title = label(segment["dim"])
+            metric_col_title = label(a.fields.metric) if a.fields.metric else "Records"
+            story.append(Paragraph(f"Top segments by {esc(dim_title)}", H2))
             prows = [[
-                str(segment["dim"]), "Primary metric" if a.fields.metric else "Records",
+                dim_title, metric_col_title,
                 "Share", "Cumulative share",
             ]]
             for value, row in top_segments.iterrows():
@@ -383,9 +393,11 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
 
     if segments:
         segment = segments[0]
+        dim_title = label(segment["dim"])
+        metric_col_title = label(a.fields.metric) if a.fields.metric else "Records"
         lines.extend([
-            f"## Top segments by {segment['dim']}",
-            f"| {segment['dim']} | {'Primary metric' if a.fields.metric else 'Records'} | Share | Cumulative share |",
+            f"## Top segments by {dim_title}",
+            f"| {dim_title} | {metric_col_title} | Share | Cumulative share |",
             "| --- | ---: | ---: | ---: |",
         ])
         for value, row in segment["table"].head(15).iterrows():
@@ -399,11 +411,11 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     lines.append(_sec("What we found"))
     for insight in ctx.strategic_insights:
         lines.extend([
-            f"### {insight.get('executive_headline', 'Executive Finding')}",
-            f"**Observation:** {insight.get('observation', '')}",
-            f"**Financial Impact:** {insight.get('financial_impact', '')}",
-            f"**Actionable Recommendation:** {insight.get('actionable_recommendation', '')}",
-            f"**Statistical Proof:** {insight.get('statistical_proof', 'Deterministic metric')}",
+            f"### {insight.get('executive_headline') or 'Executive Finding'}",
+            f"**Observation:** {insight.get('observation') or ''}",
+            f"**Financial Impact:** {insight.get('financial_impact') or ''}",
+            f"**Actionable Recommendation:** {insight.get('actionable_recommendation') or ''}",
+            f"**Statistical Proof:** {insight.get('statistical_proof') or 'Deterministic metric'}",
             "",
         ])
 
@@ -459,11 +471,11 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     docx_lines = ["## Executive Summary", _headline(ctx)]
     for insight in ctx.strategic_insights:
         docx_lines.extend([
-            f"### {insight.get('executive_headline')}",
-            f"**Observation:** {insight.get('observation')}",
-            f"**Financial Impact:** {insight.get('financial_impact')}",
-            f"**Actionable Recommendation:** {insight.get('actionable_recommendation')}",
-            f"**Statistical Proof:** {insight.get('statistical_proof')}",
+            f"### {insight.get('executive_headline') or 'Executive Finding'}",
+            f"**Observation:** {insight.get('observation') or ''}",
+            f"**Financial Impact:** {insight.get('financial_impact') or ''}",
+            f"**Actionable Recommendation:** {insight.get('actionable_recommendation') or ''}",
+            f"**Statistical Proof:** {insight.get('statistical_proof') or 'Deterministic metric'}",
         ])
 
     decisions = _executive_decisions(ctx)
@@ -484,7 +496,7 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
 
     if segments:
         segment = segments[0]
-        docx_lines.append(f"## Top segments by {segment['dim']}")
+        docx_lines.append(f"## Top segments by {label(segment['dim'])}")
         for value, row in segment["table"].head(10).iterrows():
             docx_lines.append(
                 f"- **{value}**: {fmt_num(row.get('value'))} "

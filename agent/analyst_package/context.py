@@ -164,12 +164,17 @@ class PackageContext:
             message = caveat.get("message") if isinstance(caveat, dict) else str(caveat)
             if message:
                 lines.append(f"Caveat — {message}")
+        entity_name = str(getattr(self.analysis.fields, "entity", None) or "").lower()
+        is_commerce_entity = (not self.domain or self.domain in {"retail", "ecommerce"}) and (
+            not entity_name or any(t in entity_name for t in ("customer", "client", "buyer", "shopper", "user", "account"))
+        )
+        cohort_tag = "RFM" if is_commerce_entity else "Entity segmentation"
         rfm_block = audit.get("rfm_block")
         if rfm_block:
-            lines.append(f"HARD BLOCK — RFM section suppressed: {rfm_block}")
+            lines.append(f"HARD BLOCK — {cohort_tag} section suppressed: {rfm_block}")
         rfm_caveats = audit.get("rfm_caveats") or []
         for caveat in rfm_caveats:
-            lines.append(f"RFM caveat — {caveat}")
+            lines.append(f"{cohort_tag} caveat — {caveat}")
         if verification.get("status") == "blocked" and not audit.get("hard_blocks"):
             lines.append("HARD BLOCK — The verified metric is not reportable; dependent metric analyses were suppressed.")
         return list(dict.fromkeys(lines))

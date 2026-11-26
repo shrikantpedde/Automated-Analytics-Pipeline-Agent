@@ -94,6 +94,24 @@ _DOMAIN_CONCEPTS: dict[str, tuple[tuple[str, ...], ...]] = {
         ("ticket", "shift", "throughput", "queue"),
         ("sla", "capacity", "fulfillment", "shipment"),
     ),
+    "hr": (
+        ("employee", "attrition", "turnover", "headcount", "hire"),
+        ("salary", "compensation", "benefits", "bonus"),
+        ("department", "team", "manager", "tenure"),
+        ("performance", "review", "promotion", "rating"),
+    ),
+    "banking": (
+        ("loan", "mortgage", "credit", "default", "delinquent"),
+        ("interest", "principal", "repayment", "installment"),
+        ("borrower", "applicant", "collateral", "underwriting"),
+        ("fico", "credit_score", "ltv", "dti"),
+    ),
+    "supply_chain": (
+        ("shipment", "delivery", "warehouse", "logistics", "freight"),
+        ("lead_time", "transit", "on_time", "backorder"),
+        ("carrier", "supplier", "vendor", "route"),
+        ("inventory", "stockout", "reorder", "safety_stock"),
+    ),
 }
 
 _CURRENCY_SYMBOLS = {
