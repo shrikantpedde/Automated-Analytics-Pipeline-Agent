@@ -16,6 +16,7 @@ htmlcov
 credentials.json
 token.json
 outputs
+runs/
 work
 data
 node_modules

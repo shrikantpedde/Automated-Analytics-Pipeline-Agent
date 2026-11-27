@@ -19,7 +19,7 @@ from .config import Settings
 logger = logging.getLogger(__name__)
 
 PIPELINE_MAX_INPUT_TOKENS = 4000
-PIPELINE_MAX_OUTPUT_TOKENS = 2400
+PIPELINE_MAX_OUTPUT_TOKENS = 900
 PIPELINE_MAX_TOTAL_TOKENS = 6400
 _PIPELINE_TOKEN_CHAR_BYTES = 3
 _PIPELINE_MESSAGE_OVERHEAD_TOKENS = 16
@@ -33,6 +33,10 @@ Return JSON only matching {"insights": [...]}. Each insight MUST contain exactly
 4. actionable_recommendation: Specific operational action tied directly to the numbers above.
 5. statistical_proof: Computed p-value, Z-score, 95% confidence interval, or descriptive statistic from facts.
 6. data_caveats: Exact missingness, sample limitations, and risk bounds from facts.
+
+OUTPUT STYLE:
+- Keep the full response concise and valid JSON; use short, direct prose in every field.
+- Preserve exact verified metrics and citations, and omit unsupported detail.
 
 RULES:
 - Zero MBA jargon or generic advice (e.g., NEVER say "adopt dynamic pricing", "optimize marketing", "improve customer experience").
@@ -209,6 +213,17 @@ def _unsupported_reasoning_effort(error: Exception) -> bool:
         "unsupported", "not supported", "unknown", "unrecognized", "unexpected",
         "not allowed", "invalid parameter", "extra field", "extra input",
     ))
+
+
+def _strip_think_blocks(text: str) -> str:
+    """Remove provider-private reasoning before narrative validation or delivery."""
+    cleaned = re.sub(
+        r"<think\b[^>]*>.*?</think\s*>",
+        " ",
+        str(text or ""),
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return re.sub(r"<think\b[^>]*>.*$", " ", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
 
 
 class AnthropicProvider:
@@ -1304,6 +1319,12 @@ def _sanitize_mismatched_pipeline_currency_symbols(text: str, facts: dict[str, A
 def _pipeline_numeric_verification_facts(facts: dict[str, Any], user_prompt: str) -> dict[str, Any]:
     """Register the exact prompt facts and source analytics for narrative verification."""
     prompt_facts: Any = {}
+    business_context: str = ""
+    context_marker = "BUSINESS CONTEXT (framing only; not evidence):\n"
+    if context_marker in user_prompt:
+        business_context = user_prompt.split(context_marker, 1)[1].split(
+            "\n\nConstruct up to", 1,
+        )[0]
     marker = "FACTS JSON:\n"
     if marker in user_prompt:
         try:
@@ -1315,6 +1336,9 @@ def _pipeline_numeric_verification_facts(facts: dict[str, Any], user_prompt: str
     numeric_values = _harvest_all_context_numbers({
         "source_facts": facts,
         "prompt_facts": prompt_facts,
+        # The bounded business context is sent verbatim to the model too.
+        # Register its thresholds/targets so legitimate references verify.
+        "business_context": business_context,
     })
     verified = dict(facts)
     verified["_verified_numeric_values"] = [
@@ -1485,13 +1509,13 @@ def summarize_facts(
             candidate_settings = settings.model_copy(update=updates)
             try:
                 client = _provider(candidate_settings)
-                raw_text = _generate(client, system_prompt, user_prompt, candidate.model)
+                raw_text = _strip_think_blocks(_generate(client, system_prompt, user_prompt, candidate.model))
                 if not raw_text or len(raw_text) > 25000:
                     raise ValueError("Invalid raw text length")
                 raw_text = _sanitize_mismatched_pipeline_currency_symbols(raw_text, facts)
                 rejected_tokens = unverified_numeric_claims(raw_text, verification_facts)
                 if rejected_tokens:
-                    logger.warning(
+                    logger.debug(
                         "Numeric claim validation failed for %s:%s; rejected token(s): %s",
                         candidate.provider,
                         candidate.model,
@@ -1517,7 +1541,7 @@ def summarize_facts(
                 for configured in (candidate.api_key,):
                     if configured:
                         reason = reason.replace(configured, "[redacted]")
-                logger.warning(
+                logger.debug(
                     "Pipeline LLM attempt %s:%s failed (cooldown=%ss): %s",
                     candidate.provider,
                     candidate.model,
@@ -1525,6 +1549,9 @@ def summarize_facts(
                     reason[:500],
                 )
                 errors.append(type(exc).__name__)
+        logger.warning(
+            "All configured pipeline LLM provider candidates failed or were cooling down; using deterministic insights."
+        )
         return _fallback_response(fallback, "rules", errors[-1] if errors else "providers_unavailable")
 
     if provider_name == "disabled":
@@ -1539,7 +1566,7 @@ def summarize_facts(
     except Exception as exc:
         return _fallback_response(fallback, provider_name, type(exc).__name__)
     try:
-        raw_text = _generate(client, system_prompt, user_prompt, model)
+        raw_text = _strip_think_blocks(_generate(client, system_prompt, user_prompt, model))
         if not raw_text or len(raw_text) > 25000:
             raise ValueError("Invalid raw text length")
 

@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 from urllib.parse import quote
 
+from .excel_warnings import suppress_openpyxl_extension_warnings
+from .excel_cache import excel_content_hash, read_workbook_cache
 from .ingest import detect_file_encoding
 
 
@@ -59,7 +61,8 @@ def _staging_token(path: Path) -> str:
 def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = False) -> list[tuple[Any, ...]]:
     from openpyxl import load_workbook
 
-    workbook = load_workbook(path, read_only=True, data_only=True)
+    with suppress_openpyxl_extension_warnings():
+        workbook = load_workbook(path, read_only=True, data_only=True)
     results: list[tuple[str, Path]] = []
     try:
         for index, sheet in enumerate(workbook.worksheets, start=1):
@@ -460,11 +463,19 @@ def expand_sources(
     staging.mkdir(parents=True, exist_ok=True)
     sources: list[tuple[Any, ...]] = []
 
-    def append_converted(converted: list[tuple[Any, ...]], source_kind: str) -> None:
+    def append_converted(
+        converted: list[tuple[Any, ...]],
+        source_kind: str,
+        *,
+        cache_key: str | None = None,
+        reader_kind: str = "csv",
+    ) -> None:
         for item in converted:
             name, target = item[:2]
-            metadata = item[2] if len(item) > 2 else {"source_file": str(path), "source_kind": source_kind}
-            entry = (name, target, "csv")
+            metadata = dict(item[2]) if len(item) > 2 else {"source_file": str(path), "source_kind": source_kind}
+            if cache_key:
+                metadata["_excel_cache_sha256"] = cache_key
+            entry = (name, target, reader_kind)
             sources.append((*entry, metadata) if include_metadata else entry)
 
     for path in files:
@@ -477,8 +488,22 @@ def expand_sources(
             )
 
         if suffix in {".xlsx", ".xlsm"}:
-            converted = _excel_xlsx_to_csv(path, staging, include_metadata=include_metadata)
-            append_converted(converted, "excel")
+            cache_key = excel_content_hash(path)
+            cached_sheets = read_workbook_cache(path, cache_key)
+            if cached_sheets is not None:
+                for item in cached_sheets:
+                    name = safe_name(f"{path.stem}_{item['sheet_name']}")
+                    target = Path(item["file"])
+                    metadata = {
+                        "source_file": str(path),
+                        "sheet_name": item["sheet_name"],
+                        "source_kind": "excel",
+                    }
+                    entry = (name, target, "parquet")
+                    sources.append((*entry, metadata) if include_metadata else entry)
+            else:
+                converted = _excel_xlsx_to_csv(path, staging, include_metadata=include_metadata)
+                append_converted(converted, "excel", cache_key=cache_key)
         elif suffix == ".xls":
             converted = _excel_xls_to_csv(path, staging, include_metadata=include_metadata)
             append_converted(converted, "excel")

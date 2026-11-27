@@ -7,8 +7,9 @@ services:
         VITE_API_URL: ${VITE_API_URL:-}
     image: datapilot-ai:local
     ports:
-      - "${DATAPILOT_PORT:-8787}:8787"
+      - "${DATAPILOT_PORT:-8000}:8000"
     environment:
+      PORT: ${PORT:-8000}
       LLM_PROVIDER: ${LLM_PROVIDER:-disabled}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
@@ -24,6 +25,8 @@ services:
       DUCKDB_MEMORY_LIMIT: ${DUCKDB_MEMORY_LIMIT:-2GB}
       DUCKDB_TEMP_DIRECTORY: /app/work/duckdb_tmp
       DATAPILOT_CORS_ORIGINS: ${DATAPILOT_CORS_ORIGINS:-*}
+      DATAPILOT_MAX_STORED_RUNS: ${DATAPILOT_MAX_STORED_RUNS:-}
+      DATAPILOT_EXCEL_CACHE_DIR: /app/work/excel_cache
     volumes:
       - datapilot-outputs:/app/outputs
       - datapilot-work:/app/work
@@ -33,7 +36,7 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=5).read()"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).read()"
       interval: 30s
       timeout: 8s
       retries: 3

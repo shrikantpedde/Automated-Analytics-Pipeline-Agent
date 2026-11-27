@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: datapilot-ai
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    disk:
+      name: datapilot-data
+      mountPath: /app/outputs
+      sizeGB: 10
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: DATAPILOT_MAX_STORED_RUNS
+        value: "5"
+      - key: DATAPILOT_EXCEL_CACHE_DIR
+        value: /app/work/excel_cache

@@ -35,9 +35,25 @@ def test_gpt_oss_pipeline_uses_low_reasoning_and_retries_if_parameter_is_unsuppo
 
         assert response == '{"insights":[]}'
         assert calls[0]["reasoning_effort"] == "low"
-        assert calls[0]["max_completion_tokens"] == 2_400
+        assert calls[0]["max_completion_tokens"] == 900
         assert "reasoning_effort" not in calls[1]
-        assert calls[1]["max_completion_tokens"] == 2_400
+        assert calls[1]["max_completion_tokens"] == 900
+
+
+def test_pipeline_narrative_removes_reasoning_blocks():
+    assert llm._strip_think_blocks('<think>private reasoning 123</think>{"insights":[]}') == '{"insights":[]}'
+    assert llm._strip_think_blocks('<think>unfinished private reasoning') == ""
+
+
+def test_excel_detail_preview_is_bounded_but_reports_full_count(monkeypatch):
+    from agent.analyst_package import excel_dashboard
+
+    monkeypatch.setattr(excel_dashboard, "MAX_EXCEL_DATA_ROWS", 3)
+    frame = pd.DataFrame({"value": range(8)})
+    preview, total = excel_dashboard._excel_detail_preview(frame)
+
+    assert preview["value"].tolist() == [0, 1, 2]
+    assert total == 8
 
 
 def test_relationship_discovery_requires_a_unique_dimension_key():
@@ -137,6 +153,24 @@ def test_pipeline_prompt_compacts_nonfinite_and_large_priority_metrics_without_v
     assert "Pipeline prompt could not preserve verified metrics" not in caplog.text
     assert "ValueError" not in caplog.text
     assert not caught_warnings
+
+
+def test_pipeline_numeric_verifier_accepts_thresholds_present_in_bounded_business_context():
+    facts = {"verified_kpis": {"active_accounts": 1250}}
+    _system_prompt, user_prompt = llm.build_strategic_prompts(
+        facts,
+        "Retention gate threshold: 80%. Observed retention: 93.6%.",
+    )
+    verification_facts = llm._pipeline_numeric_verification_facts(facts, user_prompt)
+
+    assert llm.unverified_numeric_claims(
+        "The retention gate is 80% and observed retention is 93.6%.",
+        verification_facts,
+    ) == []
+    assert llm.unverified_numeric_claims(
+        "The retention gate is 80%, and retention was 77.7%.",
+        verification_facts,
+    ) == ["77.7%"]
 
 
 def test_llm_does_not_accept_unrelated_numeric_value_as_acquisition_cost_evidence():

@@ -20,6 +20,12 @@ from xml.sax.saxutils import escape
 import duckdb
 import pandas as pd
 from .format_ingest import SUPPORTED_FORMATS, detect_delimiter, expand_sources, safe_name
+from .excel_cache import (
+    publish_cached_file,
+    temporary_parquet_path,
+    workbook_cache_directory,
+    write_workbook_cache_manifest,
+)
 from .ingest import _configure_duckdb_pragmas
 from .semantic_profile import profile_dataset
 from .verification import ExclusionImpact, MetricEvidence, verify_metric
@@ -854,6 +860,8 @@ def register_sources(
     used_names: set[str] = set()
 
     workbook_groups: dict[str, list[dict[str, Any]]] = {}
+    workbook_cache_keys: dict[str, str] = {}
+    workbook_cache_sheets: dict[str, list[dict[str, str]]] = {}
     for proposed_name, source_path, reader_kind, provenance in sources:
         name = proposed_name
         suffix = 2
@@ -895,15 +903,51 @@ def register_sources(
         )
         registry[name] = raw_table
         metadata = dict(provenance or {})
+        cache_key = metadata.pop("_excel_cache_sha256", None)
         metadata.update({"source_table_name": name})
         source_metadata[name] = metadata
         if metadata.get("source_kind") == "excel":
-            workbook_groups.setdefault(str(metadata["source_file"]), []).append({
+            workbook_path = str(metadata["source_file"])
+            workbook_groups.setdefault(workbook_path, []).append({
                 "name": name, "raw_table": raw_table, "metadata": metadata,
             })
+            if cache_key and Path(workbook_path).suffix.casefold() in {".xlsx", ".xlsm"} and reader_kind == "csv":
+                workbook_cache_keys[workbook_path] = str(cache_key)
+                sheet_index = len(workbook_cache_sheets.setdefault(workbook_path, [])) + 1
+                cache_file = workbook_cache_directory(str(cache_key)) / f"sheet_{sheet_index:04d}.parquet"
+                temporary = temporary_parquet_path(cache_file)
+                try:
+                    con.execute(
+                        f"COPY (SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(raw_table)}) "
+                        f"TO {ql(temporary)} (FORMAT PARQUET, COMPRESSION 'ZSTD')"
+                    )
+                    publish_cached_file(temporary, cache_file)
+                    workbook_cache_sheets[workbook_path].append({
+                        "sheet_name": str(metadata.get("sheet_name") or name),
+                        "file": cache_file.name,
+                    })
+                except Exception as exc:
+                    temporary.unlink(missing_ok=True)
+                    logging.getLogger(__name__).debug(
+                        "Could not persist parsed Excel cache for %s (%s)",
+                        Path(workbook_path).name,
+                        type(exc).__name__,
+                    )
 
     if not registry:
         raise ValueError("No readable tabular data was found in the input files.")
+
+    for workbook_path, cache_key in workbook_cache_keys.items():
+        sheets = workbook_cache_sheets.get(workbook_path, [])
+        if sheets and len(sheets) == len(workbook_groups.get(workbook_path, [])):
+            try:
+                write_workbook_cache_manifest(cache_key, sheets)
+            except OSError as exc:
+                logging.getLogger(__name__).debug(
+                    "Could not publish parsed Excel cache manifest for %s (%s)",
+                    Path(workbook_path).name,
+                    type(exc).__name__,
+                )
 
     sheet_decisions: list[dict[str, Any]] = []
     for workbook_path, sheets in workbook_groups.items():

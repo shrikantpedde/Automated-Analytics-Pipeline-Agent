@@ -12,8 +12,12 @@ from agent.llm_router import (
     ChatProviderError,
     GROQ_CHAT_MODEL_FALLBACKS,
     clear_provider_cooldowns,
+    clear_nvidia_model_cache,
+    cool_provider_candidate,
     configured_provider_credentials,
     max_output_tokens_for_model,
+    ProviderModelCandidate,
+    provider_model_cooling,
     deterministic_local_answer,
     generate_readonly_sql,
     route_dataset_chat,
@@ -23,6 +27,7 @@ from agent.llm_router import (
 @pytest.fixture(autouse=True)
 def _isolated_provider_cooldowns(monkeypatch):
     clear_provider_cooldowns()
+    clear_nvidia_model_cache()
     for variable in (
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
@@ -32,6 +37,7 @@ def _isolated_provider_cooldowns(monkeypatch):
         monkeypatch.setenv(variable, "")
     yield
     clear_provider_cooldowns()
+    clear_nvidia_model_cache()
 
 
 def _http_error(status_code: int) -> httpx.HTTPStatusError:
@@ -55,9 +61,9 @@ def test_groq_advances_through_configured_model_fallbacks_on_404(monkeypatch):
     monkeypatch.setattr(router, "_groq_answer", fake_groq)
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings))
 
-    assert attempted == list(dict.fromkeys(("openai/gpt-oss-20b", *GROQ_CHAT_MODEL_FALLBACKS)))
+    assert attempted == list(GROQ_CHAT_MODEL_FALLBACKS)
     assert result["provider"] == "groq"
-    assert result["model"] == "qwen/qwen3.8-27b"
+    assert result["model"] == "llama-3.1-8b-instant"
 
 
 @pytest.mark.parametrize("question", [
@@ -116,7 +122,7 @@ def test_groq_rate_limit_rotates_without_retrying_same_model(monkeypatch):
     monkeypatch.setattr(router, "_ollama_answer", ollama)
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings))
 
-    assert groq_attempts == list(dict.fromkeys(("openai/gpt-oss-20b", *GROQ_CHAT_MODEL_FALLBACKS)))
+    assert groq_attempts == list(GROQ_CHAT_MODEL_FALLBACKS)
     assert ollama_calls == [True]
     assert result["provider"] == "ollama"
 
@@ -184,12 +190,65 @@ def test_provider_key_discovery_reads_plural_settings_and_prioritizes_selected_p
     assert "router-one" not in repr(credentials)
 
 
+def test_credential_discovery_ignores_unexpanded_placeholders_and_deduplicates():
+    settings = Settings(
+        llm_provider="disabled",
+        groq_api_key="", groq_api_keys="",
+        gemini_api_key="", gemini_api_keys="",
+        openrouter_api_key="", openrouter_api_keys="",
+        openai_api_key="", openai_api_keys="",
+        nvidia_api_key="", nvidia_api_keys="",
+        cloudflare_api_key="", cloudflare_api_keys="", cloudflare_account_id="",
+    )
+    credentials = configured_provider_credentials(settings, environ={
+        "GROQ_API_KEYS": "${GROQ_API_KEY},live-groq-key, live-groq-key, ${MISSING}",
+        "GEMINI_API_KEYS": "${GEMINI_API_KEY}",
+    })
+
+    assert [(item.provider, item.api_key) for item in credentials] == [("groq", "live-groq-key")]
+
+
+@pytest.mark.parametrize("status_code", [404, 410])
+def test_missing_or_retired_model_gets_24_hour_cooldown(status_code):
+    candidate = ProviderModelCandidate(
+        provider="nvidia", api_key="nvidia-test-key", model="model-that-is-gone",
+    )
+    cooldown_seconds = cool_provider_candidate(
+        candidate,
+        _http_error(status_code),
+        Settings(llm_provider="nvidia", nvidia_api_key="nvidia-test-key"),
+        environ={},
+    )
+
+    assert cooldown_seconds == 86400
+    assert provider_model_cooling(candidate)
+
+
 def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
     import agent.llm_router as router
 
     monkeypatch.setenv("NVIDIA_API_KEYS", "nvidia-key-one")
     monkeypatch.setenv("CLOUDFLARE_API_KEYS", "cloudflare-key-one")
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "cf-account-one")
+
+    class ModelResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [
+                {"id": "nvidia/chat-model-one", "capabilities": ["chat"]},
+                {"id": "nvidia/chat-model-two", "capabilities": ["chat"]},
+                {"id": "nvidia/embed-model", "capabilities": ["embedding"]},
+            ]}
+
+    model_requests = []
+
+    def discover_models(url, **kwargs):
+        model_requests.append((url, kwargs["headers"]["Authorization"]))
+        return ModelResponse()
+
+    monkeypatch.setattr(router.httpx, "get", discover_models)
     settings = Settings(
         llm_provider="nvidia", llm_model="",
         groq_api_keys="",
@@ -197,15 +256,18 @@ def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
         nvidia_api_key="", cloudflare_api_key="", cloudflare_account_id="",
     )
     candidates = router.provider_model_candidates(settings)
-    assert [(item.provider, item.model) for item in candidates[:4]] == [
-        ("nvidia", "meta/llama-3.3-70b-instruct"),
-        ("nvidia", "qwen/qwen2.5-72b-instruct"),
+    assert [(item.provider, item.model) for item in candidates[:3]] == [
+        ("nvidia", "nvidia/chat-model-one"),
+        ("nvidia", "nvidia/chat-model-two"),
         ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
-        ("cloudflare", "@cf/qwen/qwen2.5-72b-instruct"),
     ]
     assert candidates[2].base_url == (
         "https://api.cloudflare.com/client/v4/accounts/cf-account-one/ai/v1"
     )
+    router.provider_model_candidates(settings)
+    assert model_requests == [
+        ("https://integrate.api.nvidia.com/v1/models", "Bearer nvidia-key-one"),
+    ]
 
     attempted: list[tuple[str, str]] = []
 
@@ -222,8 +284,8 @@ def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
     ))
 
     assert attempted == [
-        ("nvidia", "meta/llama-3.3-70b-instruct"),
-        ("nvidia", "qwen/qwen2.5-72b-instruct"),
+        ("nvidia", "nvidia/chat-model-one"),
+        ("nvidia", "nvidia/chat-model-two"),
         ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
     ]
     assert result["provider"] == "cloudflare"
@@ -279,7 +341,7 @@ def test_readonly_sql_generation_passes_schema_and_repair_error_to_groq(monkeypa
     assert "Counrty" in calls[0][2]
 
 
-def test_gpt_oss_sql_generation_retries_without_rejected_json_mode(monkeypatch):
+def test_gpt_oss_sql_generation_extracts_reasoning_prefixed_json_without_json_mode(monkeypatch):
     import agent.llm_router as router
 
     calls = []
@@ -310,14 +372,8 @@ def test_gpt_oss_sql_generation_retries_without_rejected_json_mode(monkeypatch):
 
         async def post(self, _url, *, headers, json):
             calls.append({**json, "messages": [dict(message) for message in json["messages"]]})
-            if len(calls) == 1:
-                return FakeResponse(
-                    400,
-                    body={"error": {"message": "Failed to validate JSON response format."}},
-                    text="Failed to validate JSON response format.",
-                )
             return FakeResponse(200, body={"model": "openai/gpt-oss-20b", "choices": [{
-                "message": {"content": 'Here is the query:\n```json\n{"sql":"SELECT COUNT(*) FROM active_dataset"}\n```'},
+                "message": {"content": '<think>Check the schema and count rows.</think>\nThe query is:\n```json\n{"sql":"SELECT COUNT(*) FROM active_dataset"}\n```'},
             }]})
 
     monkeypatch.setattr(router.httpx, "AsyncClient", FakeAsyncClient)
@@ -330,11 +386,48 @@ def test_gpt_oss_sql_generation_retries_without_rejected_json_mode(monkeypatch):
 
     assert sql == "SELECT COUNT(*) FROM active_dataset"
     assert model == "openai/gpt-oss-20b"
-    assert len(calls) == 2
-    assert calls[0]["response_format"] == {"type": "json_object"}
-    assert "response_format" not in calls[1]
+    assert len(calls) == 1
+    assert "response_format" not in calls[0]
     assert "JSON" in calls[0]["messages"][0]["content"]
     assert "exact column names" in calls[0]["messages"][0]["content"]
+
+
+def test_provider_pools_use_requested_current_model_order():
+    from agent.llm_router import PROVIDER_MODEL_POOLS
+
+    assert PROVIDER_MODEL_POOLS["gemini"] == ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+    assert PROVIDER_MODEL_POOLS["groq"] == (
+        "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b",
+        "llama-3.3-70b-versatile", "llama-3.1-8b-instant",
+    )
+    assert PROVIDER_MODEL_POOLS["cloudflare"] == (
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast",
+    )
+
+
+def test_nvidia_model_discovery_failure_is_silent_and_temporarily_cached(monkeypatch, caplog):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("NVIDIA_API_KEYS", "nvidia-key-one")
+    settings = Settings(
+        llm_provider="nvidia", nvidia_api_key="", nvidia_api_keys="",
+        groq_api_key="", gemini_api_key="", openrouter_api_key="", openai_api_key="",
+        cloudflare_api_key="", cloudflare_api_keys="", cloudflare_account_id="",
+    )
+    calls = []
+
+    def unavailable(*_args, **_kwargs):
+        calls.append(True)
+        raise httpx.ConnectError("model catalog unavailable")
+
+    monkeypatch.setattr(router.httpx, "get", unavailable)
+    with caplog.at_level("WARNING", logger="agent.llm_router"):
+        first = router.provider_model_candidates(settings)
+        second = router.provider_model_candidates(settings)
+
+    assert first == second == []
+    assert calls == [True]
+    assert not caplog.records
 
 
 def test_groq_only_route_uses_deterministic_fallback_without_ollama(monkeypatch):

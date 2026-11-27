@@ -56,3 +56,26 @@ def test_ingest_large_file_uses_duckdb(tmp_path):
     result = ingest_files(tmp_path, config)
     assert "large" in result
     assert len(result["large"]) == 70000
+
+
+def test_excel_dataset_uses_content_addressed_parquet_cache(tmp_path, monkeypatch):
+    from agent import ingest
+
+    source = tmp_path / "source.xlsx"
+    expected = pd.DataFrame({"event_id": [1, 2, 3], "amount": [12.5, 7.25, 9.0]})
+    expected.to_excel(source, index=False)
+    monkeypatch.setenv("DATAPILOT_EXCEL_CACHE_DIR", str(tmp_path / "cache"))
+
+    first = ingest.load_dataset(source)
+    pd.testing.assert_frame_equal(first.frame, expected)
+
+    original_read_excel = ingest.pd.read_excel
+
+    def fail_if_reparsed(*args, **kwargs):
+        raise AssertionError("Excel workbook was reparsed instead of using its Parquet cache")
+
+    monkeypatch.setattr(ingest.pd, "read_excel", fail_if_reparsed)
+    second = ingest.load_dataset(source)
+    pd.testing.assert_frame_equal(second.frame, first.frame)
+
+    monkeypatch.setattr(ingest.pd, "read_excel", original_read_excel)

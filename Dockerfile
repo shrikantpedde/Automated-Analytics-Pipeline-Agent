@@ -13,10 +13,12 @@ FROM python:3.11-slim-bookworm AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PORT=8000 \
     DUCKDB_TEMP_DIRECTORY=/app/work/duckdb_tmp
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y libgomp1 libfreetype6 libpng16-16 \
+    && apt-get install --no-install-recommends -y \
+        libgomp1 libfreetype6 libpng16-16 libglib2.0-0 libxrender1 libxext6 libsm6 fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -26,7 +28,11 @@ RUN python -m pip install --upgrade pip \
 
 COPY . ./
 COPY --from=frontend-build /workspace/frontend/dist ./frontend/dist
-RUN mkdir -p /app/outputs /app/work/duckdb_tmp /app/work/web_uploads
+RUN groupadd --system datapilot \
+    && useradd --system --gid datapilot --home-dir /app --shell /usr/sbin/nologin datapilot \
+    && mkdir -p /app/outputs /app/work/duckdb_tmp /app/work/web_uploads /app/work/excel_cache \
+    && chown -R datapilot:datapilot /app
 
-EXPOSE 8787
-CMD ["python", "-m", "uvicorn", "agent.api:app", "--host", "0.0.0.0", "--port", "8787", "--workers", "1"]
+USER datapilot
+EXPOSE 8000
+CMD ["sh", "-c", "exec uvicorn agent.api:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

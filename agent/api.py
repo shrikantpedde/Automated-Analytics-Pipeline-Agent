@@ -56,6 +56,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from agent.config import Settings, load_settings
 
 from agent.emailer import parse_recipients, submit_email
+from agent.excel_warnings import suppress_openpyxl_extension_warnings
 
 from agent.llm import (
     LLMConfigurationError,
@@ -206,6 +207,8 @@ _jobs: dict[str, dict[str, Any]] = {}
 _jobs_lock = threading.RLock()
 
 _archive_lock = threading.RLock()
+
+_run_retention_lock = threading.RLock()
 
 _active_job_id: str | None = None
 
@@ -1005,6 +1008,107 @@ def _cleanup_staged_uploads() -> None:
 
             logger.warning("Could not clean expired staged upload %s", path)
 
+
+def _cleanup_stored_runs() -> int:
+
+    """Keep the newest configured run directories and preserve active exports."""
+
+    raw_limit = os.environ.get("DATAPILOT_MAX_STORED_RUNS", "").strip()
+
+    if not raw_limit:
+
+        return 0
+
+    try:
+
+        maximum = int(raw_limit)
+
+    except ValueError:
+
+        logger.warning("Ignoring invalid DATAPILOT_MAX_STORED_RUNS value.")
+
+        return 0
+
+    if maximum < 1:
+
+        logger.warning("Ignoring DATAPILOT_MAX_STORED_RUNS values below 1.")
+
+        return 0
+
+    root = OUTPUT_ROOT.resolve()
+
+    if not root.is_dir():
+
+        return 0
+
+    with _run_retention_lock:
+
+        candidates: list[tuple[str, int, Path]] = []
+
+        for path in root.rglob("run_*"):
+
+            try:
+
+                if path.is_symlink() or not path.is_dir() or not re.fullmatch(r"run_\d{8}_\d{6}", path.name):
+
+                    continue
+
+                resolved = path.resolve()
+
+                if resolved != root and root not in resolved.parents:
+
+                    continue
+
+                candidates.append((resolved.name, resolved.stat().st_mtime_ns, resolved))
+
+            except OSError:
+
+                continue
+
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+        protected_ids: set[str] = set()
+
+        with _jobs_lock:
+
+            for job in _jobs.values():
+
+                phase = str(job.get("phase") or "")
+
+                if job.get("status") == "running" or phase == "core_ready" or job.get("exports_status") == "building":
+
+                    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+
+                    run_id = result.get("run_id")
+
+                    if isinstance(run_id, str):
+
+                        protected_ids.add(run_id)
+
+        keep_paths = {item[2] for item in candidates[:maximum]}
+
+        keep_paths.update(path for _, _, path in candidates if path.name in protected_ids)
+
+        deleted = 0
+
+        for _, _, path in candidates:
+
+            if path in keep_paths:
+
+                continue
+
+            try:
+
+                shutil.rmtree(path)
+
+                deleted += 1
+
+            except OSError:
+
+                logger.warning("Could not remove expired analysis run %s", path.name)
+
+        return deleted
+
 def _run_directory(run_id: str) -> Path:
 
     if not re.fullmatch(r"run_\d{8}_\d{6}", run_id):
@@ -1257,6 +1361,14 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
     finally:
 
         shutil.rmtree(input_dir, ignore_errors=True)
+
+        try:
+
+            _cleanup_stored_runs()
+
+        except Exception:
+
+            logger.exception("Run retention cleanup failed; retaining existing run directories.")
 
         with _jobs_lock:
 
@@ -2981,7 +3093,8 @@ def preview_csv(run_id: str, filename: str, page: int = 1, page_size: int = 100)
 
             from openpyxl import load_workbook
 
-            workbook = load_workbook(target, read_only=True, data_only=True)
+            with suppress_openpyxl_extension_warnings():
+                workbook = load_workbook(target, read_only=True, data_only=True)
 
             try:
 

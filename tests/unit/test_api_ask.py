@@ -21,6 +21,7 @@ from agent.llm import LLMUpstreamError
 @pytest.fixture(autouse=True)
 def _isolated_provider_cooldowns(monkeypatch):
     llm_router.clear_provider_cooldowns()
+    llm_router.clear_nvidia_model_cache()
     for variable in (
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
@@ -30,6 +31,7 @@ def _isolated_provider_cooldowns(monkeypatch):
         monkeypatch.setenv(variable, "")
     yield
     llm_router.clear_provider_cooldowns()
+    llm_router.clear_nvidia_model_cache()
 
 
 @pytest.mark.parametrize("model", ["llama-3.3-70b-versatile", "qwen/qwen3.8-27b"])
@@ -98,9 +100,33 @@ def test_groq_ask_rotates_models_immediately_after_429(monkeypatch):
         allow_ollama=False,
     ))
 
-    assert attempted == ["qwen/qwen3.8-27b", "llama-3.3-70b-versatile"]
+    assert attempted == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
     assert result["provider"] == "groq"
-    assert result["model"] == "llama-3.3-70b-versatile"
+    assert result["model"] == "openai/gpt-oss-20b"
+
+
+def test_gpt_oss_reasoning_and_markdown_json_extraction():
+    parsed = llm_router._extract_sql_json(
+        '<think>Inspect the table schema and choose a safe aggregate.</think>\n'
+        '```json\n{"sql":"SELECT COUNT(*) FROM active_dataset"}\n```'
+    )
+
+    assert parsed == {"sql": "SELECT COUNT(*) FROM active_dataset"}
+
+
+def test_openpyxl_extension_warning_filter_is_narrow():
+    import warnings
+
+    from agent.excel_warnings import suppress_openpyxl_extension_warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with suppress_openpyxl_extension_warnings():
+            warnings.warn("Unknown extension is not supported and will be removed", UserWarning)
+            warnings.warn("Conditional Formatting extension is not supported", UserWarning)
+            warnings.warn("An unrelated warning remains visible", UserWarning)
+
+    assert [str(item.message) for item in caught] == ["An unrelated warning remains visible"]
 
 
 def test_legacy_groq_ask_uses_configured_qwen_model_and_800_token_cap(monkeypatch):
@@ -923,12 +949,25 @@ def test_pipeline_prompt_budget_holds_for_large_run_facts():
     estimated_total = llm.estimate_prompt_tokens(system_prompt, user_prompt) + llm.PIPELINE_MAX_OUTPUT_TOKENS
 
     assert llm.PIPELINE_MAX_INPUT_TOKENS == 4_000
-    assert llm.PIPELINE_MAX_OUTPUT_TOKENS == 2_400
+    assert llm.PIPELINE_MAX_OUTPUT_TOKENS == 900
     assert llm.PIPELINE_MAX_TOTAL_TOKENS == 6_400
     assert estimated_total < 6_500
     assert estimated_total <= llm.PIPELINE_MAX_TOTAL_TOKENS
     assert "total_revenue" in user_prompt
     assert "evidence_ids" in user_prompt
+
+
+def test_run_retention_keeps_latest_configured_count(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "_jobs", {})
+    monkeypatch.setenv("DATAPILOT_MAX_STORED_RUNS", "5")
+
+    run_ids = [f"run_20261127_{hour:02d}0000" for hour in range(1, 8)]
+    for run_id in run_ids:
+        (tmp_path / run_id).mkdir()
+
+    assert api._cleanup_stored_runs() == 2
+    assert {path.name for path in tmp_path.iterdir()} == set(run_ids[-5:])
 
 
 def test_pipeline_prompt_includes_run_currency_and_preserves_verified_share_metrics(monkeypatch):

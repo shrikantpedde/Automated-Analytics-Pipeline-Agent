@@ -20,34 +20,40 @@ from .config import Settings
 logger = logging.getLogger(__name__)
 
 GROQ_MODEL_FALLBACKS = (
-    "openai/gpt-oss-20b",
     "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
     "qwen/qwen3.8-27b",
-)
-GROQ_CHAT_MODEL_FALLBACKS = (
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
+)
+GROQ_CHAT_MODEL_FALLBACKS = (
+    "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
     "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
 )
 GROQ_CHAT_MAX_COMPLETION_TOKENS = 800
 ASK_MAX_OUTPUT_TOKENS = 800
 
 PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
     "groq": GROQ_CHAT_MODEL_FALLBACKS,
-    "gemini": ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"),
+    "gemini": ("gemini-3.8-flash", "gemini-3.5-flash-lite"),
     "openrouter": (
         "meta-llama/llama-3.3-70b-instruct:free",
         "google/gemini-2.0-flash-exp:free",
         "qwen/qwen-2.5-72b-instruct:free",
     ),
     "openai": ("gpt-4o-mini",),
-    "nvidia": ("meta/llama-3.3-70b-instruct", "qwen/qwen2.5-72b-instruct"),
+    "nvidia": (),  # Populated from NVIDIA's currently available model catalog.
     "cloudflare": (
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-        "@cf/qwen/qwen2.5-72b-instruct",
+        "@cf/meta/llama-3.1-8b-instruct-fast",
     ),
 }
+
+NVIDIA_MODEL_CACHE_TTL_SECONDS = 24 * 60 * 60
+_NVIDIA_MODEL_FAILURE_CACHE_TTL_SECONDS = 5 * 60
 
 
 @dataclass(frozen=True)
@@ -84,13 +90,17 @@ _PROVIDER_KEY_FIELDS = {
 _PROVIDER_ORDER = ("groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai")
 _COOLDOWN_LOCK = threading.RLock()
 _PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
+_NVIDIA_MODEL_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
 
 
 def _split_api_keys(value: Any) -> list[str]:
     if not isinstance(value, str) or not value.strip():
         return []
-    values = [item.strip().strip("\"'") for item in re.split(r"[,\r\n]+", value)]
-    return list(dict.fromkeys(item for item in values if item))
+    values = [item.strip().strip("\"'").strip() for item in re.split(r"[,\r\n]+", value)]
+    return list(dict.fromkeys(
+        item for item in values
+        if item and not re.fullmatch(r"\$\{.*\}", item)
+    ))
 
 
 def configured_provider_credentials(
@@ -115,7 +125,7 @@ def configured_provider_credentials(
         elif singular_setting in fields_set:
             # An explicit empty value disables this provider even if another
             # ambient singleton key exists in the process environment.
-            keys = [singular_value] if singular_value else []
+            keys = _split_api_keys(singular_value)
         else:
             keys = _split_api_keys(singular_value)
             keys.extend(_split_api_keys(env.get(singular_env, "")))
@@ -150,8 +160,14 @@ def provider_models(
     provider: str,
     settings: Settings,
     environ: Mapping[str, str] | None = None,
+    *,
+    credential: ProviderCredential | None = None,
 ) -> tuple[str, ...]:
-    """Return a provider's preferred configured model followed by its safe pool."""
+    """Return a provider's active pool before any optional custom model."""
+    if provider == "nvidia":
+        if credential is None:
+            return ()
+        return _discover_nvidia_chat_models(credential)
     env = os.environ if environ is None else environ
     env_names = {
         "groq": "GROQ_MODEL",
@@ -169,7 +185,67 @@ def provider_models(
     elif provider in {"openai", "gemini", "openrouter"} and "llm_model" in fields_set and settings.llm_provider == provider:
         preferred = str(settings.llm_model or "").strip()
     pool = PROVIDER_MODEL_POOLS[provider]
-    return tuple(dict.fromkeys(([preferred] if preferred else []) + list(pool)))
+    return tuple(dict.fromkeys([*pool, *([preferred] if preferred else [])]))
+
+
+def _discover_nvidia_chat_models(credential: ProviderCredential) -> tuple[str, ...]:
+    """Return NVIDIA's first two available chat model IDs, cached by key hash."""
+    cache_key = hashlib.sha256(
+        f"{credential.key_hash}:{credential.base_url.rstrip('/')}".encode("utf-8")
+    ).hexdigest()
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        cached = _NVIDIA_MODEL_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+        if cached:
+            _NVIDIA_MODEL_CACHE.pop(cache_key, None)
+
+    models: list[str] = []
+    try:
+        response = httpx.get(
+            credential.base_url.rstrip("/") + "/models",
+            headers={"Authorization": f"Bearer {credential.api_key}"},
+            timeout=httpx.Timeout(connect=3.0, read=5.0, write=3.0, pool=3.0),
+        )
+        response.raise_for_status()
+        body = response.json()
+        records = body.get("data", body.get("models", [])) if isinstance(body, dict) else []
+        if isinstance(records, list):
+            for record in records:
+                if isinstance(record, str):
+                    model_id = record.strip()
+                    metadata_text = ""
+                elif isinstance(record, dict):
+                    model_id = str(record.get("id") or record.get("name") or "").strip()
+                    metadata_text = " ".join(
+                        str(record.get(field) or "")
+                        for field in (
+                            "task", "tasks", "task_type", "supported_tasks", "api_types",
+                            "capability", "capabilities", "type",
+                        )
+                    ).casefold()
+                else:
+                    continue
+                if not model_id:
+                    continue
+                if any(term in metadata_text for term in (
+                    "embedding", "rerank", "text-to-image", "image generation", "speech recognition", "text-to-speech",
+                )):
+                    continue
+                if model_id not in models:
+                    models.append(model_id)
+                if len(models) == 2:
+                    break
+    except Exception:
+        # NVIDIA discovery is optional; an unavailable catalog must not make
+        # provider discovery noisy or block the remaining waterfall.
+        pass
+
+    ttl = NVIDIA_MODEL_CACHE_TTL_SECONDS if models else _NVIDIA_MODEL_FAILURE_CACHE_TTL_SECONDS
+    with _COOLDOWN_LOCK:
+        _NVIDIA_MODEL_CACHE[cache_key] = (time.monotonic() + ttl, tuple(models))
+    return tuple(models)
 
 
 def provider_model_candidates(
@@ -179,7 +255,7 @@ def provider_model_candidates(
     """Expand discovered credentials into deterministic provider/key/model attempts."""
     candidates: list[ProviderModelCandidate] = []
     for credential in configured_provider_credentials(settings, environ):
-        for model in provider_models(credential.provider, settings, environ):
+        for model in provider_models(credential.provider, settings, environ, credential=credential):
             candidates.append(ProviderModelCandidate(
                 provider=credential.provider,
                 api_key=credential.api_key,
@@ -193,6 +269,12 @@ def clear_provider_cooldowns() -> None:
     """Clear in-memory provider cooldowns; primarily useful for isolated tests."""
     with _COOLDOWN_LOCK:
         _PROVIDER_MODEL_COOLDOWNS.clear()
+
+
+def clear_nvidia_model_cache() -> None:
+    """Clear NVIDIA model discovery results for isolated tests."""
+    with _COOLDOWN_LOCK:
+        _NVIDIA_MODEL_CACHE.clear()
 
 
 def provider_model_cooling(candidate: ProviderModelCandidate) -> bool:
@@ -214,6 +296,8 @@ def _provider_cooldown_policy(error: Exception) -> tuple[float, bool]:
         return (900.0 if quota else 60.0), quota
     if status in {401, 403}:
         return 3600.0, True
+    if status in {404, 410}:
+        return 86400.0, False
     if (
         status in {503, 504}
         or isinstance(error, (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError))
@@ -235,7 +319,14 @@ def cool_provider_candidate(
     if seconds <= 0:
         return 0.0
     until = time.monotonic() + seconds
-    models = provider_models(candidate.provider, settings, environ) if key_wide else (candidate.model,)
+    models = provider_models(
+        candidate.provider,
+        settings,
+        environ,
+        credential=ProviderCredential(candidate.provider, candidate.api_key, candidate.base_url),
+    ) if key_wide else (candidate.model,)
+    if key_wide and not models:
+        models = (candidate.model,)
     with _COOLDOWN_LOCK:
         for model in models:
             _PROVIDER_MODEL_COOLDOWNS[(candidate.provider, candidate.key_hash, model)] = until
@@ -408,7 +499,7 @@ async def _groq_answer(
             marker in response.text.casefold()
             for marker in ("json_validate_failed", "failed to validate json", "response_format", "json_object")
         ):
-            logger.warning("Groq rejected JSON mode for %s; retrying with text extraction", selected_model)
+            logger.debug("Groq rejected JSON mode for %s; retrying with text extraction", selected_model)
             payload.pop("response_format", None)
             response = await client.post(settings.groq_base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
     if response.is_error:
@@ -540,8 +631,11 @@ async def _groq_sql(
         ],
         "temperature": 0,
         "max_completion_tokens": 768,
-        "response_format": {"type": "json_object"},
     }
+    # gpt-oss reasoning models can prepend private reasoning and may reject
+    # strict JSON mode. The system prompt still explicitly requires JSON.
+    if "gpt-oss" not in model.casefold():
+        payload["response_format"] = {"type": "json_object"}
     timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
     headers = {"Authorization": f"Bearer {settings.groq_api_key.strip()}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -551,7 +645,7 @@ async def _groq_sql(
             json=payload,
         )
         if response.status_code == 400 and _groq_rejected_json_mode(response):
-            logger.warning("Groq rejected SQL JSON mode for %s; retrying with prompt-constrained JSON extraction", model)
+            logger.debug("Groq rejected SQL JSON mode for %s; retrying with prompt-constrained JSON extraction", model)
             payload.pop("response_format", None)
             response = await client.post(
                 settings.groq_base_url.rstrip("/") + "/chat/completions",
@@ -604,7 +698,9 @@ def _groq_rejected_json_mode(response: httpx.Response) -> bool:
 
 def _extract_sql_json(content: str) -> dict[str, Any]:
     """Extract a valid SQL result object from plain or JSON-mode model text."""
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"<think\b[^>]*>.*?</think\s*>", " ", str(content or ""), flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<think\b[^>]*>.*$", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"```(?:json|JSON)?", " ", cleaned).replace("```", " ").strip()
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
@@ -636,8 +732,7 @@ async def generate_readonly_sql(
     """Ask Groq for a query restricted to the active run's verified schema."""
     if not settings.groq_api_key.strip():
         return {"sql": None, "provider": "unconfigured", "model": None}
-    configured_model = settings.groq_model.strip() or os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-    models = tuple(dict.fromkeys((configured_model, *GROQ_MODEL_FALLBACKS)))
+    models = GROQ_MODEL_FALLBACKS
     attempts: list[dict[str, Any]] = []
     for model in models:
         try:
@@ -659,7 +754,7 @@ async def generate_readonly_sql(
                 "status_code": status_code,
                 "reason": str(exc)[:500],
             })
-            logger.warning("Groq SQL-generation attempt for %s failed: %s", model, str(exc)[:500])
+            logger.debug("Groq SQL-generation attempt for %s failed: %s", model, str(exc)[:500])
             if status_code in {401, 403} or (status_code == 429 and ("tokens per day" in err_low or "tpd" in err_low or "daily" in err_low)):
                 break
     raise ChatProviderError("Groq could not generate a valid analytical query.", attempts)
@@ -1485,7 +1580,7 @@ async def route_dataset_chat(
                 "status_code": status_code,
                 "reason": safe_error[:500],
             })
-            logger.warning(
+            logger.debug(
                 "Ask AI provider attempt %s:%s failed (status=%s, cooldown=%ss): %s",
                 candidate.provider,
                 candidate.model,
@@ -1493,6 +1588,11 @@ async def route_dataset_chat(
                 int(cooldown_seconds),
                 safe_error[:500],
             )
+
+    if candidates:
+        logger.warning(
+            "All configured hosted provider candidates failed or were cooling down; using the configured fallback."
+        )
 
     if not candidates:
         attempts.append({

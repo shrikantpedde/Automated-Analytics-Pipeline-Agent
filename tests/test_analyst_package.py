@@ -390,6 +390,38 @@ def test_large_dashboard_exports_are_capped_and_kpi_cache_uses_full_frame(tmp_pa
     assert workbook["Clean_Data_Sample"].max_row <= 5_004
 
 
+def test_truncated_excel_preview_discloses_rows_and_keeps_full_default_metrics(tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+    from agent.analyst_package import excel_dashboard
+    from agent.analyst_package.excel_dashboard import build_excel_dashboard
+
+    monkeypatch.setattr(excel_dashboard, "MAX_EXCEL_DATA_ROWS", 10)
+    frame = make_clean(n=200)
+    analysis = analyze(frame)
+    parsed_frame = detect_fields(frame)[1]
+    context = PackageContext(
+        run_dir=tmp_path,
+        run_id="truncated-preview-check",
+        generated_at="2026-11-14T00:00:00Z",
+        input_files=["events.csv"],
+        analysis=analysis,
+        frame=parsed_frame,
+        safe_columns=list(parsed_frame.columns),
+        source_row_count=len(parsed_frame),
+    )
+    expected_total = float(pd.to_numeric(parsed_frame[analysis.fields.metric], errors="coerce").sum())
+
+    dashboard_path = build_excel_dashboard(tmp_path / "truncated_dashboard.xlsx", context)
+    cached = load_workbook(dashboard_path, data_only=True)
+    formulas = load_workbook(dashboard_path, data_only=False)
+
+    assert cached["Clean_Data"].max_row == 11
+    assert f"first 10 of {len(parsed_frame):,}" in cached["Executive_Dashboard"]["B2"].value
+    assert cached["KPI_Engine"]["B2"].value == pytest.approx(expected_total, rel=1e-9)
+    assert cached["KPI_Engine"]["E2"].value == len(parsed_frame)
+    assert formulas["KPI_Engine"]["B2"].value.startswith("=IF(OR(")
+
+
 def test_internal_agent_columns_are_not_used_in_executive_findings():
     from types import SimpleNamespace
     import duckdb

@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 import xlsxwriter
 
+MAX_EXCEL_EXPORT_ROWS = 100_000
+
 
 def _get_revenue_col(df: pd.DataFrame) -> str:
     """Return the revenue column name to use, preferring Total_Revenue."""
@@ -27,7 +29,16 @@ def build_excel_dashboard(output_path: Path | str, df: pd.DataFrame, audit_log: 
 
     with pd.ExcelWriter(output_path, engine='xlsxwriter') as writer:
         # Tab 1: Cleaned Data
-        df.to_excel(writer, sheet_name='Data', index=False)
+        exported = df.head(MAX_EXCEL_EXPORT_ROWS)
+        exported.to_excel(writer, sheet_name='Data', index=False)
+        if len(df) > len(exported):
+            note_row = len(exported) + 2
+            writer.sheets['Data'].write(
+                note_row,
+                0,
+                f"Excel detail preview: first {len(exported):,} of {len(df):,} rows. "
+                "Full data remains available in the CSV and Parquet deliverables.",
+            )
 
         # Tab 2: Quality Audit
         audit_log.to_excel(writer, sheet_name='Quality_Audit', index=False)

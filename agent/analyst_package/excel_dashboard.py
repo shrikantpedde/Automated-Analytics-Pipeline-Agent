@@ -23,8 +23,14 @@ from src.analytics_guardrails import classify_column_role
 
 TOP_VALUES = 12
 MAX_CUBE_ROWS = 30_000
+MAX_EXCEL_DATA_ROWS = 100_000
 MAX_LEN = 100
 NAVY, SLATE, BLUE, LIGHT, INPUT = "#1B365D", "#4A5568", "#2A78D6", "#EFF6FF", "#FFF4C2"
+
+
+def _excel_detail_preview(frame: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Return the bounded detail rows and the full source row count."""
+    return frame.head(MAX_EXCEL_DATA_ROWS), len(frame)
 
 
 def title_case_metric(text: str) -> str:
@@ -447,8 +453,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                    "Notes: segment lists show the top 12 values by the measure plus 'Other'. Partial periods remain visible in totals and are clearly labeled. "
                    "The Data sheet holds the formula-driven cube behind the four dropdown filters. Figures reconcile to analysis_workbook.xlsx for the same rows.", f_note)
 
-    # Domain tabs are generated from the same run's audited Olist outputs. These tables
-    # are intentionally separate from the clean analysis workbook and contain no native Excel charts there.
+    # Domain tabs are generated from audited CSV outputs and use bounded Excel previews.
     domain_tables = [
         ("category_performance.csv", "Categories", "Category performance"),
         ("freight_economics_by_state.csv", "Freight", "Freight economics by state"),
@@ -467,15 +472,20 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         if domain_frame.empty:
             continue
         domain_frames[sheet_name] = domain_frame
+        domain_preview, domain_row_count = _excel_detail_preview(domain_frame)
         tab = wb.add_worksheet(sheet_name)
         tab.hide_gridlines(2)
         tab.freeze_panes(3, 0)
         tab.merge_range(0, 0, 0, min(max(len(domain_frame.columns) - 1, 0), 12), title, f_title)
-        tab.write_string(1, 0, f"Generated for run {ctx.run_id}; values use the same audited domain metrics as the reports.", f_sub)
+        domain_note = f"Generated for run {ctx.run_id}; values use the same audited domain metrics as the reports."
+        if domain_row_count > len(domain_preview):
+            domain_note += f" This Excel sheet displays the first {len(domain_preview):,} of {domain_row_count:,} rows; full detail remains in {filename}."
+        tab.merge_range(1, 0, 1, min(max(len(domain_frame.columns) - 1, 0), 12), domain_note, f_note)
+        tab.set_row(1, 36)
         headers = [str(column)[:250] or f"Column {index + 1}" for index, column in enumerate(domain_frame.columns)]
         for column, header in enumerate(headers):
             tab.write_string(2, column, header, f_th)
-        for row_index, values in enumerate(domain_frame.itertuples(index=False, name=None), start=3):
+        for row_index, values in enumerate(domain_preview.itertuples(index=False, name=None), start=3):
             for column, value in enumerate(values):
                 if pd.isna(value):
                     tab.write_blank(row_index, column, None, f_td)
@@ -485,18 +495,17 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                     tab.write_number(row_index, column, float(value), f_tn if headers[column] not in {"freight_to_price_ratio", "average_review_score"} else f_tp)
                 else:
                     tab.write_string(row_index, column, str(value)[:32767], f_td)
-        tab.autofilter(2, 0, 2 + len(domain_frame), len(headers) - 1)
+        tab.autofilter(2, 0, 2 + len(domain_preview), len(headers) - 1)
         tab.set_column(0, max(len(headers) - 1, 0), 22)
         tab.set_column(0, 0, 32)
         if "cohort_month" in domain_frame.columns:
             first_value_col = 1
             last_value_col = len(headers) - 1
             if last_value_col >= first_value_col:
-                tab.conditional_format(3, first_value_col, 2 + len(domain_frame), last_value_col,
+                tab.conditional_format(3, first_value_col, 2 + len(domain_preview), last_value_col,
                                        {"type": "3_color_scale", "min_color": "#FEE2E2", "mid_color": "#FEF3C7", "max_color": "#BBF7D0"})
 
-    # Keep the business charts within the same interactive dashboard workbook and below
-    # the formula-driven overview. Each domain tab still exposes the full filterable table.
+    # Keep business charts in the same workbook below the formula-driven overview.
     chart_row = note_row + 4
     ws.merge_range(chart_row, 1, chart_row, 12, "ECOMMERCE DOMAIN ANALYSIS", f_sec)
     chart_row += 2
@@ -524,16 +533,18 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                 chart_row += 19
     delivery_frame = domain_frames.get("Delivery SLA")
     if delivery_frame is not None and {"delivery_status", "average_review_score"}.issubset(delivery_frame.columns):
-        ch = wb.add_chart({"type": "column"})
-        ch.add_series({"name": "Average review score", "categories": ["Delivery SLA", 3, delivery_frame.columns.get_loc("delivery_status"), 2 + len(delivery_frame), delivery_frame.columns.get_loc("delivery_status")],
-                       "values": ["Delivery SLA", 3, delivery_frame.columns.get_loc("average_review_score"), 2 + len(delivery_frame), delivery_frame.columns.get_loc("average_review_score")],
-                       "fill": {"color": NAVY}, "data_labels": {"value": True, "num_format": "0.00"}})
-        ch.set_title({"name": "On-time versus late delivery review score"})
-        ch.set_y_axis({"min": 0, "max": 5, "major_gridlines": {"visible": False}})
-        ch.set_legend({"none": True})
-        ch.set_size({"width": 720, "height": 300})
-        ws.insert_chart(chart_row, 1, ch)
-        chart_row += 18
+        delivery_rows = min(len(delivery_frame), MAX_EXCEL_DATA_ROWS)
+        if delivery_rows:
+            ch = wb.add_chart({"type": "column"})
+            ch.add_series({"name": "Average review score", "categories": ["Delivery SLA", 3, delivery_frame.columns.get_loc("delivery_status"), 2 + delivery_rows, delivery_frame.columns.get_loc("delivery_status")],
+                           "values": ["Delivery SLA", 3, delivery_frame.columns.get_loc("average_review_score"), 2 + delivery_rows, delivery_frame.columns.get_loc("average_review_score")],
+                           "fill": {"color": NAVY}, "data_labels": {"value": True, "num_format": "0.00"}})
+            ch.set_title({"name": "On-time versus late delivery review score"})
+            ch.set_y_axis({"min": 0, "max": 5, "major_gridlines": {"visible": False}})
+            ch.set_legend({"none": True})
+            ch.set_size({"width": 720, "height": 300})
+            ws.insert_chart(chart_row, 1, ch)
+            chart_row += 18
     freight_frame = domain_frames.get("Freight")
     if freight_frame is not None and {"customer_state", "freight_to_price_ratio"}.issubset(freight_frame.columns):
         top_count = min(len(freight_frame), 10)
@@ -579,21 +590,32 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         tab.set_tab_color(color)
         tab.hide_gridlines(2)
 
+    export_frame, total_clean_rows = _excel_detail_preview(ctx.frame)
+    export_rows = len(export_frame)
+    is_truncated = export_rows < total_clean_rows
+    clean_note = (
+        f"Excel detail preview contains the first {export_rows:,} of {total_clean_rows:,} cleaned rows. "
+        "Unfiltered KPI and chart values use full-dataset aggregates. When rows are truncated, "
+        "selections on Executive_Dashboard recalculate against this exported preview. "
+        "The complete cleaned table remains in master_analytics.csv and master_analytics.parquet."
+    )
+
     clean_ws.freeze_panes(1, 0)
     clean_ws.set_column(0, max(0, len(clean_headers) - 2), 20)
     clean_ws.set_column(len(clean_headers) - 1, len(clean_headers) - 1, None, None, {"hidden": True})
     clean_ws.write_row(0, 0, clean_headers, f_th)
+    clean_ws.write_comment(0, 0, clean_note)
+    metadata_col = len(clean_headers) + 1
+    clean_ws.set_column(metadata_col, metadata_col, 72)
+    clean_ws.write_string(0, metadata_col, "Export metadata", f_th)
+    clean_ws.write_string(1, metadata_col, clean_note, f_note)
+    clean_ws.set_row(1, 54)
     numeric_format = wb.add_format({"num_format": "#,##0.00"})
     date_format = wb.add_format({"num_format": "yyyy-mm-dd"})
     text_format = wb.add_format({"num_format": "@"})
-    for row_index, record in enumerate(ctx.frame.to_dict(orient="records"), start=1):
+    for row_index, record in enumerate(export_frame.itertuples(index=False, name=None), start=1):
         if safe_columns:
-            for col_index, header in enumerate(clean_headers):
-                source_column = source_for_header[header]
-                if source_column == "__dashboard_record_count__":
-                    clean_ws.write_number(row_index, col_index, 1)
-                    continue
-                value = record.get(source_column)
+            for col_index, value in enumerate(record):
                 if pd.isna(value):
                     clean_ws.write_blank(row_index, col_index, None)
                 elif isinstance(value, (pd.Timestamp,)):
@@ -605,9 +627,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                     clean_ws.write_number(row_index, col_index, value, numeric_format)
                 else:
                     clean_ws.write_string(row_index, col_index, str(value)[:32767], text_format)
-        else:
-            clean_ws.write_number(row_index, 0, 1)
-    clean_last_row = max(1, len(ctx.frame))
+        clean_ws.write_number(row_index, len(safe_columns), 1)
+    clean_last_row = max(1, export_rows)
     clean_ws.add_table(0, 0, clean_last_row, len(clean_headers) - 1, {
         "name": "tbl_CleanData",
         "style": "Table Style Medium 4",
@@ -639,7 +660,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     executive_ws.set_column("B:M", 16)
     executive_ws.set_zoom(90)
     executive_ws.merge_range("B1:M1", f"{ml} executive dashboard · {ctx.run_id}", f_title)
-    executive_ws.merge_range("B2:M2", f"Cleaned dataset: {len(ctx.frame):,} rows. Filters update KPIs, chart calculations, and tables.", f_sub)
+    executive_ws.merge_range("B2:M2", clean_note, f_note)
+    executive_ws.set_row(1, 42)
     executive_ws.merge_range("B3:M3", "GLOBAL FILTERS · " + ("All figures in " + ctx.currency["code"] if ctx.currency else "All figures are currency-neutral units"), section_fmt)
     executive_ws.write("B4", "Date range" if date_header else "Date range (not available)", f_lbl)
     executive_ws.write("C4", "All", input_fmt)
@@ -668,11 +690,13 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         engine_ws.set_column("H:J", 16)
         executive_ws.data_validation("C4", {"validate": "list", "source": f"=KPI_Engine!$H$2:$H${len(period_values)+1}"})
     filter_cells: dict[str, str] = {}
+    filter_selection_refs: dict[str, str] = {}
     for dim_index, source in enumerate(dim_sources):
         row = 5 + dim_index
         cell = f"C{row}"
         executive_ws.write(f"B{row}", label(source), f_lbl)
         executive_ws.write(cell, "All", input_fmt)
+        filter_selection_refs[source] = f"Executive_Dashboard!${cell[0]}${cell[1:]}"
         vals = ctx.frame[source].astype("string").fillna("(missing)").value_counts().index[:100].astype(str).tolist()
         list_col = 11 + dim_index
         list_letter = xlsxwriter.utility.xl_col_to_name(list_col)
@@ -685,6 +709,12 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
             f'IF(OR(Executive_Dashboard!$L$4="Reset All Filters",Executive_Dashboard!${cell[0]}${cell[1:]}="All"),'
             f'"*",Executive_Dashboard!${cell[0]}${cell[1:]})'
         )
+
+    unfiltered_full_dataset_condition = "OR(Executive_Dashboard!$L$4=\"Reset All Filters\",AND("
+    unfiltered_full_dataset_condition += ",".join([
+        'Executive_Dashboard!$C$4="All"',
+        *(f'{ref}="All"' for ref in filter_selection_refs.values()),
+    ]) + "))"
 
     engine_ws.write_row("A1", ["calculation", "value", "baseline", "variance_pct", "rows", "valid_values"], f_th)
     date_criteria: list[str] = []
@@ -720,11 +750,16 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                          if date_header else f"=IFERROR({selected_value},0)")
         nonnull_formula = value_formula
         metric_ref = ""
+    if is_truncated:
+        value_formula = f'=IF({unfiltered_full_dataset_condition},{headline_all:.15g},{value_formula[1:]})'
+        nonnull_formula = f'=IF({unfiltered_full_dataset_condition},{tot_nn},{nonnull_formula[1:]})'
     engine_ws.write_formula("B2", value_formula, numeric_format, headline_all)
     selected_count = f'COUNTIFS({row_count_ref},">0"{criteria_text})'
     all_count = f'COUNTIFS({row_count_ref},">0"{dimension_text})'
     rows_formula = (f'=IFERROR(IF(OR(Executive_Dashboard!$C$4="All",Executive_Dashboard!$L$4="Reset All Filters"),{all_count},{selected_count}),0)'
                     if date_header else f"=IFERROR({selected_count},0)")
+    if is_truncated:
+        rows_formula = f'=IF({unfiltered_full_dataset_condition},{len(ctx.frame)},{rows_formula[1:]})'
     engine_ws.write_formula("E2", rows_formula, f_kvi, len(ctx.frame))
     engine_ws.write_formula("F2", nonnull_formula, f_kvi, tot_nn)
     if date_header and metric_header:
@@ -770,6 +805,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
             trend_formula = f'=IF(OR(B{row_index}>{end_ref},C{row_index}<{start_ref}),"",IFERROR({"SUMIFS" if is_sum else "AVERAGEIFS"}({metric_ref},{",".join(trend_criteria)}),0))'
             calc = ctx.frame.loc[parse_dates(ctx.frame[f.date]).dt.to_period(period_frequency).astype(str) == period, f.metric]
             cache_val = _safe_aggregate(calc, is_sum)
+            if is_truncated:
+                trend_formula = f'=IF({unfiltered_full_dataset_condition},{cache_val:.15g},{trend_formula[1:]})'
             engine_ws.write_formula(row_index - 1, 3, trend_formula, numeric_format, cache_val)
         trend_chart = wb.add_chart({"type": "line"})
         trend_chart.add_series({"name": ml, "categories": ["KPI_Engine", 4, 0, 3 + len(period_data), 0],
@@ -824,6 +861,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                 formula = f'=IFERROR(COUNTIFS({row_count_ref},">0",{",".join(chart_criteria)}),0)'
             value = ctx.frame.loc[ctx.frame[source].astype("string").fillna("(missing)") == value]
             cache_val = _safe_aggregate(value[f.metric], is_sum) if metric_header else float(len(value))
+            if is_truncated:
+                formula = f'=IF({unfiltered_full_dataset_condition},{cache_val:.15g},{formula[1:]})'
             engine_ws.write_formula(item_index, list_col + 1, formula, numeric_format, cache_val)
         if values:
             dim_chart = wb.add_chart({"type": "bar"})
@@ -840,8 +879,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
 
     executive_ws.merge_range(chart_row, 1, chart_row, 12, "FILTERED RECORDS · detailed rows are on Clean_Data", section_fmt)
     executive_ws.merge_range(chart_row + 1, 1, chart_row + 2, 12,
-                             f"Use the structured, filterable table on Clean_Data to inspect {len(ctx.frame):,} cleaned rows. "
-                             "All KPI and chart formulas use the tbl_CleanData structured table.", note_fmt)
+                             f"Use Clean_Data to inspect {export_rows:,} exported rows out of {total_clean_rows:,}. "
+                             "Executive_Dashboard filters and formulas use the exported table preview.", note_fmt)
     executive_ws.merge_range(chart_row + 4, 1, chart_row + 4, 12, "GOVERNANCE & RECONCILIATION", section_fmt)
     footer = [
         f"Last refresh (UTC): {ctx.generated_at}",

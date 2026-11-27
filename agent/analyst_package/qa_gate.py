@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from typing import Any
 import pandas as pd
+from ..excel_warnings import suppress_openpyxl_extension_warnings
 
 
 def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[str, Any]:
@@ -110,7 +111,8 @@ def _check_formula_integrity(run_dir: Path) -> list[str]:
     for excel_file in excel_files:
         try:
             import openpyxl
-            wb = openpyxl.load_workbook(excel_file, data_only=False)
+            with suppress_openpyxl_extension_warnings():
+                wb = openpyxl.load_workbook(excel_file, data_only=False)
             for sheet_name in wb.sheetnames:
                 ws = wb[sheet_name]
                 for row in ws.iter_rows():

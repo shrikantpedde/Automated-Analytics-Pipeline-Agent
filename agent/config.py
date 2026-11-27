@@ -89,7 +89,7 @@ class Settings(BaseSettings):
     def normalize_gemini_model(cls, value: str | None, info: ValidationInfo) -> str:
         model = str(value or "").strip()
         if info.data.get("llm_provider") == "gemini" and model in {
-            "", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.0-flash",
+            "", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.0-flash",
         }:
             return "gemini-3.8-flash"
         return model

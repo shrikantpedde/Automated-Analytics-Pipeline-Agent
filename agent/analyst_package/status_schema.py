@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from ..excel_warnings import suppress_openpyxl_extension_warnings
 
 log = logging.getLogger(__name__)
 
@@ -205,7 +206,8 @@ def run_deterministic_sync_check(
     wb_path = run_dir / "analysis_workbook.xlsx"
     if wb_path.is_file():
         try:
-            wb = openpyxl.load_workbook(wb_path, data_only=True)
+            with suppress_openpyxl_extension_warnings():
+                wb = openpyxl.load_workbook(wb_path, data_only=True)
 
             # KPI Summary sheet cross-check
             if "KPI_Summary" in wb.sheetnames:

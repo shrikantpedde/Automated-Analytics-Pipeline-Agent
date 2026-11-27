@@ -59,6 +59,8 @@ def detect_symbol_currency(symbol: str | None) -> dict[str, str] | None:
 
 def currency_from_excel_formats(files: list[Path], max_rows: int = 40) -> dict[str, str] | None:
     """Look for a currency symbol in the number formats of the first rows of each worksheet."""
+    from .excel_warnings import suppress_openpyxl_extension_warnings
+
     try:
         import openpyxl
     except ImportError:  # pragma: no cover
@@ -69,7 +71,8 @@ def currency_from_excel_formats(files: list[Path], max_rows: int = 40) -> dict[s
         if path.suffix.lower() not in {".xlsx", ".xlsm"}:
             continue
         try:
-            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            with suppress_openpyxl_extension_warnings():
+                wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
         except Exception:
             continue
         try:

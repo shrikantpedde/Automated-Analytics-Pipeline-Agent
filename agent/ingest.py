@@ -10,6 +10,8 @@ from typing import Any
 import pandas as pd
 
 from .config import Settings
+from .excel_cache import EXCEL_CACHE_LOCK, pandas_sheet_cache_path, publish_cached_file, temporary_parquet_path
+from .excel_warnings import suppress_openpyxl_extension_warnings
 from .semantic_profile import profile_dataset
 from .validation import normalize_column_names, validate_frame
 
@@ -282,7 +284,23 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
             frame = pd.read_csv(path, sep="\t", encoding=extra["encoding"], low_memory=False)
             extra["delimiter"] = "\t"
     elif ext in {".xlsx", ".xlsm"}:
-        frame = pd.read_excel(path, sheet_name=sheet if sheet is not None else 0)
+        cache_path = pandas_sheet_cache_path(path, sheet)
+        frame = None
+        with EXCEL_CACHE_LOCK:
+            if cache_path.is_file():
+                try:
+                    frame = pd.read_parquet(cache_path)
+                except Exception:
+                    cache_path.unlink(missing_ok=True)
+            if frame is None:
+                with suppress_openpyxl_extension_warnings():
+                    frame = pd.read_excel(path, sheet_name=sheet if sheet is not None else 0)
+                temporary = temporary_parquet_path(cache_path)
+                try:
+                    frame.to_parquet(temporary, index=False)
+                    publish_cached_file(temporary, cache_path)
+                except Exception:
+                    temporary.unlink(missing_ok=True)
         # Strip trailing empty rows and columns
         frame = frame.dropna(how='all').dropna(axis=1, how='all')
         extra["sheet"] = sheet if sheet is not None else 0
