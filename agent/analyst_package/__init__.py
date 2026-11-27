@@ -1080,6 +1080,7 @@ def build_analyst_package(
         "Excel interactive dashboard": lambda: build_excel_dashboard(run_dir / "excel_interactive_dashboard.xlsx", ctx),
         "Executive insight report": lambda: build_executive_report(run_dir, ctx),
         "Analysis notebook": lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, analysis_csv),
+        "Executive presentation": lambda: _deck.build_deck(run_dir / "executive_presentation.pptx", ctx),
     }
     output_name_map = {
         "Excel workbook": "analysis_workbook.xlsx",
@@ -1087,6 +1088,7 @@ def build_analyst_package(
         "Structured dashboard payload": "dashboard_payload.json",
         "Excel interactive dashboard": "excel_interactive_dashboard.xlsx",
         "Analysis notebook": "analysis_notebook.ipynb",
+        "Executive presentation": "executive_presentation.pptx",
     }
     with ThreadPoolExecutor(max_workers=min(6, len(artifact_tasks))) as pool:
         futures = {pool.submit(guard, name, build): name for name, build in artifact_tasks.items()}
@@ -1113,8 +1115,10 @@ def build_analyst_package(
         retry_rep = guard("Executive insight report (retry)", lambda: build_executive_report(run_dir, ctx))
         if retry_rep:
             status["files"].extend(retry_rep)
-    if guard("Presentation", lambda: _deck.build_deck(run_dir / "executive_presentation.pptx", ctx)):
-        status["files"].append("executive_presentation.pptx")
+    presentation_path = run_dir / "executive_presentation.pptx"
+    if not presentation_path.is_file() or presentation_path.stat().st_size == 0:
+        if guard("executive_presentation.pptx (retry)", lambda: _deck.build_deck(presentation_path, ctx)):
+            status["files"].append("executive_presentation.pptx")
 
     # CSV evidence tables are already written in parallel with the chart phase.
     summary = {

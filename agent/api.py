@@ -57,7 +57,15 @@ from agent.config import Settings, load_settings
 
 from agent.emailer import parse_recipients, submit_email
 
-from agent.llm import LLMConfigurationError, LLMUpstreamError, answer_dataset_question, llm_configuration_error, verify_numeric_claims
+from agent.llm import (
+    LLMConfigurationError,
+    LLMUpstreamError,
+    NumericClaimVerificationError,
+    _harvest_all_context_numbers,
+    answer_dataset_question,
+    llm_configuration_error,
+    unverified_numeric_claims,
+)
 from agent.chat_context import (
     MAX_CONTEXT_CHARS,
     build_variation_summary_sql,
@@ -128,6 +136,7 @@ class ChatResponse(BaseModel):
     answer: str = ""
     provider: str = ""
     model: str | None = None
+    active_provider_model: str | None = None
     citations: list[str] = Field(default_factory=list)
     run_id: str | None = None
     session_id: str | None = None
@@ -332,6 +341,125 @@ def _summary_kpi_facts(summary: dict[str, Any]) -> list[dict[str, Any]]:
     return values
 
 
+def _verified_active_run_context_facts(context: Any) -> dict[str, Any]:
+    """Map the bounded active-run context into named facts for numeric verification.
+
+    Ask AI sends this context to the provider, so its aggregate values are valid
+    evidence too. Keep the verifier registry private to the server response path;
+    the public evidence list and API contract remain unchanged.
+    """
+    if not isinstance(context, dict):
+        return {}
+
+    # The complete object is already bounded by build_compact_dataset_context;
+    # copying it avoids silently dropping new numeric fields added to the model
+    # context in future versions.
+    facts: dict[str, Any] = copy.deepcopy(context)
+    # The named views below improve semantic matching, but keep the original
+    # numeric arrays too so no values are lost if a future context shape adds
+    # extra statistics or category columns.
+    facts["_original_active_run_context_fields"] = {
+        key: copy.deepcopy(context[key])
+        for key in ("schema", "numeric_statistics", "categorical_top_values")
+        if key in context
+    }
+    schema = context.get("schema")
+    if isinstance(schema, list):
+        facts["schema"] = {
+            str(column[0]): {"null_count": column[2]}
+            for column in schema
+            if isinstance(column, (list, tuple)) and len(column) >= 3 and column[0]
+        }
+
+    numeric_statistics = context.get("numeric_statistics")
+    if isinstance(numeric_statistics, list):
+        named_statistics: dict[str, dict[str, Any]] = {}
+        statistic_names = ("minimum", "maximum", "mean", "median")
+        for item in numeric_statistics:
+            if not isinstance(item, (list, tuple)) or not item or not item[0]:
+                continue
+            named_statistics[str(item[0])] = {
+                statistic_names[index]: item[index + 1]
+                for index in range(min(len(item) - 1, len(statistic_names)))
+            }
+        facts["numeric_statistics"] = named_statistics
+
+    categorical_top_values = context.get("categorical_top_values")
+    if isinstance(categorical_top_values, list):
+        named_categories: dict[str, Any] = {}
+        for item in categorical_top_values:
+            if not isinstance(item, (list, tuple)) or len(item) < 2 or not item[0]:
+                continue
+            named_categories[str(item[0])] = {
+                "top_values": [
+                    {"value": row[0], "count": row[1], "percent_of_rows": row[2]}
+                    for row in item[1]
+                    if isinstance(row, (list, tuple)) and len(row) >= 3
+                ] if isinstance(item[1], list) else [],
+            }
+        facts["categorical_top_values"] = named_categories
+
+    return facts
+
+
+_ASK_MONETARY_TERMS = re.compile(
+    r"\b(?:revenue|sales|amount|price|cost|profit|gmv|mrr|arr|fee|charge|balance|income|expense|"
+    r"salary|wage|payment|spend|budget|tax|refund|credit|debit|currency)\b",
+    re.IGNORECASE,
+)
+
+
+def _ask_context_uses_currency(question: str, live_query: Any) -> bool:
+    """Apply configured currency only when the Ask AI result is monetary."""
+    parts = [question]
+    if isinstance(live_query, dict):
+        columns = live_query.get("columns")
+        if isinstance(columns, list):
+            parts.extend(str(column) for column in columns)
+        plan = live_query.get("plan")
+        if isinstance(plan, dict):
+            parts.extend(str(plan.get(key) or "") for key in ("metric", "title"))
+    return bool(_ASK_MONETARY_TERMS.search(" ".join(parts)))
+
+
+_ASK_UNITLESS_TERMS = re.compile(
+    r"\b(?:count|counts|row|rows|record|records|entity|entities|customer|customers|"
+    r"rate|ratio|percent|percentage|pct|share|flag|binary|probability|score|age|days|"
+    r"quantity|quantities|units|rank|index|year|month)\b",
+    re.IGNORECASE,
+)
+
+
+def _ask_result_currency_is_safe(query_result: Any) -> bool:
+    """Use a currency display only when every numeric output column is unit-safe."""
+    if not isinstance(query_result, dict):
+        return False
+    columns = query_result.get("columns")
+    rows = query_result.get("rows")
+    if not isinstance(columns, list) or not isinstance(rows, list):
+        return False
+    has_monetary_column = False
+    for index, raw_column in enumerate(columns):
+        column = str(raw_column)
+        values = [
+            row.get(raw_column) if isinstance(row, dict)
+            else row[index] if isinstance(row, (list, tuple)) and index < len(row)
+            else None
+            for row in rows
+        ]
+        if not any(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+            continue
+        if _ASK_MONETARY_TERMS.search(column):
+            has_monetary_column = True
+            continue
+        if _ASK_UNITLESS_TERMS.search(column):
+            continue
+        # Unknown numeric columns stay unitless rather than inheriting a
+        # dataset-wide DATAPILOT_CURRENCY setting.
+        return False
+    return has_monetary_column
+
+
 _ASK_EXECUTIVE_DETAIL_RE = _ASK_SQL_SIGNAL = re.compile(
     r"\b(?:how\s+many|number\s+of|where|with|whose|that|from|in|for|among|above|below|over|under|"
     r"greater\s+than|less\s+than|at\s+least|at\s+most|between|equal(?:s)?|"
@@ -494,6 +622,7 @@ _ASK_QUERY_DEFERRAL = re.compile(
     r"to calculate .{0,80}(?:run|query|filter))\b",
     re.IGNORECASE,
 )
+_TRANSIENT_PROVIDER_STATUSES = frozenset({408, 500, 502, 503, 504})
 
 
 def _ask_schema_columns(compact_context: dict[str, Any]) -> list[dict[str, str]]:
@@ -584,6 +713,17 @@ def _ask_query_context(
     return encoded
 
 
+def _log_rejected_numeric_tokens(source: str, run_id: str, tokens: list[str]) -> None:
+    if tokens:
+        safe_tokens = ", ".join(repr(token[:40]) for token in tokens[:8])
+        logger.warning(
+            "%s rejected unverified numeric token(s) for run %s: %s",
+            source,
+            run_id,
+            safe_tokens,
+        )
+
+
 def _deterministic_chat_fallback(
     run_id: str,
     evidence: dict[str, Any] | None,
@@ -597,9 +737,44 @@ def _deterministic_chat_fallback(
         if isinstance(item, dict) and isinstance(item.get("facts"), dict)
     ]
     live = next((item for item in items if item.get("label") == "Live DuckDB analytical query result"), None)
-    selected = live or next(
-        (item for item in items if item.get("facts") and item.get("label") not in {"Pipeline cleaning, deduplication, and row retention audit"}),
-        None,
+    candidates = [
+        item for item in items
+        if item.get("facts") and item.get("label") not in {"Pipeline cleaning, deduplication, and row retention audit"}
+    ]
+    stopwords = {
+        "what", "how", "is", "are", "the", "total", "show", "which", "for", "in", "of", "a", "an",
+        "and", "much", "many", "does", "with", "by", "to", "from", "was", "were", "give", "me",
+    }
+
+    def tokens(value: str) -> set[str]:
+        words = re.findall(r"[a-z]+", value.casefold())
+        return {
+            word[:-3] + "y" if len(word) > 4 and word.endswith("ies")
+            else word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is"))
+            else word
+            for word in words
+        }
+
+    question_tokens = tokens(question) - stopwords
+
+    def evidence_terms(value: Any) -> set[str]:
+        terms: set[str] = set()
+        if isinstance(value, dict):
+            for child_key, child in value.items():
+                terms.update(tokens(str(child_key)))
+                if str(child_key).casefold() in {"field", "metric", "measure", "name", "label", "dimension"} and isinstance(child, str):
+                    terms.update(tokens(child))
+                elif isinstance(child, (dict, list, tuple)):
+                    terms.update(evidence_terms(child))
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                terms.update(evidence_terms(child))
+        return terms
+
+    selected = live or max(
+        candidates,
+        key=lambda item: len(question_tokens & (tokens(str(item.get("label") or "")) | evidence_terms(item.get("facts", {})))),
+        default=None,
     )
     citations: list[str] = []
     if selected:
@@ -615,12 +790,23 @@ def _deterministic_chat_fallback(
                     "title": facts.get("title"),
                     "unit_hint": facts.get("unit_hint"),
                 }
+                result_uses_currency = (
+                    _ask_context_uses_currency(question, facts)
+                    and _ask_result_currency_is_safe(facts)
+                )
+                if not result_uses_currency:
+                    # Dataset-level DATAPILOT_CURRENCY must not decorate ratios,
+                    # flags, or other non-monetary SQL columns.
+                    plan_meta = {**plan_meta, "unit_hint": ""}
                 formatted = format_deterministic_analyst_response(
                     question or str(facts.get("title") or ""),
                     query_result=facts,
                     query_plan=plan_meta,
                     evidence_id=evidence_id or "E1",
-                    context_data={"currency": (evidence or {}).get("currency")},
+                    context_data=(
+                        {"currency": (evidence or {}).get("currency")}
+                        if result_uses_currency else None
+                    ),
                 )
                 if formatted:
                     return {
@@ -1801,14 +1987,21 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         compact_context = copy.deepcopy(compact_context)
         evidence = json.loads(json.dumps(evidence, ensure_ascii=False, allow_nan=False))
         run_context = _cached_ask_run_context(*_ask_cache_scope(run_dir), str(run_dir), metadata_fingerprint)
-        relational = run_context["relational_analysis"]
+        relational = run_context.get("relational_analysis") or {}
+        summary = run_context.get("analysis_summary") or {}
         currency = relational.get("currency") if isinstance(relational, dict) else None
-        if isinstance(currency, dict) and currency.get("code"):
-            evidence["currency"] = currency
-            if isinstance(compact_context.get("context"), dict):
-                compact_context["context"]["currency"] = currency
-            if evidence.get("evidence"):
-                evidence["evidence"][0].setdefault("facts", {})["currency_code"] = currency["code"]
+        if not isinstance(currency, dict) or not currency.get("code"):
+            context_currency = compact_context.get("context", {}).get("currency")
+            currency = context_currency if isinstance(context_currency, dict) else None
+        if (not isinstance(currency, dict) or not currency.get("code")) and isinstance(summary, dict):
+            summary_currency = summary.get("currency")
+            if isinstance(summary_currency, dict) and summary_currency.get("code"):
+                currency = summary_currency
+            elif summary.get("currency_code"):
+                currency = {"code": str(summary["currency_code"])}
+        from .currency import dashboard_currency
+        currency = dashboard_currency(currency if isinstance(currency, dict) else None)
+        evidence["currency"] = currency
         summary_kpis = _summary_kpi_facts(run_context["analysis_summary"])
         if summary_kpis:
             evidence.setdefault("evidence", []).append({
@@ -1904,7 +2097,35 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 "facts": live_facts,
             })
         evidence = filter_internal_agent_columns(evidence)
+        evidence["_verified_active_run_context"] = _verified_active_run_context_facts(
+            compact_context.get("context")
+        )
+        if isinstance(compact_context.get("context"), dict):
+            if _ask_context_uses_currency(question, live_query):
+                compact_context["context"]["currency"] = {
+                    **currency,
+                    "usage": "Apply only to monetary measures; counts, ratios, rates, and flags are unitless.",
+                }
+            else:
+                compact_context["context"].pop("currency", None)
         provider_context = context_with_question_evidence(compact_context["context"], evidence)
+        try:
+            prompt_context = json.loads(provider_context)
+        except (TypeError, json.JSONDecodeError):
+            prompt_context = provider_context
+        verification_payload = {
+            "active_run_context": compact_context.get("context"),
+            "prompt_context": prompt_context,
+            "query_result": live_query,
+            "live_query": live_query,
+            "evidence": evidence.get("evidence", []),
+            "question": question,
+        }
+        evidence["_verified_prompt_numeric_context"] = verification_payload
+        evidence["_verified_numeric_values"] = [
+            format(value, "f")
+            for value in sorted(_harvest_all_context_numbers(verification_payload))
+        ]
     except FileNotFoundError:
         return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
     except Exception:
@@ -1978,6 +2199,14 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                     reason="The configured language model is rate-limited or unavailable.",
                     question=question,
                 )
+            except NumericClaimVerificationError as legacy_error:
+                _log_rejected_numeric_tokens("Ask AI provider", run_dir.name, legacy_error.tokens)
+                result = _deterministic_chat_fallback(
+                    run_dir.name,
+                    evidence,
+                    reason="The model returned a numerical claim that could not be verified; using stored run evidence.",
+                    question=question,
+                )
             except (LLMConfigurationError, ValueError) as legacy_error:
                 logger.warning("Ask AI answer generation failed for run %s: %s", run_dir.name, legacy_error)
                 result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
@@ -2027,8 +2256,12 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
 
     # Numeric guard: reject answers with hallucinated numbers not found in evidence.
     # Use allow_rounding=True to permit human-readable K/M/B formatting and normal rounding.
-    if result.get("provider") != "local-deterministic-sql" and not verify_numeric_claims(answer_without_citations, evidence, allow_rounding=True):
+    rejected_tokens = unverified_numeric_claims(
+        answer_without_citations, evidence, allow_rounding=True, question=question,
+    )
+    if result.get("provider") != "local-deterministic-sql" and rejected_tokens:
         logger.warning("Rejected an LLM answer with numeric claims not verified by active-run evidence for run %s", run_dir.name)
+        _log_rejected_numeric_tokens("Ask AI", run_dir.name, rejected_tokens)
         result = _deterministic_chat_fallback(
             run_dir.name,
             filter_internal_agent_columns(evidence),
@@ -2042,6 +2275,10 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         "answer": answer,
         "provider": str(result.get("provider") or "configured provider"),
         "model": result.get("model"),
+        "active_provider_model": str(
+            result.get("active_provider_model")
+            or f"{result.get('provider') or 'configured provider'}:{result.get('model') or 'unknown'}"
+        ),
         "citations": cited_ids,
         "run_id": run_dir.name,
         "session_id": run_dir.name,
@@ -2305,8 +2542,10 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             first_id = sorted(evidence_ids, key=lambda value: int(value[1:]) if value[1:].isdigit() else 999)[0]
             answer = answer.rstrip() + f" [{first_id}]"
             citations = [first_id]
-        if result.get("provider") != "local-deterministic-sql" and not verify_numeric_claims(answer, evidence, allow_rounding=True):
+        rejected_tokens = unverified_numeric_claims(answer, evidence, allow_rounding=True, question=question)
+        if result.get("provider") != "local-deterministic-sql" and rejected_tokens:
             logger.warning("Numeric claim in Groq Ask AI answer not verified for run %s", run_dir.name)
+            _log_rejected_numeric_tokens("Groq Ask AI", run_dir.name, rejected_tokens)
             live_evidence = next((item for item in evidence.get("evidence", []) if item.get("label") == "Live DuckDB analytical query result"), None)
             if query_result and query_result.get("status") == "ok" and live_evidence:
                 answer = _ask_result_fallback(query_result, str(live_evidence.get("id") or "E1"))
@@ -2338,8 +2577,30 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
         )
     except LLMConfigurationError as exc:
         return _ask_error(503, "llm_not_configured", str(exc))
+    except NumericClaimVerificationError as exc:
+        _log_rejected_numeric_tokens("Gemini/provider Ask AI", run_dir.name, exc.tokens)
+        fallback = _deterministic_chat_fallback(
+            run_dir.name,
+            evidence,
+            reason="The model returned a numerical claim that could not be verified; using stored run evidence.",
+            question=question,
+        )
+        return {**fallback, "run_id": run_dir.name, "evidence": evidence.get("evidence", [])}
     except LLMUpstreamError as exc:
         logger.warning("Ask AI provider error for run %s: %s", request.run_id, exc.code)
+        if exc.status_code in _TRANSIENT_PROVIDER_STATUSES:
+            logger.info(
+                "Ask AI provider returned transient HTTP %s for run %s; using deterministic evidence fallback.",
+                exc.status_code,
+                run_dir.name,
+            )
+            fallback = _deterministic_chat_fallback(
+                run_dir.name,
+                evidence,
+                reason="The language model is temporarily unavailable; using verified run evidence.",
+                question=question,
+            )
+            return {**fallback, "run_id": run_dir.name, "evidence": evidence.get("evidence", [])}
         return _ask_error(
             502,
             exc.code,

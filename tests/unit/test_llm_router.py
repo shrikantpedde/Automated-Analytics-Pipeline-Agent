@@ -10,11 +10,28 @@ from agent.config import Settings
 from agent.llm import verify_numeric_claims
 from agent.llm_router import (
     ChatProviderError,
-    GROQ_MODEL_FALLBACKS,
+    GROQ_CHAT_MODEL_FALLBACKS,
+    clear_provider_cooldowns,
+    configured_provider_credentials,
+    max_output_tokens_for_model,
     deterministic_local_answer,
     generate_readonly_sql,
     route_dataset_chat,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_provider_cooldowns(monkeypatch):
+    clear_provider_cooldowns()
+    for variable in (
+        "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
+        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
+        "CLOUDFLARE_ACCOUNT_ID",
+    ):
+        monkeypatch.setenv(variable, "")
+    yield
+    clear_provider_cooldowns()
 
 
 def _http_error(status_code: int) -> httpx.HTTPStatusError:
@@ -26,19 +43,19 @@ def _http_error(status_code: int) -> httpx.HTTPStatusError:
 def test_groq_advances_through_configured_model_fallbacks_on_404(monkeypatch):
     import agent.llm_router as router
 
-    settings = Settings(groq_api_key="configured")
+    settings = Settings(groq_api_key="configured", groq_model=GROQ_CHAT_MODEL_FALLBACKS[0])
     attempted: list[str] = []
 
     async def fake_groq(_question, _context, _settings, model=None):
         attempted.append(model)
-        if len(attempted) < len(GROQ_MODEL_FALLBACKS):
+        if len(attempted) < len(GROQ_CHAT_MODEL_FALLBACKS):
             raise _http_error(404)
         return "A concise answer [E1].", model
 
     monkeypatch.setattr(router, "_groq_answer", fake_groq)
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings))
 
-    assert attempted == list(GROQ_MODEL_FALLBACKS)
+    assert attempted == list(dict.fromkeys(("openai/gpt-oss-20b", *GROQ_CHAT_MODEL_FALLBACKS)))
     assert result["provider"] == "groq"
     assert result["model"] == "qwen/qwen3.8-27b"
 
@@ -80,10 +97,10 @@ def test_groq_answers_dataset_questions_with_full_context(monkeypatch, question)
     assert calls == [(question, json.loads(context))]
 
 
-def test_groq_rate_limit_retries_then_uses_next_model(monkeypatch):
+def test_groq_rate_limit_rotates_without_retrying_same_model(monkeypatch):
     import agent.llm_router as router
 
-    settings = Settings(groq_api_key="configured")
+    settings = Settings(groq_api_key="configured", groq_model=GROQ_CHAT_MODEL_FALLBACKS[0])
     groq_attempts: list[str] = []
     ollama_calls: list[bool] = []
 
@@ -99,13 +116,117 @@ def test_groq_rate_limit_retries_then_uses_next_model(monkeypatch):
     monkeypatch.setattr(router, "_ollama_answer", ollama)
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings))
 
-    assert groq_attempts == [
-        model
-        for model in GROQ_MODEL_FALLBACKS
-        for _ in range(2)
-    ]
+    assert groq_attempts == list(dict.fromkeys(("openai/gpt-oss-20b", *GROQ_CHAT_MODEL_FALLBACKS)))
     assert ollama_calls == [True]
     assert result["provider"] == "ollama"
+
+
+def test_multi_key_provider_waterfall_rotates_to_gemini_without_sleep(monkeypatch):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("GROQ_API_KEYS", "groq-key-one,\ngroq-key-two")
+    monkeypatch.setenv("GEMINI_API_KEYS", "gemini-key-one")
+    attempted: list[tuple[str, str]] = []
+
+    class QuotaLimited(Exception):
+        status_code = 429
+        code = 429
+
+    async def groq(_question, _context, keyed_settings, model=None):
+        key = keyed_settings.groq_api_key
+        attempted.append(("groq", key))
+        raise QuotaLimited("TPD daily quota exhausted")
+
+    async def gemini(_question, _context, candidate):
+        attempted.append(("gemini", candidate.api_key))
+        return "Verified answer [E1].", candidate.model
+
+    monkeypatch.setattr(router, "_groq_answer", groq)
+    monkeypatch.setattr(router, "_gemini_answer", gemini)
+    monkeypatch.setattr(asyncio, "sleep", lambda *_args: pytest.fail("provider rotation must not sleep"))
+
+    result = asyncio.run(route_dataset_chat(
+        "Question?", "{}", Settings(llm_provider="groq", groq_api_key=""), allow_ollama=False,
+    ))
+
+    assert attempted[:2] == [("groq", "groq-key-one"), ("groq", "groq-key-two")]
+    assert attempted[2] == ("gemini", "gemini-key-one")
+    assert result["provider"] == "gemini"
+    assert result["active_provider_model"] == f"gemini:{result['model']}"
+
+
+def test_qwen_ask_output_limit_is_capped_at_800_tokens():
+    assert max_output_tokens_for_model("qwen/qwen3.8-27b", ask_ai=True, requested=1024) == 800
+
+
+def test_provider_key_discovery_reads_plural_settings_and_prioritizes_selected_provider():
+    settings = Settings(
+        llm_provider="openrouter",
+        groq_api_keys="groq-one\ngroq-two",
+        gemini_api_keys="gemini-one",
+        openrouter_api_keys="router-one, router-two",
+        openai_api_keys="openai-one",
+        groq_api_key="",
+        gemini_api_key="",
+        openrouter_api_key="",
+        openai_api_key="",
+    )
+    credentials = configured_provider_credentials(settings, environ={})
+
+    assert [(item.provider, item.api_key) for item in credentials] == [
+        ("openrouter", "router-one"),
+        ("openrouter", "router-two"),
+        ("groq", "groq-one"),
+        ("groq", "groq-two"),
+        ("gemini", "gemini-one"),
+        ("openai", "openai-one"),
+    ]
+    assert "router-one" not in repr(credentials)
+
+
+def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("NVIDIA_API_KEYS", "nvidia-key-one")
+    monkeypatch.setenv("CLOUDFLARE_API_KEYS", "cloudflare-key-one")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "cf-account-one")
+    settings = Settings(
+        llm_provider="nvidia", llm_model="",
+        groq_api_keys="",
+        groq_api_key="", gemini_api_key="", openrouter_api_key="", openai_api_key="",
+        nvidia_api_key="", cloudflare_api_key="", cloudflare_account_id="",
+    )
+    candidates = router.provider_model_candidates(settings)
+    assert [(item.provider, item.model) for item in candidates[:4]] == [
+        ("nvidia", "meta/llama-3.3-70b-instruct"),
+        ("nvidia", "qwen/qwen2.5-72b-instruct"),
+        ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+        ("cloudflare", "@cf/qwen/qwen2.5-72b-instruct"),
+    ]
+    assert candidates[2].base_url == (
+        "https://api.cloudflare.com/client/v4/accounts/cf-account-one/ai/v1"
+    )
+
+    attempted: list[tuple[str, str]] = []
+
+    async def fake_openai_compatible(provider, _question, _context, candidate):
+        attempted.append((provider, candidate.model))
+        if provider == "nvidia":
+            raise _http_error(429)
+        return "Verified response [E1].", candidate.model
+
+    monkeypatch.setattr(router, "_openai_compatible_answer", fake_openai_compatible)
+    monkeypatch.setattr(asyncio, "sleep", lambda *_args: pytest.fail("provider rotation must not sleep"))
+    result = asyncio.run(route_dataset_chat(
+        "Question?", "{}", settings, allow_ollama=False,
+    ))
+
+    assert attempted == [
+        ("nvidia", "meta/llama-3.3-70b-instruct"),
+        ("nvidia", "qwen/qwen2.5-72b-instruct"),
+        ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+    ]
+    assert result["provider"] == "cloudflare"
 
 
 def test_router_returns_clear_local_guidance_when_offline_fallback_returns_none(monkeypatch):
@@ -158,6 +279,64 @@ def test_readonly_sql_generation_passes_schema_and_repair_error_to_groq(monkeypa
     assert "Counrty" in calls[0][2]
 
 
+def test_gpt_oss_sql_generation_retries_without_rejected_json_mode(monkeypatch):
+    import agent.llm_router as router
+
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, *, body=None, text=""):
+            self.status_code = status_code
+            self.is_error = status_code >= 400
+            self.reason_phrase = "Bad Request" if self.is_error else "OK"
+            self._body = body
+            self.text = text
+            self.request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+
+        def json(self):
+            if self._body is None:
+                raise ValueError("no JSON body")
+            return self._body
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, _url, *, headers, json):
+            calls.append({**json, "messages": [dict(message) for message in json["messages"]]})
+            if len(calls) == 1:
+                return FakeResponse(
+                    400,
+                    body={"error": {"message": "Failed to validate JSON response format."}},
+                    text="Failed to validate JSON response format.",
+                )
+            return FakeResponse(200, body={"model": "openai/gpt-oss-20b", "choices": [{
+                "message": {"content": 'Here is the query:\n```json\n{"sql":"SELECT COUNT(*) FROM active_dataset"}\n```'},
+            }]})
+
+    monkeypatch.setattr(router.httpx, "AsyncClient", FakeAsyncClient)
+    sql, model = asyncio.run(router._groq_sql(
+        "How many rows?",
+        json.dumps({"table_name": "active_dataset", "columns": [{"name": "id", "type": "INTEGER"}]}),
+        Settings(groq_api_key="configured"),
+        model="openai/gpt-oss-20b",
+    ))
+
+    assert sql == "SELECT COUNT(*) FROM active_dataset"
+    assert model == "openai/gpt-oss-20b"
+    assert len(calls) == 2
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in calls[1]
+    assert "JSON" in calls[0]["messages"][0]["content"]
+    assert "exact column names" in calls[0]["messages"][0]["content"]
+
+
 def test_groq_only_route_uses_deterministic_fallback_without_ollama(monkeypatch):
     import agent.llm_router as router
 
@@ -173,7 +352,7 @@ def test_groq_only_route_uses_deterministic_fallback_without_ollama(monkeypatch)
     result = asyncio.run(route_dataset_chat(
         "How many rows?",
         json.dumps({"question_evidence": [{"id": "E1", "facts": {"row_count": 4}}]}),
-        Settings(groq_api_key=""),
+        Settings(groq_api_key="", groq_api_keys=""),
         allow_ollama=False,
     ))
 

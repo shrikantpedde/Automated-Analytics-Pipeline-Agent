@@ -1,8 +1,7 @@
-"""Async Groq-to-Ollama chat routing and response cache."""
+"""Async multi-provider chat routing, cooldown management, and response cache."""
 from __future__ import annotations
 
 import hashlib
-import asyncio
 import json
 import logging
 import math
@@ -11,8 +10,8 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 import httpx
 
@@ -25,6 +24,230 @@ GROQ_MODEL_FALLBACKS = (
     "openai/gpt-oss-120b",
     "qwen/qwen3.8-27b",
 )
+GROQ_CHAT_MODEL_FALLBACKS = (
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+)
+GROQ_CHAT_MAX_COMPLETION_TOKENS = 800
+ASK_MAX_OUTPUT_TOKENS = 800
+
+PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
+    "groq": GROQ_CHAT_MODEL_FALLBACKS,
+    "gemini": ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"),
+    "openrouter": (
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "google/gemini-2.0-flash-exp:free",
+        "qwen/qwen-2.5-72b-instruct:free",
+    ),
+    "openai": ("gpt-4o-mini",),
+    "nvidia": ("meta/llama-3.3-70b-instruct", "qwen/qwen2.5-72b-instruct"),
+    "cloudflare": (
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "@cf/qwen/qwen2.5-72b-instruct",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ProviderCredential:
+    provider: str
+    api_key: str = field(repr=False)
+    base_url: str = ""
+
+    @property
+    def key_hash(self) -> str:
+        return hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ProviderModelCandidate:
+    provider: str
+    api_key: str = field(repr=False)
+    model: str
+    base_url: str = ""
+
+    @property
+    def key_hash(self) -> str:
+        return hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()
+
+
+_PROVIDER_KEY_FIELDS = {
+    "groq": ("GROQ_API_KEYS", "GROQ_API_KEY", "groq_api_keys", "groq_api_key"),
+    "gemini": ("GEMINI_API_KEYS", "GEMINI_API_KEY", "gemini_api_keys", "gemini_api_key"),
+    "openrouter": ("OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "openrouter_api_keys", "openrouter_api_key"),
+    "openai": ("OPENAI_API_KEYS", "OPENAI_API_KEY", "openai_api_keys", "openai_api_key"),
+    "nvidia": ("NVIDIA_API_KEYS", "NVIDIA_API_KEY", "nvidia_api_keys", "nvidia_api_key"),
+    "cloudflare": ("CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY", "cloudflare_api_keys", "cloudflare_api_key"),
+}
+_PROVIDER_ORDER = ("groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai")
+_COOLDOWN_LOCK = threading.RLock()
+_PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
+
+
+def _split_api_keys(value: Any) -> list[str]:
+    if not isinstance(value, str) or not value.strip():
+        return []
+    values = [item.strip().strip("\"'") for item in re.split(r"[,\r\n]+", value)]
+    return list(dict.fromkeys(item for item in values if item))
+
+
+def configured_provider_credentials(
+    settings: Settings,
+    environ: Mapping[str, str] | None = None,
+) -> list[ProviderCredential]:
+    """Discover every configured supported provider/key pair without logging secrets."""
+    env = os.environ if environ is None else environ
+    preferred = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
+    order = ([preferred] if preferred in _PROVIDER_KEY_FIELDS else []) + [
+        provider for provider in _PROVIDER_ORDER if provider != preferred
+    ]
+    result: list[ProviderCredential] = []
+    for provider in order:
+        plural_env, singular_env, plural_setting, singular_setting = _PROVIDER_KEY_FIELDS[provider]
+        fields_set = getattr(settings, "model_fields_set", set())
+        plural_value = str(getattr(settings, plural_setting, "") or "").strip()
+        singular_value = str(getattr(settings, singular_setting, "") or "").strip()
+        plural_keys = _split_api_keys(env.get(plural_env, "") or plural_value)
+        if plural_keys:
+            keys = plural_keys
+        elif singular_setting in fields_set:
+            # An explicit empty value disables this provider even if another
+            # ambient singleton key exists in the process environment.
+            keys = [singular_value] if singular_value else []
+        else:
+            keys = _split_api_keys(singular_value)
+            keys.extend(_split_api_keys(env.get(singular_env, "")))
+        seen: set[str] = set()
+        for key in keys:
+            if key in seen:
+                continue
+            seen.add(key)
+            if provider == "cloudflare":
+                account_id = str(env.get("CLOUDFLARE_ACCOUNT_ID", "") or settings.cloudflare_account_id).strip()
+                if not account_id:
+                    logger.debug("Skipping Cloudflare key candidate because CLOUDFLARE_ACCOUNT_ID is not configured.")
+                    continue
+            if provider == "groq":
+                base_url = str(getattr(settings, "groq_base_url", "") or "https://api.groq.com/openai/v1")
+            elif provider == "openrouter":
+                base_url = env.get("OPENROUTER_BASE_URL", settings.openrouter_base_url)
+            elif provider == "openai":
+                base_url = env.get("OPENAI_BASE_URL", settings.openai_base_url)
+            elif provider == "nvidia":
+                base_url = env.get("NVIDIA_BASE_URL", settings.nvidia_base_url)
+            elif provider == "cloudflare":
+                base_url = env.get("CLOUDFLARE_BASE_URL", settings.cloudflare_base_url)
+                base_url = base_url.replace("{account_id}", account_id)
+            else:
+                base_url = env.get("GEMINI_BASE_URL", settings.gemini_base_url)
+            result.append(ProviderCredential(provider=provider, api_key=key, base_url=base_url.rstrip("/")))
+    return result
+
+
+def provider_models(
+    provider: str,
+    settings: Settings,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return a provider's preferred configured model followed by its safe pool."""
+    env = os.environ if environ is None else environ
+    env_names = {
+        "groq": "GROQ_MODEL",
+        "gemini": "GEMINI_MODEL",
+        "openrouter": "OPENROUTER_MODEL",
+        "openai": "OPENAI_MODEL",
+        "nvidia": "NVIDIA_MODEL",
+        "cloudflare": "CLOUDFLARE_MODEL",
+    }
+    fields_set = getattr(settings, "model_fields_set", set())
+    preferred = str(env.get(env_names[provider], "") or "").strip()
+    if provider == "groq":
+        if "groq_model" in fields_set:
+            preferred = str(getattr(settings, "groq_model", "") or "").strip()
+    elif provider in {"openai", "gemini", "openrouter"} and "llm_model" in fields_set and settings.llm_provider == provider:
+        preferred = str(settings.llm_model or "").strip()
+    pool = PROVIDER_MODEL_POOLS[provider]
+    return tuple(dict.fromkeys(([preferred] if preferred else []) + list(pool)))
+
+
+def provider_model_candidates(
+    settings: Settings,
+    environ: Mapping[str, str] | None = None,
+) -> list[ProviderModelCandidate]:
+    """Expand discovered credentials into deterministic provider/key/model attempts."""
+    candidates: list[ProviderModelCandidate] = []
+    for credential in configured_provider_credentials(settings, environ):
+        for model in provider_models(credential.provider, settings, environ):
+            candidates.append(ProviderModelCandidate(
+                provider=credential.provider,
+                api_key=credential.api_key,
+                model=model,
+                base_url=credential.base_url,
+            ))
+    return candidates
+
+
+def clear_provider_cooldowns() -> None:
+    """Clear in-memory provider cooldowns; primarily useful for isolated tests."""
+    with _COOLDOWN_LOCK:
+        _PROVIDER_MODEL_COOLDOWNS.clear()
+
+
+def provider_model_cooling(candidate: ProviderModelCandidate) -> bool:
+    key = (candidate.provider, candidate.key_hash, candidate.model)
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        until = _PROVIDER_MODEL_COOLDOWNS.get(key, 0.0)
+        if until <= now:
+            _PROVIDER_MODEL_COOLDOWNS.pop(key, None)
+            return False
+        return True
+
+
+def _provider_cooldown_policy(error: Exception) -> tuple[float, bool]:
+    status = _provider_status(error)
+    message = str(error).casefold()
+    if status == 429:
+        quota = any(term in message for term in ("tokens per day", "tpd", "daily", "quota", "resource exhausted"))
+        return (900.0 if quota else 60.0), quota
+    if status in {401, 403}:
+        return 3600.0, True
+    if (
+        status in {503, 504}
+        or isinstance(error, (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError))
+        or "timeout" in type(error).__name__.casefold()
+        or "timed out" in message
+    ):
+        return 60.0, False
+    return 0.0, False
+
+
+def cool_provider_candidate(
+    candidate: ProviderModelCandidate,
+    error: Exception,
+    settings: Settings,
+    environ: Mapping[str, str] | None = None,
+) -> float:
+    """Mark a failed model, or all models for a key on key-wide quota/auth errors."""
+    seconds, key_wide = _provider_cooldown_policy(error)
+    if seconds <= 0:
+        return 0.0
+    until = time.monotonic() + seconds
+    models = provider_models(candidate.provider, settings, environ) if key_wide else (candidate.model,)
+    with _COOLDOWN_LOCK:
+        for model in models:
+            _PROVIDER_MODEL_COOLDOWNS[(candidate.provider, candidate.key_hash, model)] = until
+    return seconds
+
+
+def max_output_tokens_for_model(model: str, *, ask_ai: bool = False, requested: int = 2400) -> int:
+    """Apply conservative per-request limits, including Groq Qwen's 800-token cap."""
+    limit = min(max(1, int(requested)), ASK_MAX_OUTPUT_TOKENS) if ask_ai else max(1, int(requested))
+    if "qwen" in (model or "").casefold():
+        limit = min(limit, GROQ_CHAT_MAX_COMPLETION_TOKENS)
+    return limit
 
 SYSTEM_PROMPT = (
     "You are DataPilot AI, a conversational Lead Data Analyst. Answer the exact question directly in your first sentence, "
@@ -54,7 +277,8 @@ SQL_SYSTEM_PROMPT = (
     "metric using LIMIT 5. "
     "Use the supplied categorical samples as exact values for valid WHERE clauses, and verified summary only to interpret "
     "the question; never invent a field or category value. "
-    "Return JSON only as {\"sql\":\"SELECT ...\"}. Return {\"sql\":null} only when no live data query is needed "
+    "Return valid JSON only. The JSON object must contain exactly one key, `sql`, whose value is either a SQL string or JSON null. "
+    "For example: {\"sql\":\"SELECT ...\"}. Return {\"sql\":null} only when no live data query is needed "
     "or the requested result cannot be computed from the listed schema. Never include comments, semicolons, markdown, "
     "write statements, external file functions, or any relation other than the supplied table."
 )
@@ -139,8 +363,17 @@ def _answer_text(raw: str) -> str:
     raise ValueError("The provider response JSON must contain a string `answer` field.")
 
 
-async def _groq_answer(question: str, context_json: str, settings: Settings, model: str | None = None) -> tuple[str, str]:
-    headers = {"Authorization": f"Bearer {settings.groq_api_key.strip()}", "Content-Type": "application/json"}
+async def _groq_answer(
+    question: str,
+    context_json: str,
+    settings: Settings,
+    model: str | None = None,
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+) -> tuple[str, str]:
+    selected_key = (api_key if api_key is not None else settings.groq_api_key).strip()
+    headers = {"Authorization": f"Bearer {selected_key}", "Content-Type": "application/json"}
     try:
         ctx = json.loads(context_json)
     except (TypeError, json.JSONDecodeError):
@@ -163,15 +396,19 @@ async def _groq_answer(question: str, context_json: str, settings: Settings, mod
             )},
         ],
         "temperature": 0.1,
-        "max_completion_tokens": 1024,
+        "max_completion_tokens": max_output_tokens_for_model(selected_model, ask_ai=True),
         "response_format": {"type": "json_object"},
     }
     timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(settings.groq_base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
-        # If json mode failed validation (truncated or strict schema), retry once without response_format constraint
-        if response.status_code == 400 and "json_validate_failed" in response.text:
-            logger.warning("Groq json_validate_failed for %s; retrying without response_format constraint", selected_model)
+        response = await client.post((base_url or settings.groq_base_url).rstrip("/") + "/chat/completions", headers=headers, json=payload)
+        # Some Groq model families reject JSON mode despite accepting the same
+        # prompt as ordinary text. Retry that request once without the mode.
+        if response.status_code == 400 and any(
+            marker in response.text.casefold()
+            for marker in ("json_validate_failed", "failed to validate json", "response_format", "json_object")
+        ):
+            logger.warning("Groq rejected JSON mode for %s; retrying with text extraction", selected_model)
             payload.pop("response_format", None)
             response = await client.post(settings.groq_base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
     if response.is_error:
@@ -186,6 +423,93 @@ async def _groq_answer(question: str, context_json: str, settings: Settings, mod
     except ValueError as exc:
         raise ValueError("Groq returned a non-JSON response.") from exc
     return _parse_answer(body), str(body.get("model") or payload["model"])
+
+
+async def _openai_compatible_answer(
+    provider: str,
+    question: str,
+    context_json: str,
+    candidate: ProviderModelCandidate,
+) -> tuple[str, str]:
+    headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
+    try:
+        context = json.loads(context_json or "{}")
+    except (TypeError, json.JSONDecodeError):
+        context = {"unparsed_context": str(context_json or "")[:12000]}
+    payload = {
+        "model": candidate.model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps({"question": question, "dataset_context": context}, ensure_ascii=False)},
+        ],
+        "temperature": 0.1,
+        "max_tokens": max_output_tokens_for_model(candidate.model, ask_ai=True),
+        "response_format": {"type": "json_object"},
+    }
+    timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
+        if response.status_code == 400 and any(token in response.text.casefold() for token in ("response_format", "json_object", "json mode")):
+            payload.pop("response_format", None)
+            response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
+    if response.is_error:
+        raise _http_provider_error(provider, response)
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise ValueError(f"{provider} returned a non-JSON response.") from exc
+    return _parse_answer(body), str(body.get("model") or candidate.model)
+
+
+async def _gemini_answer(
+    question: str,
+    context_json: str,
+    candidate: ProviderModelCandidate,
+) -> tuple[str, str]:
+    headers = {"x-goog-api-key": candidate.api_key, "Content-Type": "application/json"}
+    try:
+        context = json.loads(context_json or "{}")
+    except (TypeError, json.JSONDecodeError):
+        context = {}
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": json.dumps({"question": question, "dataset_context": context}, ensure_ascii=False)}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "maxOutputTokens": max_output_tokens_for_model(candidate.model, ask_ai=True),
+            "temperature": 0.1,
+        },
+    }
+    url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
+    timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.post(url, headers=headers, json=payload)
+    if response.is_error:
+        raise _http_provider_error("gemini", response)
+    try:
+        body = response.json()
+        content = body["candidates"][0]["content"]["parts"]
+        raw = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Gemini returned an invalid generateContent response.") from exc
+    answer = _answer_text(raw)
+    if not answer:
+        raise ValueError("Gemini returned an empty chat answer.")
+    return answer, candidate.model
+
+
+def _http_provider_error(provider: str, response: httpx.Response) -> httpx.HTTPStatusError:
+    try:
+        data = response.json()
+        error = data.get("error", {}) if isinstance(data, dict) else {}
+        reason = error.get("message") or error.get("status") or response.reason_phrase
+    except (ValueError, AttributeError):
+        reason = response.reason_phrase
+    return httpx.HTTPStatusError(
+        f"{provider.title()} HTTP {response.status_code}: {str(reason)[:500]}",
+        request=response.request,
+        response=response,
+    )
 
 
 async def _groq_sql(
@@ -226,6 +550,14 @@ async def _groq_sql(
             headers=headers,
             json=payload,
         )
+        if response.status_code == 400 and _groq_rejected_json_mode(response):
+            logger.warning("Groq rejected SQL JSON mode for %s; retrying with prompt-constrained JSON extraction", model)
+            payload.pop("response_format", None)
+            response = await client.post(
+                settings.groq_base_url.rstrip("/") + "/chat/completions",
+                headers=headers,
+                json=payload,
+            )
     if response.is_error:
         try:
             error_body = response.json().get("error", {})
@@ -240,13 +572,57 @@ async def _groq_sql(
     try:
         body = response.json()
         content = body["choices"][0]["message"]["content"]
-        parsed = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.IGNORECASE))
+        if not isinstance(content, str):
+            raise ValueError("Groq returned non-text SQL-generation content.")
+        parsed = _extract_sql_json(content)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise ValueError("Groq returned invalid SQL-generation JSON.") from exc
-    sql = parsed.get("sql") if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict) or "sql" not in parsed:
+        raise ValueError("Groq SQL-generation JSON must contain a `sql` field.")
+    sql = parsed["sql"]
     if sql is not None and (not isinstance(sql, str) or not sql.strip()):
         raise ValueError("Groq SQL-generation JSON must contain a SQL string or null.")
     return sql, str(body.get("model") or model)
+
+
+def _groq_rejected_json_mode(response: httpx.Response) -> bool:
+    """Recognize only provider errors that indicate JSON response mode is unsupported."""
+    try:
+        body = response.json()
+        error = body.get("error", {}) if isinstance(body, dict) else {}
+        detail = " ".join(str(error.get(key) or "") for key in ("message", "code", "type"))
+    except (ValueError, AttributeError):
+        detail = ""
+    detail = f"{detail} {getattr(response, 'text', '')}".casefold().replace("_", " ")
+    return (
+        "json validate failed" in detail
+        or "failed to validate json" in detail
+        or ("response format" in detail and any(term in detail for term in ("unsupported", "not support", "invalid")))
+        or ("json object" in detail and any(term in detail for term in ("unsupported", "not support", "invalid")))
+    )
+
+
+def _extract_sql_json(content: str) -> dict[str, Any]:
+    """Extract a valid SQL result object from plain or JSON-mode model text."""
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.IGNORECASE)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    decoder = json.JSONDecoder()
+    for offset, character in enumerate(cleaned):
+        if character != "{":
+            continue
+        try:
+            parsed, _end = decoder.raw_decode(cleaned, offset)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and "sql" in parsed:
+            return parsed
+    raise ValueError("No valid SQL JSON object was found in the provider response.")
 
 
 async def generate_readonly_sql(
@@ -1071,62 +1447,59 @@ async def route_dataset_chat(
         except (TypeError, ValueError, json.JSONDecodeError):
             pass
     attempts: list[dict[str, Any]] = []
-    configured_model = settings.groq_model.strip() or os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-    groq_models = tuple(dict.fromkeys((configured_model, *GROQ_MODEL_FALLBACKS)))
-    if settings.groq_api_key.strip() and not skip_groq:
-        tpd_exhausted = False
-        for index, model in enumerate(groq_models):
-            if tpd_exhausted:
-                break
-            for retry_index in range(2):
-                try:
-                    answer, used_model = await _groq_answer(question, context_json, settings, model=model)
-                    return {"answer": answer, "provider": "groq", "model": used_model}
-                except Exception as exc:
-                    status_code = _provider_status(exc)
-                    error_text = str(exc).casefold()
-                    is_tpd = status_code == 429 and ("tokens per day" in error_text or "tpd" in error_text or "daily" in error_text)
-                    is_transient = (
-                        status_code in {408, 429, 500, 502, 503, 504}
-                        or isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError))
-                        or any(token in error_text for token in (
-                            "rate limit", "too many requests", "timed out", "timeout",
-                            "temporar", "unavailable", "connection",
-                        ))
-                    )
-                    attempts.append({
-                        "provider": "groq",
-                        "model": model,
-                        "status_code": status_code,
-                        "reason": str(exc)[:500],
-                        "retry": retry_index + 1,
-                    })
-                    logger.warning(
-                        "Groq chat attempt %d/%d for model %s failed (retry=%d, status=%s): %s",
-                        index + 1,
-                        len(groq_models),
-                        model,
-                        retry_index + 1,
-                        status_code,
-                        str(exc)[:500],
-                    )
-                    if is_tpd:
-                        tpd_exhausted = True
-                        break
-                    if is_transient and retry_index == 0:
-                        await asyncio.sleep(0.15)
-                        continue
-                    if is_transient and index + 1 < len(groq_models):
-                        logger.info("Retrying chat with fallback Groq model %s", groq_models[index + 1])
-                        break
-                    if status_code == 404 and index + 1 < len(groq_models):
-                        logger.info("Retrying chat with fallback Groq model %s", groq_models[index + 1])
-                        break
-                    break
+    candidates = provider_model_candidates(settings)
+    for candidate in candidates:
+        if skip_groq and candidate.provider == "groq":
+            continue
+        if provider_model_cooling(candidate):
+            continue
+        try:
+            if candidate.provider == "groq":
+                keyed_settings = settings.model_copy(update={"groq_api_key": candidate.api_key})
+                answer, used_model = await _groq_answer(
+                    question, context_json, keyed_settings, model=candidate.model,
+                )
+            elif candidate.provider == "gemini":
+                answer, used_model = await _gemini_answer(question, context_json, candidate)
             else:
-                continue
-    else:
-        attempts.append({"provider": "groq", "model": configured_model, "status_code": None, "reason": "GROQ_API_KEY is not configured; Groq was skipped."})
+                answer, used_model = await _openai_compatible_answer(
+                    candidate.provider, question, context_json, candidate,
+                )
+            logger.info("Ask AI provider selected: %s:%s", candidate.provider, used_model)
+            return {
+                "answer": answer,
+                "provider": candidate.provider,
+                "model": used_model,
+                "active_provider_model": f"{candidate.provider}:{used_model}",
+            }
+        except Exception as exc:
+            status_code = _provider_status(exc)
+            cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
+            safe_error = str(exc)
+            for configured in configured_provider_credentials(settings):
+                if configured.api_key:
+                    safe_error = safe_error.replace(configured.api_key, "[redacted]")
+            attempts.append({
+                "provider": candidate.provider,
+                "model": candidate.model,
+                "status_code": status_code,
+                "reason": safe_error[:500],
+            })
+            logger.warning(
+                "Ask AI provider attempt %s:%s failed (status=%s, cooldown=%ss): %s",
+                candidate.provider,
+                candidate.model,
+                status_code,
+                int(cooldown_seconds),
+                safe_error[:500],
+            )
+
+    if not candidates:
+        attempts.append({
+            "provider": "configured providers",
+            "status_code": None,
+            "reason": "No supported provider API keys are configured.",
+        })
 
     if allow_ollama:
         try:

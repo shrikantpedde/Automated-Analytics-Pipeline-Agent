@@ -180,11 +180,12 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     # HTML dashboard that inlines it) hundreds of MB. KPIs/charts are computed from the FULL frame below; only
     # the drill-down table uses an evenly spaced, deterministic sample, and the caveats say so.
     max_records = max(1, int(os.environ.get("DATAPILOT_DASHBOARD_MAX_RECORDS", "25000") or 25000))
-    drill_frame = frame[source_columns]
-    records_sampled = len(drill_frame) > max_records
+    records_sampled = len(frame) > max_records
     if records_sampled:
-        step = int(np.ceil(len(drill_frame) / max_records))
-        drill_frame = drill_frame.iloc[::step]
+        step = int(np.ceil(len(frame) / max_records))
+        drill_frame = frame.iloc[::step][source_columns]
+    else:
+        drill_frame = frame[source_columns]
     records = [
         {key_map[column]: _primitive(value) for column, value in row.items()}
         for row in drill_frame.to_dict(orient="records")

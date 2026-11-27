@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+MAX_POINT_VISUAL_ROWS = 25_000
+
 
 # Enterprise C-suite color palette
 NAVY = "#1A365D"  # Primary text, titles, axis labels
@@ -63,7 +65,11 @@ def save_diagnostic_charts(frame: Any, analysis: dict[str, Any], output_dir: Pat
     paths: list[str] = []
     numeric_cols = [c for c in ("gmv", "freight_value", "item_count", "delivery_days", "delivery_delay_days", "average_review_score") if c in frame.columns]
     if len(numeric_cols) >= 2:
-        corr = frame[numeric_cols].corr(method="pearson", numeric_only=True)
+        correlation_frame = frame[numeric_cols]
+        sampled_rows = len(correlation_frame) > MAX_POINT_VISUAL_ROWS
+        if len(correlation_frame) > MAX_POINT_VISUAL_ROWS:
+            correlation_frame = correlation_frame.sample(n=MAX_POINT_VISUAL_ROWS, random_state=42)
+        corr = correlation_frame.corr(method="pearson", numeric_only=True)
         fig, ax = plt.subplots(figsize=(8, 6))
 
         # Use custom diverging colormap for enterprise heatmap
@@ -71,7 +77,8 @@ def save_diagnostic_charts(frame: Any, analysis: dict[str, Any], output_dir: Pat
         image = ax.imshow(corr.to_numpy(), cmap=cmap, vmin=-1, vmax=1, aspect="auto")
         ax.set_xticks(range(len(corr.columns)), corr.columns, rotation=35, ha="right")
         ax.set_yticks(range(len(corr.index)), corr.index)
-        ax.set_title("Order-level numeric correlation (Pearson)", color=NAVY, fontsize=14, fontweight="bold")
+        sample_note = f" (deterministic sample, n={len(correlation_frame):,})" if sampled_rows else ""
+        ax.set_title(f"Order-level numeric correlation (Pearson){sample_note}", color=NAVY, fontsize=14, fontweight="bold")
         ax.set_xlabel("Feature", color=NAVY)
         ax.set_ylabel("Feature", color=NAVY)
         for i in range(corr.shape[0]):

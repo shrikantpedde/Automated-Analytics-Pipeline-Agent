@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -9,6 +10,16 @@ import pandas as pd
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+MAX_POINT_VISUAL_ROWS = 25_000
+
+
+def _sample_visual_rows(df: pd.DataFrame, columns: list[str] | None = None) -> pd.DataFrame:
+    """Return a deterministic bounded sample for point-level chart rendering."""
+    data = df if columns is None else df[columns]
+    if len(data) <= MAX_POINT_VISUAL_ROWS:
+        return data
+    return data.sample(n=MAX_POINT_VISUAL_ROWS, random_state=42)
 
 
 class ChartType:
@@ -256,15 +267,17 @@ class AutoChartGenerator:
         # Set matplotlib style
         import matplotlib
         matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
         import seaborn as sns
 
-        self.plt = plt
+        self.Figure = Figure
+        self.FigureCanvasAgg = FigureCanvasAgg
         self.sns = sns
 
         # Configure style
         sns.set_theme(style="whitegrid")
-        plt.rcParams.update({
+        matplotlib.rcParams.update({
             "figure.facecolor": "white",
             "axes.facecolor": "white",
             "axes.edgecolor": SLATE,
@@ -282,19 +295,25 @@ class AutoChartGenerator:
             "savefig.facecolor": "white",
         })
 
+    def _new_figure(self, figsize):
+        """Create a standalone Agg figure without pyplot's shared manager state."""
+        fig = self.Figure(figsize=figsize, facecolor="white")
+        self.FigureCanvasAgg(fig)
+        return fig, fig.subplots()
+
     def _save_figure(self, fig, filename: str) -> Path:
         """Save figure with consistent settings."""
         path = self.output_dir / filename
         fig.savefig(path, dpi=self.dpi, bbox_inches="tight", facecolor="white")
-        self.plt.close(fig)
+        fig.clear()
         logger.info(f"Saved chart: {path}")
         return path
 
     def create_histogram(self, df: pd.DataFrame, col: str, bins: int = 30, kde: bool = True) -> Path:
         """Create histogram with optional KDE overlay."""
-        fig, ax = self.plt.subplots(figsize=(10, 6))
+        fig, ax = self._new_figure((10, 6))
 
-        data = df[col].dropna()
+        data = _sample_visual_rows(df, [col])[col].dropna()
         ax.hist(data, bins=bins, density=True, alpha=0.7, color=self.BLUE, edgecolor='white', linewidth=0.5)
 
         if kde and len(data) > 1:
@@ -306,7 +325,8 @@ class AutoChartGenerator:
 
         ax.set_xlabel(col.replace('_', ' ').title(), color=self.NAVY, fontsize=12)
         ax.set_ylabel('Density', color=self.NAVY, fontsize=12)
-        ax.set_title(f'Distribution of {col.replace("_", " ").title()}', color=self.NAVY, fontsize=14, fontweight='bold')
+        sample_note = f" (deterministic sample n={len(data):,})" if len(df) > MAX_POINT_VISUAL_ROWS else ""
+        ax.set_title(f'Distribution of {col.replace("_", " ").title()}{sample_note}', color=self.NAVY, fontsize=14, fontweight='bold')
 
         for spine in ax.spines.values():
             spine.set_color(self.SLATE)
@@ -315,14 +335,15 @@ class AutoChartGenerator:
 
     def create_kde_plot(self, df: pd.DataFrame, col: str) -> Path:
         """Create KDE plot."""
-        fig, ax = self.plt.subplots(figsize=(10, 6))
+        fig, ax = self._new_figure((10, 6))
 
-        data = df[col].dropna()
+        data = _sample_visual_rows(df, [col])[col].dropna()
         self.sns.kdeplot(data=data, ax=ax, color=self.ACCENT_CORAL, fill=True, alpha=0.3, linewidth=2)
 
         ax.set_xlabel(col.replace('_', ' ').title(), color=self.NAVY, fontsize=12)
         ax.set_ylabel('Density', color=self.NAVY, fontsize=12)
-        ax.set_title(f'Density Distribution of {col.replace("_", " ").title()}', color=self.NAVY, fontsize=14, fontweight='bold')
+        sample_note = f" (deterministic sample n={len(data):,})" if len(df) > MAX_POINT_VISUAL_ROWS else ""
+        ax.set_title(f'Density Distribution of {col.replace("_", " ").title()}{sample_note}', color=self.NAVY, fontsize=14, fontweight='bold')
 
         for spine in ax.spines.values():
             spine.set_color(self.SLATE)
@@ -346,7 +367,7 @@ class AutoChartGenerator:
         if len(agg_df) > 20:
             agg_df = agg_df.tail(20)
 
-        fig, ax = self.plt.subplots(figsize=(10, max(6, 0.35 * len(agg_df))))
+        fig, ax = self._new_figure((10, max(6, 0.35 * len(agg_df))))
 
         if horizontal:
             bars = ax.barh(range(len(agg_df)), agg_df.values, color=self.BLUE, edgecolor='white', height=0.7)
@@ -381,7 +402,7 @@ class AutoChartGenerator:
 
     def create_line_chart(self, df: pd.DataFrame, date_col: str, val_col: str) -> Path:
         """Create time series line chart."""
-        fig, ax = self.plt.subplots(figsize=(12, 6))
+        fig, ax = self._new_figure((12, 6))
 
         # Sort by date
         plot_df = df[[date_col, val_col]].dropna().sort_values(date_col)
@@ -398,25 +419,26 @@ class AutoChartGenerator:
         for spine in ax.spines.values():
             spine.set_color(self.SLATE)
 
-        self.plt.tight_layout()
+        fig.tight_layout()
         return self._save_figure(fig, f"line_{val_col}_over_{date_col}.png")
 
     def create_scatter_plot(self, df: pd.DataFrame, x_col: str, y_col: str) -> Path:
         """Create scatter plot for two numeric variables."""
-        fig, ax = self.plt.subplots(figsize=(10, 8))
+        fig, ax = self._new_figure((10, 8))
 
-        data = df[[x_col, y_col]].dropna()
+        data = _sample_visual_rows(df, [x_col, y_col]).dropna()
 
         # Use hexbin for large datasets
         if len(data) > 1000:
             hb = ax.hexbin(data[x_col], data[y_col], gridsize=30, cmap='Blues', mincnt=1)
-            self.plt.colorbar(hb, ax=ax, label='Count')
+            fig.colorbar(hb, ax=ax, label='Count')
         else:
             ax.scatter(data[x_col], data[y_col], alpha=0.6, color=self.BLUE, edgecolor='white', s=50)
 
         ax.set_xlabel(x_col.replace('_', ' ').title(), color=self.NAVY, fontsize=12)
         ax.set_ylabel(y_col.replace('_', ' ').title(), color=self.NAVY, fontsize=12)
-        ax.set_title(f'{y_col.replace("_", " ").title()} vs {x_col.replace("_", " ").title()}',
+        sample_note = f" (deterministic sample n={len(data):,})" if len(df) > MAX_POINT_VISUAL_ROWS else ""
+        ax.set_title(f'{y_col.replace("_", " ").title()} vs {x_col.replace("_", " ").title()}{sample_note}',
                     color=self.NAVY, fontsize=14, fontweight='bold')
 
         for spine in ax.spines.values():
@@ -433,9 +455,10 @@ class AutoChartGenerator:
             logger.warning("Need at least 2 numeric columns for correlation heatmap")
             return None
 
-        corr = df[cols].corr(method='pearson')
+        sampled = len(df) > MAX_POINT_VISUAL_ROWS
+        corr = _sample_visual_rows(df, cols).corr(method='pearson')
 
-        fig, ax = self.plt.subplots(figsize=(10, 8))
+        fig, ax = self._new_figure((10, 8))
 
         # Custom diverging colormap: Navy -> White -> Coral
         import matplotlib.colors as mcolors
@@ -460,9 +483,10 @@ class AutoChartGenerator:
                 color = 'white' if abs(val) > 0.5 else self.NAVY
                 ax.text(j, i, f'{val:.2f}', ha='center', va='center', fontsize=9, color=color)
 
-        ax.set_title('Correlation Heatmap (Pearson)', color=self.NAVY, fontsize=14, fontweight='bold', pad=20)
+        sample_note = f"; deterministic sample n={MAX_POINT_VISUAL_ROWS:,}" if sampled else ""
+        ax.set_title(f'Correlation Heatmap (Pearson{sample_note})', color=self.NAVY, fontsize=14, fontweight='bold', pad=20)
 
-        cbar = self.plt.colorbar(im, ax=ax, shrink=0.8)
+        cbar = fig.colorbar(im, ax=ax, shrink=0.8)
         cbar.set_label('Correlation Coefficient', color=self.NAVY)
         cbar.ax.tick_params(colors=self.SLATE)
 
@@ -470,12 +494,13 @@ class AutoChartGenerator:
 
     def create_box_plot(self, df: pd.DataFrame, cat_col: str, val_col: str) -> Path:
         """Create box plot for numeric distribution across categories."""
-        fig, ax = self.plt.subplots(figsize=(10, 6))
+        fig, ax = self._new_figure((10, 6))
 
         # Prepare data
-        categories = df[cat_col].dropna().unique()
+        data_sample = _sample_visual_rows(df, [cat_col, val_col])
+        categories = data_sample[cat_col].dropna().unique()
         categories = sorted(categories)[:15]  # Limit categories
-        data = [df[df[cat_col] == cat][val_col].dropna().values for cat in categories]
+        data = [data_sample.loc[data_sample[cat_col] == cat, val_col].dropna().values for cat in categories]
         data = [d for d in data if len(d) > 0]
         categories = [cat for cat, d in zip(categories, data) if len(d) > 0]
 
@@ -513,42 +538,39 @@ class AutoChartGenerator:
             List of saved chart file paths
         """
         recommendations = get_chart_recommendations(df, max_charts)
-        saved_paths = []
+        saved_paths: list[Path] = []
 
-        for rec in recommendations:
-            try:
-                chart_type = rec['type']
-                x = rec['x']
-                y = rec['y']
+        def generate(rec: dict[str, Any]) -> Path | None:
+            chart_type = rec['type']
+            x = rec['x']
+            y = rec['y']
+            if chart_type == ChartType.HISTOGRAM:
+                return self.create_histogram(df, x)
+            if chart_type == ChartType.KDE:
+                return self.create_kde_plot(df, x)
+            if chart_type in (ChartType.BAR, ChartType.BAR_HORIZONTAL):
+                return self.create_bar_chart(df, x, y, horizontal=(chart_type == ChartType.BAR_HORIZONTAL))
+            if chart_type == ChartType.LINE:
+                return self.create_line_chart(df, x, y)
+            if chart_type == ChartType.SCATTER:
+                return self.create_scatter_plot(df, x, y)
+            if chart_type == ChartType.HEATMAP:
+                return self.create_correlation_heatmap(df, x if isinstance(x, list) else None)
+            if chart_type == ChartType.BOX:
+                return self.create_box_plot(df, x, y)
+            return None
 
-                if chart_type == ChartType.HISTOGRAM:
-                    path = self.create_histogram(df, x)
-                    saved_paths.append(path)
-                elif chart_type == ChartType.KDE:
-                    path = self.create_kde_plot(df, x)
-                    saved_paths.append(path)
-                elif chart_type in (ChartType.BAR, ChartType.BAR_HORIZONTAL):
-                    path = self.create_bar_chart(df, x, y, horizontal=(chart_type == ChartType.BAR_HORIZONTAL))
-                    saved_paths.append(path)
-                elif chart_type == ChartType.LINE:
-                    path = self.create_line_chart(df, x, y)
-                    saved_paths.append(path)
-                elif chart_type == ChartType.SCATTER:
-                    path = self.create_scatter_plot(df, x, y)
-                    saved_paths.append(path)
-                elif chart_type == ChartType.HEATMAP:
-                    if isinstance(x, list):
-                        path = self.create_correlation_heatmap(df, x)
-                    else:
-                        path = self.create_correlation_heatmap(df)
-                    if path:
-                        saved_paths.append(path)
-                elif chart_type == ChartType.BOX:
-                    path = self.create_box_plot(df, x, y)
-                    saved_paths.append(path)
-
-            except Exception as e:
-                logger.warning(f"Failed to generate chart {rec}: {e}")
+        if recommendations:
+            with ThreadPoolExecutor(max_workers=min(4, len(recommendations))) as pool:
+                futures = [pool.submit(generate, rec) for rec in recommendations]
+                # Resolve in recommendation order for deterministic filenames/results.
+                for rec, future in zip(recommendations, futures):
+                    try:
+                        path = future.result()
+                        if path is not None:
+                            saved_paths.append(path)
+                    except Exception as exc:
+                        logger.warning("Failed to generate chart %s: %s", rec, exc)
 
         logger.info(f"Generated {len(saved_paths)} charts in {self.output_dir}")
         return saved_paths

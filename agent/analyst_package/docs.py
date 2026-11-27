@@ -3,6 +3,8 @@ analysis SQL, lineage, deliverables index and chart images."""
 from __future__ import annotations
 
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -605,29 +607,45 @@ def _mpl():
 def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
     plt = _mpl()
     from matplotlib.ticker import FuncFormatter
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
     a, f = ctx.analysis, ctx.analysis.fields
     ml = label(f.metric) if f.metric else "Records"
     fm = FuncFormatter(lambda v, _: fmt_num(v))
     files: list[Path] = []
+    files_lock = threading.Lock()
 
     # 130 DPI keeps exports crisp while reducing chart render and package time.
     CHART_DPI = 130
     MIN_WIDTH_PX = 1200
 
-    def save(fig, name: str) -> None:
+    def save(fig, name: str, *, pyplot_managed: bool = False) -> None:
         p = out_dir / name
         fig.savefig(p, dpi=CHART_DPI, bbox_inches="tight")
-        plt.close(fig)
-        files.append(p)
+        # These first-pass charts use independent Figure instances and do not
+        # register with pyplot's process-global figure manager.
+        if pyplot_managed:
+            plt.close(fig)
+        else:
+            fig.clear()
+        with files_lock:
+            files.append(p)
 
-    ts = a.timeseries
-    if ts.get("available"):
-        s = ts["series"]
-        complete = s.loc[~s["partial"].astype(bool)]
-        if len(complete) >= 2:
+    def new_figure(figsize):
+        fig = Figure(figsize=figsize, facecolor="white")
+        FigureCanvasAgg(fig)
+        return fig, fig.subplots()
+
+    def render_trend() -> None:
+        ts = a.timeseries
+        if ts.get("available"):
+            s = ts["series"]
+            complete = s.loc[~s["partial"].astype(bool)]
+            if len(complete) < 2:
+                return
             # Calculate figsize to ensure the same minimum chart width at export DPI.
             width_in = max(9.2, MIN_WIDTH_PX / CHART_DPI)
-            fig, ax = plt.subplots(figsize=(width_in, 4.0))
+            fig, ax = new_figure((width_in, 4.0))
             x = np.arange(len(complete))
             values = complete["value"].to_numpy(dtype=float)
             ax.plot(x, values, color=BLUE, lw=2.2, marker="o", ms=3.5, label=ml)
@@ -658,43 +676,47 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ax.legend(frameon=False, loc="upper left", fontsize=8.5)
             fig.tight_layout()
             save(fig, "chart_trend.png")
-    for k, seg in enumerate(a.segments[:2], start=1):
-        t = seg["table"].iloc[:10]
-        if len(t) < 2:
-            continue
-        max_abs = float(t["value"].max()) if len(t) else 0.0
-        min_abs = float(t["value"].min()) if len(t) else 0.0
-        if max_abs == 0.0 and min_abs == 0.0:
-            continue
-        height_in = max(0.48 * len(t) + 1.5, 3.6)
-        width_in = max(8.5, MIN_WIDTH_PX / CHART_DPI)
-        fig, ax = plt.subplots(figsize=(width_in, height_in))
-        short_labels = [
-            (str(i)[:25] + "…") if len(str(i)) > 28 else str(i)
-            for i in t.index
-        ][::-1]
-        vals_rev = t["value"].to_numpy()[::-1]
-        shares_rev = t["share"].to_numpy()[::-1]
-        ax.barh(short_labels, vals_rev, color=BLUE, height=0.62)
-        for yv, v, sh in zip(range(len(t)), vals_rev, shares_rev):
-            pad_offset = max(abs(max_abs) * 0.012, 0.0)
-            x_pos = v + pad_offset if v >= 0 else v - pad_offset
-            ha = "left" if v >= 0 else "right"
-            ax.text(x_pos, yv, f"{fmt_num(v)}" + (f" ({sh * 100:.1f}%)" if f.metric_agg == "sum" and pd.notna(sh) else ""), va="center", ha=ha, fontsize=8.5, color=INK)
-        ax.xaxis.set_major_formatter(fm)
-        ax.grid(axis="y", visible=False)
-        ax.tick_params(axis="y", labelsize=8.5)
-        lo_x = min(0.0, min_abs * 1.18) if min_abs < 0 else 0.0
-        hi_x = max(1e-6, max_abs * 1.30)
-        ax.set_xlim(lo_x, hi_x)
-        ax.set_title(f"{ml} by {label(seg['dim'])}", loc="left", fontweight="bold", color=INK, pad=10)
-        fig.tight_layout()
-        save(fig, f"chart_segment_{k}_{re.sub(r'[^a-z0-9]+', '_', snake(seg['dim']))[:24]}.png")
-    d = a.dist
-    if d:
+    def render_segments() -> None:
+        for k, seg in enumerate(a.segments[:2], start=1):
+            t = seg["table"].iloc[:10]
+            if len(t) < 2:
+                continue
+            max_abs = float(t["value"].max()) if len(t) else 0.0
+            min_abs = float(t["value"].min()) if len(t) else 0.0
+            if max_abs == 0.0 and min_abs == 0.0:
+                continue
+            height_in = max(0.48 * len(t) + 1.5, 3.6)
+            width_in = max(8.5, MIN_WIDTH_PX / CHART_DPI)
+            fig, ax = new_figure((width_in, height_in))
+            short_labels = [
+                (str(i)[:25] + "…") if len(str(i)) > 28 else str(i)
+                for i in t.index
+            ][::-1]
+            vals_rev = t["value"].to_numpy()[::-1]
+            shares_rev = t["share"].to_numpy()[::-1]
+            ax.barh(short_labels, vals_rev, color=BLUE, height=0.62)
+            for yv, v, sh in zip(range(len(t)), vals_rev, shares_rev):
+                pad_offset = max(abs(max_abs) * 0.012, 0.0)
+                x_pos = v + pad_offset if v >= 0 else v - pad_offset
+                ha = "left" if v >= 0 else "right"
+                ax.text(x_pos, yv, f"{fmt_num(v)}" + (f" ({sh * 100:.1f}%)" if f.metric_agg == "sum" and pd.notna(sh) else ""), va="center", ha=ha, fontsize=8.5, color=INK)
+            ax.xaxis.set_major_formatter(fm)
+            ax.grid(axis="y", visible=False)
+            ax.tick_params(axis="y", labelsize=8.5)
+            lo_x = min(0.0, min_abs * 1.18) if min_abs < 0 else 0.0
+            hi_x = max(1e-6, max_abs * 1.30)
+            ax.set_xlim(lo_x, hi_x)
+            ax.set_title(f"{ml} by {label(seg['dim'])}", loc="left", fontweight="bold", color=INK, pad=10)
+            fig.tight_layout()
+            save(fig, f"chart_segment_{k}_{re.sub(r'[^a-z0-9]+', '_', snake(seg['dim']))[:24]}.png")
+
+    def render_distribution() -> None:
+        d = a.dist
+        if not d:
+            return
         h = d["hist"]
         width_in = max(7.5, MIN_WIDTH_PX / CHART_DPI)
-        fig, ax = plt.subplots(figsize=(width_in, 3.4))
+        fig, ax = new_figure((width_in, 3.4))
         ax.bar(h["edges"][:-1], h["counts"], width=np.diff(h["edges"]), align="edge", color=BLUE, edgecolor="white", lw=0.5)
         ax.axvline(d["median"], color=ORANGE, lw=1.6, label=f"median {fmt_num(d['median'])}")
         ax.axvline(d["mean"], color=ORANGE, lw=1.6, ls=":", label=f"mean {fmt_num(d['mean'])}")
@@ -702,18 +724,21 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.set_title(f"Distribution of {ml} ({h['clipped_to']})", loc="left", fontweight="bold", color=INK)
         ax.legend(frameon=False, fontsize=8)
         save(fig, "chart_distribution.png")
-    c = a.corr
-    c_columns = list(c.get("columns") or [])
-    metric_definition = (ctx.audit or {}).get("metric_definition") or {}
-    derived_metric = metric_definition.get("metric_name") or f.metric
-    if metric_definition.get("exact_expression") and derived_metric in c_columns:
-        c_columns.remove(derived_metric)
-    if c.get("available") and len(c_columns) >= 3:
+
+    def render_correlation() -> None:
+        c = a.corr
+        c_columns = list(c.get("columns") or [])
+        metric_definition = (ctx.audit or {}).get("metric_definition") or {}
+        derived_metric = metric_definition.get("metric_name") or f.metric
+        if metric_definition.get("exact_expression") and derived_metric in c_columns:
+            c_columns.remove(derived_metric)
+        if not (c.get("available") and len(c_columns) >= 3):
+            return
         p = c["pearson"].loc[c_columns, c_columns]
         n = len(p)
         width_in = max(0.7 * n + 2.5, MIN_WIDTH_PX / CHART_DPI)
         height_in = max(0.7 * n + 1.5, MIN_WIDTH_PX / CHART_DPI)
-        fig, ax = plt.subplots(figsize=(width_in, height_in))
+        fig, ax = new_figure((width_in, height_in))
         im = ax.imshow(p.to_numpy(dtype=float), cmap="RdBu", vmin=-1, vmax=1)
         ax.set_xticks(range(len(p)))
         ax.set_xticklabels([label(x) for x in p.columns], rotation=45, ha="right", fontsize=8)
@@ -727,11 +752,14 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.set_title("Correlation (Pearson)", loc="left", fontweight="bold", color=INK)
         fig.colorbar(im, ax=ax, fraction=0.046)
         save(fig, "chart_correlation.png")
-    sc = ctx.scorecard
-    if not sc.empty:
+
+    def render_quality() -> None:
+        sc = ctx.scorecard
+        if sc.empty:
+            return
         height_in = max(0.5 * len(sc) + 1.4, MIN_WIDTH_PX / CHART_DPI * 0.6)
         width_in = max(7.5, MIN_WIDTH_PX / CHART_DPI)
-        fig, ax = plt.subplots(figsize=(width_in, height_in))
+        fig, ax = new_figure((width_in, height_in))
         yv = np.arange(len(sc))
         ax.barh(yv + 0.18, sc["dq_score_before"], height=0.34, color="#b7c9e2", label="Before cleaning")
         ax.barh(yv - 0.18, sc["dq_score_after"], height=0.34, color=BLUE, label="After cleaning")
@@ -746,6 +774,14 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.legend(frameon=False, fontsize=8, loc="lower left")
         save(fig, "chart_data_quality.png")
 
+    # Exact aggregates and chart metadata are prepared before rendering; only
+    # independent Figure instances are drawn concurrently.
+    chart_jobs = (render_trend, render_segments, render_distribution, render_correlation, render_quality)
+    with ThreadPoolExecutor(max_workers=len(chart_jobs)) as pool:
+        futures = [pool.submit(job) for job in chart_jobs]
+        for future in futures:
+            future.result()
+
     # Keep a stable chart contract for downstream reports. When a dataset does not
     # support a business view, these charts explain the limitation using observed
     # dataset structure instead of fabricated values.
@@ -759,7 +795,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.set_title(title, loc="left", fontweight="bold", color=INK, pad=16)
         ax.text(0.02, 0.55, message, transform=ax.transAxes, va="center", wrap=True,
                 fontsize=11, color=INK)
-        save(fig, filename)
+        save(fig, filename, pyplot_managed=True)
         present.add(filename)
 
     if "chart_trend.png" not in present:
@@ -775,7 +811,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ax.set_title("Distribution of populated fields per row", loc="left", fontweight="bold", color=INK)
             ax.set_xlabel("Non-missing fields")
             ax.set_ylabel("Rows")
-            save(fig, "chart_distribution.png")
+            save(fig, "chart_distribution.png", pyplot_managed=True)
             present.add("chart_distribution.png")
         else:
             create_note_chart("chart_distribution.png", "Measure distribution availability",
@@ -802,7 +838,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
                     f"Top {len(table)} {label(segment['dim'])} concentration (Pareto)",
                     loc="left", fontweight="bold", color=INK,
                 )
-                save(fig, "chart_correlation.png")
+                save(fig, "chart_correlation.png", pyplot_managed=True)
                 present.add("chart_correlation.png")
         if "chart_correlation.png" not in present:
             create_note_chart(
@@ -817,7 +853,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.set_xlim(0, 100)
         ax.set_xlabel("Missing values (%)")
         ax.set_title("Column completeness from analysed rows", loc="left", fontweight="bold", color=INK)
-        save(fig, "chart_data_quality.png")
+        save(fig, "chart_data_quality.png", pyplot_managed=True)
         present.add("chart_data_quality.png")
 
     # Category revenue and Pareto outputs use the selected real dimension and
@@ -842,7 +878,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ax.set_yticks(positions, [str(value) for value in grouped.index[::-1]])
             ax.set_xlabel(metric_title)
             ax.set_title(f"{metric_title} concentration by {label(dimension)}", loc="left", fontweight="bold", color=INK)
-            save(fig, "category_pareto.png")
+            save(fig, "category_pareto.png", pyplot_managed=True)
             present.add("category_pareto.png")
     if "category_pareto.png" not in present:
         create_note_chart("category_pareto.png", "Category concentration availability",
@@ -857,7 +893,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ax.barh([str(value) for value in counts.index[::-1]], counts.to_numpy()[::-1], color=BLUE)
             ax.set_xlabel("Records")
             ax.set_title(f"Record count by {label(segment_dimension)}", loc="left", fontweight="bold", color=INK)
-            save(fig, f"chart_segment_1_{re.sub(r'[^a-z0-9]+', '_', snake(segment_dimension))[:24]}.png")
+            save(fig, f"chart_segment_1_{re.sub(r'[^a-z0-9]+', '_', snake(segment_dimension))[:24]}.png", pyplot_managed=True)
         else:
             create_note_chart("chart_segment_1_records.png", "Segment analysis availability",
                               "No eligible categorical dimension was detected for a segment breakdown.")

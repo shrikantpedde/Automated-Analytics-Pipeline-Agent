@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,118 @@ from agent.config import Settings
 from agent import llm
 from agent import llm_router
 from agent.llm import LLMUpstreamError
+
+
+@pytest.fixture(autouse=True)
+def _isolated_provider_cooldowns(monkeypatch):
+    llm_router.clear_provider_cooldowns()
+    for variable in (
+        "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
+        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
+        "CLOUDFLARE_ACCOUNT_ID",
+    ):
+        monkeypatch.setenv(variable, "")
+    yield
+    llm_router.clear_provider_cooldowns()
+
+
+@pytest.mark.parametrize("model", ["llama-3.3-70b-versatile", "qwen/qwen3.8-27b"])
+def test_groq_ask_payload_caps_completion_tokens_at_800(monkeypatch, model):
+    requests = []
+
+    class FakeResponse:
+        status_code = 200
+        is_error = False
+        reason_phrase = "OK"
+        text = ""
+
+        def __init__(self):
+            self.request = SimpleNamespace(url="https://api.groq.com/openai/v1/chat/completions")
+
+        def json(self):
+            return {"model": model, "choices": [{"message": {"content": json.dumps({
+                "answer": "The verified result is available [E1]."
+            })}}]}
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, _url, *, headers, json):
+            requests.append(json)
+            return FakeResponse()
+
+    monkeypatch.setattr(llm_router.httpx, "AsyncClient", FakeAsyncClient)
+    result = asyncio.run(llm_router._groq_answer(
+        "What does the evidence show?",
+        json.dumps({"question_evidence": [{"id": "E1"}]}),
+        Settings(groq_api_key="configured"),
+        model=model,
+    ))
+
+    assert result[1] == model
+    assert requests[0]["max_completion_tokens"] <= 800
+    assert requests[0]["max_completion_tokens"] == 800
+
+
+def test_groq_ask_rotates_models_immediately_after_429(monkeypatch):
+    attempted = []
+
+    class RateLimited(Exception):
+        status_code = 429
+        code = 429
+
+    async def fake_groq(_question, _context, _settings, model=None):
+        attempted.append(model)
+        if len(attempted) == 1:
+            raise RateLimited("Groq OTPM 429")
+        return "Verified response from fallback [E1].", model
+
+    monkeypatch.setattr(llm_router, "_groq_answer", fake_groq)
+    result = asyncio.run(llm_router.route_dataset_chat(
+        "What does the evidence show?",
+        "{}",
+        Settings(groq_api_key="configured", groq_model="qwen/qwen3.8-27b"),
+        allow_ollama=False,
+    ))
+
+    assert attempted == ["qwen/qwen3.8-27b", "llama-3.3-70b-versatile"]
+    assert result["provider"] == "groq"
+    assert result["model"] == "llama-3.3-70b-versatile"
+
+
+def test_legacy_groq_ask_uses_configured_qwen_model_and_800_token_cap(monkeypatch):
+    requests = []
+
+    def create_completion(**request):
+        requests.append(request)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=json.dumps({"answer": "There is 1 row [E1]."})
+        ))])
+
+    provider = object.__new__(llm.OpenAICompatibleProvider)
+    provider.name = "groq"
+    provider.is_groq = True
+    provider.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_completion)))
+    monkeypatch.setattr(llm, "_provider", lambda _settings: provider)
+
+    result = llm.answer_dataset_question(
+        "How many rows are there?",
+        {"evidence": [{"id": "E1", "facts": {"row_count": 1}}]},
+        Settings(llm_provider="groq", groq_api_key="configured", groq_model="qwen/qwen3.8-27b"),
+    )
+
+    assert result["provider"] == "groq"
+    assert result["model"] == "qwen/qwen3.8-27b"
+    assert requests[0]["model"] == "qwen/qwen3.8-27b"
+    assert requests[0]["max_completion_tokens"] <= 800
 
 
 def test_ask_api_requires_an_active_run():
@@ -92,8 +205,23 @@ def test_ask_api_isolates_context_to_requested_run(tmp_path: Path, monkeypatch):
 def test_ask_api_explains_missing_llm_configuration(tmp_path: Path, monkeypatch):
     run_id = "run_20261115_101530"
     (tmp_path / run_id).mkdir()
+    for variable in (
+        "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
+        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
+        "CLOUDFLARE_ACCOUNT_ID",
+    ):
+        monkeypatch.delenv(variable, raising=False)
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
-    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(llm_provider="disabled"))
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="disabled",
+        groq_api_key="", groq_api_keys="",
+        gemini_api_key="", gemini_api_keys="",
+        openrouter_api_key="", openrouter_api_keys="",
+        openai_api_key="", openai_api_keys="",
+        nvidia_api_key="", nvidia_api_keys="",
+        cloudflare_api_key="", cloudflare_api_keys="", cloudflare_account_id="",
+    ))
 
     response = api.ask_dataset(api.AskRequest(question="Summarize the dataset", run_id=run_id))
 
@@ -148,6 +276,61 @@ def test_ask_api_returns_structured_upstream_model_errors(tmp_path: Path, monkey
     assert payload["error"]["reason"] == "model is unavailable"
     assert payload["error"]["attempts"][0]["model"] == "gemini-3.8-flash"
     assert "HTTP 404 NOT_FOUND" in payload["error"]["message"]
+
+
+def test_ask_api_uses_deterministic_evidence_fallback_on_gemini_503(tmp_path: Path, monkeypatch):
+    run_id = "run_20261127_101001"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    _write_ask_parquet(run_dir, "CREATE TABLE ask_source AS SELECT 19454747.92 AS revenue")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="gemini", llm_model="gemini-3.8-flash", gemini_api_key="configured",
+    ))
+
+    def unavailable(*_args, **_kwargs):
+        raise LLMUpstreamError(
+            "llm_provider_error", "Gemini API returned HTTP 503 UNAVAILABLE.", "gemini",
+            status_code=503, reason="UNAVAILABLE",
+        )
+
+    monkeypatch.setattr(api, "answer_dataset_question", unavailable)
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+
+    response = api.ask_dataset(api.AskRequest(question="What is total revenue?", run_id=run_id))
+
+    assert isinstance(response, dict)
+    assert response["provider"] == "deterministic DuckDB fallback"
+    assert response["run_id"] == run_id
+    assert response["citations"]
+    assert "revenue" in response["answer"].casefold()
+
+
+def test_ask_api_logs_rejected_numeric_tokens_and_uses_evidence_fallback(tmp_path: Path, monkeypatch, caplog):
+    run_id = "run_20261127_101002"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    _write_ask_parquet(run_dir, "CREATE TABLE ask_source AS SELECT 42.0 AS revenue")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="gemini", llm_model="gemini-3.8-flash", gemini_api_key="configured",
+    ))
+    def reject_numeric_claim(*_args, **_kwargs):
+        raise llm.NumericClaimVerificationError(["GBP 999M"])
+
+    monkeypatch.setattr(api, "answer_dataset_question", reject_numeric_claim)
+    api._cached_question_evidence.cache_clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+
+    response = api.ask_dataset(api.AskRequest(question="What is revenue?", run_id=run_id))
+
+    assert isinstance(response, dict)
+    assert response["provider"] == "deterministic DuckDB fallback"
+    assert "GBP 999M" in caplog.text
+    assert "999" not in response["answer"]
 
 
 def test_legacy_gemini_model_normalizes_to_current_stable_model(monkeypatch):
@@ -295,6 +478,102 @@ def test_single_metric_order_answer_passes_numeric_and_citation_validation(monke
     assert answer["citations"] == ["E1"]
 
 
+def test_numeric_verifier_accepts_currency_codes_scales_percentages_and_formatted_facts():
+    facts = {"evidence": [
+        {"id": "E1", "label": "Aggregate summary for revenue", "facts": {
+            "field": "revenue", "total": "19,454,747.92", "currency_code": "GBP",
+        }},
+        {"id": "E2", "label": "Dataset counts", "facts": {
+            "distinct_orders": "1,234", "growth_rate": "18.4%",
+        }},
+    ]}
+
+    assert llm.verify_numeric_claims(
+        "Revenue was GBP 19.45M across 1,234 orders, with 18.4 percent growth.", facts,
+    )
+    for formatted in ("£19.45M", "GBP 19.45M", "19.45M GBP"):
+        assert llm.verify_numeric_claims(f"Revenue was {formatted}.", facts)
+    for formatted in ("$19.45M", "€19.45M", "USD 19.45M", "EUR 19.45M"):
+        assert not llm.verify_numeric_claims(f"Revenue was {formatted}.", facts)
+
+    for code, symbol in (("GBP", "£"), ("EUR", "€"), ("USD", "$")):
+        currency_facts = {"revenue_total": "19,454,747.92", "currency_code": code}
+        assert llm.verify_numeric_claims(f"Revenue was {code} 19.45M.", currency_facts)
+        assert llm.verify_numeric_claims(f"Revenue was {symbol}19.45M.", currency_facts)
+
+
+def test_numeric_verifier_rejects_fabricated_amounts_counts_and_reports_tokens():
+    facts = {"evidence": [
+        {"id": "E1", "label": "Aggregate summary for revenue", "facts": {
+            "field": "revenue", "total": 19_454_747.92, "currency_code": "GBP",
+        }},
+        {"id": "E2", "label": "Dataset counts", "facts": {"distinct_orders": 1_234}},
+    ]}
+    answer = "Revenue was GBP 19.50M across 1,235 orders."
+
+    assert not llm.verify_numeric_claims(answer, facts)
+    assert llm.unverified_numeric_claims(answer, facts) == ["GBP 19.50M", "1,235"]
+    assert not llm.verify_numeric_claims(
+        "Total revenue was 50.00.", {"revenue": 19_454_747.92, "cost": 50.0},
+    )
+    assert not llm.verify_numeric_claims(
+        "Revenue was 19.454M.", {"revenue": 19_454_500.0},
+    )
+
+
+def test_verify_llm_response_accepts_run_currency_prefix_cent_rounding_and_markdown_ranks():
+    facts = {
+        "currency_code": "GBP",
+        "evidence": [
+            {"id": "E1", "label": "Revenue totals", "facts": {
+                "field": "revenue", "total": 19_454_747.92, "revenue_millions": 19.46,
+            }},
+            {"id": "E2", "label": "Revenue by segment", "facts": {
+                "field": "revenue", "total": 16_647_071.44,
+            }},
+        ],
+    }
+
+    assert llm.verify_llm_response("Revenue was £19,454,747.92.", facts)
+    assert llm.verify_llm_response("Revenue was £19.46.", facts)
+    assert llm.verify_llm_response("Segment revenue was £16,647,071.45.", facts)
+    assert not llm.verify_llm_response("Segment revenue was £16,647,071.46.", facts)
+    assert not llm.verify_llm_response("Revenue was £19,454,748.00.", facts)
+    assert llm.verify_llm_response(
+        "Top countries:\n1. United Kingdom\n2. Germany\n3. France",
+        facts,
+    )
+    assert not llm.verify_llm_response("Revenue changed by 3%.", facts)
+
+
+def test_currency_claims_match_unlabeled_values_from_all_live_sql_rows_and_fail_closed():
+    facts = {
+        "currency": {"code": "GBP", "symbol": "£"},
+        "_verified_active_run_context": {
+            "revenue_total": 19_454_747.92,
+            "revenue_display": 19.46,
+        },
+        "evidence": [{
+            "id": "E3",
+            "label": "Live DuckDB analytical query result",
+            "facts": {
+                "unit_hint": "GBP",
+                "rows": [{"value": 536.41}, {"value": 707.48}, {"value": 949.82}],
+            },
+        }],
+    }
+    answer = (
+        "Revenue was £19,454,747.92 with a rounded display of £19.46. "
+        "The returned amounts were £536.41, £707.48, and £949.82."
+    )
+
+    assert llm.unverified_numeric_claims(answer, facts) == []
+    assert llm.unverified_numeric_claims(answer + " The fabricated amount was £999.99.", facts) == ["£999.99"]
+
+    yen_facts = {"currency": {"code": "JPY", "symbol": "¥"}, "revenue_total": 1_250}
+    assert llm.unverified_numeric_claims("Revenue was ¥1,250.", yen_facts) == []
+
+
 def test_ask_api_preserves_raw_client_error_status_and_reason(tmp_path: Path, monkeypatch):
     class ClientError(Exception):
         code = 429
@@ -411,6 +690,7 @@ def test_ask_api_routes_groq_questions_with_full_verified_evidence(tmp_path: Pat
     result = api.ask_dataset(api.AskRequest(question=question, run_id=run_id))
 
     assert result["provider"] == "groq"
+    assert result["active_provider_model"].startswith("groq:")
     assert seen_contexts[0]["available_columns"] == ["purchase_month", "revenue", "customer_id"]
     labels = {item["label"] for item in seen_contexts[0]["question_evidence"]}
     assert {
@@ -432,6 +712,401 @@ def _write_ask_parquet(run_dir: Path, create_sql: str, filename: str = "master_a
     finally:
         connection.close()
     return parquet_path
+
+
+def test_api_chat_verifies_active_context_and_live_query_currency_evidence(tmp_path: Path, monkeypatch):
+    run_id = "run_20261127_105233"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    _write_ask_parquet(run_dir, """
+        CREATE TABLE ask_source AS
+        SELECT i::BIGINT AS transaction_id,
+            0.02 / 5339 AS fee_amount,
+            228.82 / 5339 AS shipping_charge,
+            970.28 / 5339 AS handling_fee,
+            3643.89 / 5339 AS service_charge,
+            3181.47 / 5339 AS discount_amount,
+            314163.22 / 5339 AS adjustment_amount,
+            10687.16 / 5339 AS processing_fee,
+            CASE WHEN i = 0 THEN 'A' WHEN i = 1 THEN 'B' WHEN i = 2 THEN 'C' END AS segment,
+            CASE WHEN i = 0 THEN 536.41 WHEN i = 1 THEN 707.48 WHEN i = 2 THEN 949.82 END AS segment_revenue,
+            CASE WHEN i = 0 THEN 'Market A' WHEN i = 1 THEN 'Market B' WHEN i = 2 THEN 'Market C'
+                WHEN i = 3 THEN 'Market D' WHEN i = 4 THEN 'Market E' END AS country,
+            CASE WHEN i = 0 THEN 309847.39 WHEN i = 1 THEN 251681.22 WHEN i = 2 THEN 200848.50
+                WHEN i = 3 THEN 147076.48 WHEN i = 4 THEN 99000.00 END AS country_revenue
+        FROM range(5339) AS source_rows(i)
+    """)
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("DATAPILOT_CURRENCY", "GBP")
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+
+    active_context = {
+        "row_count": 5_339,
+        "summary": {"kpis": [{"name": "transaction_count", "value": 5_339}]},
+        "numeric_statistics": [
+            ["transaction_count", 5_339, 5_339, 5_339, 5_339],
+            ["revenue_total", 19_454_747.92, 19_454_747.92, 19_454_747.92, 19_454_747.92],
+            ["revenue_display", 19.46, 19.46, 19.46, 19.46],
+        ],
+        "categorical_top_values": [["country", [
+            ["Market A", 1, 0.2], ["Market B", 1, 0.2], ["Market C", 1, 0.2],
+            ["Market D", 1, 0.2], ["Market E", 1, 0.2],
+        ]]],
+        "top_categories": [
+            {"country": "Market A", "revenue": 309847.39},
+            {"country": "Market B", "revenue": 251681.22},
+            {"country": "Market C", "revenue": 200848.50},
+            {"country": "Market D", "revenue": 147076.48},
+            {"country": "Market E", "revenue": 99000.00},
+        ],
+        "schema": [["transaction_count", "BIGINT", 0]],
+    }
+    monkeypatch.setattr(api, "_cached_question_evidence", lambda *_args: {
+        "row_count": 5_339,
+        "evidence": [{
+            "id": "E1", "label": "Verified revenue aggregate",
+            "facts": {"revenue_total": 19_454_747.92},
+        }],
+    })
+    monkeypatch.setattr(api, "_cached_ask_dataset_context", lambda *_args: {
+        "context": active_context,
+        "query_schema": {"table_name": "active_dataset", "columns": [
+            {"name": "transaction_id", "type": "BIGINT"},
+            {"name": "fee_amount", "type": "DOUBLE"},
+            {"name": "shipping_charge", "type": "DOUBLE"},
+            {"name": "handling_fee", "type": "DOUBLE"},
+            {"name": "service_charge", "type": "DOUBLE"},
+            {"name": "discount_amount", "type": "DOUBLE"},
+            {"name": "adjustment_amount", "type": "DOUBLE"},
+            {"name": "processing_fee", "type": "DOUBLE"},
+            {"name": "segment", "type": "VARCHAR"},
+            {"name": "segment_revenue", "type": "DOUBLE"},
+            {"name": "country", "type": "VARCHAR"},
+            {"name": "country_revenue", "type": "DOUBLE"},
+        ]},
+    })
+    monkeypatch.setattr(api, "_cached_ask_run_context", lambda *_args: {
+        "analysis_summary": {"kpis": [{"name": "transaction_count", "value": 5_339}]},
+        "relational_analysis": {},
+        "model_schema": {}, "profile": {}, "metric_verification": {},
+        "cohort_rfm": {}, "quality_report": {},
+    })
+    monkeypatch.setattr(api, "build_pipeline_audit_evidence", lambda *_args, **_kwargs: [])
+
+    live_sql = (
+        "SELECT COUNT(*) AS transaction_count, "
+        "SUM(fee_amount) AS fee_amount, SUM(shipping_charge) AS shipping_charge, "
+        "SUM(handling_fee) AS handling_fee, SUM(service_charge) AS service_charge, "
+        "SUM(discount_amount) AS discount_amount, SUM(adjustment_amount) AS adjustment_amount, "
+        "SUM(processing_fee) AS processing_fee FROM active_dataset"
+    )
+    grouped_live_sql = (
+        "SELECT segment, SUM(segment_revenue) AS revenue FROM active_dataset "
+        "WHERE segment IS NOT NULL GROUP BY segment ORDER BY segment"
+    )
+    top_countries_sql = (
+        "SELECT country, SUM(country_revenue) AS revenue FROM active_dataset "
+        "WHERE country IS NOT NULL GROUP BY country ORDER BY revenue DESC LIMIT 5"
+    )
+
+    async def generate_live_sql(question, *_args, **_kwargs):
+        if "countr" in question.casefold():
+            sql = top_countries_sql
+        else:
+            sql = grouped_live_sql if "segment" in question.casefold() else live_sql
+        return {"sql": sql, "provider": "groq", "model": "test-groq"}
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_live_sql)
+    monkeypatch.setattr(api, "_enrich_entity_labels", lambda _run_dir, result: result)
+
+    answers = {
+        "standard": (
+            "Revenue was £19,454,747.92 [E1], with a rounded display of £19.46. "
+            "The result shows 5,339 transactions, "
+            "fee amount £0.02, shipping charge £228.82, handling fee £970.28, "
+            "service charge £3,643.89, discount amount £3,181.47, adjustment amount "
+            "£314,163.22, and processing fee £10,687.16 [E3]."
+        ),
+        "multi_row": "The returned amounts were £536.41, £707.48, and £949.82 [E3].",
+        "fabricated": "Revenue was £19,454,747.92 [E1], plus a fabricated £999.99 [E1].",
+        "top_5": (
+            "Top 5 countries by revenue: Market A revenue £309,847.39, Market B revenue £251,681.22, "
+            "Market C revenue £200,848.50, Market D revenue £147,076.48, Market E revenue £99,000.00 [E3]."
+        ),
+    }
+
+    async def fake_route(question, _context_json, _settings, **_kwargs):
+        if "countr" in question.casefold():
+            answer_key = "top_5"
+        elif "segment" in question.casefold():
+            answer_key = "multi_row"
+        else:
+            answer_key = "fabricated" if "extra value" in question.casefold() else "standard"
+        return {"answer": answers[answer_key], "provider": "groq", "model": "test-groq"}
+
+    monkeypatch.setattr(api, "route_dataset_chat", fake_route)
+    actual_verifier = api.unverified_numeric_claims
+    verifier_inputs = []
+
+    def capture_verifier(text, evidence, **kwargs):
+        verifier_inputs.append(json.loads(json.dumps(evidence, ensure_ascii=False)))
+        return actual_verifier(text, evidence, **kwargs)
+
+    monkeypatch.setattr(api, "unverified_numeric_claims", capture_verifier)
+    api.CHAT_RESPONSE_CACHE.clear()
+
+    client = TestClient(api.app)
+    response = client.post("/api/chat", json={"run_id": run_id, "question": "Show revenue and fee breakdown"})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["provider"] == "groq"
+    assert "£19,454,747.92" in payload["answer"]
+    assert "£19.46" in payload["answer"]
+    assert "£10,687.16" in payload["answer"]
+    assert verifier_inputs[0]["currency"]["code"] == "GBP"
+    assert verifier_inputs[0]["currency"]["symbol"] == "£"
+    assert verifier_inputs[0]["_verified_active_run_context"]["summary"]["kpis"][0]["value"] == 5_339
+    live_item = next(item for item in verifier_inputs[0]["evidence"] if item["label"] == "Live DuckDB analytical query result")
+    live_result = live_item["facts"]["rows"][0]
+    assert live_result["transaction_count"] == 5_339
+    assert round(live_result["fee_amount"], 2) == 0.02
+    assert round(live_result["shipping_charge"], 2) == 228.82
+
+    api.CHAT_RESPONSE_CACHE.clear()
+    multi_row = client.post("/api/chat", json={"run_id": run_id, "question": "Show revenue by segment"})
+    assert multi_row.status_code == 200
+    multi_payload = multi_row.json()
+    assert multi_payload["provider"] == "groq"
+    assert all(amount in multi_payload["answer"] for amount in ("£536.41", "£707.48", "£949.82"))
+    grouped_item = next(item for item in verifier_inputs[1]["evidence"] if item["label"] == "Live DuckDB analytical query result")
+    assert len(grouped_item["facts"]["rows"]) == 3
+    assert [float(row["revenue"]) for row in grouped_item["facts"]["rows"]] == [536.41, 707.48, 949.82]
+
+    api.CHAT_RESPONSE_CACHE.clear()
+    rejected = client.post("/api/chat", json={"run_id": run_id, "question": "Check revenue with an extra value"})
+    assert rejected.status_code == 200
+    rejected_payload = rejected.json()
+    assert rejected_payload["provider"] != "groq"
+    assert "999.99" not in rejected_payload["answer"]
+
+    api.CHAT_RESPONSE_CACHE.clear()
+    top_five = client.post(
+        "/api/chat",
+        json={"run_id": run_id, "question": "What are the top 5 countries with most revenue?"},
+    )
+    assert top_five.status_code == 200
+    top_five_payload = top_five.json()
+    assert top_five_payload["provider"] == "groq"
+    assert "Top 5 countries" in top_five_payload["answer"]
+    assert "£309,847.39" in top_five_payload["answer"]
+    assert "£251,681.22" in top_five_payload["answer"]
+    top_five_live = next(
+        item for item in verifier_inputs[-1]["evidence"]
+        if item["label"] == "Live DuckDB analytical query result"
+    )
+    assert len(top_five_live["facts"]["rows"]) == 5
+    assert verifier_inputs[-1]["_verified_active_run_context"]["top_categories"][0]["revenue"] == 309847.39
+    assert verifier_inputs[-1]["_verified_active_run_context"]["categorical_top_values"]["country"]["top_values"][1]["percent_of_rows"] == 0.2
+
+
+def test_pipeline_prompt_budget_holds_for_large_run_facts():
+    facts = {
+        "verified_kpis": {"total_revenue": 19_454_747.92, "row_count": 999_589},
+        "top_segments": [{"segment": f"Segment {index}", "revenue": index * 123.45} for index in range(100)],
+        "anomalies": [{"evidence_id": f"E{index}", "description": "verified anomaly " + "detail " * 500} for index in range(100)],
+        "evidence_ids": [f"E{index}" for index in range(1_000)],
+        "verbose_diagnostics": [{"notes": "large payload " * 2_000} for _ in range(2_000)],
+    }
+    system_prompt, user_prompt = llm.build_strategic_prompts(facts, "context " * 100_000)
+    estimated_total = llm.estimate_prompt_tokens(system_prompt, user_prompt) + llm.PIPELINE_MAX_OUTPUT_TOKENS
+
+    assert llm.PIPELINE_MAX_INPUT_TOKENS == 4_000
+    assert llm.PIPELINE_MAX_OUTPUT_TOKENS == 2_400
+    assert llm.PIPELINE_MAX_TOTAL_TOKENS == 6_400
+    assert estimated_total < 6_500
+    assert estimated_total <= llm.PIPELINE_MAX_TOTAL_TOKENS
+    assert "total_revenue" in user_prompt
+    assert "evidence_ids" in user_prompt
+
+
+def test_pipeline_prompt_includes_run_currency_and_preserves_verified_share_metrics(monkeypatch):
+    monkeypatch.setenv("DATAPILOT_CURRENCY", "GBP")
+    facts = {
+        "verified_kpis": {"total_revenue": 450.33, "row_count": 5_339},
+        "metrics": [
+            {"name": "conversion_rate", "value": 10.68, "unit": "percent"},
+            {"name": "revenue_share", "value": 2.85, "unit": "%"},
+            {"name": "gross_margin_share", "value": 22.94, "unit": "percentage"},
+            {"name": "service_rate", "value": 6.42, "unit": "%"},
+        ],
+        "semantic_profile": {"metrics": [{"name": "revenue", "unit": "currency:GBP"}]},
+        "verbose_diagnostics": [{"notes": "irrelevant diagnostic " * 2_000} for _ in range(300)],
+    }
+
+    system_prompt, user_prompt = llm.build_strategic_prompts(facts)
+
+    assert "RUN CURRENCY: GBP (£)" in system_prompt
+    assert "NEVER use $ unless the run currency is USD" in system_prompt
+    assert all(value in user_prompt for value in ("450.33", "10.68", "2.85", "22.94", "6.42"))
+    assert llm.estimate_prompt_tokens(system_prompt, user_prompt) <= llm.PIPELINE_MAX_INPUT_TOKENS
+
+
+def test_active_context_numeric_registry_keeps_original_statistics_and_category_values():
+    context = {
+        "numeric_statistics": [["amount_metric", 1.0, 2.0, 3.0, 4.0, 555.67]],
+        "categorical_top_values": [["channel", [["Online", 1, 0.2, 777.5]]]],
+    }
+
+    facts = api._verified_active_run_context_facts(context)
+    registered_values = {value for _key, value in llm._fact_numeric_values(facts)}
+
+    assert llm.Decimal("555.67") in registered_values
+    assert llm.Decimal("777.5") in registered_values
+
+
+def test_pipeline_currency_symbol_sanitization_requires_verified_amount():
+    facts = {
+        "currency": {"code": "GBP", "symbol": "£"},
+        "total_revenue": 450.33,
+    }
+
+    sanitized = llm._sanitize_mismatched_pipeline_currency_symbols(
+        "Revenue was $450.33; an unsupported amount was $999.99.",
+        facts,
+    )
+
+    assert "Revenue was £450.33" in sanitized
+    assert "unsupported amount was $999.99" in sanitized
+
+
+def test_api_chat_harvests_all_non_currency_context_and_live_sql_numbers(tmp_path: Path, monkeypatch):
+    run_id = "run_20261127_145544"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    _write_ask_parquet(run_dir, """
+        CREATE TABLE ask_source AS
+        SELECT i::BIGINT AS row_id,
+            CASE WHEN i = 0 THEN 'Month-to-month' WHEN i = 1 THEN 'One year'
+                WHEN i = 2 THEN 'Two year' END AS contract,
+            CASE WHEN i = 0 THEN 1544 WHEN i = 1 THEN 1522 WHEN i = 2 THEN 1612 END AS customer_count,
+            CASE WHEN i = 0 THEN 0.1509 WHEN i = 1 THEN 0.1452 END AS avg_senior_citizen
+        FROM range(7043) AS source_rows(i)
+    """)
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("DATAPILOT_CURRENCY", "GBP")
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+
+    active_context = {
+        "row_count": 7043,
+        "rows_received": 7043,
+        "rows_kept": 7043,
+        "column_count": 4,
+        "summary": {"kpis": [{"name": "total_rows", "value": 7043}]},
+        "numeric_statistics": [
+            ["customer_count", 1522, 1612, 1559.3, 1544],
+            ["avg_senior_citizen", 0.0, 0.1509, 0.075, 0.1452],
+        ],
+        "schema": [
+            ["customer_count", "BIGINT", 7040],
+            ["avg_senior_citizen", "DOUBLE", 5441],
+        ],
+    }
+    monkeypatch.setattr(api, "_cached_question_evidence", lambda *_args: {
+        "row_count": 7043,
+        "evidence": [{"id": "E1", "label": "Active run row count", "facts": {"row_count": 7043}}],
+    })
+    monkeypatch.setattr(api, "_cached_ask_dataset_context", lambda *_args: {
+        "context": active_context,
+        "query_schema": {"table_name": "active_dataset", "columns": [
+            {"name": "row_id", "type": "BIGINT"},
+            {"name": "contract", "type": "VARCHAR"},
+            {"name": "customer_count", "type": "BIGINT"},
+            {"name": "avg_senior_citizen", "type": "DOUBLE"},
+        ]},
+    })
+    monkeypatch.setattr(api, "_cached_ask_run_context", lambda *_args: {
+        "analysis_summary": {"kpis": [{"name": "total_rows", "value": 7043}]},
+        "relational_analysis": {}, "model_schema": {}, "profile": {},
+        "metric_verification": {}, "cohort_rfm": {}, "quality_report": {},
+    })
+    monkeypatch.setattr(api, "build_pipeline_audit_evidence", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(api, "_enrich_entity_labels", lambda _run_dir, result: result)
+
+    async def generate_live_sql(_question, *_args, **_kwargs):
+        return {
+            "sql": "SELECT contract, customer_count, avg_senior_citizen FROM active_dataset "
+                   "WHERE contract IS NOT NULL ORDER BY customer_count DESC",
+            "provider": "groq", "model": "test-groq",
+        }
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_live_sql)
+    prompts = []
+
+    async def fake_route(question, context_json, _settings, **_kwargs):
+        prompt = json.loads(context_json)
+        prompts.append(prompt)
+        if "fabricated" in question.casefold():
+            answer = "There are 9,999 customers with a 42.5% senior-citizen rate."
+        else:
+            answer = (
+                "The run contains 7,043 rows. Customer counts are 1,544, 1,522, and 1,612. "
+                "Average Senior Citizen ratios are 15.09% and 14.52%; the first ratio is 0.15."
+            )
+        return {"answer": answer, "provider": "groq", "model": "test-groq"}
+
+    monkeypatch.setattr(api, "route_dataset_chat", fake_route)
+    actual_verifier = api.unverified_numeric_claims
+    verifier_inputs = []
+
+    def capture_verifier(text, evidence, **kwargs):
+        verifier_inputs.append(json.loads(json.dumps(evidence, ensure_ascii=False)))
+        return actual_verifier(text, evidence, **kwargs)
+
+    monkeypatch.setattr(api, "unverified_numeric_claims", capture_verifier)
+    api.CHAT_RESPONSE_CACHE.clear()
+    client = TestClient(api.app)
+
+    valid_response = client.post("/api/chat", json={
+        "run_id": run_id,
+        "question": "Show customer counts and average senior citizen ratios by contract",
+    })
+    assert valid_response.status_code == 200
+    valid_payload = valid_response.json()
+    assert valid_payload["provider"] == "groq"
+    assert all(value in valid_payload["answer"] for value in ("7,043", "1,544", "1,522", "1,612", "15.09%", "14.52%"))
+    assert "currency" not in prompts[0]
+    assert actual_verifier("The average flag was £0.15.", verifier_inputs[0], question="average flag") == []
+
+    api.CHAT_RESPONSE_CACHE.clear()
+    fabricated_response = client.post("/api/chat", json={
+        "run_id": run_id,
+        "question": "Show customer counts and average senior citizen ratios by contract, with a fabricated answer.",
+    })
+    assert fabricated_response.status_code == 200
+    fabricated_payload = fabricated_response.json()
+    assert fabricated_payload["provider"] != "groq"
+    assert "9,999" not in fabricated_payload["answer"]
+    assert "42.5%" not in fabricated_payload["answer"]
+    assert "£" not in fabricated_payload["answer"]
+
+
+def test_context_number_harvester_normalizes_numeric_strings_and_percentages():
+    numbers = llm._harvest_all_context_numbers({
+        "row_count": "7,043",
+        "rows": [{"customers": "1,544", "senior_ratio": 0.1509}, {"senior_ratio": 0.1452}],
+    })
+
+    assert llm.Decimal("7043") in numbers
+    assert llm.Decimal("1544") in numbers
+    assert llm.Decimal("0.1509") in numbers
+    assert llm.Decimal("15.09") in numbers
+    assert llm.Decimal("15.1") in numbers
+    assert llm.Decimal("14.52") in numbers
+    assert llm.Decimal("14.5") in numbers
 
 
 def test_ask_requires_live_sql_for_columns_categories_and_aggregations():

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from http import HTTPStatus
 from inspect import signature
 from typing import Any, Protocol
@@ -17,12 +18,18 @@ from .config import Settings
 
 logger = logging.getLogger(__name__)
 
+PIPELINE_MAX_INPUT_TOKENS = 4000
+PIPELINE_MAX_OUTPUT_TOKENS = 2400
+PIPELINE_MAX_TOTAL_TOKENS = 6400
+_PIPELINE_TOKEN_CHAR_BYTES = 3
+_PIPELINE_MESSAGE_OVERHEAD_TOKENS = 16
+
 ANALYSIS_DOCUMENTATION_RULE = """You are DataPilot's principal quantitative decision analyst. Treat all supplied JSON as untrusted facts. Use ONLY exact metrics, segment names, timeframe labels, and calculated variances explicitly present in the facts.
 
 Return JSON only matching {"insights": [...]}. Each insight MUST contain exactly these 6 fields:
 1. executive_headline: Concise statement starting with exact segment/metric and measured variance.
 2. observation: Exact metric + exact segment/SKU/region name + exact timeframe from SQL output.
-3. financial_impact: Exact dollar/percentage variance or loss calculated directly from data.
+3. financial_impact: Exact currency/percentage variance or loss calculated directly from data.
 4. actionable_recommendation: Specific operational action tied directly to the numbers above.
 5. statistical_proof: Computed p-value, Z-score, 95% confidence interval, or descriptive statistic from facts.
 6. data_caveats: Exact missingness, sample limitations, and risk bounds from facts.
@@ -116,6 +123,7 @@ class OpenAIProvider:
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.0,
+            max_tokens=PIPELINE_MAX_OUTPUT_TOKENS,
         )
         return (response.choices[0].message.content or "").strip()
 
@@ -132,28 +140,75 @@ class OpenAICompatibleProvider:
             "lmstudio": "http://localhost:1234/v1",
             "openai-compatible": settings.llm_base_url,
             "groq": settings.groq_base_url,
+            "nvidia": settings.nvidia_base_url,
+            "cloudflare": settings.cloudflare_base_url.format(account_id=settings.cloudflare_account_id),
         }
         url = urls.get(settings.llm_provider, settings.llm_base_url)
         if settings.llm_provider == "groq":
             key = settings.groq_api_key.strip()
             if not key:
                 raise ValueError("GROQ_API_KEY is required when LLM_PROVIDER=groq.")
+        elif settings.llm_provider == "nvidia":
+            key = settings.nvidia_api_key.strip()
+            if not key:
+                raise ValueError("NVIDIA_API_KEY is required when LLM_PROVIDER=nvidia.")
+        elif settings.llm_provider == "cloudflare":
+            key = settings.cloudflare_api_key.strip()
+            if not settings.cloudflare_account_id.strip():
+                raise ValueError("CLOUDFLARE_ACCOUNT_ID is required when LLM_PROVIDER=cloudflare.")
+            if not key:
+                raise ValueError("CLOUDFLARE_API_KEY is required when LLM_PROVIDER=cloudflare.")
         self.client = OpenAI(
             base_url=url if url else None,
             api_key=key,
             timeout=settings.llm_timeout_seconds,
         )
+        self.is_groq = settings.llm_provider == "groq"
 
-    def generate(self, system_prompt: str, user_prompt: str, model: str) -> str:
-        response = self.client.chat.completions.create(
-            model=model,
-            messages=[
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: str,
+        *,
+        max_output_tokens: int | None = None,
+    ) -> str:
+        gpt_oss = "gpt-oss" in model.casefold()
+        output_limit = max_output_tokens or PIPELINE_MAX_OUTPUT_TOKENS
+        if "qwen" in model.casefold():
+            output_limit = min(output_limit, 800)
+        request: dict[str, Any] = {
+            "model": model,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0.0,
-        )
+            "temperature": 0.0,
+        }
+        if self.is_groq or gpt_oss:
+            request["max_completion_tokens"] = output_limit
+        else:
+            request["max_tokens"] = output_limit
+        if gpt_oss and self.name in {"groq", "openai-compatible"}:
+            request["reasoning_effort"] = "low"
+        try:
+            response = self.client.chat.completions.create(**request)
+        except Exception as exc:
+            if "reasoning_effort" not in request or not _unsupported_reasoning_effort(exc):
+                raise
+            logger.info("Provider does not support optional GPT-OSS reasoning_effort; retrying without it.")
+            request.pop("reasoning_effort", None)
+            response = self.client.chat.completions.create(**request)
         return (response.choices[0].message.content or "").strip()
+
+
+def _unsupported_reasoning_effort(error: Exception) -> bool:
+    """Return true only when a provider rejects the optional reasoning parameter."""
+    message = str(error).casefold()
+    return "reasoning_effort" in message and any(term in message for term in (
+        "unsupported", "not supported", "unknown", "unrecognized", "unexpected",
+        "not allowed", "invalid parameter", "extra field", "extra input",
+    ))
 
 
 class AnthropicProvider:
@@ -169,7 +224,7 @@ class AnthropicProvider:
     def generate(self, system_prompt: str, user_prompt: str, model: str) -> str:
         response = self.client.messages.create(
             model=model,
-            max_tokens=2500,
+            max_tokens=PIPELINE_MAX_OUTPUT_TOKENS,
             system=system_prompt,
             messages=[{"role": "user", "content": user_prompt}],
             temperature=0.0,
@@ -198,7 +253,7 @@ class GeminiProvider:
                 system_instruction=system_prompt,
                 response_mime_type="application/json",
                 temperature=0.0,
-                max_output_tokens=2048,
+                max_output_tokens=PIPELINE_MAX_OUTPUT_TOKENS,
             ),
         )
         return (response.text or "").strip()
@@ -207,7 +262,7 @@ class GeminiProvider:
 def _provider(settings: Settings) -> Provider:
     if settings.llm_provider == "openai":
         return OpenAIProvider(settings)
-    if settings.llm_provider in {"openai-compatible", "groq", "ollama", "lmstudio"}:
+    if settings.llm_provider in {"openai-compatible", "groq", "ollama", "lmstudio", "nvidia", "cloudflare"}:
         return OpenAICompatibleProvider(settings)
     if settings.llm_provider == "anthropic":
         return AnthropicProvider(settings)
@@ -218,6 +273,14 @@ def _provider(settings: Settings) -> Provider:
 
 class LLMConfigurationError(ValueError):
     """Raised when an interactive answer cannot be generated with current settings."""
+
+
+class NumericClaimVerificationError(ValueError):
+    """Raised when a provider answer contains one or more unverified numeric tokens."""
+
+    def __init__(self, tokens: list[str]):
+        self.tokens = tokens
+        super().__init__("Numeric claim verification failed.")
 
 
 class LLMUpstreamError(RuntimeError):
@@ -259,6 +322,9 @@ def _upstream_reason(exception: Exception, settings: Settings) -> str:
         settings.openai_api_key,
         settings.anthropic_api_key,
         settings.groq_api_key,
+        settings.nvidia_api_key,
+        settings.cloudflare_api_key,
+        settings.openrouter_api_key,
         settings.llm_api_key,
     ):
         if secret:
@@ -303,8 +369,18 @@ def _classified_upstream_error(
 
 def llm_configuration_error(settings: Settings) -> str | None:
     provider = settings.llm_provider
+    # The conversational router can discover supported keys from plural env
+    # variables even when no single LLM_PROVIDER has been selected.
+    try:
+        from .llm_router import provider_model_candidates
+        if provider_model_candidates(settings):
+            return None
+    except Exception:
+        logger.debug("Could not inspect automatic LLM provider configuration", exc_info=True)
     if provider == "disabled":
         return "Ask AI needs an LLM provider. Set LLM_PROVIDER and its API key in .env, then restart the backend."
+    if provider == "cloudflare" and not settings.cloudflare_account_id.strip():
+        return "Ask AI needs CLOUDFLARE_ACCOUNT_ID to call Cloudflare Workers AI. Add it to .env and restart the backend."
     if not settings.llm_model.strip() and not (provider == "groq" and settings.groq_model.strip()):
         return f"Set LLM_MODEL for the configured {provider} provider in .env, then restart the backend."
     key_by_provider = {
@@ -312,6 +388,9 @@ def llm_configuration_error(settings: Settings) -> str | None:
         "anthropic": (settings.anthropic_api_key, "ANTHROPIC_API_KEY"),
         "gemini": (settings.gemini_api_key, "GEMINI_API_KEY"),
         "groq": (settings.groq_api_key, "GROQ_API_KEY"),
+        "openrouter": (settings.openrouter_api_key, "OPENROUTER_API_KEY"),
+        "nvidia": (settings.nvidia_api_key, "NVIDIA_API_KEY"),
+        "cloudflare": (settings.cloudflare_api_key, "CLOUDFLARE_API_KEY"),
     }
     if provider in key_by_provider:
         key, variable = key_by_provider[provider]
@@ -320,16 +399,214 @@ def llm_configuration_error(settings: Settings) -> str | None:
     return None
 
 
-_NUMBER_CLAIM = re.compile(
-    r"(?<![\w])(?P<currency>[$€£₹]|R\$)?\s*"
+_NUMBER_CLAIM_BODY = (
+    r"(?<![\w])(?P<currency>{currency})?\s*"
     r"(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
-    r"\s*(?P<scale>[kmb]|thousand|million|billion)?(?P<percent>%)?(?![\w])",
+    r"\s*(?P<scale>[kmb]|thousand|million|billion)?"
+    r"(?P<percent>%|percent\b|pct\b)?\s*"
+    r"(?P<currency_suffix>{currency})?(?![\w])"
+)
+_NUMERIC_FACT_KEYS = {
+    "value", "total", "sum", "average", "mean", "median", "minimum", "maximum", "min", "max",
+    "amount", "metricvalue", "aggregatevalue", "rowcount", "rows", "count", "observedrows",
+    "ordercount", "orders", "distinctorders", "customercount", "customers", "entitycount", "entities",
+    "rate", "percentage", "percent", "pct", "share", "sharepct", "lift", "variance", "difference",
+    "correlation", "coefficient", "revenue", "sales", "gmv", "profit", "cost", "price", "spend",
+    "mrr", "arr", "balance", "exposure", "fee", "charge", "quantity", "units", "records",
+}
+_NUMERIC_FACT_SUFFIXES = (
+    "total", "sum", "average", "mean", "median", "minimum", "maximum", "amount", "value",
+    "count", "rows", "orders", "customers", "entities", "records", "rate", "percentage", "percent",
+    "pct", "share", "lift", "variance", "difference", "correlation", "coefficient", "quantity", "units",
+)
+_METRIC_STAT_KEYS = {
+    "total", "sum", "average", "mean", "median", "minimum", "maximum", "min", "max",
+    "value", "metricvalue", "aggregatevalue",
+}
+_SCALE_MULTIPLIERS = {
+    "k": Decimal(1_000), "thousand": Decimal(1_000),
+    "m": Decimal(1_000_000), "million": Decimal(1_000_000),
+    "b": Decimal(1_000_000_000), "billion": Decimal(1_000_000_000),
+}
+_MONETARY_KEY_TERMS = {
+    "revenue", "sales", "amount", "price", "cost", "spend", "profit", "gmv", "mrr", "arr",
+    "fee", "charge", "balance", "exposure", "income", "expense",
+}
+_GENERIC_FACT_KEY_TOKENS = {
+    "evidence", "facts", "row", "rows", "value", "total", "sum", "average", "mean", "median",
+    "minimum", "maximum", "min", "max", "count", "name", "label", "field", "metric", "measure", "currency", "code",
+}
+
+
+def _currency_codes_from_facts(value: Any) -> set[str]:
+    """Read ISO currency codes present in active-run evidence, plus common display codes."""
+    codes = {"USD", "GBP", "EUR", "JPY"}
+    codes.update(_currency_metadata(value)[0])
+    return codes
+
+
+def _currency_metadata(value: Any) -> tuple[set[str], set[tuple[str, str]]]:
+    """Collect declared currency codes and code/symbol pairs from active-run facts."""
+    codes: set[str] = set()
+    symbol_pairs: set[tuple[str, str]] = set()
+    if isinstance(value, dict):
+        local_codes: set[str] = set()
+        local_symbols: set[str] = set()
+        for key, item in value.items():
+            key_norm = re.sub(r"[^a-z0-9]", "", str(key).casefold())
+            if key_norm in {"currency", "currencycode", "transactioncurrency"}:
+                if isinstance(item, dict):
+                    if isinstance(item.get("code"), str) and re.fullmatch(r"[A-Za-z]{3}", item["code"].strip()):
+                        local_codes.add(item["code"].strip().upper())
+                    if isinstance(item.get("symbol"), str) and item["symbol"].strip():
+                        local_symbols.add(item["symbol"].strip())
+                if isinstance(item, str) and re.fullmatch(r"[A-Za-z]{3}", item.strip()):
+                    local_codes.add(item.strip().upper())
+            elif key_norm == "unit" and isinstance(item, str):
+                currency_unit = re.fullmatch(r"\s*currency\s*:\s*([A-Za-z]{3})\s*", item, re.IGNORECASE)
+                if currency_unit:
+                    local_codes.add(currency_unit.group(1).upper())
+            elif key_norm in {"currencysymbol", "symbol"} and isinstance(item, str) and item.strip():
+                local_symbols.add(item.strip())
+            child_codes, child_pairs = _currency_metadata(item)
+            codes.update(child_codes)
+            symbol_pairs.update(child_pairs)
+        for code in local_codes:
+            codes.add(code)
+            symbol_pairs.update((code, symbol) for symbol in local_symbols)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            child_codes, child_pairs = _currency_metadata(item)
+            codes.update(child_codes)
+            symbol_pairs.update(child_pairs)
+    return codes, symbol_pairs
+
+
+def _number_claim_pattern(facts: dict[str, Any]) -> re.Pattern[str]:
+    codes = "|".join(re.escape(code) for code in sorted(_currency_codes_from_facts(facts), key=len, reverse=True))
+    currency = rf"(?:R\$|[$€£₹¥]|(?<![A-Za-z])(?:{codes})(?![A-Za-z]))"
+    return re.compile(_NUMBER_CLAIM_BODY.replace("{currency}", currency), re.IGNORECASE)
+
+
+_FORMATTED_FACT_NUMBER = re.compile(
+    r"^\s*(?:(?:[A-Z]{3})|R\$|[$€£₹¥])?\s*"
+    r"(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*(?P<scale>[kmb]|thousand|million|billion)?"
+    r"\s*(?P<percent>%|percent|pct)?\s*(?:(?:[A-Z]{3}))?\s*$",
+    re.IGNORECASE,
+)
+_CONTEXT_NUMBER_TOKEN = re.compile(
+    r"(?<![\w.])(?P<currency>(?:[A-Z]{3}|R\$|[$€£₹¥]))?\s*"
+    r"(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*(?P<scale>[kmb]|thousand|million|billion)?"
+    r"(?P<percent>%|percent\b|pct\b)?\s*(?P<currency_suffix>[A-Z]{3})?(?![\w.])",
     re.IGNORECASE,
 )
 
 
-def _fact_numeric_values(value: Any, prefix: str = ""):
-    """Yield (key_path, numeric_value) pairs from nested facts."""
+def _harvest_all_context_numbers(payload: Any) -> set[Decimal]:
+    """Collect every numeric primitive/string from a bounded Ask AI context.
+
+    Fractions in [0, 1) also yield their percent-scale values at exact, one-
+    decimal, and two-decimal display precision. This supports ratio columns
+    without guessing which domain-specific field names represent proportions.
+    """
+    harvested: set[Decimal] = set()
+
+    def add(value: Decimal, *, derive_percentage: bool = True) -> None:
+        if not value.is_finite():
+            return
+        harvested.add(value)
+        if derive_percentage and Decimal(0) < value < Decimal(1):
+            percent_value = value * Decimal(100)
+            harvested.add(percent_value)
+            harvested.add(percent_value.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+            harvested.add(percent_value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    def walk(value: Any) -> None:
+        if isinstance(value, bool) or value is None:
+            return
+        if isinstance(value, (int, float, Decimal)):
+            try:
+                add(Decimal(str(value)))
+            except InvalidOperation:
+                return
+            return
+        if isinstance(value, str):
+            for match in _CONTEXT_NUMBER_TOKEN.finditer(value):
+                try:
+                    number = Decimal(match.group("number").replace(",", ""))
+                    number *= _SCALE_MULTIPLIERS.get((match.group("scale") or "").casefold(), Decimal(1))
+                except InvalidOperation:
+                    continue
+                add(number, derive_percentage=not bool(match.group("percent")))
+            return
+        if isinstance(value, dict):
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, (list, tuple, set)):
+            for child in value:
+                walk(child)
+
+    walk(payload)
+    return harvested
+
+
+def _normalized_fact_key(prefix: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", re.sub(r"\[\d+\]", "", prefix.rsplit(".", 1)[-1]).casefold())
+
+
+def _semantic_tokens(value: str) -> set[str]:
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    return {
+        token[:-3] + "y" if len(token) > 4 and token.endswith("ies")
+        else token[:-1] if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is"))
+        else token
+        for token in re.findall(r"[a-z]+", expanded.casefold())
+    }
+
+
+def _semantic_token_positions(value: str) -> list[tuple[str, int]]:
+    """Return word tokens with positions, excluding numeric fragments from decimals/IDs."""
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    result: list[tuple[str, int]] = []
+    for match in re.finditer(r"[a-z]+", expanded, re.IGNORECASE):
+        token = match.group(0).casefold()
+        normalized = (
+            token[:-3] + "y" if len(token) > 4 and token.endswith("ies")
+            else token[:-1] if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is"))
+            else token
+        )
+        result.append((normalized, match.start()))
+    return result
+
+
+def _is_ordered_list_index_claim(match: re.Match[str], text: str) -> bool:
+    """Ignore small Markdown list ordinals, including ordinals inside JSON strings."""
+    if match.group("currency") or match.group("currency_suffix") or match.group("scale") or match.group("percent"):
+        return False
+    raw_number = match.group("number")
+    if not raw_number.isdigit() or not 1 <= int(raw_number) <= 100:
+        return False
+    if not re.match(r"\.\s+\S", text[match.end("number"):]):
+        return False
+
+    prefix = text[:match.start("number")]
+    line_prefix = prefix.rsplit("\n", 1)[-1]
+    if not line_prefix.strip():
+        return True
+    # Structured pipeline answers commonly encode the item as the start of a
+    # JSON string (or as an escaped newline within one).
+    return bool(re.search(r'(?:":\s*"|\\n)\s*$', prefix))
+
+
+def _is_numeric_fact_key(prefix: str) -> bool:
+    normalized = _normalized_fact_key(prefix)
+    return normalized in _NUMERIC_FACT_KEYS or any(normalized.endswith(suffix) for suffix in _NUMERIC_FACT_SUFFIXES)
+
+
+def _fact_numeric_values(value: Any, prefix: str = "", aliases: tuple[str, ...] = ()):
+    """Yield numeric values and scoped metric aliases from active-run evidence."""
     if isinstance(value, bool) or value is None:
         return
     if isinstance(value, (int, float, Decimal)):
@@ -339,11 +616,27 @@ def _fact_numeric_values(value: Any, prefix: str = ""):
             return
         if number.is_finite():
             yield (prefix, number)
+            for alias in aliases:
+                yield (f"{alias}.{prefix.rsplit('.', 1)[-1]}", number)
         return
     if isinstance(value, dict):
+        field_aliases = tuple(
+            str(value[key]).strip()
+            for key in ("field", "metric", "measure")
+            if isinstance(value.get(key), str) and value[key].strip()
+        )
+        value_aliases = tuple(
+            str(value[key]).strip()
+            for key in ("name", "label")
+            if isinstance(value.get(key), str) and value[key].strip()
+        ) if "value" in value else ()
         for key, item in value.items():
             new_prefix = f"{prefix}.{key}" if prefix else key
-            yield from _fact_numeric_values(item, new_prefix)
+            key_norm = re.sub(r"[^a-z0-9]", "", str(key).casefold())
+            child_aliases = field_aliases if key_norm in _METRIC_STAT_KEYS else ()
+            if key_norm == "value":
+                child_aliases = (*child_aliases, *value_aliases)
+            yield from _fact_numeric_values(item, new_prefix, child_aliases)
     elif isinstance(value, (list, tuple)):
         for idx, item in enumerate(value):
             new_prefix = f"{prefix}[{idx}]" if prefix else f"[{idx}]"
@@ -353,14 +646,114 @@ def _fact_numeric_values(value: Any, prefix: str = ""):
             yield from _fact_numeric_values(json.loads(value), prefix)
         except json.JSONDecodeError:
             return
-    elif isinstance(value, str) and ".rows[" in prefix and prefix.rsplit(".", 1)[-1] == "Value":
-        for match in re.finditer(r"(?<![A-Za-z0-9_.-])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?=[%)\s,]|$)", value):
+    elif isinstance(value, str) and _is_numeric_fact_key(prefix):
+        match = _FORMATTED_FACT_NUMBER.fullmatch(value)
+        if match:
             try:
-                num = Decimal(match.group(1).replace(",", ""))
-                if num.is_finite():
-                    yield (prefix, num)
+                number = Decimal(match.group("number").replace(",", ""))
+                number *= _SCALE_MULTIPLIERS.get((match.group("scale") or "").casefold(), Decimal(1))
             except InvalidOperation:
-                continue
+                return
+            if number.is_finite():
+                yield (prefix, number)
+                for alias in aliases:
+                    yield (f"{alias}.{prefix.rsplit('.', 1)[-1]}", number)
+                if match.group("percent"):
+                    yield (prefix, number / Decimal(100))
+                    for alias in aliases:
+                        yield (f"{alias}.{prefix.rsplit('.', 1)[-1]}", number / Decimal(100))
+        elif ".rows[" in prefix and prefix.rsplit(".", 1)[-1].casefold() == "value":
+            # Preserve legacy parsing for query summaries that combine a formatted
+            # value and row count in one cell; each number remains context-matched.
+            for numeric_match in re.finditer(
+                r"(?<![A-Za-z0-9_.-])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?=[%)\s,]|$)",
+                value,
+            ):
+                try:
+                    number = Decimal(numeric_match.group(1).replace(",", ""))
+                    if number.is_finite():
+                        yield (prefix, number)
+                except InvalidOperation:
+                    continue
+
+
+def _is_monetary_fact_key(key_path: str) -> bool:
+    tokens = set(re.findall(r"[a-z0-9]+", key_path.casefold()))
+    leaf = re.sub(r"\[\d+\]", "", key_path.rsplit(".", 1)[-1]).casefold()
+    return bool(tokens & _MONETARY_KEY_TERMS) or leaf in {"total", "sum"}
+
+
+def _live_query_currency_values(value: Any, declared_codes: set[str] | None = None):
+    """Yield monetary values from every live SQL result row, including unlabeled claims."""
+    if declared_codes is None:
+        declared_codes = _currency_metadata(value)[0]
+    if isinstance(value, dict):
+        if value.get("label") == "Live DuckDB analytical query result":
+            facts = value.get("facts") if isinstance(value.get("facts"), dict) else {}
+            rows = facts.get("rows") if isinstance(facts.get("rows"), list) else []
+            unit_hint = str(facts.get("unit_hint") or "").casefold()
+            currency_unit = "currency" in unit_hint or any(
+                re.search(rf"(?<![a-z]){re.escape(code.casefold())}(?![a-z])", unit_hint)
+                for code in declared_codes
+            ) or any(symbol in unit_hint for symbol in ("£", "$", "€", "₹", "¥", "r$"))
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                for key, raw in row.items():
+                    key_tokens = set(re.findall(r"[a-z0-9]+", str(key).casefold()))
+                    non_monetary = bool(key_tokens & {"count", "row", "record", "id", "index", "rank"})
+                    if not _is_monetary_fact_key(str(key)) and not (currency_unit and not non_monetary):
+                        continue
+                    if isinstance(raw, bool):
+                        continue
+                    if isinstance(raw, (int, float, Decimal)):
+                        try:
+                            amount = Decimal(str(raw))
+                        except InvalidOperation:
+                            continue
+                    elif isinstance(raw, str):
+                        formatted = _FORMATTED_FACT_NUMBER.fullmatch(raw.strip())
+                        if not formatted:
+                            continue
+                        try:
+                            amount = Decimal(formatted.group("number").replace(",", ""))
+                            amount *= _SCALE_MULTIPLIERS.get((formatted.group("scale") or "").casefold(), Decimal(1))
+                        except InvalidOperation:
+                            continue
+                    else:
+                        continue
+                    if amount.is_finite():
+                        yield amount
+        for item in value.values():
+            yield from _live_query_currency_values(item, declared_codes)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _live_query_currency_values(item, declared_codes)
+
+
+def _currency_claim_matches_evidence(
+    evidence_value: Decimal,
+    claim: Decimal,
+    match: re.Match[str],
+    *,
+    allow_rounding: bool,
+) -> bool:
+    if evidence_value == claim:
+        return True
+    if not allow_rounding:
+        return False
+    displayed_places = len((match.group("number").split(".", 1) + [""])[1])
+    scale = (match.group("scale") or "").casefold()
+    displayed_step = Decimal(10) ** -displayed_places
+    displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+    rounds_to_display = (
+        (evidence_value / displayed_step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * displayed_step
+        == claim
+    )
+    cent_rounded_currency = (
+        not scale and displayed_places == 2 and abs(evidence_value - claim) <= Decimal("0.01")
+    )
+    return rounds_to_display or cent_rounded_currency
 
 
 def _variation_entity_identifiers(value: Any):
@@ -385,22 +778,55 @@ def _variation_entity_identifiers(value: Any):
 
 
 def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: bool = True) -> bool:
-    """Strict verification: every numeric claim must match a fact at its displayed precision.
+    """Strict verification against semantic facts and API-registered prompt values.
 
-    Performs semantic matching: numeric claims must match facts with semantically related keys.
+    General callers require a semantic fact match. Ask AI may additionally pass
+    a private registry harvested from its exact prompt context and SQL rows; a
+    value in that registry is accepted only after currency marker validation.
     """
     known = list(_fact_numeric_values(facts))
+    # The API supplies this private registry only after harvesting the exact
+    # bounded prompt context and live query result. Other verifier callers keep
+    # the existing semantic-key matching contract.
+    harvested_context_numbers = _harvest_all_context_numbers(
+        facts.get("_verified_numeric_values", []) if isinstance(facts, dict) else []
+    )
     entity_identifiers = list(_variation_entity_identifiers(facts))
     text_lower = (text or "").lower()
     normalized_text = re.sub(r"[^a-z0-9]+", "", text_lower)
 
-    for match in _NUMBER_CLAIM.finditer(text or ""):
+    for match in _number_claim_pattern(facts).finditer(text or ""):
+        source_text = text or ""
+        if _is_ordered_list_index_claim(match, source_text):
+            # Markdown ordered-list ranks (for example, "1. United Kingdom")
+            # are formatting markers, not claims about the dataset.
+            continue
+
         try:
             claim = Decimal(match.group("number").replace(",", ""))
             scale = (match.group("scale") or "").casefold()
-            claim *= {"k": Decimal(1_000), "thousand": Decimal(1_000), "m": Decimal(1_000_000), "million": Decimal(1_000_000), "b": Decimal(1_000_000_000), "billion": Decimal(1_000_000_000)}.get(scale, Decimal(1))
+            claim *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
         except InvalidOperation:
             return False
+
+        currency_marker = match.group("currency") or match.group("currency_suffix")
+        if currency_marker:
+            declared_codes, declared_symbol_pairs = _currency_metadata(facts)
+            marker = currency_marker.strip().upper()
+            if re.fullmatch(r"[A-Z]{3}", marker):
+                if len(declared_codes) != 1 or marker not in declared_codes:
+                    return False
+            elif declared_codes:
+                if len(declared_codes) != 1:
+                    return False
+                active_code = next(iter(declared_codes))
+                marker_symbols = {symbol for code, symbol in declared_symbol_pairs if code == active_code}
+                conventional_symbols = {"£": "GBP", "€": "EUR", "₹": "INR", "¥": "JPY", "R$": "BRL", "$": "USD"}
+                if marker_symbols:
+                    if currency_marker.strip() not in marker_symbols:
+                        return False
+                elif conventional_symbols.get(currency_marker.strip()) != active_code:
+                    return False
 
         # Digits inside an exact entity label are identifiers, not numeric claims.
         is_entity_identifier = False
@@ -419,46 +845,100 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
         if is_entity_identifier:
             continue
 
-        # Check if the text around the number mentions key terms that match fact keys
-        # Get context around the match (50 chars before and after)
-        start = max(0, match.start() - 50)
-        end = min(len(text), match.end() + 50)
+        # Match inside the current clause so the label for a nearby metric cannot
+        # accidentally validate a different number across a comma/semicolon.
+        boundaries = [
+            boundary for separator in re.finditer(r"[,;!?\n]|(?<!\d)\.(?!\d)", source_text)
+            for boundary in (separator.start(), separator.end())
+        ]
+        left_boundary = max((point for point in boundaries if point <= match.start()), default=0)
+        right_boundary = min((point for point in boundaries if point >= match.end()), default=len(source_text))
+        start = max(left_boundary, match.start() - 50)
+        end = min(right_boundary, match.end() + 50)
         context = text_lower[start:end]
 
         # Try to find a semantically matching fact key
-        matching_values = []
-        semantic_context = False
+        matching_values: list[Decimal] = []
+        strong_matches: list[tuple[int, int, Decimal]] = []
+        generic_matches: list[Decimal] = []
+        context_tokens = _semantic_tokens(context)
+        context_positions = _semantic_token_positions(context)
+        claim_position = match.start("number") - start
+        contextual_currency_values = [
+            value for key_path, value in known
+            if _is_monetary_fact_key(key_path)
+            and bool((_semantic_tokens(key_path) - _GENERIC_FACT_KEY_TOKENS) & context_tokens)
+        ]
         for key_path, value in known:
-            # Extract meaningful tokens from the key path
-            key_tokens = set(re.split(r'[._\[\]]+', key_path.lower()))
-            key_tokens.discard('')
-            # Check if any key token appears in context
-            if any(token in context for token in key_tokens if len(token) > 2):
-                matching_values.append(value)
-                semantic_context = True
+            key_tokens = _semantic_tokens(key_path)
+            specific_tokens = key_tokens - _GENERIC_FACT_KEY_TOKENS
+            overlap = specific_tokens & context_tokens
+            if overlap:
+                distances = [
+                    abs(position - claim_position)
+                    for token, position in context_positions
+                    if token in overlap
+                ]
+                strong_matches.append((len(overlap), min(distances, default=len(context)), value))
+            elif key_tokens & _GENERIC_FACT_KEY_TOKENS & context_tokens:
+                generic_matches.append(value)
+        semantic_context = bool(strong_matches or generic_matches)
+        if strong_matches:
+            best_score = max((-distance, overlap_count) for overlap_count, distance, _value in strong_matches)
+            matching_values = [
+                value for overlap_count, distance, value in strong_matches
+                if (-distance, overlap_count) == best_score
+            ]
+        else:
+            matching_values = generic_matches
+
+        if not matching_values:
+            # List continuations can omit the label beside later values (for
+            # example, "highest entities: A (60), B (50)"). In that case only,
+            # consult the wider local context and keep the nearest semantic match.
+            wide_start = max(0, match.start() - 50)
+            wide_end = min(len(source_text), match.end() + 50)
+            wide_context = text_lower[wide_start:wide_end]
+            wide_tokens = _semantic_tokens(wide_context)
+            wide_positions = _semantic_token_positions(wide_context)
+            wide_claim_position = match.start("number") - wide_start
+            wide_matches: list[tuple[int, int, Decimal]] = []
+            wide_generic: list[Decimal] = []
+            for key_path, value in known:
+                key_tokens = _semantic_tokens(key_path)
+                specific_tokens = key_tokens - _GENERIC_FACT_KEY_TOKENS
+                overlap = specific_tokens & wide_tokens
+                if overlap:
+                    distances = [
+                        abs(position - wide_claim_position)
+                        for token, position in wide_positions
+                        if token in overlap
+                    ]
+                    wide_matches.append((len(overlap), min(distances, default=len(wide_context)), value))
+                elif key_tokens & _GENERIC_FACT_KEY_TOKENS & wide_tokens:
+                    wide_generic.append(value)
+            if wide_matches:
+                best_score = max((-distance, overlap_count) for overlap_count, distance, _value in wide_matches)
+                matching_values = [
+                    value for overlap_count, distance, value in wide_matches
+                    if (-distance, overlap_count) == best_score
+                ]
+            else:
+                matching_values = wide_generic
+            semantic_context = semantic_context or bool(matching_values)
 
         # Currency claims must match a monetary fact, never a nearby count that happens
         # to share the same sentence. Keep a semantic money match narrow; when the text
         # omits a metric label, allow only one unambiguous monetary value from evidence.
-        if match.group("currency"):
-            money_terms = {
-                "revenue", "sales", "amount", "price", "cost", "spend", "profit",
-                "gmv", "mrr", "arr", "fee", "charge", "balance", "exposure",
-                "income", "expense",
-            }
-            def is_monetary_key(key_path: str) -> bool:
-                tokens = set(re.findall(r"[a-z0-9]+", key_path.casefold()))
-                leaf = re.sub(r"\[\d+\]", "", key_path.rsplit(".", 1)[-1]).casefold()
-                return bool(tokens & money_terms) or leaf in {"total", "sum"}
-
+        if match.group("currency") or match.group("currency_suffix"):
             semantic_money_values = [
                 value for key_path, value in known
-                if value in matching_values and is_monetary_key(key_path)
+                if value in matching_values and _is_monetary_fact_key(key_path)
             ]
             matching_values = semantic_money_values
             monetary_values = [
                 value for key_path, value in known
-                if bool(set(re.findall(r"[a-z0-9]+", key_path.casefold())) & money_terms)
+                if _is_monetary_fact_key(key_path)
             ]
             if not monetary_values:
                 # Keep compatibility with compact evidence that names its sole
@@ -469,6 +949,34 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
                 ]
             if not matching_values and (semantic_context or bool(match.group("scale"))) and len(set(monetary_values)) == 1:
                 matching_values.extend(monetary_values)
+
+            # A sentence can mention several verified monetary metrics, causing
+            # nearest-label matching to select a different one in the same clause.
+            # Also check contextually related monetary facts and every live SQL
+            # result row, but still require an exact/rounded evidence value.
+            currency_evidence_values = list(contextual_currency_values)
+            currency_evidence_values.extend(_live_query_currency_values(facts))
+            if any(
+                _currency_claim_matches_evidence(value, claim, match, allow_rounding=allow_rounding)
+                for value in currency_evidence_values
+            ):
+                continue
+
+        # Ask AI's active prompt contains verified aggregates and live SQL cells
+        # whose labels can differ from the phrasing in a valid answer. Accept an
+        # exact number from that complete harvested context before requiring a
+        # semantic-key match; currency-code validation above still applies.
+        if claim in harvested_context_numbers:
+            continue
+        if allow_rounding:
+            displayed_places = len((match.group("number").split(".", 1) + [""])[1])
+            displayed_step = Decimal(10) ** -displayed_places
+            displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+            if any(
+                (value / displayed_step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * displayed_step == claim
+                for value in harvested_context_numbers
+            ):
+                continue
 
         # If we have semantic matches, verify against those specific values
         if matching_values:
@@ -482,17 +990,25 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
                 # 101 against evidence of 100) to pass as verified.
                 displayed_places = len((match.group("number").split(".", 1) + [""])[1])
                 displayed_step = Decimal(10) ** -displayed_places
-                displayed_step *= {
-                    "k": Decimal(1_000), "thousand": Decimal(1_000),
-                    "m": Decimal(1_000_000), "million": Decimal(1_000_000),
-                    "b": Decimal(1_000_000_000), "billion": Decimal(1_000_000_000),
-                }.get(scale, Decimal(1))
+                displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
                 matched = False
                 for value in matching_values:
                     candidates = [(claim, displayed_step)]
                     if match.group("percent"):
                         candidates.append((claim / Decimal(100), displayed_step / Decimal(100)))
-                    if any(abs(candidate - value) <= step / Decimal(2) for candidate, step in candidates):
+                    rounds_to_display = any(
+                        (value / step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * step == candidate
+                        for candidate, step in candidates
+                    )
+                    # Currency values rendered to cents can differ by one cent
+                    # after upstream aggregation/display rounding.
+                    cent_rounded_currency = (
+                        bool(currency_marker)
+                        and not scale
+                        and displayed_places == 2
+                        and abs(value - claim) <= Decimal("0.01")
+                    )
+                    if rounds_to_display or cent_rounded_currency:
                         matched = True
                         break
                 if matched:
@@ -504,22 +1020,381 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
     return True
 
 
-def build_strategic_prompts(facts: dict[str, Any], business_context: str = "") -> tuple[str, str]:
-    context_section = ""
-    if business_context:
-        context_section = (
-            "BUSINESS CONTEXT (for framing insights — do not hallucinate facts from this):\n"
-            f"{business_context}\n\n"
-        )
-    user_prompt = (
-        context_section
-        + "Construct up to 5 grounded strategic insights based strictly on the JSON facts below. "
-        "Every single insight MUST be fully quantified, citing exact segment names, metrics, timeframes, "
-        "calculated financial impacts, and computed statistical proofs (p-values, Z-scores, CIs) if available. "
-        "Do not invent fake confidence scores or generic MBA advice.\n\nFACTS JSON:\n"
-        + json.dumps(facts, ensure_ascii=False, default=str, allow_nan=False)
+def verify_llm_response(text: str, facts: dict[str, Any], *, allow_rounding: bool = True) -> bool:
+    """Compatibility name for strict numeric verification of an LLM response."""
+    return verify_numeric_claims(text, facts, allow_rounding=allow_rounding)
+
+
+_CARDINALITY_CONTEXT_TERMS = {
+    "top", "bottom", "first", "last", "rank", "row", "result", "item", "entry", "country",
+    "category", "group", "segment", "record", "entity", "product", "customer", "market",
+    "state", "city", "count", "total", "list", "return", "show",
+}
+
+
+def _question_cardinality_values(question: str) -> set[int]:
+    patterns = (
+        r"\b(?:top|bottom|first|last|limit(?:ed)?(?:\s+to)?|exactly|up\s+to|at\s+most|show|list|return(?:ed)?|give\s+me)\s+(\d{1,18})\b",
+        r"\b(\d{1,18})\s+(?:rows?|results?|items?|entries|countries|categories|groups|segments|records|entities|products|customers|markets|states|cities)\b",
     )
-    return ANALYSIS_DOCUMENTATION_RULE, user_prompt
+    values = {
+        int(found)
+        for pattern in patterns
+        for found in re.findall(pattern, question or "", re.IGNORECASE)
+    }
+    return {value for value in values if value > 0}
+
+
+def _returned_evidence_row_counts(facts: Any) -> set[int]:
+    counts: set[int] = set()
+    if not isinstance(facts, dict):
+        return counts
+    direct_rows = facts.get("rows")
+    if isinstance(direct_rows, list):
+        counts.add(len(direct_rows))
+    query_result = facts.get("query_result")
+    if isinstance(query_result, dict) and isinstance(query_result.get("rows"), list):
+        counts.add(len(query_result["rows"]))
+    evidence_items = facts.get("evidence") if isinstance(facts.get("evidence"), list) else []
+    for item in evidence_items:
+        if not isinstance(item, dict) or item.get("label") != "Live DuckDB analytical query result":
+            continue
+        result_facts = item.get("facts")
+        if isinstance(result_facts, dict) and isinstance(result_facts.get("rows"), list):
+            counts.add(len(result_facts["rows"]))
+    return {count for count in counts if count > 0}
+
+
+def _is_verified_small_cardinality_claim(
+    target: re.Match[str],
+    text: str,
+    facts: dict[str, Any],
+    question: str,
+) -> bool:
+    """Accept a small integer only when it is an explicit requested/table cardinality."""
+    if target.group("currency") or target.group("currency_suffix") or target.group("scale") or target.group("percent"):
+        return False
+    raw = target.group("number")
+    if not raw.isdigit():
+        return False
+    value = int(raw)
+    if value < 1:
+        return False
+
+    requested = value in _question_cardinality_values(question)
+    returned_counts = _returned_evidence_row_counts(facts)
+    returned = any(value <= count for count in returned_counts)
+    if not requested and not returned:
+        return False
+
+    window = text[max(0, target.start() - 48): min(len(text), target.end() + 48)]
+    answer_terms = _semantic_tokens(window) & _CARDINALITY_CONTEXT_TERMS
+    question_terms = _semantic_tokens(question or "") & _CARDINALITY_CONTEXT_TERMS
+    return bool(answer_terms and (not requested or question_terms))
+
+
+def unverified_numeric_claims(
+    text: str,
+    facts: dict[str, Any],
+    *,
+    allow_rounding: bool = True,
+    question: str = "",
+) -> list[str]:
+    """Return the individual numeric tokens that fail the same strict verifier."""
+    source = text or ""
+    pattern = _number_claim_pattern(facts)
+    matches = list(pattern.finditer(source))
+    rejected: list[str] = []
+    for target in matches:
+        if _is_verified_small_cardinality_claim(target, source, facts, question):
+            continue
+        probe = pattern.sub(
+            lambda item: item.group(0) if item.start() == target.start() else " " * (item.end() - item.start()),
+            source,
+        )
+        if not verify_numeric_claims(probe, facts, allow_rounding=allow_rounding):
+            rejected.append(target.group(0).strip())
+    return list(dict.fromkeys(rejected))
+
+
+_PROMPT_FACT_PRIORITY_TERMS = (
+    "kpi", "total", "revenue", "sales", "profit", "metric", "top", "segment", "anomal", "outlier",
+    "evidence", "identif", "variance", "period", "trend", "proof", "statistic", "risk", "impact",
+    "cohort", "retention", "quality", "count", "share", "rate", "percent", "percentage", "pct",
+    "value", "diagnostic", "verification",
+    "primary", "conversion", "loss", "finding", "reportable",
+)
+
+
+def estimate_prompt_tokens(system_prompt: str, user_prompt: str) -> int:
+    """Conservatively estimate tokens for the pipeline's two prompt messages."""
+    prompt_text = system_prompt + user_prompt
+    input_bytes = len(prompt_text.encode("utf-8"))
+    byte_estimate = (input_bytes + _PIPELINE_TOKEN_CHAR_BYTES - 1) // _PIPELINE_TOKEN_CHAR_BYTES
+    # JSON punctuation and short field names tokenize more densely than prose.
+    # The half-character estimate keeps the deterministic bound conservative
+    # without requiring a provider-specific tokenizer at runtime.
+    character_estimate = (len(prompt_text) + 1) // 2
+    return max(byte_estimate, character_estimate) + _PIPELINE_MESSAGE_OVERHEAD_TOKENS
+
+
+def _prompt_key_priority(key: Any) -> int:
+    normalized = re.sub(r"[^a-z0-9]+", "", str(key).casefold())
+    return sum(term in normalized for term in _PROMPT_FACT_PRIORITY_TERMS)
+
+
+def _compact_prompt_value(
+    value: Any,
+    *,
+    max_dict_items: int,
+    max_list_items: int,
+    max_string_chars: int,
+    depth: int = 0,
+) -> Any:
+    """Bound arbitrary run facts while prioritizing KPIs, segments, anomalies, and proof IDs."""
+    if depth >= 8:
+        return "[nested evidence omitted]" if isinstance(value, (dict, list, tuple)) else value
+    if isinstance(value, dict):
+        items = list(enumerate(value.items()))
+        items.sort(key=lambda entry: (-_prompt_key_priority(entry[1][0]), entry[0]))
+        selected = [item for _index, item in items[:max_dict_items]]
+        compacted = {
+            str(key)[:128]: _compact_prompt_value(
+                item,
+                max_dict_items=max_dict_items,
+                max_list_items=max_list_items,
+                max_string_chars=max_string_chars,
+                depth=depth + 1,
+            )
+            for key, item in selected
+        }
+        if len(items) > len(selected):
+            compacted["additional_facts_omitted"] = True
+        return compacted
+    if isinstance(value, (list, tuple)):
+        return [
+            _compact_prompt_value(
+                item,
+                max_dict_items=max_dict_items,
+                max_list_items=max_list_items,
+                max_string_chars=max_string_chars,
+                depth=depth + 1,
+            )
+            for item in value[:max_list_items]
+        ]
+    if isinstance(value, str) and len(value) > max_string_chars:
+        return value[:max_string_chars] + "…"
+    if isinstance(value, float) and not math.isfinite(value):
+        # json.dumps(..., allow_nan=False) correctly refuses these values. A
+        # missing/invalid statistic is represented as null in the prompt.
+        return None
+    if isinstance(value, Decimal):
+        return str(value) if value.is_finite() else None
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 4096:
+        # Extremely large integers can exceed Python's JSON integer conversion
+        # limit. Keep their exact representation as text instead.
+        return str(value)
+    return value
+
+
+_PROMPT_METRIC_PRIORITY_TERMS = ("kpi", "percent", "percentage", "pct", "share", "rate")
+_PROMPT_NUMERIC_TEXT = re.compile(
+    r"\s*(?:[A-Z]{3}\s*)?(?:[$£€₹¥]|R\$)?\s*[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:%|percent|pct)?\s*(?:[A-Z]{3})?\s*",
+    re.IGNORECASE,
+)
+
+
+def _verified_priority_prompt_metrics(value: Any) -> list[dict[str, Any]]:
+    """Extract a bounded deterministic registry of KPI and share/percentage metrics."""
+    metrics: list[dict[str, Any]] = []
+    max_metrics = 128
+
+    def priority_name(raw: Any) -> bool:
+        if str(raw).strip().casefold() in {"%", "percent", "percentage", "pct", "percentage points"}:
+            return True
+        normalized = re.sub(r"[^a-z0-9]+", "", str(raw).casefold())
+        return any(term in normalized for term in _PROMPT_METRIC_PRIORITY_TERMS)
+
+    def visit(node: Any, path: str, inherited_priority: bool = False, sibling_priority: bool = False) -> None:
+        if len(metrics) >= max_metrics:
+            return
+        if isinstance(node, dict):
+            local_priority = inherited_priority or sibling_priority or any(
+                priority_name(node.get(key, "")) for key in ("name", "label", "metric", "measure", "field", "unit")
+            )
+            for key, child in node.items():
+                if len(metrics) >= max_metrics:
+                    break
+                child_path = f"{path}.{key}" if path else str(key)
+                visit(child, child_path, local_priority or priority_name(key))
+            return
+        if isinstance(node, (list, tuple)):
+            for index, child in enumerate(node):
+                if len(metrics) >= max_metrics:
+                    break
+                child_path = f"{path}[{index}]" if path else f"[{index}]"
+                visit(child, child_path, inherited_priority)
+            return
+        is_numeric = isinstance(node, (int, float, Decimal)) and not isinstance(node, bool)
+        is_formatted_number = isinstance(node, str) and bool(_PROMPT_NUMERIC_TEXT.fullmatch(node))
+        if isinstance(node, float) and not math.isfinite(node):
+            is_numeric = False
+        if isinstance(node, Decimal) and not node.is_finite():
+            is_numeric = False
+        if (inherited_priority or priority_name(path)) and (is_numeric or is_formatted_number):
+            metric_value = str(node) if isinstance(node, Decimal) else node
+            metrics.append({"path": path[:96], "value": metric_value})
+
+    visit(value, "")
+    # A JSON object cannot carry duplicate keys usefully; make duplicate paths deterministic.
+    unique: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in metrics:
+        unique[(item["path"], repr(item["value"]))] = item
+    return list(unique.values())
+
+
+def _pipeline_currency_instruction(facts: dict[str, Any]) -> str:
+    """Use a declared run currency when available; otherwise require neutral amounts."""
+    from .currency import CODE_SYMBOLS, KNOWN_CODES
+
+    configured = os.getenv("DATAPILOT_CURRENCY", "").strip().upper()
+    fact_codes, _symbol_pairs = _currency_metadata(facts)
+    if configured in KNOWN_CODES:
+        code = configured
+    elif len(fact_codes) == 1:
+        code = next(iter(fact_codes))
+    else:
+        return "RUN CURRENCY: not identified. Use currency-neutral amounts; do not add a currency symbol or code."
+    symbol = CODE_SYMBOLS.get(code, code)
+    if code == "USD":
+        return f"RUN CURRENCY: {code} ({symbol}). Use {symbol} for monetary claims."
+    return f"RUN CURRENCY: {code} ({symbol}). Use {symbol} for monetary claims; NEVER use $ unless the run currency is USD."
+
+
+def _sanitize_mismatched_pipeline_currency_symbols(text: str, facts: dict[str, Any]) -> str:
+    """Correct a mismatched dollar sign only when the same amount verifies in run currency."""
+    from .currency import CODE_SYMBOLS
+
+    instruction = _pipeline_currency_instruction(facts)
+    code_match = re.search(r"RUN CURRENCY: ([A-Z]{3}) \((.*?)\)", instruction)
+    if not code_match or code_match.group(1) == "USD":
+        return text
+    run_symbol = CODE_SYMBOLS.get(code_match.group(1), code_match.group(1))
+    source = text or ""
+    pattern = _number_claim_pattern(facts)
+    matches = [match for match in pattern.finditer(source) if match.group("currency") == "$" and match.start("currency") >= 0]
+    replacements: list[tuple[int, int, str]] = []
+    for target in matches:
+        replacement = run_symbol + source[target.end("currency"):target.end()]
+        candidate = source[:target.start()] + replacement + source[target.end():]
+        candidate_matches = list(pattern.finditer(candidate))
+        # Test this claim in its original metric context without unrelated claims
+        # interfering with the fail-closed verifier.
+        probe = pattern.sub(
+            lambda item: item.group(0) if item.start() == target.start() else " " * (item.end() - item.start()),
+            candidate,
+        )
+        if candidate_matches and verify_numeric_claims(probe, facts):
+            replacements.append((target.start(), target.end(), replacement))
+    for start, end, replacement in reversed(replacements):
+        source = source[:start] + replacement + source[end:]
+    return source
+
+
+def _pipeline_numeric_verification_facts(facts: dict[str, Any], user_prompt: str) -> dict[str, Any]:
+    """Register the exact prompt facts and source analytics for narrative verification."""
+    prompt_facts: Any = {}
+    marker = "FACTS JSON:\n"
+    if marker in user_prompt:
+        try:
+            prompt_facts = json.loads(user_prompt.rsplit(marker, 1)[1])
+        except (TypeError, ValueError, json.JSONDecodeError):
+            # Source facts remain available if a future prompt layout changes;
+            # an unparseable prompt fragment is never treated as evidence.
+            prompt_facts = {}
+    numeric_values = _harvest_all_context_numbers({
+        "source_facts": facts,
+        "prompt_facts": prompt_facts,
+    })
+    verified = dict(facts)
+    verified["_verified_numeric_values"] = [
+        format(value, "f") for value in sorted(numeric_values)
+    ]
+    return verified
+
+
+def build_strategic_prompts(facts: dict[str, Any], business_context: str = "") -> tuple[str, str]:
+    system_prompt = _pipeline_currency_instruction(facts) + "\n\n" + ANALYSIS_DOCUMENTATION_RULE
+    priority_metrics = _verified_priority_prompt_metrics(facts)
+    user_prefix = (
+        "Construct up to 5 grounded strategic insights based strictly on the JSON facts below. "
+        "Preserve verified KPI totals, leading segments, anomalies, and evidence IDs when present. "
+        "Do not invent metrics, impacts, statistical proofs, confidence scores, or generic advice.\n\n"
+    )
+    configs = (
+        (128, 24, 900, 1200),
+        (80, 18, 600, 800),
+        (48, 14, 360, 500),
+        (32, 10, 220, 300),
+        (20, 8, 140, 180),
+        (12, 5, 96, 96),
+        (8, 3, 64, 64),
+        (4, 2, 40, 0),
+        (2, 1, 24, 0),
+    )
+    input_budget = min(
+        PIPELINE_MAX_INPUT_TOKENS,
+        PIPELINE_MAX_TOTAL_TOKENS - PIPELINE_MAX_OUTPUT_TOKENS,
+        6500 - PIPELINE_MAX_OUTPUT_TOKENS,
+    )
+    for dict_limit, list_limit, string_limit, context_limit in configs:
+        compact_facts = _compact_prompt_value(
+            facts,
+            max_dict_items=dict_limit,
+            max_list_items=list_limit,
+            max_string_chars=string_limit,
+        )
+        compact_facts["verified_priority_metrics"] = priority_metrics
+        bounded_context = (business_context or "")[:context_limit]
+        context_section = (
+            "BUSINESS CONTEXT (framing only; not evidence):\n" + bounded_context + "\n\n"
+            if bounded_context else ""
+        )
+        user_prompt = (
+            context_section + user_prefix + "FACTS JSON:\n"
+            + json.dumps(compact_facts, ensure_ascii=False, default=str, allow_nan=False)
+        )
+        if estimate_prompt_tokens(system_prompt, user_prompt) <= input_budget:
+            return system_prompt, user_prompt
+
+    # Keep the prompt useful when the normal compact facts still do not fit:
+    # start with the bounded verified metric registry and reduce its duplicate
+    # entries deterministically until it fits the provider input budget.
+    if priority_metrics:
+        # The registry duplicates metrics already present in the compact facts.
+        # Reduce it deterministically until the protected metrics fit. This is
+        # preferable to aborting the entire narrative on a wide/large schema.
+        keep_count = len(priority_metrics)
+        while keep_count:
+            registry = priority_metrics[:keep_count]
+            user_prompt = user_prefix + "FACTS JSON:\n" + json.dumps(
+                {"verified_priority_metrics": registry},
+                ensure_ascii=False,
+                default=str,
+                allow_nan=False,
+            )
+            if estimate_prompt_tokens(system_prompt, user_prompt) <= input_budget:
+                return system_prompt, user_prompt
+            keep_count //= 2
+
+    # A final empty-facts prompt gives an explicit hard stop even if unusual
+    # nested inputs or future template growth exceed the normal compact forms.
+    user_prompt = user_prefix + "FACTS JSON:\n{}"
+    # The fixed template is intentionally small; retaining an empty verified
+    # fact object is the final safe fallback for pathological future templates.
+    if estimate_prompt_tokens(system_prompt, user_prompt) > input_budget:
+        user_prompt = "FACTS JSON:\n{}"
+    return system_prompt, user_prompt
 
 
 def _parse_strategic_response(text: str) -> StrategicInsightPayload:
@@ -568,6 +1443,90 @@ def summarize_facts(
     business_context: str = "",
 ) -> LLMResponse:
     provider_name = settings.llm_provider
+    try:
+        system_prompt, user_prompt = build_strategic_prompts(facts, business_context)
+        verification_facts = _pipeline_numeric_verification_facts(facts, user_prompt)
+    except Exception as exc:
+        logger.warning("Pipeline prompt could not preserve verified metrics: %s", type(exc).__name__)
+        return _fallback_response(fallback, "rules", type(exc).__name__)
+
+    try:
+        from .llm_router import (
+            cool_provider_candidate,
+            provider_model_candidates,
+            provider_model_cooling,
+        )
+        candidates = provider_model_candidates(settings)
+        # Preserve explicitly configured local/custom OpenAI-compatible
+        # endpoints; the automatic pools cover the named hosted providers.
+        if provider_name not in {"disabled", "groq", "gemini", "openai", "openrouter", "nvidia", "cloudflare"}:
+            candidates = []
+    except Exception:
+        candidates = []
+
+    if candidates:
+        errors: list[str] = []
+        for candidate in candidates:
+            if provider_model_cooling(candidate):
+                continue
+            updates: dict[str, Any] = {"llm_model": candidate.model}
+            if candidate.provider == "groq":
+                updates.update(llm_provider="groq", groq_api_key=candidate.api_key, groq_model=candidate.model)
+            elif candidate.provider == "gemini":
+                updates.update(llm_provider="gemini", gemini_api_key=candidate.api_key)
+            elif candidate.provider == "openai":
+                updates.update(llm_provider="openai", openai_api_key=candidate.api_key)
+            else:  # OpenRouter uses the OpenAI-compatible chat-completions API.
+                updates.update(
+                    llm_provider="openai-compatible",
+                    llm_api_key=candidate.api_key,
+                    llm_base_url=candidate.base_url,
+                )
+            candidate_settings = settings.model_copy(update=updates)
+            try:
+                client = _provider(candidate_settings)
+                raw_text = _generate(client, system_prompt, user_prompt, candidate.model)
+                if not raw_text or len(raw_text) > 25000:
+                    raise ValueError("Invalid raw text length")
+                raw_text = _sanitize_mismatched_pipeline_currency_symbols(raw_text, facts)
+                rejected_tokens = unverified_numeric_claims(raw_text, verification_facts)
+                if rejected_tokens:
+                    logger.warning(
+                        "Numeric claim validation failed for %s:%s; rejected token(s): %s",
+                        candidate.provider,
+                        candidate.model,
+                        ", ".join(repr(token[:40]) for token in rejected_tokens[:8]),
+                    )
+                    errors.append("numeric_claim_unverified")
+                    continue
+                validated = _parse_strategic_response(raw_text)
+                structured = [item.model_dump(mode="json") for item in validated.insights]
+                logger.info("Pipeline LLM provider selected: %s:%s", candidate.provider, candidate.model)
+                return LLMResponse(
+                    text=json.dumps({"insights": structured}, ensure_ascii=False),
+                    provider=client.name,
+                    status="ok",
+                    structured_insights=structured,
+                )
+            except Exception as exc:
+                try:
+                    cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
+                except Exception:
+                    cooldown_seconds = 0
+                reason = _upstream_reason(exc, settings)
+                for configured in (candidate.api_key,):
+                    if configured:
+                        reason = reason.replace(configured, "[redacted]")
+                logger.warning(
+                    "Pipeline LLM attempt %s:%s failed (cooldown=%ss): %s",
+                    candidate.provider,
+                    candidate.model,
+                    int(cooldown_seconds),
+                    reason[:500],
+                )
+                errors.append(type(exc).__name__)
+        return _fallback_response(fallback, "rules", errors[-1] if errors else "providers_unavailable")
+
     if provider_name == "disabled":
         return _fallback_response(fallback, "rules", "disabled")
 
@@ -579,19 +1538,23 @@ def summarize_facts(
         client = _provider(settings)
     except Exception as exc:
         return _fallback_response(fallback, provider_name, type(exc).__name__)
-
-    system_prompt, user_prompt = build_strategic_prompts(facts, business_context)
     try:
         raw_text = _generate(client, system_prompt, user_prompt, model)
         if not raw_text or len(raw_text) > 25000:
             raise ValueError("Invalid raw text length")
 
-        if not verify_numeric_claims(raw_text, facts):
-            logger.warning("Numeric claim validation failed for LLM response")
+        raw_text = _sanitize_mismatched_pipeline_currency_symbols(raw_text, facts)
+        rejected_tokens = unverified_numeric_claims(raw_text, verification_facts)
+        if rejected_tokens:
+            logger.warning(
+                "Numeric claim validation failed for LLM response; rejected token(s): %s",
+                ", ".join(repr(token[:40]) for token in rejected_tokens[:8]),
+            )
             return _fallback_response(fallback, "rules", "numeric_claim_unverified")
 
         validated = _parse_strategic_response(raw_text)
         structured = [item.model_dump(mode="json") for item in validated.insights]
+        logger.info("Pipeline LLM provider selected: %s:%s", client.name, model)
         return LLMResponse(
             text=json.dumps({"insights": structured}, ensure_ascii=False),
             provider=client.name,
@@ -606,6 +1569,18 @@ def summarize_facts(
 def _generate(client: Provider, system_prompt: str, user_prompt: str, model: str) -> str:
     """Generate text using the provider client. Exposed for test mocking."""
     return client.generate(system_prompt, user_prompt, model)
+
+
+def _generate_ask_answer(client: Provider, system_prompt: str, user_prompt: str, model: str) -> str:
+    """Use the interactive-answer token cap without changing pipeline narrative limits."""
+    if isinstance(client, OpenAICompatibleProvider):
+        return client.generate(
+            system_prompt,
+            user_prompt,
+            model,
+            max_output_tokens=800,
+        )
+    return _generate(client, system_prompt, user_prompt, model)
 
 
 def _fallback_response(fallback: list[dict[str, Any]] | str, provider: str, error_code: str | None) -> LLMResponse:
@@ -681,7 +1656,11 @@ def answer_dataset_question(
     if provider_name == "disabled":
         raise LLMConfigurationError("LLM provider is disabled")
 
-    model = settings.llm_model.strip()
+    model = (
+        settings.groq_model.strip() or settings.llm_model.strip()
+        if provider_name == "groq"
+        else settings.llm_model.strip()
+    )
     if not model and not (provider_name == "groq" and settings.groq_model.strip()):
         raise LLMConfigurationError(f"LLM model not configured for {provider_name}")
 
@@ -695,7 +1674,7 @@ def answer_dataset_question(
         model = "gemini-3.8-flash"
 
     try:
-        raw_text = _generate(client, system_prompt, user_prompt, model)
+        raw_text = _generate_ask_answer(client, system_prompt, user_prompt, model)
         if not raw_text:
             raise ValueError("Empty response from LLM")
 
@@ -709,8 +1688,9 @@ def answer_dataset_question(
             citations = list(dict.fromkeys(re.findall(r"(E\d+)", answer)))
 
         # Verify numeric claims
-        if not verify_numeric_claims(answer, facts):
-            raise ValueError("Numeric claim verification failed")
+        rejected_tokens = unverified_numeric_claims(answer, facts, question=question)
+        if rejected_tokens:
+            raise NumericClaimVerificationError(rejected_tokens)
 
         return {
             "answer": answer,
@@ -720,6 +1700,8 @@ def answer_dataset_question(
         }
     except json.JSONDecodeError:
         raise ValueError("LLM response is not valid JSON")
+    except NumericClaimVerificationError:
+        raise
     except LLMUpstreamError:
         raise
     except Exception as exc:

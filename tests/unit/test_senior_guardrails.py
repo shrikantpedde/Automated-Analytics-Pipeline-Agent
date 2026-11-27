@@ -1,14 +1,43 @@
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+import warnings
+
 import duckdb
 import pandas as pd
 
 import agent.analyst_package as analyst_package
+from agent import llm
 from agent.llm import summarize_facts, verify_numeric_claims
 from agent.analyst_package.report import _unique_insights
 from agent.report_styling import _markdown_pdf, docx_report
 from agent.multi_pipeline import detect_joins, quarantine_business_rule_rows
 from agent.config import Settings
+
+
+def test_gpt_oss_pipeline_uses_low_reasoning_and_retries_if_parameter_is_unsupported():
+    for provider_name in ("groq", "openai-compatible"):
+        calls = []
+
+        def create_completion(**request):
+            calls.append(request)
+            if len(calls) == 1:
+                raise TypeError("unexpected keyword argument 'reasoning_effort'")
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"insights":[]}'))])
+
+        provider = object.__new__(llm.OpenAICompatibleProvider)
+        provider.name = provider_name
+        provider.is_groq = provider_name == "groq"
+        provider.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_completion)))
+
+        response = provider.generate("system", "user", "openai/gpt-oss-20b")
+
+        assert response == '{"insights":[]}'
+        assert calls[0]["reasoning_effort"] == "low"
+        assert calls[0]["max_completion_tokens"] == 2_400
+        assert "reasoning_effort" not in calls[1]
+        assert calls[1]["max_completion_tokens"] == 2_400
 
 
 def test_relationship_discovery_requires_a_unique_dimension_key():
@@ -83,6 +112,33 @@ def test_llm_numeric_claims_must_exist_exactly_in_computed_facts():
     assert not verify_numeric_claims("Revenue fell by 19.4%.", facts)
 
 
+def test_pipeline_prompt_compacts_nonfinite_and_large_priority_metrics_without_value_error_or_warning(caplog):
+    facts = {
+        "verified_kpis": {
+            "total_revenue": 19_454_747.92,
+            "row_count": 999_589,
+            "invalid_rate": float("nan"),
+            "unbounded_share": float("inf"),
+        },
+        "metrics": [
+            {"name": f"conversion_rate_{index}", "value": index / 1000, "unit": "percent"}
+            for index in range(2_000)
+        ],
+    }
+
+    with warnings.catch_warnings(record=True) as caught_warnings:
+        warnings.simplefilter("always")
+        with caplog.at_level("WARNING", logger="agent.llm"):
+            system_prompt, user_prompt = llm.build_strategic_prompts(facts)
+
+    assert llm.estimate_prompt_tokens(system_prompt, user_prompt) <= llm.PIPELINE_MAX_INPUT_TOKENS
+    assert "19454747.92" in user_prompt
+    assert "999589" in user_prompt
+    assert "Pipeline prompt could not preserve verified metrics" not in caplog.text
+    assert "ValueError" not in caplog.text
+    assert not caught_warnings
+
+
 def test_llm_does_not_accept_unrelated_numeric_value_as_acquisition_cost_evidence():
     facts = {"revenue_growth_pct": 12.0, "orders": 1000}
     assert not verify_numeric_claims("Customer acquisition costs decreased by 12%.", facts)
@@ -125,6 +181,69 @@ def test_llm_summary_falls_back_if_a_numeric_claim_is_unverified(monkeypatch):
     assert result.provider == "rules"
     assert result.error_code == "numeric_claim_unverified"
     assert result.text == "Computed revenue growth is 18.4%."
+
+
+def test_pipeline_verifies_prompted_ratio_percentages_and_list_ordinals_but_rejects_fabrication(monkeypatch):
+    class FakeProvider:
+        name = "openai-compatible"
+
+    facts = {
+        "verified_kpis": {"group_a_ratio": 0.6908, "group_b_ratio": 0.2149, "group_c_ratio": 0.8557},
+        "summary": {"unmatched_count": 0},
+    }
+    grounded = json.dumps({"insights": [{
+        "executive_headline": "1. Group A represents 69.08% of the verified share.",
+        "observation": "3. Group B measures 21.49%, while Group C measures 85.57%.",
+        "financial_impact": "The verified unmatched count is 0 records.",
+        "actionable_recommendation": "Review the identified groups using their verified shares.",
+        "statistical_proof": "Deterministic descriptive metrics from the supplied run facts.",
+        "data_caveats": ["The shares are descriptive ratios from this run."],
+    }]})
+    fabricated = json.dumps({"insights": [{
+        "executive_headline": "1. Group A represents 69.08% of the verified share.",
+        "observation": "3. Group B measures 21.49%, while Group C measures 85.57%; a fourth is 42.5%.",
+        "financial_impact": "The verified unmatched count is 0 records.",
+        "actionable_recommendation": "Review the identified groups using their verified shares.",
+        "statistical_proof": "Deterministic descriptive metrics from the supplied run facts.",
+        "data_caveats": ["The shares are descriptive ratios from this run."],
+    }]})
+    responses = iter((grounded, fabricated))
+    monkeypatch.setattr(llm, "_provider", lambda _settings: FakeProvider())
+    monkeypatch.setattr(llm, "_generate", lambda *_args: next(responses))
+    settings = Settings(llm_provider="openai-compatible", llm_model="test")
+
+    accepted = summarize_facts(facts, settings, "Verified deterministic fallback.")
+    rejected = summarize_facts(facts, settings, "Verified deterministic fallback.")
+
+    assert accepted.status == "ok"
+    assert "69.08%" in accepted.text and "21.49%" in accepted.text and "85.57%" in accepted.text
+    assert rejected.status == "fallback"
+    assert rejected.error_code == "numeric_claim_unverified"
+    assert rejected.text == "Verified deterministic fallback."
+
+
+def test_pipeline_summary_falls_back_on_gemini_service_unavailable(monkeypatch):
+    class GeminiUnavailable(Exception):
+        code = 503
+        status = "UNAVAILABLE"
+        message = "Service temporarily unavailable."
+
+    class FakeGemini:
+        name = "gemini"
+
+        def generate(self, *_args):
+            raise GeminiUnavailable(self.message)
+
+    monkeypatch.setattr("agent.llm._provider", lambda _settings: FakeGemini())
+    result = summarize_facts(
+        {"revenue_total": 42.0},
+        Settings(llm_provider="gemini", llm_model="gemini-3.8-flash", gemini_api_key="configured"),
+        "Verified revenue total: 42.00.",
+    )
+
+    assert result.status == "fallback"
+    assert result.provider == "rules"
+    assert result.text == "Verified revenue total: 42.00."
 
 
 def test_large_analysis_csv_is_sampled_with_exact_source_count(tmp_path, monkeypatch):

@@ -60,6 +60,7 @@ BORDER_COLOR = "#CBD5E1"
 # DPI Settings
 DPI = 300
 MIN_DPI_ON_DISK = 299
+MAX_POINT_VISUAL_ROWS = 25_000
 
 # =============================================================================
 # Seaborn Style Configuration
@@ -1097,12 +1098,19 @@ class PlotlyHTMLGenerator:
 
         # Left: Histogram of churn probabilities
         ax1 = axes[0]
-        ax1.hist(churn_df[prob_col], bins=30, color=SLATE_BLUE, alpha=0.7, edgecolor="white", linewidth=0.5)
-        ax1.axvline(churn_df[prob_col].mean(), color=CORAL_ACCENT, linestyle="--", linewidth=2,
-                   label=f"Mean: {churn_df[prob_col].mean():.2f}")
+        probability_values = churn_df[prob_col].dropna()
+        histogram_values = probability_values
+        sampled_histogram = len(histogram_values) > MAX_POINT_VISUAL_ROWS
+        if sampled_histogram:
+            histogram_values = histogram_values.sample(n=MAX_POINT_VISUAL_ROWS, random_state=42)
+        ax1.hist(histogram_values, bins=30, color=SLATE_BLUE, alpha=0.7, edgecolor="white", linewidth=0.5)
+        exact_mean = probability_values.mean()
+        ax1.axvline(exact_mean, color=CORAL_ACCENT, linestyle="--", linewidth=2,
+                   label=f"Mean: {exact_mean:.2f}")
         ax1.set_xlabel("Churn Probability", fontsize=10, color=CHARCOAL)
         ax1.set_ylabel("Number of Customers", fontsize=10, color=CHARCOAL)
-        ax1.set_title("Churn Probability Distribution", fontsize=11, fontweight="bold", color=CHARCOAL)
+        sample_note = f" (deterministic sample, n={len(histogram_values):,})" if sampled_histogram else ""
+        ax1.set_title(f"Churn Probability Distribution{sample_note}", fontsize=11, fontweight="bold", color=CHARCOAL)
         ax1.legend(fontsize=8)
         ax1.grid(axis="y", alpha=0.3, color=GRID_COLOR)
 

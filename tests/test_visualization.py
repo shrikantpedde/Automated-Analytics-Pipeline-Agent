@@ -4,6 +4,17 @@ from pathlib import Path
 import sys
 sys.path.append('.')
 from src.visualization import save_diagnostic_charts
+from src.visualization.auto_chart_selector import MAX_POINT_VISUAL_ROWS, _sample_visual_rows
+
+
+def test_point_level_chart_sample_is_capped_and_deterministic():
+    frame = pd.DataFrame({"metric": range(MAX_POINT_VISUAL_ROWS + 2_000)})
+
+    first = _sample_visual_rows(frame, ["metric"])
+    second = _sample_visual_rows(frame, ["metric"])
+
+    assert len(first) == MAX_POINT_VISUAL_ROWS
+    pd.testing.assert_frame_equal(first, second)
 
 def test_save_diagnostic_charts(tmp_path: Path):
     # Create sample data with at least 2 numeric columns for correlation heatmap

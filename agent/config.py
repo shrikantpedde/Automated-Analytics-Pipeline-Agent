@@ -28,6 +28,9 @@ class Settings(BaseSettings):
         "lmstudio",
         "anthropic",
         "gemini",
+        "openrouter",
+        "nvidia",
+        "cloudflare",
     ] = "disabled"
 
     llm_model: str = Field(default="", validate_default=True)
@@ -40,9 +43,24 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
+    openai_api_keys: str = ""
+    gemini_api_keys: str = ""
+    openrouter_api_key: str = ""
+    openrouter_api_keys: str = ""
+    nvidia_api_key: str = ""
+    nvidia_api_keys: str = ""
+    cloudflare_account_id: str = ""
+    cloudflare_api_key: str = ""
+    cloudflare_api_keys: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
+    cloudflare_base_url: str = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
 
-    # Fast conversational routing (Groq first, local Ollama fallback).
+    # Fast conversational routing credentials and local Ollama fallback.
     groq_api_key: str = ""
+    groq_api_keys: str = ""
     groq_model: str = Field(default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), validate_default=True)
     groq_base_url: str = "https://api.groq.com/openai/v1"
     ollama_chat_base_url: str = "http://127.0.0.1:11434"
@@ -96,6 +114,9 @@ class Settings(BaseSettings):
             "lmstudio",
             "anthropic",
             "gemini",
+            "openrouter",
+            "nvidia",
+            "cloudflare",
         }
         if v not in supported:
             raise ValueError(
