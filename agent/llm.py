@@ -19,7 +19,7 @@ from .config import Settings
 logger = logging.getLogger(__name__)
 
 PIPELINE_MAX_INPUT_TOKENS = 4000
-PIPELINE_MAX_OUTPUT_TOKENS = 900
+PIPELINE_MAX_OUTPUT_TOKENS = 2048
 PIPELINE_MAX_TOTAL_TOKENS = 6400
 _PIPELINE_TOKEN_CHAR_BYTES = 3
 _PIPELINE_MESSAGE_OVERHEAD_TOKENS = 16
@@ -194,7 +194,9 @@ class OpenAICompatibleProvider:
         else:
             request["max_tokens"] = output_limit
         if gpt_oss and self.name in {"groq", "openai-compatible"}:
-            request["reasoning_effort"] = "low"
+            from .llm_router import pipeline_reasoning_effort
+
+            request["reasoning_effort"] = pipeline_reasoning_effort(model)
         try:
             response = self.client.chat.completions.create(**request)
         except Exception as exc:
@@ -1549,7 +1551,7 @@ def summarize_facts(
                     reason[:500],
                 )
                 errors.append(type(exc).__name__)
-        logger.warning(
+        logger.info(
             "All configured pipeline LLM provider candidates failed or were cooling down; using deterministic insights."
         )
         return _fallback_response(fallback, "rules", errors[-1] if errors else "providers_unavailable")

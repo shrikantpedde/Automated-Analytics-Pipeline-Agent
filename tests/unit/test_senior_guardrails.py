@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
 import warnings
 
@@ -18,26 +19,27 @@ from agent.config import Settings
 
 def test_gpt_oss_pipeline_uses_low_reasoning_and_retries_if_parameter_is_unsupported():
     for provider_name in ("groq", "openai-compatible"):
-        calls = []
+        for model in ("openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+            calls = []
 
-        def create_completion(**request):
-            calls.append(request)
-            if len(calls) == 1:
-                raise TypeError("unexpected keyword argument 'reasoning_effort'")
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"insights":[]}'))])
+            def create_completion(**request):
+                calls.append(request)
+                if len(calls) == 1:
+                    raise TypeError("unexpected keyword argument 'reasoning_effort'")
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"insights":[]}'))])
 
-        provider = object.__new__(llm.OpenAICompatibleProvider)
-        provider.name = provider_name
-        provider.is_groq = provider_name == "groq"
-        provider.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_completion)))
+            provider = object.__new__(llm.OpenAICompatibleProvider)
+            provider.name = provider_name
+            provider.is_groq = provider_name == "groq"
+            provider.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_completion)))
 
-        response = provider.generate("system", "user", "openai/gpt-oss-20b")
+            response = provider.generate("system", "user", model)
 
-        assert response == '{"insights":[]}'
-        assert calls[0]["reasoning_effort"] == "low"
-        assert calls[0]["max_completion_tokens"] == 900
-        assert "reasoning_effort" not in calls[1]
-        assert calls[1]["max_completion_tokens"] == 900
+            assert response == '{"insights":[]}'
+            assert calls[0]["reasoning_effort"] == "low"
+            assert calls[0]["max_completion_tokens"] == 2048
+            assert "reasoning_effort" not in calls[1]
+            assert calls[1]["max_completion_tokens"] == 2048
 
 
 def test_pipeline_narrative_removes_reasoning_blocks():
@@ -278,6 +280,37 @@ def test_pipeline_summary_falls_back_on_gemini_service_unavailable(monkeypatch):
     assert result.status == "fallback"
     assert result.provider == "rules"
     assert result.text == "Verified revenue total: 42.00."
+
+
+def test_pipeline_deterministic_fallback_is_logged_at_info_not_warning(monkeypatch, caplog):
+    from agent import llm_router
+
+    candidate = llm_router.ProviderModelCandidate(
+        provider="groq", api_key="test-key", model="openai/gpt-oss-20b",
+    )
+
+    class BrokenProvider:
+        name = "groq"
+
+        def generate(self, *_args):
+            raise RuntimeError("simulated provider outage")
+
+    monkeypatch.setattr(llm_router, "provider_model_candidates", lambda _settings: [candidate])
+    monkeypatch.setattr(llm_router, "provider_model_cooling", lambda _candidate: False)
+    monkeypatch.setattr(llm_router, "cool_provider_candidate", lambda *_args: 0)
+    monkeypatch.setattr(llm, "_provider", lambda _settings: BrokenProvider())
+    caplog.set_level(logging.INFO, logger="agent.llm")
+
+    result = summarize_facts(
+        {"verified_kpis": {"revenue_total": 42}},
+        Settings(llm_provider="groq", groq_api_key="configured"),
+        "Verified revenue total is 42.",
+    )
+
+    fallback_message = "All configured pipeline LLM provider candidates failed or were cooling down; using deterministic insights."
+    assert result.status == "fallback"
+    assert any(record.message == fallback_message and record.levelno == logging.INFO for record in caplog.records)
+    assert not any(record.message == fallback_message and record.levelno >= logging.WARNING for record in caplog.records)
 
 
 def test_large_analysis_csv_is_sampled_with_exact_source_count(tmp_path, monkeypatch):

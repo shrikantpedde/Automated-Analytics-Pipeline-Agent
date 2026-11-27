@@ -949,7 +949,7 @@ def test_pipeline_prompt_budget_holds_for_large_run_facts():
     estimated_total = llm.estimate_prompt_tokens(system_prompt, user_prompt) + llm.PIPELINE_MAX_OUTPUT_TOKENS
 
     assert llm.PIPELINE_MAX_INPUT_TOKENS == 4_000
-    assert llm.PIPELINE_MAX_OUTPUT_TOKENS == 900
+    assert llm.PIPELINE_MAX_OUTPUT_TOKENS == 2_048
     assert llm.PIPELINE_MAX_TOTAL_TOKENS == 6_400
     assert estimated_total < 6_500
     assert estimated_total <= llm.PIPELINE_MAX_TOTAL_TOKENS

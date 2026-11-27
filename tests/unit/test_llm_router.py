@@ -20,6 +20,7 @@ from agent.llm_router import (
     provider_model_cooling,
     deterministic_local_answer,
     generate_readonly_sql,
+    pipeline_reasoning_effort,
     route_dataset_chat,
 )
 
@@ -44,6 +45,12 @@ def _http_error(status_code: int) -> httpx.HTTPStatusError:
     request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
     response = httpx.Response(status_code, request=request, json={"error": {"message": "provider error"}})
     return httpx.HTTPStatusError(f"HTTP {status_code}", request=request, response=response)
+
+
+def test_pipeline_reasoning_effort_is_low_only_for_gpt_oss_models():
+    assert pipeline_reasoning_effort("openai/gpt-oss-20b") == "low"
+    assert pipeline_reasoning_effort("openai/gpt-oss-120b") == "low"
+    assert pipeline_reasoning_effort("llama-3.3-70b-versatile") is None
 
 
 def test_groq_advances_through_configured_model_fallbacks_on_404(monkeypatch):

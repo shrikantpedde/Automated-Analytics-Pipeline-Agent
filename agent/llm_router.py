@@ -340,6 +340,11 @@ def max_output_tokens_for_model(model: str, *, ask_ai: bool = False, requested: 
         limit = min(limit, GROQ_CHAT_MAX_COMPLETION_TOKENS)
     return limit
 
+
+def pipeline_reasoning_effort(model: str) -> str | None:
+    """Keep GPT-OSS pipeline requests on low reasoning so output tokens remain for JSON."""
+    return "low" if "gpt-oss" in (model or "").casefold() else None
+
 SYSTEM_PROMPT = (
     "You are DataPilot AI, a conversational Lead Data Analyst. Answer the exact question directly in your first sentence, "
     "then add concise, useful analytical context. Use only the supplied active-run schema, verified summary, audit metrics, "
