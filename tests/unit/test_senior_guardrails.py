@@ -108,7 +108,7 @@ def test_business_rule_rows_are_logged_and_removed_from_analysis():
         {"name": "delivery_date", "type": "TIMESTAMP"},
         {"name": "price", "type": "DOUBLE"},
     ]
-    result = quarantine_business_rule_rows(con, "clean_orders", "orders", columns)
+    result = quarantine_business_rule_rows(con, "clean_orders", "orders", columns, domain="retail")
     remaining = con.execute("SELECT order_id FROM clean_orders ORDER BY order_id").fetchall()
     quarantined = con.execute(
         "SELECT source_row_number, quarantine_reason, CAST(source_values_json AS VARCHAR) "

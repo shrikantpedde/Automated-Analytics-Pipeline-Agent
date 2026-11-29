@@ -376,7 +376,8 @@ class RFMMart:
                 "method": "unique customers active by calendar month from first observed purchase",
                 "month_columns": [f"M{month}" for month in range(13)],
                 "cohorts": [],
-                "benchmarks": {"month_1": None, "month_3": None},
+                "benchmarks": {"month_1": None, "month_1_excluding_opening_cohort": None, "month_3": None},
+                "left_censored_opening_cohort": None,
             }
 
         first_month = activity.groupby("customer", sort=False)["activity_month"].min()
@@ -419,10 +420,13 @@ class RFMMart:
                 "retention_pct": retention,
             })
 
-        def benchmark(month_index: int) -> dict[str, Any]:
+        opening_cohort = min(cohort_sizes) if cohort_sizes else None
+
+        def benchmark(month_index: int, *, exclude_opening: bool = False) -> dict[str, Any]:
             eligible = [
                 cohort for cohort in cohort_sizes
                 if cls._month_ordinal(cohort) + month_index <= latest_ordinal
+                and not (exclude_opening and cohort == opening_cohort)
             ]
             denominator = sum(int(cohort_sizes[cohort]) for cohort in eligible)
             numerator = sum(active_by_cohort.get(cohort, {}).get(month_index, 0) for cohort in eligible)
@@ -434,11 +438,20 @@ class RFMMart:
                 "reason": None if denominator else f"No cohort has complete {month_index}-month follow-up.",
             }
 
+        adjusted_month_one = benchmark(1, exclude_opening=True)
+        if not adjusted_month_one["eligible_customers"]:
+            adjusted_month_one["reason"] = "No non-opening cohort has complete one-month follow-up."
+
         return {
             "method": "unique customers active by calendar month from first observed purchase",
             "month_columns": [f"M{month}" for month in range(13)],
             "cohorts": cohorts,
-            "benchmarks": {"month_1": benchmark(1), "month_3": benchmark(3)},
+            "benchmarks": {
+                "month_1": benchmark(1),
+                "month_1_excluding_opening_cohort": adjusted_month_one,
+                "month_3": benchmark(3),
+            },
+            "left_censored_opening_cohort": str(opening_cohort) if opening_cohort is not None else None,
             "latest_observed_month": str(latest_month),
         }
 
@@ -741,6 +754,10 @@ class RFMMart:
                 if invalid_metrics:
                     caveats.append(f"Excluded {invalid_metrics:,} rows with missing or invalid primary metric values.")
                 result["caveats"] = caveats
+                result["reason"] = (
+                    "Partial cohort coverage: " + (caveats[0] if caveats else
+                    "some rows lacked a usable entity, timestamp, or primary metric value.")
+                )
             logger.info(
                 "Customer/cohort analysis completed: %s RFM customers, %s cohorts, Month-1 retention %s",
                 rfm_total,

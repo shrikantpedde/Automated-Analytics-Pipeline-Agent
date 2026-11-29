@@ -74,6 +74,39 @@ def test_chat_route_returns_array_defaults_and_uses_active_run(chat_run: str, mo
     assert calls == ["How many rows are there?"]
 
 
+@pytest.mark.parametrize(
+    ("wrapped", "expected"),
+    [
+        ('{"answer":"The active run is ready."}', "The active run is ready."),
+        (r'{"answer":"First line\\nSecond line"}', "First line\nSecond line"),
+    ],
+)
+def test_chat_unwraps_json_answer_strings(chat_run: str, monkeypatch: pytest.MonkeyPatch, wrapped: str, expected: str):
+    async def answer(*_args):
+        return {"answer": wrapped, "provider": "test", "model": "test-model"}
+
+    monkeypatch.setattr(api, "route_dataset_chat", answer)
+    client = TestClient(api.app)
+    response = client.post("/api/chat", json={"run_id": chat_run, "question": "Please respond with a greeting."})
+
+    assert response.status_code == 200
+    actual = response.json()["answer"]
+    assert actual.startswith(expected)
+    assert actual.endswith("[E1]")
+    assert not actual.startswith("{")
+
+
+def test_run_summary_reports_export_readiness(chat_run: str, tmp_path: Path):
+    run_dir = tmp_path / chat_run
+    assert api._summary(run_dir)["exports_status"] == "pending"
+
+    (run_dir / "analyst_package_status.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    assert api._summary(run_dir)["exports_status"] == "completed"
+
+    (run_dir / "analyst_package_status.json").write_text(json.dumps({"status": "failed"}), encoding="utf-8")
+    assert api._summary(run_dir)["exports_status"] == "failed"
+
+
 def test_chat_response_cache_uses_normalized_question(chat_run: str, monkeypatch: pytest.MonkeyPatch):
     calls = 0
 
@@ -190,3 +223,82 @@ def test_global_exception_handler_returns_json():
     assert response.headers["content-type"].startswith("application/json")
     assert response.json()["error"] == "unexpected test failure"
     assert "RuntimeError" in response.json()["detail"]
+
+
+def test_top_n_result_excludes_unnamed_bucket_and_reports_exact_count_and_share():
+    result = {
+        "status": "ok",
+        "plan": {"intent": "top_n", "top_n": 5, "dimension": "country", "title": "Top 5 Country by Revenue"},
+        "rows": [
+            {"country": "(null)", "Total Revenue": 999.0, "Share (%)": 99.0},
+            *[
+                {"country": name, "Total Revenue": float(value), "Share (%)": 10.0}
+                for name, value in (("France", 50), ("Australia", 40), ("Switzerland", 30), ("Germany", 20), ("Spain", 10))
+            ],
+            {"country": "Italy", "Total Revenue": 5.0, "Share (%)": 1.0},
+        ],
+    }
+
+    prepared = api._prepare_top_n_query_result("What are the top 5 countries with most revenue?", result)
+
+    assert [row["country"] for row in prepared["rows"]] == ["France", "Australia", "Switzerland", "Germany", "Spain"]
+    assert prepared["top_n_summary"] == {
+        "requested_count": 5, "returned_count": 5, "combined_share_pct": 50.0,
+    }
+    answer = api._ask_result_fallback(prepared, "E1")
+    assert "France" in answer and "Spain" in answer and "Italy" not in answer
+    assert "50.00% combined share" in answer
+
+
+def test_period_question_formats_iso_dates_and_avoids_generic_top_n_title():
+    answer = "Top 10 Country by Revenue\n2011-12-09T00:00:00"
+    formatted = api._format_ask_period_response(answer, "Compare monthly revenue and explain the drop")
+
+    assert "Period comparison" in formatted
+    assert "2011-12" in formatted
+    assert "Top 10 Country by Revenue" not in formatted
+
+
+def test_partial_period_notes_are_available_as_explicit_coverage_facts(tmp_path: Path):
+    run_dir = tmp_path / "run_20261128_120000"
+    run_dir.mkdir()
+    (run_dir / "dashboard_payload.json").write_text(json.dumps({
+        "metadata": {"caveats": [
+            "Partial-period coverage: 2026-11 has observations through 2026-11-19; do not compare it with a complete month."
+        ]}
+    }), encoding="utf-8")
+
+    assert api._partial_period_notes(run_dir) == [
+        "Partial-period coverage: 2026-11 has observations through 2026-11-19; do not compare it with a complete month."
+    ]
+
+
+def test_partial_period_note_is_surfaced_for_matching_month_drop_question():
+    notes = ["Partial-period coverage: 2011-12 has observations through 2011-12-09; do not compare it with a complete month."]
+    evidence = {"evidence": [{"id": "E7", "label": "Observed partial-period coverage"}]}
+
+    answer = api._surface_partial_period_note(
+        "Revenue fell sharply in 2011-12 [E1].",
+        "Why did revenue drop in 2011-12?",
+        notes,
+        evidence,
+    )
+
+    assert "2011-12 ends" not in answer
+    assert "observations through 2011-12-09" in answer
+    assert "[E7]" in answer
+
+
+def test_partial_period_note_does_not_add_unmatched_month_caveat():
+    notes = ["Partial-period coverage: 2011-12 has observations through 2011-12-09; do not compare it with a complete month."]
+    answer = api._surface_partial_period_note(
+        "Revenue fell in 2011-11 [E1].", "Why did revenue fall in 2011-11?", notes, {"evidence": []}
+    )
+    assert answer == "Revenue fell in 2011-11 [E1]."
+
+
+def test_integer_identifier_formats_without_currency_or_grouping():
+    from agent.chat_context import _fmt_cell
+
+    assert _fmt_cell(17516.0, "Customer ID") == "17516"
+    assert _fmt_cell(17516, "Customer ID") == "17516"

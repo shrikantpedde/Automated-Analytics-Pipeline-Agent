@@ -39,7 +39,9 @@ def _headline(ctx: PackageContext) -> str:
     row_counts = dataset_recon.get("row_counts") or {}
     entity_coverage = dataset_recon.get("entity_coverage") or {}
 
-    full_revenue = metric_totals.get("all_eligible_revenue")
+    primary_revenue = metric_totals.get("primary_revenue_value")
+    full_revenue = primary_revenue if primary_revenue is not None else metric_totals.get("all_eligible_revenue")
+    primary_label = str(metric_totals.get("primary_revenue_label") or (f"Primary Metric: {f.metric}" if f.metric else "Primary Metric"))
     full_orders = entity_coverage.get("eligible_orders")
     full_customers = entity_coverage.get("distinct_identified_entities")
     full_rows = row_counts.get("eligible_rows", ctx.source_row_count)
@@ -64,7 +66,7 @@ def _headline(ctx: PackageContext) -> str:
     entity_col = getattr(f, "entity", None)
     metric_name_lower = str(metric_col or "").lower()
     is_commerce_metric = not metric_col or any(tok in metric_name_lower for tok in ("revenue", "sales", "gmv", "turnover"))
-    metric_phrase = "revenue" if is_commerce_metric else label(metric_col).lower()
+    metric_phrase = primary_label if primary_revenue is not None else ("revenue" if is_commerce_metric else label(metric_col).lower())
     order_phrase = entity_label(order_col).lower() if order_col else "orders"
     entity_phrase = entity_label(entity_col).lower() if entity_col else "customers"
     parts = []
@@ -74,8 +76,9 @@ def _headline(ctx: PackageContext) -> str:
             # "net" is only truthful when returns are netted; otherwise say exactly what the figure is.
             shown = money_text(float(val), ctx.currency)
             if metric_totals.get("returns_netted") and metric_totals.get("gross_sales_value") is not None:
-                parts.append(f"{shown} net revenue (gross sales {money_text(float(metric_totals['gross_sales_value']), ctx.currency)} "
-                             f"less {money_text(float(metric_totals.get('matched_returns_value') or 0), ctx.currency)} of matched cancellations and returns)")
+                parts.append(f"{shown} {metric_phrase} (gross merchandise sales {money_text(float(metric_totals['gross_sales_value']), ctx.currency)} "
+                             f"less matched returns {money_text(float(metric_totals.get('matched_returns_value') or 0), ctx.currency)} "
+                             f"and unmatched credits {money_text(float(metric_totals.get('unmatched_returns_value') or 0), ctx.currency)})")
             elif metric_totals.get("returns_note"):
                 parts.append(f"{shown} {metric_phrase} (eligible rows; returns and cancellations excluded, not netted)")
             else:
@@ -160,7 +163,13 @@ def _cohort_section_lines(ctx: PackageContext) -> list[str]:
     retention = cohort.get("retention") if isinstance(cohort.get("retention"), dict) else {}
     benchmark = (retention.get("benchmarks") or {}).get("month_1") if isinstance(retention.get("benchmarks"), dict) else None
     if isinstance(benchmark, dict) and benchmark.get("retention_pct") is not None:
-        lines.append(f"Month-1 cohort retention: {float(benchmark['retention_pct']):.1f}%.")
+        lines.append(f"Raw Month-1 cohort retention: {float(benchmark['retention_pct']):.1f}% (opening cohort included).")
+    adjusted = (retention.get("benchmarks") or {}).get("month_1_excluding_opening_cohort") if isinstance(retention.get("benchmarks"), dict) else None
+    if isinstance(adjusted, dict) and adjusted.get("retention_pct") is not None:
+        lines.append(f"Opening-cohort-adjusted Month-1 retention: {float(adjusted['retention_pct']):.1f}% (left-censored opening cohort excluded).")
+    opening = retention.get("left_censored_opening_cohort")
+    if opening:
+        lines.append(f"The opening cohort ({opening}) is left-censored; earlier activity may predate the source window.")
     caveats = cohort.get("caveats") if isinstance(cohort.get("caveats"), list) else []
     lines.extend(f"Caveat: {str(item)}" for item in caveats[:4])
     if cohort.get("reason"):
@@ -209,8 +218,18 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     story: list[Any] = [
         Paragraph("Executive Insight Report", H1),
         Paragraph(esc(f"Run {ctx.run_id} - generated {ctx.generated_at} - {a.n_rows:,} rows analysed"), SM),
-        Spacer(1, 8)
+        Spacer(1, 8),
     ]
+
+    callout = Table([[Paragraph("<b>Executive Answer in Brief:</b> " + esc(_headline(ctx)), B)]], colWidths=[W])
+    callout.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EFF6FF")),
+        ("BOX", (0, 0), (-1, -1), 0.8, blue),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8), ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(callout)
+    story.append(Spacer(1, 8))
 
     # Grounded Strategic Insights Section with Bulleted Bold Lead-Ins
     if ctx.strategic_insights:
@@ -257,16 +276,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
             story.append(Paragraph(f"• {esc(guardrail)}", SM))
         story.append(Spacer(1, 6))
 
-    callout = Table([[Paragraph("<b>Executive Answer in Brief:</b> " + esc(_headline(ctx)), B)]], colWidths=[W])
-    callout.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EFF6FF")),
-        ("BOX", (0, 0), (-1, -1), 0.8, blue),
-        ("LEFTPADDING", (0, 0), (-1, -1), 8),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-        ("TOPPADDING", (0, 0), (-1, -1), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6)
-    ]))
-    story += [callout, Paragraph("Core Performance Metrics", H2)]
+    story.append(Paragraph("Core Performance Metrics", H2))
 
     audit_lines = ctx.audit_lines()
     if audit_lines:
@@ -458,9 +468,6 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     try:
         _pdf(pdf_path, ctx, charts, run_dir)
         written.append(pdf_path.name)
-        business_pdf = run_dir / "business_report.pdf"
-        business_pdf.write_bytes(pdf_path.read_bytes())
-        written.append(business_pdf.name)
     except Exception as exc:
         log.exception("Could not build executive insight PDF")
         ctx.audit.setdefault("artifact_warnings", []).append(
@@ -469,6 +476,38 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
 
     from ..report_styling import docx_report
     docx_lines = ["## Executive Summary", _headline(ctx)]
+    audit_lines = ctx.audit_lines()
+    if audit_lines:
+        docx_lines.extend(["", "## Metric verification & row eligibility", *[f"- {line}" for line in audit_lines], ""])
+    metric_totals = (((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {})
+    if metric_totals:
+        docx_lines.extend(["", "## Reconciliation Bridge", "TABLE_HEADER | Component | Value | Treatment"])
+        bridge_rows = [
+            ("Gross Merchandise Sales", metric_totals.get("gross_sales_value"), "Starting merchandise sales"),
+            ("Matched Merchandise Returns", metric_totals.get("matched_returns_value"), "Deduct from gross merchandise sales"),
+            ("Unmatched Merchandise Credits", metric_totals.get("unmatched_returns_value"), "Deduct separately; no matched original sale"),
+            ("Net Merchandise Revenue", metric_totals.get("net_after_all_credits_value", metric_totals.get("net_merchandise_revenue")), "Canonical reconciled merchandise amount"),
+            ("Non-Merchandise Fees / Adjustments", metric_totals.get("shipping_fees_manual_adjustments"), "Reported separately; not merchandise revenue"),
+        ]
+        for component, value, treatment in bridge_rows:
+            if value is not None:
+                docx_lines.append(f"TABLE | {component} | {float(value):,.2f} | {treatment}")
+    if ctx.analysis.kpis:
+        docx_lines.extend(["", "## KPI Summary", "TABLE_HEADER | KPI | Value | Definition"])
+        for item in ctx.analysis.kpis[:10]:
+            docx_lines.append(f"TABLE | {item.get('name', '')} | {item.get('display', '')} | {item.get('definition', '')}")
+    retention_data = (ctx.cohort_rfm or {}).get("retention") if isinstance(ctx.cohort_rfm, dict) else None
+    if isinstance(retention_data, dict) and retention_data.get("cohorts"):
+        docx_lines.extend(["", "## Cohort Retention", "TABLE_HEADER | Cohort | Size | Month 1 active | Month 1 retention"])
+        for item in retention_data["cohorts"]:
+            active = item.get("active_customers") or {}
+            retained = item.get("retention_pct") or {}
+            docx_lines.append(f"TABLE | {item.get('cohort_month', '')} | {item.get('cohort_size', '')} | {active.get('M1', 'Not observed')} | {retained.get('M1', 'Not observed')}%")
+    products = getattr(ctx, "product_revenue", None)
+    if products is not None and not products.empty:
+        docx_lines.extend(["", "## Product Pareto", "TABLE_HEADER | SKU | Product | Merchandise Revenue | Cumulative Pareto"])
+        for _, item in products.head(10).iterrows():
+            docx_lines.append(f"TABLE | {item.get('StockCode', '')} | {item.get('Description', '')} | {item.get('Total Revenue', '')} | {item.get('Cumulative Pareto %', '')}%")
     for insight in ctx.strategic_insights:
         docx_lines.extend([
             f"### {insight.get('executive_headline') or 'Executive Finding'}",
@@ -504,12 +543,26 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             )
         docx_lines.append("")
 
+    schema_diagram = run_dir / "model_schema.png"
+    if schema_diagram.is_file():
+        docx_lines.extend(["", "## Data Model", "CHART | model_schema.png | Data model | Detected tables and their validated relationships | Schema view | Validate the relationship design before operational use"])
     docx_report(
         run_dir / "business_report.docx",
         "Executive Business Report",
         docx_lines,
-        [run_dir / c for c in charts if (run_dir / c).is_file()],
+        [*([schema_diagram] if schema_diagram.is_file() else []), *[run_dir / c for c in charts if (run_dir / c).is_file()]],
     )
     written.append("business_report.docx")
+
+    # Keep the business report useful on its own and distinct from the executive insight PDF.
+    from ..report_styling import pdf_report
+    business_pdf = run_dir / "business_report.pdf"
+    pdf_report(
+        business_pdf,
+        "Executive Business Report",
+        docx_lines,
+        [run_dir / c for c in charts if (run_dir / c).is_file()],
+    )
+    written.append(business_pdf.name)
 
     return written

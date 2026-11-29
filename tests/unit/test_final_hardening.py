@@ -94,7 +94,9 @@ def test_null_safe_quarantine_never_deletes_rows_whose_predicate_is_unknown():
     con.register("d", df)
     con.execute("CREATE TABLE t AS SELECT * FROM d")
     cols = [{"name": r[0], "type": r[1]} for r in con.execute("DESCRIBE t").fetchall()]
-    result = quarantine_business_rule_rows(con, "t", "t", cols)
+    # This fixture tests retail-specific postage exclusion and must opt into
+    # the retail archetype; generic finance/HR tables retain the same text.
+    result = quarantine_business_rule_rows(con, "t", "t", cols, domain="retail")
     assert result["rows"] == 1                                                 # only POSTAGE is a violation
     assert con.execute("SELECT COUNT(*) FROM t").fetchall()[0][0] == 3         # NULL descriptions are kept, not silently dropped
 

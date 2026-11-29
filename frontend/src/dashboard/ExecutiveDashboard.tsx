@@ -131,12 +131,12 @@ function KpiStrip({ cards, targets, onTarget }: {
 
 /* ------------------------------------------------------------------ charts */
 
-function TrendChart({ model, filters, points, money, onPick }: {
-  model: DashboardModel; filters: Filters; points: PeriodPoint[]; money: string | null; onPick: (idx: number) => void;
+function TrendChart({ model, filters, points, money, currencySymbol, onPick }: {
+  model: DashboardModel; filters: Filters; points: PeriodPoint[]; money: string | null; currencySymbol: string | null; onPick: (idx: number) => void;
 }) {
   const data = points.map((p) => ({ ...p, v: p.value ?? 0 }));
   const total = points.reduce((s, p) => s + (p.value ?? 0), 0);
-  const ariaLabel = trendTitle(model, points, money);
+  const ariaLabel = trendTitle(model, points, money, currencySymbol);
   return (
     <div className="xd-chart" role="img" aria-label={ariaLabel}>
       <ResponsiveContainer width="100%" height={280}>
@@ -148,7 +148,7 @@ function TrendChart({ model, filters, points, money, onPick }: {
           </defs>
           <CartesianGrid vertical={false} stroke="var(--xd-grid)" />
           <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--xd-muted)" }} interval="preserveStartEnd" minTickGap={18} />
-          <YAxis tick={{ fontSize: 11, fill: "var(--xd-muted)" }} tickFormatter={(v: number) => fmtCompact(v, money)} width={64} />
+          <YAxis tick={{ fontSize: 11, fill: "var(--xd-muted)" }} tickFormatter={(v: number) => fmtCompact(v, money, currencySymbol)} width={64} />
           <Tooltip
             cursor={{ fill: "var(--xd-hover)" }}
             content={({ active, payload }) => {
@@ -157,7 +157,7 @@ function TrendChart({ model, filters, points, money, onPick }: {
               return (
                 <div className="xd-tooltip">
                   <strong>{p.label}{p.partial ? " (partial period)" : ""}</strong>
-                  <div>{model.meta.metric}: {p.value === null ? "—" : fmtExact(p.value, money)}</div>
+                  <div>{model.meta.metric}: {p.value === null ? "—" : fmtExact(p.value, money, currencySymbol)}</div>
                   {model.meta.agg !== "mean" && total > 0 && p.value !== null && <div>{fmtPct((p.value / total) * 100)} of the period total shown</div>}
                   {p.changePct !== null && <div>{fmtPct(p.changePct, 1, true)} vs prior period</div>}
                   <div>{fmtInt(p.n)} {(model.meta.rows_label ?? "rows").toLowerCase()}</div>
@@ -178,8 +178,8 @@ function TrendChart({ model, filters, points, money, onPick }: {
   );
 }
 
-function BreakdownBars({ model, rows, money, colorIdx, onToggle }: {
-  model: DashboardModel; rows: BreakdownRow[]; money: string | null; colorIdx: number; onToggle: (idx: number) => void;
+function BreakdownBars({ model, rows, money, currencySymbol, colorIdx, onToggle }: {
+  model: DashboardModel; rows: BreakdownRow[]; money: string | null; currencySymbol: string | null; colorIdx: number; onToggle: (idx: number) => void;
 }) {
   const max = Math.max(...rows.map((r) => Math.abs(r.value)), 0);
   const anySelected = rows.some((r) => r.selected);
@@ -193,14 +193,14 @@ function BreakdownBars({ model, rows, money, colorIdx, onToggle }: {
             <button
               type="button" className={`xd-bar-row${r.selected ? " is-selected" : ""}${anySelected && !r.selected ? " is-dim" : ""}`}
               aria-pressed={r.selected} onClick={() => onToggle(r.idx)}
-              aria-label={`${r.label}: ${fmtExact(r.value, money)}${r.share !== null ? `, ${fmtPct(r.share)} share` : ""}. ${r.selected ? "Selected; activate to remove filter." : "Activate to filter."}`}
+              aria-label={`${r.label}: ${fmtExact(r.value, money, currencySymbol)}${r.share !== null ? `, ${fmtPct(r.share)} share` : ""}. ${r.selected ? "Selected; activate to remove filter." : "Activate to filter."}`}
             >
               <span className="xd-bar-label">{r.selected ? "✓ " : ""}{r.label === OTHER_LABEL ? "Other (grouped)" : r.label}</span>
               <span className="xd-bar-track"><span className="xd-bar-fill" style={{ width: `${width}%`, background: r.label === OTHER_LABEL ? "#999999" : color }} /></span>
-              <span className="xd-bar-value">{fmtCompact(r.value, money)}{r.share !== null && <em>{fmtPct(r.share)}</em>}</span>
+              <span className="xd-bar-value">{fmtCompact(r.value, money, currencySymbol)}{r.share !== null && <em>{fmtPct(r.share)}</em>}</span>
               <span className="xd-tip" role="tooltip">
                 <strong>{r.label}</strong>
-                <span>{model.meta.metric}: {fmtExact(r.value, money)}</span>
+                <span>{model.meta.metric}: {fmtExact(r.value, money, currencySymbol)}</span>
                 {r.share !== null && <span>{fmtPct(r.share, 2)} share of shown total</span>}
                 <span>{fmtInt(r.n)} {(model.meta.rows_label ?? "rows").toLowerCase()}</span>
               </span>
@@ -330,17 +330,18 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
   const resetAll = useCallback(() => { if (model) { setFilters(defaultFilters(model)); setSort(null); setPage(0); } }, [model]);
 
   const money = model ? currencyCode(model.currency, currency) : null;
+  const currencySymbol = money ? model?.currency?.symbol ?? null : null;
   const derived = useMemo(() => {
     if (!model || !filters || !model.available) return null;
     const records = filterRecords(model, filters);
     return {
-      cards: buildKpis(model, filters, targets, money),
-      bluf: bottomLine(model, filters, money),
+      cards: buildKpis(model, filters, targets, money, currencySymbol),
+      bluf: bottomLine(model, filters, money, currencySymbol),
       points: periodSeries(model, filters),
       bars: model.cube.dims.map((_, i) => breakdown(model, filters, i)),
       records,
     };
-  }, [model, filters, targets, money]);
+  }, [model, filters, targets, money, currencySymbol]);
 
   if (loading) return <div className="xd-root"><div className="xd-skeleton" role="status" aria-busy="true">Loading dashboard…</div></div>;
   if (error) return <div className="xd-root"><div className="xd-empty" role="alert"><strong>Dashboard unavailable</strong><span>{error}</span><button type="button" className="xd-primary" onClick={() => setReload((n) => n + 1)}>Retry</button></div></div>;
@@ -422,26 +423,26 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
 
       <div className="xd-grid">
         {cube.has_time && (
-          <Panel id="xd-trend" title={trendTitle(model, trend, money)} subtitle={`${meta.metric} by ${cube.grain.toLowerCase()}. Dimension filters apply; click a bar to filter to that period.`}>
+          <Panel id="xd-trend" title={trendTitle(model, trend, money, currencySymbol)} subtitle={`${meta.metric} by ${cube.grain.toLowerCase()}. Dimension filters apply; click a bar to filter to that period.`}>
             {trend.some((p) => p.value !== null) ? (
-              <TrendChart model={model} filters={filters} points={trend} money={money}
+              <TrendChart model={model} filters={filters} points={trend} money={money} currencySymbol={currencySymbol}
                 onPick={(idx) => update(filters.from === idx && filters.to === idx ? { ...filters, from: 0, to: cube.periods.length - 1 } : { ...filters, from: idx, to: idx })} />
             ) : <EmptyState />}
           </Panel>
         )}
         {cube.dims.map((d, i) => (
-          <Panel key={d.key} id={`xd-dim-${i}`} title={breakdownTitle(model, i, derived.bars[i], money)} subtitle={`${meta.metric} by ${d.label}. Click a bar to filter every KPI, chart and the table.`}>
-            {derived.bars[i].length ? <BreakdownBars model={model} rows={derived.bars[i]} money={money} colorIdx={i + 1} onToggle={(v) => update(toggleDimValue(filters, i, v))} /> : <EmptyState />}
+          <Panel key={d.key} id={`xd-dim-${i}`} title={breakdownTitle(model, i, derived.bars[i], money, currencySymbol)} subtitle={`${meta.metric} by ${d.label}. Click a bar to filter every KPI, chart and the table.`}>
+            {derived.bars[i].length ? <BreakdownBars model={model} rows={derived.bars[i]} money={money} currencySymbol={currencySymbol} colorIdx={i + 1} onToggle={(v) => update(toggleDimValue(filters, i, v))} /> : <EmptyState />}
           </Panel>
         ))}
       </div>
 
-      <Panel id="xd-drill" title={`Drill-down: ${fmtInt(total)} matching record${total === 1 ? "" : "s"}`} subtitle="Granular rows behind the filtered numbers. Cells are rendered as plain text.">
+      <Panel id="xd-drill" title={`Drill-down: n = ${fmtInt(total)} of ${fmtInt(gov.row_count_clean)} cleaned rows`} subtitle="Granular rows behind the filtered numbers. This is a bounded drill-down sample when n is lower than the full cleaned row count; KPIs and charts use the full dataset. Cells are rendered as plain text.">
         <DrillTable
           model={model} rows={derived.records.rows} sort={sort} page={page} pageSize={pageSize} notes={notes}
           onSort={(col) => setSort((s) => (s?.col === col ? (s.dir === "asc" ? { col, dir: "desc" } : null) : { col, dir: "asc" }))}
           onPage={setPage} onPageSize={(n) => { setPageSize(n); setPage(0); }} onExport={exportCsv}
-          exportLabel={`Download filtered CSV (${fmtInt(total)} rows${sampleNote ? ", sample" : ""})`}
+          exportLabel={`Download filtered CSV (n = ${fmtInt(total)} of ${fmtInt(gov.row_count_clean)} cleaned rows${sampleNote ? ", bounded sample" : ""})`}
         />
       </Panel>
 

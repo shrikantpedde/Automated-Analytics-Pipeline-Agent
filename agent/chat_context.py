@@ -215,10 +215,20 @@ def execute_read_only_analytical_query(
             f"SELECT * FROM ({statement}) AS _ask_result LIMIT {max(1, min(int(row_limit), 50))}"
         )
         columns = [str(column[0]) for column in cursor.description or []]
-        rows = [
-            {name: _json_value(value) for name, value in zip(columns, row)}
-            for row in cursor.fetchall()
-        ]
+        identifier_pattern = re.compile(
+            r"(?:^|[^a-z0-9])(?:id|identifier|uuid|guid|key|sku|code|reference|ref|number)(?:$|[^a-z0-9])",
+            re.I,
+        )
+        rows = []
+        for raw_row in cursor.fetchall():
+            result_row: dict[str, Any] = {}
+            for name, value in zip(columns, raw_row):
+                if (identifier_pattern.search(name) and isinstance(value, (int, float))
+                        and not isinstance(value, bool) and math.isfinite(float(value)) and float(value).is_integer()):
+                    result_row[name] = str(int(value))
+                else:
+                    result_row[name] = _json_value(value)
+            rows.append(result_row)
         return {
             "columns": columns,
             "rows": rows,
@@ -1073,7 +1083,11 @@ def plan_deterministic_analytical_sql(
         qd = _q_ident(dim["name"])
         dl = m_label(dim["name"])
         filters = _detect_value_filters(q_lower, schema, exclude_col=dim["name"])
-        where_parts = [f"{qd} IS NOT NULL", f"TRIM(CAST({qd} AS VARCHAR)) <> ''", f"LOWER(TRIM(CAST({qd} AS VARCHAR))) NOT IN ('nan', 'none', 'null')"]
+        where_parts = [
+            f"{qd} IS NOT NULL",
+            f"TRIM(CAST({qd} AS VARCHAR)) <> ''",
+            f"LOWER(TRIM(CAST({qd} AS VARCHAR))) NOT IN ('nan', 'none', 'null', 'null (unnamed)', '(null)', '(unnamed)')",
+        ]
         for fc, fv in filters:
             where_parts.append(f"LOWER(CAST({_q_ident(fc)} AS VARCHAR)) = LOWER({_q_lit(fv)})")
         if year_filters and time_col:
@@ -1241,6 +1255,9 @@ def _fmt_cell(val: Any, col_name: str, unit_hint: str = "") -> str:
         return "Yes" if val else "No"
     if isinstance(val, (int, float)):
         fval = float(val)
+        identifier_key = re.sub(r"[^a-z0-9]", "", c_low)
+        if identifier_key.endswith(("id", "identifier", "uuid", "guid", "key", "sku", "code", "reference", "ref", "number")) and fval.is_integer():
+            return str(int(fval))
         if "%" in col_name or "pct" in c_low or "rate" in c_low or "share" in c_low or "change" in c_low:
             sign = "+" if "change" in c_low and fval > 0 else ""
             return f"{sign}{fval:,.2f}%"

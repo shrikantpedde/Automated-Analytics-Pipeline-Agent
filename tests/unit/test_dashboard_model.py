@@ -77,6 +77,17 @@ def test_missing_dashboard_returns_unavailable_not_error(tmp_path):
     assert model["available"] is False and model["reason"]
 
 
+def test_missing_dashboard_during_exports_reports_progress_instead_of_missing_payload(tmp_path):
+    run_dir = tmp_path / "run_20260101_000004"
+    run_dir.mkdir()
+
+    model = load_dashboard_model(run_dir, exports_status="running")
+
+    assert model["available"] is False
+    assert "still being generated" in model["reason"]
+    assert "Neither an embedded dashboard cube" not in model["reason"]
+
+
 def test_payload_rebuilds_dashboard_cube_when_html_cube_is_missing(tmp_path):
     run_dir = tmp_path / "run_20260101_000002"
     run_dir.mkdir()
@@ -113,6 +124,37 @@ def test_payload_rebuilds_dashboard_cube_when_html_cube_is_missing(tmp_path):
     assert sum(row[-3] for row in model["cube"]["rows"]) == 30
     assert model["records"]["held"] == 2
     assert "bounded dashboard payload" in model["records"]["unavailable_reason"]
+
+
+def test_payload_rollup_fallback_uses_full_aggregates_and_currency(tmp_path):
+    run_dir = tmp_path / "run_20260101_000003"
+    run_dir.mkdir()
+    (run_dir / "dashboard_payload.json").write_text(json.dumps({
+        "metadata": {
+            "generated_at": "2026-01-01T00:00:00Z", "dataset_version": "v2",
+            "row_count_raw": 3, "row_count_clean": 3, "data_source": "test",
+            "currency_code": "EUR", "currency_symbol": "€", "kpi_definitions": [], "caveats": [],
+        },
+        "filters": {"date_field": "event_date", "dimensions": [{"key": "region", "label": "Region", "values": ["A", "B"]}]},
+        "kpis": [{"key": "primary_metric", "label": "Revenue", "metric_key": "revenue", "aggregation": "sum", "value": 120.0, "baseline": None, "variance_pct": None}],
+        "charts": [],
+        "records": [{"event_date": "2026-01-01", "region": "A", "revenue": 20.0}],
+        "rollup": {
+            "periods": ["2026-01"], "partial": [False],
+            "dims": [{"key": "region", "label": "Region", "values": ["A", "B"]}],
+            "rows": [[0, 0, 70.0, 2, 2], [0, 1, 50.0, 1, 1]], "undated_rows": [],
+            "missing_date_rows": 0, "all_time_value": 120.0, "all_time_rows": 3,
+            "order_unique": False, "grain": "Month", "has_time": True,
+        },
+    }), encoding="utf-8")
+
+    model = load_dashboard_model(run_dir)
+    assert model["available"] is True
+    assert model["currency_code"] == "EUR" and model["currency_symbol"] == "€"
+    assert model["cube"]["all_time_rows"] == 3
+    assert sum(row[-3] for row in model["cube"]["rows"]) == 120.0
+    assert model["meta"]["all_time_value"] == 120.0
+    assert model["records"]["held"] == 1
 
 
 def test_api_route_serves_model(run_dir, monkeypatch):

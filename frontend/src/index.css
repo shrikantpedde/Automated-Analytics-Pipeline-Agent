@@ -1184,6 +1184,24 @@ a { color: inherit; text-underline-offset: 3px; }
 .run-row .button { min-width: 130px; }
 .run-progress { margin-top: 13px; }
 
+.export-progress-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent-primary) 9%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 32%, var(--border-subtle));
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.export-progress-banner svg { flex: 0 0 auto; color: var(--accent-primary); }
+
 .file-navigation {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));

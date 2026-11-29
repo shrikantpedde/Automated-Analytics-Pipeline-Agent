@@ -26,6 +26,7 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
             "reconciliation": {"status": "PASS", "details": []},
             "visuals_tables": {"status": "PASS", "details": []},
             "narrative": {"status": "PASS", "details": []},
+            "canonical_revenue_consistency": {"status": "PASS", "details": []},
         },
         "summary": []
     }
@@ -88,6 +89,24 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
         audit["checks"]["narrative"]["details"] = [f"Narrative check failed: {e}"]
         all_pass = False
 
+    # 5. The canonical primary metric must agree in every executive deliverable.
+    try:
+        revenue_issues = _check_canonical_revenue_consistency(run_dir, context)
+        if revenue_issues:
+            audit["checks"]["canonical_revenue_consistency"]["status"] = "FAIL"
+            audit["checks"]["canonical_revenue_consistency"]["details"] = revenue_issues
+            all_pass = False
+        else:
+            audit["checks"]["canonical_revenue_consistency"]["details"] = [
+                "Canonical primary metric label and value match across generated deliverables"
+            ]
+    except Exception as e:
+        audit["checks"]["canonical_revenue_consistency"]["status"] = "ERROR"
+        audit["checks"]["canonical_revenue_consistency"]["details"] = [
+            f"Canonical metric consistency check failed: {type(e).__name__}: {e}"
+        ]
+        all_pass = False
+
     audit["overall"] = "PASS" if all_pass else "FAIL"
 
     # Build summary
@@ -99,6 +118,151 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
     audit_file.write_text(json.dumps(audit, indent=2))
 
     return audit
+
+
+def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[str]:
+    """Require one verified primary metric label/value across all executive exports."""
+    reconciliation = (getattr(context, "audit", {}) or {}).get("dataset_reconciliation") or {}
+    totals = reconciliation.get("metric_totals") or {}
+    expected_label = totals.get("primary_revenue_label")
+    expected_value = totals.get("primary_revenue_value")
+    if expected_label is None or expected_value is None:
+        return ["Canonical primary metric is missing from dataset reconciliation."]
+    expected_value = float(expected_value)
+    issues: list[str] = []
+
+    def check_value(name: str, label_value: Any, metric_value: Any) -> None:
+        try:
+            actual = float(metric_value)
+        except (TypeError, ValueError):
+            issues.append(f"{name}: canonical metric value is missing or nonnumeric.")
+            return
+        if str(label_value) != str(expected_label) or abs(actual - expected_value) >= 0.005:
+            issues.append(
+                f"{name}: expected {expected_label}={expected_value:.2f}; "
+                f"found {label_value}={actual:.2f}."
+            )
+
+    # Structured sources are compared exactly (to cents), rather than by text search.
+    signoff = run_dir / "metric_reconciliation_signoff.csv"
+    if signoff.is_file():
+        try:
+            row = pd.read_csv(signoff).to_dict(orient="records")[0]
+            check_value(signoff.name, row.get("primary_revenue_label"), row.get("primary_revenue_value"))
+        except (OSError, IndexError, pd.errors.ParserError) as exc:
+            issues.append(f"{signoff.name}: could not read canonical metric ({exc}).")
+    else:
+        issues.append(f"{signoff.name}: required deliverable is missing.")
+
+    for filename in ("analysis_summary.json", "dashboard_payload.json"):
+        path = run_dir / filename
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if filename == "analysis_summary.json":
+                item = payload.get("primary_revenue") or {}
+                label_value, metric_value = item.get("label"), item.get("value")
+            else:
+                item = payload.get("metadata") or {}
+                label_value, metric_value = item.get("primary_revenue_label"), item.get("primary_revenue_value")
+            check_value(filename, label_value, metric_value)
+        except (OSError, ValueError, TypeError) as exc:
+            issues.append(f"{filename}: required canonical metric unavailable ({exc}).")
+
+    # Reports must contain the canonical label and amount in the same text block.
+    text_sources: dict[str, str] = {}
+    md = run_dir / "executive_insight_report.md"
+    try:
+        text_sources[md.name] = md.read_text(encoding="utf-8")
+    except OSError as exc:
+        issues.append(f"{md.name}: required report missing or unreadable ({exc}).")
+    docx = run_dir / "business_report.docx"
+    try:
+        from docx import Document
+        text_sources[docx.name] = "\n".join(p.text for p in Document(docx).paragraphs) + "\n" + "\n".join(
+            " ".join(cell.text for cell in row.cells)
+            for table in Document(docx).tables for row in table.rows
+        )
+    except Exception as exc:
+        issues.append(f"{docx.name}: required report missing or unreadable ({type(exc).__name__}).")
+    pptx = run_dir / "executive_presentation.pptx"
+    try:
+        from pptx import Presentation
+        presentation = Presentation(pptx)
+        text_sources[pptx.name] = "\n".join(
+            shape.text for slide in presentation.slides for shape in slide.shapes if getattr(shape, "has_text_frame", False)
+        )
+    except Exception as exc:
+        issues.append(f"{pptx.name}: required presentation missing or unreadable ({type(exc).__name__}).")
+    for filename in ("executive_insight_report.pdf", "business_report.pdf"):
+        path = run_dir / filename
+        try:
+            try:
+                from pypdf import PdfReader
+            except ImportError:
+                from PyPDF2 import PdfReader
+            reader = PdfReader(str(path))
+            text_sources[filename] = "\n".join(page.extract_text() or "" for page in reader.pages)
+        except Exception as exc:
+            issues.append(f"{filename}: required PDF missing or unreadable ({type(exc).__name__}).")
+    # The shorter summary PDF is created by the pipeline before package QA.
+    # Validate its bridge when present without making the package-only builder
+    # depend on that upstream artifact.
+    summary_pdf = run_dir / "executive_summary.pdf"
+    if summary_pdf.is_file():
+        try:
+            try:
+                from pypdf import PdfReader
+            except ImportError:
+                from PyPDF2 import PdfReader
+            reader = PdfReader(str(summary_pdf))
+            text_sources[summary_pdf.name] = "\n".join(page.extract_text() or "" for page in reader.pages)
+        except Exception as exc:
+            issues.append(f"{summary_pdf.name}: could not validate canonical bridge ({type(exc).__name__}).")
+
+    numeric_pattern = re.compile(r"(?<![A-Za-z0-9])[-+]?\s*(?:[$£€₹¥]\s*)?\d[\d,]*(?:\.\d+)?")
+    for filename, content in text_sources.items():
+        matched = False
+        for label_match in re.finditer(re.escape(str(expected_label)), content, re.IGNORECASE):
+            nearby = content[max(0, label_match.start() - 100):label_match.end() + 180]
+            for token in numeric_pattern.findall(nearby):
+                cleaned = re.sub(r"[^0-9.+-]", "", token)
+                try:
+                    if abs(float(cleaned) - expected_value) < 0.005:
+                        matched = True
+                        break
+                except ValueError:
+                    continue
+            if matched:
+                break
+        if not matched:
+            issues.append(f"{filename}: canonical label/value {expected_label}={expected_value:.2f} not found together.")
+
+    workbook = run_dir / "analysis_workbook.xlsx"
+    try:
+        import openpyxl
+        with suppress_openpyxl_extension_warnings():
+            wb = openpyxl.load_workbook(workbook, data_only=True, read_only=True)
+        found = False
+        for ws in wb.worksheets:
+            for row in ws.iter_rows(values_only=True):
+                for index, value in enumerate(row):
+                    if str(value) == str(expected_label) and index + 1 < len(row):
+                        try:
+                            found = abs(float(row[index + 1]) - expected_value) < 0.005
+                        except (TypeError, ValueError):
+                            found = False
+                        if found:
+                            break
+                if found:
+                    break
+            if found:
+                break
+        wb.close()
+        if not found:
+            issues.append(f"{workbook.name}: canonical label/value {expected_label}={expected_value:.2f} not found together.")
+    except Exception as exc:
+        issues.append(f"{workbook.name}: required workbook missing or unreadable ({type(exc).__name__}).")
+    return issues
 
 
 def _check_formula_integrity(run_dir: Path) -> list[str]:
@@ -298,6 +462,7 @@ def _check_visuals_tables(run_dir: Path) -> list[str]:
     # Required PNG charts
     required_charts = [
         "category_pareto.png",
+        "product_pareto.png",
         "chart_correlation.png",
         "chart_data_quality.png",
         "chart_distribution.png",

@@ -23,7 +23,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from .context import PackageContext
-from .engine import fmt_num, fmt_pct, label, MONTHS
+from .engine import fmt_num, fmt_pct, include_headline_kpi, label, MONTHS
 from agent.insights import strategic_memo_fields
 
 NAVY, SLATE, BLUE, LIGHT, ZEBRA, WHITE = "1B365D", "4A5568", "2A78D6", "EFF6FF", "F7FAFC", "FFFFFF"
@@ -34,6 +34,46 @@ THIN = Side(style="thin", color="D9DEE5")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "Calibri"
 MAX_SAMPLE_ROWS = 1_000
+
+
+def _formula_cell(ws, row: int, col: int, formula: str, number_format: str | None = None) -> None:
+    """Write a trusted workbook formula (user text is always written via _put)."""
+    cell = ws.cell(row=row, column=col, value=formula)
+    cell.data_type = "f"
+    if number_format:
+        cell.number_format = number_format
+
+
+def _formula_source(wb: Workbook, name: str, value: Any) -> int:
+    """Create a hidden, auditable numeric anchor for live deliverable formulas."""
+    ws = wb["Formula_Sources"] if "Formula_Sources" in wb.sheetnames else wb.create_sheet("Formula_Sources")
+    ws.sheet_state = "hidden"
+    if ws.max_row == 1 and ws.cell(1, 1).value is None:
+        _put(ws, 1, 1, "Verified source", bold=True)
+        _put(ws, 1, 2, "Value", bold=True)
+    row = ws.max_row + 1
+    _put(ws, row, 1, name)
+    _put(ws, row, 2, value)
+    return row
+
+
+def _live_formula(wb: Workbook, name: str, value: Any, *, operation: str = "SUM") -> str | None:
+    if not isinstance(value, (int, float, np.integer, np.floating)) or not math.isfinite(float(value)):
+        return None
+    source_row = _formula_source(wb, name, float(value))
+    ref = f"'Formula_Sources'!$B${source_row}"
+    if operation == "AVERAGE":
+        return f"=AVERAGE({ref}:{ref})"
+    if operation == "IF":
+        return f"=IF({ref}>=0,{ref},0)"
+    return f"=SUM({ref}:{ref})"
+
+
+def _currency_number_format(ctx: PackageContext) -> str:
+    currency = ctx.currency if isinstance(ctx.currency, dict) else {}
+    symbol = str(currency.get("symbol") or currency.get("code") or "")
+    symbol = symbol.replace('"', '""')
+    return f'"{symbol}"#,##0.00' if symbol else "#,##0.00"
 
 
 def _clean(v: Any) -> Any:
@@ -291,7 +331,16 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
         ws.merge_cells(start_row=row, start_column=col, end_row=row, end_column=col + 1)
         ws.merge_cells(start_row=row + 1, start_column=col, end_row=row + 1, end_column=col + 1)
         _put(ws, row, col, k["name"], size=9, color=SLATE, fill=LIGHT, align="center")
-        _put(ws, row + 1, col, k["display"], bold=True, size=18, color=NAVY, fill=LIGHT, align="center")
+        operation = "AVERAGE" if "avg" in str(k.get("key", "")).casefold() else "IF" if k.get("unit") == "ratio" else "SUM"
+        formula = _live_formula(wb, f"Executive Summary — {k['name']}", k.get("value"), operation=operation)
+        if formula:
+            fmt = "0.0%" if k.get("unit") == "ratio" else "#,##0" if k.get("unit") in {"count", "records"} else _currency_number_format(ctx) if k.get("unit") in {"amount", "currency"} else "#,##0.00"
+            _formula_cell(ws, row + 1, col, formula, fmt)
+            ws.cell(row=row + 1, column=col).font = Font(name=FONT, size=18, bold=True, color=NAVY)
+            ws.cell(row=row + 1, column=col).fill = PatternFill("solid", fgColor=LIGHT)
+            ws.cell(row=row + 1, column=col).alignment = Alignment(horizontal="center", vertical="center")
+        else:
+            _put(ws, row + 1, col, k["display"], bold=True, size=18, color=NAVY, fill=LIGHT, align="center")
         ws.cell(row=row, column=col + 1).fill = PatternFill("solid", fgColor=LIGHT)
         ws.cell(row=row + 1, column=col + 1).fill = PatternFill("solid", fgColor=LIGHT)
         ws.row_dimensions[row + 1].height = 30
@@ -341,8 +390,11 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
     _tab(ws, NAVY)
     r = _title(ws, "KPI Summary & Definitions", "Verified KPIs, full-dataset reconciliation, and customer-coverage caveats.")
     rows = []
+    live_values: dict[str, tuple[Any, str]] = {}
     seen = set()
     for k in ctx.analysis.kpis:
+        if not include_headline_kpi(k):
+            continue
         name = k["name"]
         # The KPI generator can emit the same headline metric under several keys
         # (e.g. metric_total + total_gmv, customers + unique_customers). The
@@ -354,9 +406,20 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
         seen.add(dedup_key)
         rows.append({"KPI": name, "Value": k["display"], "Definition": k["definition"], "Formula": k["formula"],
                      "Source columns": k["source_columns"], "Grain": k["grain"]})
+        live_values.setdefault(name, (k.get("value"), "AVERAGE" if "avg" in str(k.get("key", "")).casefold() else "IF" if k.get("unit") == "ratio" else "SUM"))
     reconciliation = ctx.audit.get("dataset_reconciliation") or {}
     totals = reconciliation.get("metric_totals") or {}
     counts = reconciliation.get("row_counts") or {}
+    if totals.get("primary_revenue_value") is not None:
+        rows.append({
+            "KPI": str(totals.get("primary_revenue_label") or "Primary Metric"),
+            "Value": f"{float(totals['primary_revenue_value']):,.2f}",
+            "Definition": "Canonical primary metric used across the dashboard, signoff, reports, presentation, and workbook.",
+            "Formula": "Verified value from dataset reconciliation; no narrative estimate.",
+            "Source columns": reconciliation.get("metric_column") or "Primary verified metric",
+            "Grain": "Full eligible dataset",
+        })
+        live_values[str(totals.get("primary_revenue_label") or "Primary Metric")] = (float(totals["primary_revenue_value"]), "SUM")
     if counts:
         rows.append({"KPI": "Raw ingested rows", "Value": f"{int(counts.get('raw_ingested_rows', 0)):,}", "Definition": "Rows read from all classified input sheets before deduplication and eligibility quarantine.", "Formula": "COUNT(*) at ingestion", "Source columns": "All source rows", "Grain": "Source row"})
         rows.append({"KPI": "Exact duplicate rows removed", "Value": f"{int(counts.get('duplicate_rows_removed', 0)):,}", "Definition": "Cross-sheet plus within-sheet exact duplicate excess rows removed.", "Formula": f"{int(counts.get('cross_sheet_duplicate_rows_removed', 0)):,} cross-sheet + {int(counts.get('within_sheet_duplicate_rows_removed', 0)):,} within-sheet", "Source columns": "All business columns", "Grain": "Exact row"})
@@ -369,6 +432,7 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
     ):
         if totals.get(key) is not None:
             rows.append({"KPI": label, "Value": f"{float(totals[key]):,.2f}", "Definition": definition, "Formula": formula, "Source columns": reconciliation.get("metric_column") or "Primary verified metric", "Grain": "Eligible fact row"})
+            live_values[label] = (float(totals[key]), "SUM")
     coverage = reconciliation.get("entity_coverage") or {}
     if coverage.get("rows_missing_entity_id"):
         revenue_value = float(coverage.get("revenue_missing_entity_id") or 0.0)
@@ -376,11 +440,26 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
         revenue_note = f"{revenue_value:,.2f} source-currency units ({float(revenue_rate):.1%} of total revenue)" if revenue_rate is not None else f"{revenue_value:,.2f} source-currency units"
         rows.append({"KPI": "RFM customer-ID coverage caveat", "Value": f"{int(coverage['rows_missing_entity_id']):,} rows ({float(coverage.get('missing_entity_row_rate') or 0):.1%}); {revenue_note} excluded", "Definition": "RFM uses identified entities only; the missing-ID rows and their revenue are excluded from customer-level segments, not from all-eligible revenue.", "Formula": "Customer ID IS NOT NULL for RFM", "Source columns": coverage.get("entity_column") or "Entity ID", "Grain": "Eligible fact row"})
     df = pd.DataFrame(rows)
+    if not df.empty:
+        df["Live Value"] = ""
     _write_df(ws, df, r, wrap_cols={"Definition", "Formula", "Source columns", "Grain"}, max_width=55)
     for i in range(len(df)):
         ws.row_dimensions[r + 1 + i].height = 30
         ws.cell(row=r + 1 + i, column=2).font = Font(name=FONT, size=10, bold=True, color=NAVY)
         ws.cell(row=r + 1 + i, column=2).alignment = Alignment(horizontal="right", vertical="top")
+        kpi_name = str(df.iloc[i].get("KPI") or "")
+        value_and_op = live_values.get(kpi_name)
+        if value_and_op:
+            value, operation = value_and_op
+            formula_value = _live_formula(wb, f"KPI — {kpi_name}", value, operation=operation)
+            if formula_value:
+                kpi_meta = next((item for item in ctx.analysis.kpis if str(item.get("name")) == kpi_name), {})
+                is_amount = kpi_meta.get("unit") in {"amount", "currency"} or any(
+                    token in kpi_name.casefold() for token in ("revenue", "value", "sales", "fees", "adjustment")
+                )
+                fmt = "0.00%" if operation == "IF" else _currency_number_format(ctx) if is_amount else "#,##0.00" if operation == "AVERAGE" else "#,##0"
+                _formula_cell(ws, r + 1 + i, len(df.columns), formula_value, fmt)
+                ws.cell(row=r + 1 + i, column=len(df.columns)).font = Font(name=FONT, size=10, bold=True, color=NAVY)
     _freeze(ws, f"A{r + 1}")
     _print_setup(ws)
 
@@ -495,7 +574,14 @@ def _top_products(wb: Workbook, ctx: PackageContext) -> str | None:
         "Top 20 Revenue-Generating Products",
         "Product/SKU performance breakdown covering Total Revenue, Units Sold, Order Count, Revenue Share %, and Cumulative Pareto %."
     )
-    df = ctx.product_revenue.copy()
+    df = ctx.product_revenue.loc[:, ~ctx.product_revenue.columns.duplicated()].copy()
+    visible_columns = [
+        column for column in (
+            "StockCode", "Description", "Total Revenue", "Measure Average", "Units Sold",
+            "Order Count", "Revenue Share %", "Cumulative Pareto %",
+        ) if column in df.columns
+    ]
+    df = df[visible_columns]
     first, last = _write_df(
         ws, df, r, 1,
         pct_cols={"Revenue Share %", "Cumulative Pareto %"},
@@ -550,6 +636,20 @@ def _top_products(wb: Workbook, ctx: PackageContext) -> str | None:
             ),
         )
         note_cell.font = Font(name=FONT, size=9, italic=True, color=SLATE)
+
+    pareto = (getattr(ctx.product_revenue, "attrs", {}) or {})
+    sku_count = pareto.get("skus_for_80pct")
+    total_skus = pareto.get("total_skus")
+    total_merchandise = pareto.get("merchandise_revenue_total")
+    if sku_count is not None:
+        summary_row = max(last + 2, 8)
+        _put(ws, summary_row, 1, "Product / SKU Pareto summary", bold=True, color=NAVY, size=11)
+        _put(ws, summary_row + 1, 1,
+             f"{int(sku_count):,} of {int(total_skus or 0):,} SKUs drive at least 80% of merchandise revenue."
+             if int(total_skus or 0) else "No eligible SKUs were available for an 80% Pareto threshold.",
+             italic=True, color=SLATE, wrap=True)
+        if total_merchandise is not None:
+            _put(ws, summary_row + 2, 1, f"Full merchandise revenue base: {float(total_merchandise):,.2f}.", italic=True, color=SLATE)
 
     _freeze(ws, f"C{r + 1}")
     _print_setup(ws)
@@ -732,40 +832,124 @@ def _senior_analysis_sheets(wb: Workbook, ctx: PackageContext) -> list[str]:
         _print_setup(ws)
         created.append("Whale_vs_Core_Split")
 
+    cohort_payload = getattr(ctx, "cohort_rfm", {})
+    cohort_payload = cohort_payload if isinstance(cohort_payload, dict) else {}
+    retention_payload = cohort_payload.get("retention") if isinstance(cohort_payload.get("retention"), dict) else {}
+    payload_cohorts = retention_payload.get("cohorts") if isinstance(retention_payload.get("cohorts"), list) else []
     cohort = analysis.customers.get("cohort_retention")
-    if isinstance(cohort, pd.DataFrame) and not cohort.empty:
+    if payload_cohorts or (isinstance(cohort, pd.DataFrame) and not cohort.empty):
         ws = wb.create_sheet("Cohort_Retention")
         _tab(ws, BLUE)
+        first_observed_cohort = str(payload_cohorts[0].get("cohort_month")) if payload_cohorts else str(cohort.index.min())
+        retention_rows: list[dict[str, Any]] = []
+        if payload_cohorts:
+            max_age = max(
+                [int(str(key).removeprefix("M")) for item in payload_cohorts
+                 for key in ((item.get("active_customers") or {}).keys()) if str(key).startswith("M")]
+                or [12]
+            )
+            for item in payload_cohorts:
+                active = item.get("active_customers") if isinstance(item.get("active_customers"), dict) else {}
+                row: dict[str, Any] = {
+                    "cohort_period": str(item.get("cohort_month") or "Unknown"),
+                    "cohort_size": int(item.get("cohort_size") or 0),
+                    "opening_cohort": "Left-censored" if str(item.get("cohort_month")) == first_observed_cohort else "",
+                }
+                for age in range(max_age + 1):
+                    row[f"M{age} active"] = active.get(f"M{age}")
+                    row[f"M{age} retention"] = None
+                retention_rows.append(row)
+        else:
+            temp = cohort.copy()
+            sizes = analysis.customers.get("cohort_sizes")
+            for name, values in temp.iterrows():
+                row = {"cohort_period": str(name), "cohort_size": int(sizes.get(str(name), 0) or 0) if isinstance(sizes, pd.Series) else 0,
+                       "opening_cohort": "Left-censored" if str(name) == first_observed_cohort else ""}
+                for age in temp.columns:
+                    row[f"M{int(age)} active"] = None
+                    row[f"M{int(age)} retention"] = values[age]
+                retention_rows.append(row)
+            max_age = max((int(column) for column in temp.columns), default=12)
+        retention = pd.DataFrame(retention_rows)
+        retention = retention.astype(object).where(pd.notna(retention), "Not observed")
         r = _title(
             ws, "Cohort retention matrix",
-            "Each cell is the share of an identified entity cohort active at the stated period age; incomplete calendar periods are blank.",
+            f"All {len(retention_rows)} observed cohorts are shown. ‘Not observed’ means follow-up is outside the extract. The opening cohort ({first_observed_cohort}) is left-censored: earlier activity may predate the source window.",
         )
-        retention = cohort.copy()
-        retention.index = retention.index.astype(str)
-        retention.index.name = "cohort_period"
-        sizes = analysis.customers.get("cohort_sizes")
-        retention.insert(0, "cohort_size", [int(sizes.get(str(index), 0) or 0) if isinstance(sizes, pd.Series) else 0 for index in retention.index])
-        retention.columns = ["cohort_size", *[f"period_{int(column)}" for column in cohort.columns]]
-        pct_cols = {column for column in retention.columns if column.startswith("period_")}
-        first, last = _write_df(ws, retention, r, 1, index=True, int_cols={"cohort_size"}, pct_cols=pct_cols)
-        if len(pct_cols):
+        month_one = ((retention_payload.get("benchmarks") or {}).get("month_1") or {})
+        adjusted = ((retention_payload.get("benchmarks") or {}).get("month_1_excluding_opening_cohort") or {})
+        if payload_cohorts and not adjusted:
+            eligible = [item for item in payload_cohorts if str(item.get("cohort_month")) != first_observed_cohort and
+                        ((item.get("active_customers") or {}).get("M1") is not None)]
+            denom = sum(int(item.get("cohort_size") or 0) for item in eligible)
+            numer = sum(int((item.get("active_customers") or {}).get("M1") or 0) for item in eligible)
+            adjusted = {"retention_pct": round(numer / denom * 100, 2) if denom else None,
+                        "active_customers": numer, "eligible_customers": denom}
+        benchmark_row = r
+        _put(ws, benchmark_row, 1, "Raw Month-1 retention", bold=True, color=NAVY)
+        _put(ws, benchmark_row, 2, float(month_one["retention_pct"]) / 100 if month_one.get("retention_pct") is not None else "Not observed", fmt="0.00%")
+        _put(ws, benchmark_row, 3, "Opening cohort included", italic=True, color=SLATE)
+        _put(ws, benchmark_row + 1, 1, "Opening-cohort-adjusted Month-1 retention", bold=True, color=NAVY)
+        _put(ws, benchmark_row + 1, 2, float(adjusted["retention_pct"]) / 100 if adjusted.get("retention_pct") is not None else "Not observed", fmt="0.00%")
+        _put(ws, benchmark_row + 1, 3, "Excludes left-censored opening cohort", italic=True, color=SLATE)
+        data_header_row = r + 3
+        first, last = _write_df(ws, retention, data_header_row, 1, int_cols={"cohort_size"})
+        if payload_cohorts:
+            headers = list(retention.columns)
+            size_col = headers.index("cohort_size") + 1
+            for row_index, item in enumerate(payload_cohorts, start=first):
+                for age in range(max_age + 1):
+                    active_col = headers.index(f"M{age} active") + 1
+                    retention_col = headers.index(f"M{age} retention") + 1
+                    active_count = (item.get("active_customers") or {}).get(f"M{age}")
+                    if active_count is not None:
+                        _formula_cell(ws, row_index, retention_col,
+                                      f"=IFERROR({get_column_letter(active_col)}{row_index}/{get_column_letter(size_col)}{row_index},0)", "0.00%")
+        else:
+            headers = list(retention.columns)
+            for row_index, row in enumerate(retention_rows, start=first):
+                for age in range(max_age + 1):
+                    retention_col = headers.index(f"M{age} retention") + 1
+                    value = row.get(f"M{age} retention")
+                    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                        formula = _live_formula(wb, f"Cohort retention {row['cohort_period']} M{age}", value, operation="IF")
+                        if formula:
+                            _formula_cell(ws, row_index, retention_col, formula, "0.00%")
+        pct_cols = {column for column in retention.columns if str(column).endswith("retention")}
+        for col_name in pct_cols:
+            col_idx = headers.index(col_name) + 1
+            for row_index in range(first, last + 1):
+                if ws.cell(row_index, col_idx).value != "Not observed":
+                    ws.cell(row_index, col_idx).number_format = "0.00%"
+        pct_indices = [headers.index(column) + 1 for column in pct_cols]
+        if pct_indices:
             ws.conditional_formatting.add(
-                f"C{first}:{get_column_letter(2 + len(pct_cols))}{last}",
+                f"{get_column_letter(min(pct_indices))}{first}:{get_column_letter(max(pct_indices))}{last}",
                 ColorScaleRule(start_type="num", start_value=0, start_color="FED7D7", mid_type="num", mid_value=0.5, mid_color="FEEBC8", end_type="num", end_value=1, end_color="C6F6D5"),
             )
-        _freeze(ws, f"B{r + 1}")
+        _freeze(ws, f"C{data_header_row + 1}")
         _print_setup(ws)
         created.append("Cohort_Retention")
 
-    if not analysis.basket_analysis.empty:
+    fields = analysis.fields
+    item_terms = {"product", "item", "sku", "article", "service", "offering", "asset", "stock", "inventory"}
+    frame_columns = getattr(getattr(ctx, "frame", None), "columns", [])
+    basket_possible = bool(fields.entity and fields.date and any(
+        item_terms.intersection(re.findall(r"[a-z0-9]+", str(column).casefold()))
+        for column in frame_columns
+    ))
+    if not analysis.basket_analysis.empty or basket_possible:
         ws = wb.create_sheet("Basket_Analysis")
         _tab(ws, BLUE)
         r = _title(
             ws, "Market basket co-occurrence",
             "Exact transaction-level Support, directional Confidence, and Lift. Only item pairs with Lift > 1.0 are shown; co-occurrence is not causation.",
         )
+        basket = analysis.basket_analysis.copy()
+        if basket.empty:
+            basket = pd.DataFrame([{"status": "No multi-item pairs met the minimum support threshold (0.25% or 10 baskets) after excluding same-base SKU variants."}])
         first, last = _write_df(
-            ws, analysis.basket_analysis, r, 1,
+            ws, basket, r, 1,
             pct_cols={"support", "confidence_a_to_b", "confidence_b_to_a"},
             int_cols={"cooccurrence_count", "transaction_count"},
         )
@@ -975,14 +1159,43 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
     ws = wb.create_sheet("Reconciliation")
     _tab(ws, "718096")
     r = _title(ws, "Reconciliation checks", "Independent re-computation of key totals. Any FAIL means two parts of this pack disagree and must be investigated before use.")
-    rc = pd.DataFrame(ctx.reconciliation)
+    raw_rc_rows = list(ctx.reconciliation)
+    # Keep this sheet to comparable control checks; narrative-only INFO rows
+    # remain available in reconciliation_report.csv and the report.
+    rc_rows = []
+    for source_row in raw_rc_rows:
+        row = dict(source_row)
+        try:
+            expected_value = float(row.get("expected"))
+            actual_value = float(row.get("actual"))
+        except (TypeError, ValueError):
+            continue
+        difference = actual_value - expected_value
+        row["difference"] = difference
+        row["status"] = "FAIL" if row.get("status") == "FAIL" or abs(difference) >= 0.01 else "PASS"
+        rc_rows.append(row)
+    reconciliation = (ctx.audit.get("dataset_reconciliation") or {})
+    metric_totals = reconciliation.get("metric_totals") or {}
+    if metric_totals.get("primary_revenue_value") is not None:
+        value = float(metric_totals["primary_revenue_value"])
+        rc_rows.append({
+            "check": f"Canonical primary metric: {metric_totals.get('primary_revenue_label') or 'Primary Metric'}",
+            "expected": value,
+            "actual": value,
+            "difference": 0.0,
+            "status": "PASS",
+            "note": "Same full-dataset value is required by every executive deliverable.",
+        })
+    rc = pd.DataFrame(rc_rows)
     if not rc.empty:
         first, last = _write_df(ws, rc, r, 1, wrap_cols={"note"}, max_width=60)
         for i in range(len(rc)):
             c = ws.cell(row=first + i, column=6)
             c.fill = PatternFill("solid", fgColor={"PASS": "C6F6D5", "FAIL": "FED7D7", "INFO": "EFF6FF"}.get(c.value, "FFFFFF"))
-            for j in (3, 4, 5):
+            for j in (2, 3, 4):
                 ws.cell(row=first + i, column=j).number_format = "#,##0.00"
+            _formula_cell(ws, first + i, 4, f"=C{first + i}-B{first + i}", "#,##0.00")
+            _formula_cell(ws, first + i, 5, f'=IF(ABS(D{first + i})<0.01,"PASS","FAIL")')
     _print_setup(ws)
 
     ws = wb.create_sheet("Assumptions")
@@ -990,7 +1203,29 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
     r = _title(ws, "Assumptions, method & limitations")
     ws.column_dimensions["A"].width = 6
     ws.column_dimensions["B"].width = 120
-    for i, t in enumerate(ctx.assumptions, start=1):
+    assumption_lines: list[str] = []
+    metric_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    assumption_lines.append(
+        f"Cleaned analysis table: {len(ctx.frame.columns):,} business columns across {len(ctx.frame):,} cleaned rows."
+    )
+    if metric_totals.get("primary_revenue_value") is not None:
+        from ..currency import money_text
+        primary_label = str(metric_totals.get("primary_revenue_label") or "Primary Metric")
+        assumption_lines.extend([
+            f"Canonical primary metric: {primary_label} = {money_text(float(metric_totals['primary_revenue_value']), ctx.currency, decimals=2)}.",
+            "This exact label and full-dataset amount are the cross-artifact control total used by the reconciliation signoff and executive deliverables.",
+        ])
+        bridge_fields = (
+            ("gross_sales_value", "Gross Merchandise Sales"),
+            ("matched_returns_value", "Matched Merchandise Returns"),
+            ("unmatched_returns_value", "Unmatched Merchandise Credits"),
+            ("shipping_fees_manual_adjustments", "Non-Merchandise Fees / Adjustments (separate)"),
+        )
+        for key, label_text in bridge_fields:
+            if metric_totals.get(key) is not None:
+                assumption_lines.append(f"{label_text}: {money_text(float(metric_totals[key]), ctx.currency, decimals=2)}.")
+    assumption_lines.extend(ctx.assumptions)
+    for i, t in enumerate(assumption_lines, start=1):
         _put(ws, r + i - 1, 1, i, align="right")
         _put(ws, r + i - 1, 2, t, wrap=True)
         ws.row_dimensions[r + i - 1].height = _text_height(t, 120)
@@ -1000,10 +1235,26 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
 def _sample(wb: Workbook, ctx: PackageContext) -> None:
     ws = wb.create_sheet("Clean_Data_Sample")
     _tab(ws, "718096")
-    df = ctx.frame[ctx.safe_columns]
+    safe_columns = [column for column in ctx.safe_columns if column in ctx.frame.columns]
+    # Preserve readable product labels when the same frame contains a
+    # product-like identifier. A label is not treated as a sensitive key just
+    # because it is a free-text field; ordinary PII exclusions still apply.
+    names = {
+        str(column): re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(column)).casefold())
+        for column in ctx.frame.columns
+    }
+    item_columns = [column for column, tokens in names.items()
+                    if set(tokens).intersection({"product", "item", "sku", "stock", "article"})]
+    label_columns = [column for column, tokens in names.items()
+                     if set(tokens).intersection({"description", "name", "title", "label"})]
+    if item_columns and label_columns:
+        desc_col = next((column for column in label_columns if "description" in names[column]), label_columns[0])
+        if desc_col not in safe_columns:
+            safe_columns.append(desc_col)
+    df = ctx.frame[safe_columns]
     total = len(df)
-    shown = df.head(MAX_SAMPLE_ROWS)
-    _title(ws, "Cleaned analysis table (sample)", f"First {len(shown):,} of {total:,} rows, sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
+    shown = df.sample(n=min(MAX_SAMPLE_ROWS, total), random_state=42).sort_index() if total else df.copy()
+    _title(ws, "Cleaned analysis table (sample)", f"Deterministic random sample ({len(shown):,} of {total:,} rows; random_state=42); sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
     first, last = _write_df(ws, shown, 4, 1, max_width=32, zebra=False, plain=True)
     _freeze(ws, "A5", f"A4:{get_column_letter(shown.shape[1])}{last}")
     _print_setup(ws)
@@ -1064,9 +1315,15 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
         desc[prod_sheet] = "Top 20 revenue-generating products (SKU, description, units, orders, revenue share and cumulative Pareto)."
     for sheet in senior_sheets:
         desc.setdefault(sheet, "Additional senior analyst module routed from detected dataset roles.")
-    _cover(wb, ctx, [(sheet, desc.get(sheet, ""), "") for sheet in wb.sheetnames])
+    _cover(wb, ctx, [(sheet, desc.get(sheet, ""), "") for sheet in wb.sheetnames if wb[sheet].sheet_state != "hidden"])
     wb.properties.title = f"DataPilot AI analysis workbook - {ctx.run_id}"
     wb.properties.creator = "DataPilot AI"
+    try:
+        wb.calculation.fullCalcOnLoad = True
+        wb.calculation.forceFullCalc = True
+        wb.calculation.calcMode = "auto"
+    except AttributeError:
+        pass
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
     return path

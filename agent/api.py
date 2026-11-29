@@ -11,6 +11,7 @@ import hashlib
 import json
 
 import logging
+import math
 
 import os
 
@@ -569,6 +570,34 @@ def _ask_result_fallback(query_result: dict[str, Any], evidence_id: str) -> str:
     if not isinstance(row, dict) or not row:
         return f"The live DuckDB query returned a result for this question [{evidence_id}]."
 
+    plan = query_result.get("plan") if isinstance(query_result.get("plan"), dict) else {}
+    if plan.get("intent") in {"top_n", "bottom_n"} and len(rows) > 1:
+        lines = []
+        for index, item in enumerate(rows, start=1):
+            if not isinstance(item, dict) or not item:
+                continue
+            parts = []
+            for name, value in item.items():
+                if value is None:
+                    continue
+                label = re.sub(r"[_\s]+", " ", str(name)).strip()
+                if isinstance(value, bool):
+                    display = "yes" if value else "no"
+                elif isinstance(value, (int, float)):
+                    display = f"{float(value):,.2f}%" if re.search(r"(?:rate|pct|percent|share)", label, re.I) else (
+                        f"{value:,.2f}" if isinstance(value, float) and not value.is_integer() else f"{value:,.0f}"
+                    )
+                else:
+                    display = str(value)
+                parts.append(f"{label}: {display}")
+            lines.append(f"{index}. " + "; ".join(parts))
+        summary = query_result.get("top_n_summary") or {}
+        extra = ""
+        if summary.get("combined_share_pct") is not None:
+            extra = f" The returned entities represent {float(summary['combined_share_pct']):.2f}% combined share."
+        title = plan.get("title") or "Ranked results"
+        return f"{title}: " + "; ".join(lines) + f" [{evidence_id}]." + extra
+
     values = []
     for name, value in row.items():
         label = re.sub(r"[_\s]+", " ", str(name)).strip()
@@ -583,6 +612,48 @@ def _ask_result_fallback(query_result: dict[str, Any], evidence_id: str) -> str:
             display = str(value)
         values.append(f"{label}: {display}")
     return f"The live DuckDB query returned {', '.join(values)} [{evidence_id}]."
+
+
+def _prepare_top_n_query_result(question: str, query_result: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Remove unnamed ranking buckets and register a derived top-N share as evidence."""
+    if not isinstance(query_result, dict) or query_result.get("status") != "ok":
+        return query_result
+    plan = query_result.get("plan") if isinstance(query_result.get("plan"), dict) else {}
+    if plan.get("intent") not in {"top_n", "bottom_n"}:
+        return query_result
+    rows = query_result.get("rows")
+    if not isinstance(rows, list):
+        return query_result
+    requested = re.search(r"\btop\s+(\d{1,2})\b", question, re.I)
+    top_n = max(1, min(25, int(requested.group(1)))) if requested else max(1, min(25, int(plan.get("top_n") or 10)))
+    dimension = re.sub(r"[^a-z0-9]", "", str(plan.get("dimension") or "").casefold())
+    rows_clean: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        dimension_key = next((key for key in row if re.sub(r"[^a-z0-9]", "", str(key).casefold()) == dimension), None)
+        value = row.get(dimension_key) if dimension_key is not None else next(iter(row.values()), None)
+        normalized = str(value or "").strip().casefold()
+        if value is None or normalized in {"", "null", "null (unnamed)", "(null)", "(unnamed)", "none", "nan", "<na>"}:
+            continue
+        rows_clean.append(row)
+    rows_clean = rows_clean[:top_n]
+    query_result["rows"] = rows_clean
+    plan["top_n"] = top_n
+    query_result["plan"] = plan
+    share_values = [
+        float(value)
+        for row in rows_clean
+        for name, value in row.items()
+        if re.search(r"(?:^|[^a-z])share(?:[^a-z]|$)|share\s*\(%\)", str(name), re.I)
+        and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    ]
+    query_result["top_n_summary"] = {
+        "requested_count": top_n,
+        "returned_count": len(rows_clean),
+        "combined_share_pct": round(sum(share_values), 2) if len(share_values) == len(rows_clean) and rows_clean else None,
+    }
+    return query_result
 
 
 def _enrich_entity_labels(run_dir: Path, result: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -907,6 +978,11 @@ def _ask_live_query(
         if variation_sql:
             sql = variation_sql
             active_plan = None
+        elif planned and planned.get("intent") in {"top_n", "bottom_n"}:
+            # Ranking queries use the deterministic semantic plan so NULL labels
+            # cannot displace a requested entity from the returned top N.
+            sql = str(planned["sql"])
+            active_plan = planned
         elif not settings.groq_api_key.strip():
             if planned and planned.get("sql"):
                 sql = str(planned["sql"])
@@ -1075,7 +1151,7 @@ def _cleanup_stored_runs() -> int:
 
                 phase = str(job.get("phase") or "")
 
-                if job.get("status") == "running" or phase == "core_ready" or job.get("exports_status") == "building":
+                if job.get("status") == "running" or phase == "core_ready" or job.get("exports_status") in {"pending", "running", "building"}:
 
                     result = job.get("result") if isinstance(job.get("result"), dict) else {}
 
@@ -1174,6 +1250,17 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
 
     manifest = _read_json(run_dir / "manifest.json", {}) or {}
 
+    package_status = _read_json(run_dir / "analyst_package_status.json", {}) or {}
+    package_state = str(package_status.get("status") or "").casefold()
+    if package_state == "failed":
+        exports_status = "failed"
+    elif package_state in {"completed", "partial", "ok"}:
+        exports_status = "completed"
+    elif all((run_dir / name).is_file() for name in ("interactive_dashboard.html", "dashboard_payload.json")):
+        exports_status = "completed"
+    else:
+        exports_status = "pending"
+
     tables = quality.get("tables", {})
 
     rows_in = sum(int(item.get("raw_rows", 0) or 0) for item in tables.values())
@@ -1232,6 +1319,8 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
 
         "llm_calls": manifest.get("llm_calls"),
 
+        "exports_status": exports_status,
+
     }
 
 def _job_result(run_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
@@ -1254,6 +1343,8 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
             status="running",
 
+            exports_status="pending",
+
             phase="analysis",
 
             message="Analyzing tables, validating quality, and building reports.",
@@ -1267,7 +1358,7 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
         def publish_core_ready(core_result: dict[str, Any]) -> None:
             run_dir = Path(core_result["output_dir"]).resolve()
             payload = _job_result(run_dir, core_result)
-            payload["exports_status"] = "building"
+            payload["exports_status"] = "running"
             with _jobs_lock:
                 current = _jobs.get(job_id, {})
                 if current.get("status") == "running":
@@ -1276,7 +1367,7 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
                         phase="core_ready",
                         message="Core analysis is ready. Reports and office deliverables are finishing in the background.",
                         core_ready_at=datetime.now(timezone.utc).isoformat(),
-                        exports_status="building",
+                        exports_status="running",
                         result=payload,
                     )
 
@@ -1314,7 +1405,7 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
                 finished_at=datetime.now(timezone.utc).isoformat(),
 
-                exports_status="ready",
+                exports_status="completed",
 
                 result=payload,
 
@@ -1835,6 +1926,8 @@ async def start_run(
 
                 "uploaded_file_count": accepted,
 
+                "exports_status": "pending",
+
             }
 
         worker = threading.Thread(
@@ -1922,6 +2015,7 @@ def get_job(job_id: str) -> dict[str, Any]:
             "phase": "complete",
             "message": "Analysis complete. Outputs are ready.",
             "result": summary,
+            "exports_status": summary.get("exports_status", "completed"),
         }
 
     raise HTTPException(status_code=404, detail="No analysis runs found. Start a new analysis.")
@@ -2047,8 +2141,83 @@ def get_dashboard_model(run_id: str) -> JSONResponse:
     from .dashboard_model import load_dashboard_model
 
     run_dir = _run_directory(run_id)
-    model = _sanitize_public_payload(load_dashboard_model(run_dir))
+    model = _sanitize_public_payload(load_dashboard_model(
+        run_dir, exports_status=str(_summary(run_dir).get("exports_status") or "pending")
+    ))
     return JSONResponse(model, headers={"Cache-Control": "no-store"})
+
+
+def _unwrap_chat_answer(value: Any) -> str:
+    """Extract readable answer text from JSON-wrapped provider responses."""
+    current: Any = value
+    for _ in range(3):
+        if isinstance(current, dict):
+            nested = current.get("answer")
+            if not isinstance(nested, (str, dict)):
+                break
+            current = nested
+            continue
+        if not isinstance(current, str):
+            break
+        text = current.strip()
+        candidate = text
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, flags=re.IGNORECASE | re.DOTALL)
+        if fenced:
+            candidate = fenced.group(1).strip()
+        if candidate.startswith("{") and candidate.endswith("}"):
+            try:
+                decoded = json.loads(candidate)
+            except (TypeError, ValueError):
+                decoded = None
+            if isinstance(decoded, dict) and isinstance(decoded.get("answer"), (str, dict)):
+                current = decoded
+                continue
+        current = text
+        break
+    answer = current if isinstance(current, str) else str(current or "")
+    # Some compatible providers double-escape newlines inside an otherwise valid JSON string.
+    return answer.replace("\\r\\n", "\r\n").replace("\\n", "\n").replace("\\r", "\r").strip()
+
+
+def _format_ask_period_response(answer: str, question: str) -> str:
+    """Render ISO timestamps as readable periods for period and comparison questions."""
+    if not re.search(r"\b(month|monthly|period|trend|compare|comparison|year[- ]over[- ]year|yoy|MoM|month[- ]over[- ]month)\b", question, re.I):
+        return answer
+    answer = re.sub(r"\b(\d{4})-(\d{2})-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", r"\1-\2", answer)
+    answer = re.sub(r"\b(\d{4})-(\d{2})-\d{2}\b", r"\1-\2", answer)
+    comparison = re.search(r"\b(?:compare|comparison|trend|month[- ]over[- ]month|year[- ]over[- ]year|yoy|mom|period[- ]over[- ]period)\b", question, re.I)
+    if comparison:
+        answer = re.sub(r"(?im)^\s*\*{0,2}Top\s+\d+\s+[^\n*]+?\s+by\s+[^\n*]+?\*{0,2}\s*$", "Period comparison", answer, count=1)
+    return answer
+
+
+def _partial_period_notes(run_dir: Path) -> list[str]:
+    """Read only explicit partial-period coverage notes from the bounded dashboard metadata."""
+    try:
+        payload = json.loads((run_dir / "dashboard_payload.json").read_text(encoding="utf-8"))
+        caveats = (payload.get("metadata") or {}).get("caveats") or []
+    except (OSError, ValueError, TypeError):
+        return []
+    return [
+        str(item) for item in caveats
+        if isinstance(item, str) and re.search(r"partial.period|observations through|observed data ends", item, re.I)
+    ][:4]
+
+
+def _surface_partial_period_note(answer: str, question: str, notes: list[str], evidence: dict[str, Any]) -> str:
+    """Attach a sourced coverage caveat when the user asks about a sharp time-period move."""
+    if not notes or not re.search(r"\b(drop|dropped|declin\w*|fell|fall\w*|decreas\w*|spike|month[- ]end|partial period)\b", question, re.I):
+        return answer
+    requested_period = re.search(r"\b(?:19|20)\d{2}-\d{2}\b", question)
+    note = next((item for item in notes if not requested_period or requested_period.group(0) in item), None)
+    if note is None:
+        return answer
+    if note.casefold() in answer.casefold():
+        return answer
+    evidence_rows = evidence.get("evidence", []) if isinstance(evidence, dict) else []
+    coverage = next((item for item in evidence_rows if item.get("label") == "Observed partial-period coverage"), None)
+    citation = f" [{coverage['id']}]" if coverage and coverage.get("id") else ""
+    return answer.rstrip() + f"\n\nCoverage caveat: {note}{citation}."
 
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -2178,6 +2347,13 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                     "caveats": cohort_rfm.get("caveats", []),
                 },
             })
+        coverage_notes = _partial_period_notes(run_dir)
+        if coverage_notes:
+            evidence.setdefault("evidence", []).append({
+                "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                "label": "Observed partial-period coverage",
+                "facts": {"coverage_notes": coverage_notes},
+            })
         try:
             live_query = await asyncio.to_thread(
                 _ask_live_query,
@@ -2193,6 +2369,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
             live_query = {"status": "failed"}
         if live_query and live_query.get("status") == "ok":
             live_query = _enrich_entity_labels(run_dir, live_query)
+            live_query = _prepare_top_n_query_result(question, live_query)
             plan_meta = live_query.get("plan") if isinstance(live_query.get("plan"), dict) else {}
             live_facts: dict[str, Any] = {
                 "columns": live_query.get("columns", []),
@@ -2203,6 +2380,8 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 live_facts["intent"] = plan_meta.get("intent")
                 live_facts["title"] = plan_meta.get("title")
                 live_facts["unit_hint"] = plan_meta.get("unit_hint")
+            if live_query.get("top_n_summary"):
+                live_facts["top_n_summary"] = live_query["top_n_summary"]
             evidence.setdefault("evidence", []).append({
                 "id": f"E{len(evidence.get('evidence', [])) + 1}",
                 "label": "Live DuckDB analytical query result",
@@ -2338,7 +2517,9 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         logger.exception("Ask AI provider request failed for run %s", run_dir.name)
         result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
 
-    answer = str(result.get("answer") or "").strip()
+    answer = _unwrap_chat_answer(result.get("answer"))
+    answer = _format_ask_period_response(answer, question)
+    answer = _surface_partial_period_note(answer, question, _partial_period_notes(run_dir), evidence)
     if not answer:
         result = _deterministic_chat_fallback(run_dir.name, evidence, reason="The configured model returned no answer.", question=question)
         answer = result["answer"]
@@ -2463,6 +2644,13 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
     if isinstance(currency, dict) and currency.get("code") and evidence.get("evidence"):
         evidence["currency"] = currency
         evidence["evidence"][0]["facts"]["currency_code"] = currency["code"]
+    coverage_notes = _partial_period_notes(run_dir)
+    if coverage_notes:
+        evidence.setdefault("evidence", []).append({
+            "id": f"E{len(evidence.get('evidence', [])) + 1}",
+            "label": "Observed partial-period coverage",
+            "facts": {"coverage_notes": coverage_notes},
+        })
 
     if settings.llm_provider == "groq":
         query_result: dict[str, Any] | None = None
@@ -2535,6 +2723,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     settings,
                 ),
             )
+            query_result = _prepare_top_n_query_result(question, query_result)
             if unsupported_metric:
                 answer = _ask_out_of_schema_answer(unsupported_metric, columns)
                 return {
@@ -2564,6 +2753,8 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     live_facts["intent"] = plan_meta.get("intent")
                     live_facts["title"] = plan_meta.get("title")
                     live_facts["unit_hint"] = plan_meta.get("unit_hint")
+                if query_result.get("top_n_summary"):
+                    live_facts["top_n_summary"] = query_result["top_n_summary"]
                 evidence.setdefault("evidence", []).append({
                     "id": f"E{len(evidence.get('evidence', [])) + 1}",
                     "label": "Live DuckDB analytical query result",
@@ -2618,7 +2809,8 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             logger.exception("Groq Ask AI request failed for run %s", run_dir.name)
             return _ask_error(502, "llm_provider_error", f"{type(exc).__name__}: {str(exc)[:1000]}")
 
-        answer = str(result.get("answer") or "").strip()
+        answer = _format_ask_period_response(_unwrap_chat_answer(result.get("answer")), question)
+        answer = _surface_partial_period_note(answer, question, _partial_period_notes(run_dir), evidence)
         if query_result and query_result.get("status") == "ok" and _ASK_QUERY_DEFERRAL.search(answer):
             live_item = next(
                 (

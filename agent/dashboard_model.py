@@ -300,6 +300,30 @@ def _records(payload: dict[str, Any], limit: int) -> dict[str, Any]:
 
 def _cube_from_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """Rebuild a bounded cube from the portable dashboard payload when HTML is missing."""
+    rollup = payload.get("rollup")
+    if isinstance(rollup, dict) and isinstance(rollup.get("rows"), list) and isinstance(rollup.get("undated_rows"), list):
+        metadata = payload.get("metadata") or {}
+        primary = next((item for item in (payload.get("kpis") or [])
+                        if isinstance(item, dict) and item.get("key") == "primary_metric"), {})
+        total_rows = int(rollup.get("all_time_rows") or metadata.get("row_count_clean") or 0)
+        metric_value = rollup.get("all_time_value")
+        if metric_value is None:
+            metric_value = primary.get("value")
+        agg = primary.get("aggregation") if primary.get("aggregation") in {"sum", "mean", "count"} else "count"
+        metric_label = str(primary.get("label") or ("Records" if agg == "count" else "Measure"))
+        meta = {
+            "metric": metric_label,
+            "agg": agg,
+            "all_time_value": metric_value,
+            "all_time_rows": total_rows,
+            "analysis_rows": total_rows,
+            "sampled": False,
+            "rows_label": "Rows",
+            "row_unit": "row",
+            "source_rows": int(metadata.get("row_count_raw") or total_rows),
+        }
+        return {"cube": rollup, "meta": meta}
+
     records = payload.get("records")
     filters = payload.get("filters")
     if not isinstance(records, list) or not isinstance(filters, dict):
@@ -414,7 +438,9 @@ def _signoff(run_dir: Path) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def load_dashboard_model(run_dir: Path, *, max_records: int | None = None) -> dict[str, Any]:
+def load_dashboard_model(
+    run_dir: Path, *, max_records: int | None = None, exports_status: str | None = None,
+) -> dict[str, Any]:
     run_dir = Path(run_dir)
     max_records = max_records or int(os.environ.get("DATAPILOT_DASHBOARD_API_MAX_RECORDS", MAX_RECORDS_DEFAULT))
     max_payload_bytes = int(float(os.environ.get("DATAPILOT_DASHBOARD_MAX_PAYLOAD_MB", MAX_PAYLOAD_MB_DEFAULT)) * 1024 * 1024)
@@ -436,7 +462,21 @@ def load_dashboard_model(run_dir: Path, *, max_records: int | None = None) -> di
         if packed is not None:
             records_reason = "The interactive HTML cube was unavailable; charts use the bounded dashboard payload."
     if packed is None:
-        reason = "Neither an embedded dashboard cube nor a usable dashboard payload was found for this run."
+        if exports_status is None:
+            package_status = _read_json(run_dir / "analyst_package_status.json") or {}
+            package_state = str(package_status.get("status") or "").casefold()
+            if package_state == "failed":
+                exports_status = "failed"
+            elif package_state in {"completed", "partial", "ok"}:
+                exports_status = "completed"
+            elif all((run_dir / name).is_file() for name in ("interactive_dashboard.html", "dashboard_payload.json")):
+                exports_status = "completed"
+            else:
+                exports_status = "pending"
+        if exports_status in {"pending", "running", "building"}:
+            reason = "Exports are still being generated. The interactive dashboard will be available when export generation finishes."
+        else:
+            reason = "Neither an embedded dashboard cube nor a usable dashboard payload was found for this run."
         return validate_dashboard_model(_unavailable_model(run_dir.name, reason))
 
     cube = packed["cube"]
@@ -452,14 +492,21 @@ def load_dashboard_model(run_dir: Path, *, max_records: int | None = None) -> di
         dim_keys[str(dim.get("key"))] = candidate if (candidate in record_columns or candidate in payload_keys) else None
 
     relational = _read_json(run_dir / "relational_analysis.json") or {}
-    found_currency = relational.get("currency") if isinstance(relational, dict) else None
-    if not isinstance(found_currency, dict) or not found_currency.get("code"):
-        found_currency = {
-            "code": gov_meta.get("currency_code"),
-            "symbol": gov_meta.get("currency_symbol"),
-        }
-    from .currency import dashboard_currency
+    found_currency = {
+        "code": gov_meta.get("currency_code"),
+        "symbol": gov_meta.get("currency_symbol"),
+    }
+    if not found_currency.get("code") and isinstance(relational, dict):
+        found_currency = relational.get("currency") or {}
+    from .currency import CODE_SYMBOLS, KNOWN_CODES, dashboard_currency
     currency = dashboard_currency(found_currency if isinstance(found_currency, dict) else None)
+    # A run's persisted currency is authoritative if the server environment changed
+    # after that run was generated.
+    stored_code = str(found_currency.get("code") or "").upper() if isinstance(found_currency, dict) else ""
+    if stored_code in KNOWN_CODES:
+        currency["code"] = stored_code
+        currency["locale"] = KNOWN_CODES[stored_code]
+        currency["symbol"] = str((found_currency or {}).get("symbol") or CODE_SYMBOLS.get(stored_code, stored_code))
 
     records = _records(payload, max_records) if payload.get("records") is not None else {"columns": [], "rows": [], "held": 0, "truncated": False}
     model = {

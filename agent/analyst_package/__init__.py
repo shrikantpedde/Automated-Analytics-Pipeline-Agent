@@ -6,7 +6,7 @@ artifacts an enterprise analyst would hand over with a dataset:
 
     analysis_workbook.xlsx          multi-tab Excel workbook (summary, KPIs, trend, segments, quality, ...)
     interactive_dashboard.html      self-contained interactive dashboard
-    dashboard_payload.json          schema-validated five-key dashboard data payload
+    dashboard_payload.json          schema-validated dashboard payload with full rollups and bounded records
     excel_interactive_dashboard.xlsx  filterable Excel dashboard plus category, freight, delivery and cohort tabs
     executive_insight_report.pdf/.md  written business report with findings, charts, recommendations
     analysis_notebook.ipynb         commented, re-runnable Jupyter notebook of the analysis
@@ -76,6 +76,7 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
     "executive_insight_report.pdf",
     "executive_presentation.pptx",
     "category_pareto.png",
+    "product_pareto.png",
     "chart_correlation.png",
     "chart_data_quality.png",
     "chart_distribution.png",
@@ -634,7 +635,7 @@ def _verify_package(run_dir: Path) -> VerificationResult:
     except Exception as exc:
         invalid["png_charts"] = f"Pillow is required to validate generated charts: {type(exc).__name__}: {exc}"
     else:
-        for filename in ("category_pareto.png", "chart_correlation.png", "chart_data_quality.png",
+        for filename in ("category_pareto.png", "product_pareto.png", "chart_correlation.png", "chart_data_quality.png",
                          "chart_distribution.png", "chart_trend.png"):
             path = run_dir / filename
             if path.is_file() and path.stat().st_size:
@@ -717,6 +718,32 @@ def _verify_package(run_dir: Path) -> VerificationResult:
     )
 
 
+def _write_assumptions(run_dir: Path, ctx: PackageContext) -> Path:
+    """Write method caveats together with the canonical metric and bridge policy."""
+    totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    lines = ["# Assumptions and limitations", ""]
+    lines.append(f"Cleaned analysis table: {len(ctx.frame.columns):,} business columns across {len(ctx.frame):,} cleaned rows.")
+    if totals.get("primary_revenue_value") is not None:
+        from ..currency import money_text
+        label = str(totals.get("primary_revenue_label") or "Primary Metric")
+        value = money_text(float(totals["primary_revenue_value"]), ctx.currency, decimals=2)
+        lines.extend([
+            f"Canonical primary metric: {label} = {value}.",
+            "This exact label and amount are the cross-artifact control total used in the reconciliation signoff and executive deliverables.",
+        ])
+        if totals.get("gross_sales_value") is not None:
+            lines.extend([
+                f"Gross Merchandise Sales: {money_text(float(totals.get('gross_sales_value') or 0), ctx.currency, decimals=2)}.",
+                f"Matched Merchandise Returns: {money_text(float(totals.get('matched_returns_value') or 0), ctx.currency, decimals=2)}.",
+                f"Unmatched Merchandise Credits: {money_text(float(totals.get('unmatched_returns_value') or 0), ctx.currency, decimals=2)}.",
+                f"Non-Merchandise Fees / Adjustments (separate): {money_text(float(totals.get('shipping_fees_manual_adjustments') or 0), ctx.currency, decimals=2)}.",
+            ])
+    lines.extend(["", *[f"{i}. {item}" for i, item in enumerate(ctx.assumptions, 1)], ""])
+    path = run_dir / "assumptions_and_limitations.md"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
 def build_analyst_package(
     run_dir: str | Path,
     *,
@@ -776,7 +803,9 @@ def build_analyst_package(
             semantic_for_engine["primary_metric"] = None
 
         # Use full data for analysis when available (for correct product revenue/KPIs)
-        df_for_analysis = df_full if (df_full is not None and len(df_full) > 100000) else df
+        # When a full Parquet table is available, all delivered aggregates and dashboard
+        # rollups use it regardless of size. The CSV frame above is only the visual/EDA sample.
+        df_for_analysis = df_full if df_full is not None else df
         # Sampled should reflect the actual data being analyzed, not the initially loaded df
         sampled_for_analysis = df_for_analysis.attrs.get("sampled", False)
         analysis: Analysis = analyze(
@@ -979,7 +1008,10 @@ def build_analyst_package(
             status["files"].append(name)
 
     # ---- governance tables ---------------------------------------------------------------
-    ctx.scorecard = guard("DQ scorecard", lambda: table_scorecard(quality, profiles, date_validation)) if quality else pd.DataFrame()
+    ctx.scorecard = guard(
+        "DQ scorecard",
+        lambda: table_scorecard(quality, profiles, date_validation, analysis_column_count=len(ctx.frame.columns)),
+    ) if quality else pd.DataFrame()
     ctx.scorecard = ctx.scorecard if ctx.scorecard is not None else pd.DataFrame()
     ctx.overall_dq = overall_score(ctx.scorecard) if not ctx.scorecard.empty else {}
     ctx.column_quality = guard("Column quality", lambda: column_quality(quality, profiles)) if profiles else pd.DataFrame()
@@ -1020,7 +1052,7 @@ def build_analyst_package(
         ("recommendations.csv", recs.reindex(columns=rec_columns) if not recs.empty else pd.DataFrame(columns=rec_columns), rec_columns),
         ("insights.csv", ins.reindex(columns=insight_columns) if not ins.empty else pd.DataFrame(columns=insight_columns), insight_columns),
         ("kpi_definitions.csv", kpi_frame, list(kpi_frame.columns)),
-        ("data_quality_scorecard.csv", ctx.scorecard, ["table", "rows_raw", "rows_clean", "dq_score_before", "dq_score_after", "rag_before", "rag_after"]),
+        ("data_quality_scorecard.csv", ctx.scorecard, ["table", "rows_raw", "rows_clean", "columns", "analysis_column_count", "dq_score_before", "dq_score_after", "rag_before", "rag_after"]),
         ("column_quality.csv", ctx.column_quality, ["table", "column", "type", "null_count", "null_percent", "distinct_count", "flags"]),
         ("cleaning_log.csv", ctx.cleaning_log, ["step", "stage", "table", "column", "rule", "detail", "rows_or_cells_affected", "rows_before", "rows_after"]),
         ("data_issues_register.csv", ctx.issues, ["issue_id", "severity", "category", "table", "column", "description", "rows_affected", "pct_affected", "action_taken", "residual_risk", "recommended_follow_up", "owner", "status"]),
@@ -1049,7 +1081,7 @@ def build_analyst_package(
             pool.submit(guard, "Advanced metrics", write_advanced_metrics): ("advanced_metrics", None),
             pool.submit(guard, "analysis_queries.sql", lambda: (run_dir / "analysis_queries.sql").write_text(analysis_sql(ctx, analysis_csv), encoding="utf-8")): ("sql", None),
             pool.submit(guard, "reconciliation_report.md", lambda: (run_dir / "reconciliation_report.md").write_text(reconciliation_markdown(ctx), encoding="utf-8")): ("reconciliation_md", None),
-            pool.submit(guard, "Assumptions", lambda: (run_dir / "assumptions_and_limitations.md").write_text("# Assumptions and limitations\n\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(ctx.assumptions, 1)) + "\n", encoding="utf-8")): ("assumptions", None),
+            pool.submit(guard, "Assumptions", lambda: _write_assumptions(run_dir, ctx)): ("assumptions", None),
         }
         for item in csv_outputs:
             job = pool.submit(guard, item[0], lambda item=item: export_csv(item))
@@ -1123,6 +1155,11 @@ def build_analyst_package(
     # CSV evidence tables are already written in parallel with the chart phase.
     summary = {
         "run_id": run_id, "generated_at": ctx.generated_at, "rows_analysed": analysis.n_rows,
+        "cleaned_column_count": len(ctx.frame.columns),
+        "primary_revenue": {
+            "label": ((ctx.audit.get("dataset_reconciliation") or {}).get("metric_totals") or {}).get("primary_revenue_label"),
+            "value": ((ctx.audit.get("dataset_reconciliation") or {}).get("metric_totals") or {}).get("primary_revenue_value"),
+        },
         "source_rows": source_row_count, "sampled": sampled,
         "fields": {"metric": analysis.fields.metric, "aggregation": analysis.fields.metric_agg, "date": analysis.fields.date, "dimensions": analysis.fields.dims[:3],
                    "entity": analysis.fields.entity, "order": analysis.fields.order},

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -72,6 +73,23 @@ def json_safe(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     return str(value)
+
+
+def _sanitize_ingestion_paths(value: Any, *, key: str = "") -> Any:
+    """Remove host-specific source paths before writing portable run metadata."""
+    if isinstance(value, dict):
+        return {str(name): _sanitize_ingestion_paths(item, key=str(name)) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_ingestion_paths(item, key=key) for item in value]
+    if not isinstance(value, str):
+        return value
+    path_key = bool(re.search(r"(?:^|_)(?:path|file|filename|source)(?:_|$)", key, re.IGNORECASE))
+    looks_absolute = bool(re.match(r"^(?:[A-Za-z]:[\\/]|\\\\|/(?:Users|home|tmp|private|var|mnt)/)", value))
+    if path_key or looks_absolute:
+        normalized = value.replace("/", "\\")
+        basename = ntpath.basename(normalized.rstrip("\\"))
+        return basename or "source file"
+    return value
 
 
 def generate_hash_key(*columns: str) -> str:
@@ -1210,6 +1228,11 @@ def impute_missing_values(
         "password", "birth", "dob", "comment", "message", "description",
         "freeform", "notes", "reviewtext", "title", "remark",
     )
+    financial_tokens = (
+        "amount", "revenue", "sales", "gmv", "price", "cost", "expense", "spend",
+        "income", "payment", "balance", "debit", "credit", "charge", "fee", "tax",
+        "transaction", "turnover", "profit", "value", "total", "rate", "margin",
+    )
     for column in columns:
         name = str(column["name"])
         dtype = str(column["type"]).upper()
@@ -1217,7 +1240,7 @@ def impute_missing_values(
         role = classify_column_role(name, dtype=dtype)
         if key_like(name) or is_date_like_column(name) or role in {"metric", "free_text", "geographic_identifier", "geolocation_coordinate", "lifecycle_status"} or any(
             token in normalized for token in sensitive_tokens
-        ) or _COORDINATE_COLUMN.search(re.sub(r"[^a-z0-9]+", "_", name.casefold())):
+        ) or any(token in normalized for token in financial_tokens) or _COORDINATE_COLUMN.search(re.sub(r"[^a-z0-9]+", "_", name.casefold())):
             continue  # Do not fabricate measures, identifiers, dates, or locations.
 
         col = '"' + name.replace(chr(34), chr(34)*2) + '"'
@@ -1477,6 +1500,17 @@ def make_clean_table(
     if not columns:
         raise ValueError(f"Table {raw_table} has no columns.")
 
+    # Determine the archetype before applying any retail-only line-code logic.
+    # Profiling is bounded and schema-led; it does not depend on a fixed dataset or field name.
+    try:
+        from .semantic_profile import profile_dataset
+        profile_sample = con.execute(
+            f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(raw_table)} LIMIT 5000"
+        ).fetchdf()
+        domain = profile_dataset(profile_sample, source_name=raw_table).domain
+    except Exception:
+        domain = "unknown"
+
     # Use original column names directly
     names = [col["name"] for col in columns]
     expressions = []
@@ -1590,12 +1624,23 @@ def make_clean_table(
 
     stock_code = next((str(column["name"]) for column in columns if _is_stock_code_name(str(column["name"]))), None)
     revenue_class_name = "__agent_revenue_class"
-    if stock_code:
-        special_codes = ("POST", "DOT", "M", "D", "C2", "S", "BANK CHARGES", "ADJUST", "ADJUST2", "AMAZONFEE", "CRUK", "B", "SAMPLES")
+    if stock_code and domain == "retail":
+        special_codes = (
+            "POST", "DOT", "M", "MANUAL", "D", "C2", "S", "BANK CHARGES",
+            "ADJUST", "ADJUST2", "ADJUST BAD DEBT", "AMAZONFEE", "CRUK", "B", "SAMPLES",
+        )
         code_ref = qi(stock_code)
         literals = ", ".join(ql(code) for code in special_codes)
+        description_column = next(
+            (str(column["name"]) for column in columns if _is_description_name(str(column["name"]))), None
+        )
+        fee_description = (
+            f" OR regexp_matches(UPPER(TRIM(CAST({qi(description_column)} AS VARCHAR))), "
+            "'(^|[^A-Z])(SHIPPING|POSTAGE|FREIGHT|HANDLING|SERVICE FEE|BANK CHARGE|MANUAL ADJUSTMENT|BAD DEBT|NON[- ]?MERCHANDISE)([^A-Z]|$)')"
+            if description_column else ""
+        )
         expressions.append(
-            f"CASE WHEN UPPER(TRIM(CAST({code_ref} AS VARCHAR))) IN ({literals}) "
+            f"CASE WHEN UPPER(TRIM(CAST({code_ref} AS VARCHAR))) IN ({literals}){fee_description} "
             f"THEN 'non_merchandise_charge' ELSE 'merchandise' END AS {qi(revenue_class_name)}"
         )
         names.append(revenue_class_name)
@@ -1815,6 +1860,7 @@ def make_clean_table(
             }
     return {
         "columns": clean_columns,
+        "domain": domain,
         "raw_rows": raw_rows,
         "cleaned_rows": cleaned_rows,
         "empty_rows_removed": empty_rows,
@@ -1899,6 +1945,23 @@ def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, An
         token in column["type"].upper()
         for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")
     )
+    normalized_name = re.sub(r"[^a-z0-9]", "", name.casefold())
+    name_tokens = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).casefold()))
+    if distinct_count > 1_000 and semantic_role in {"categorical", "business_segment", "numeric_measure"}:
+        unique_ratio = distinct_count / max(non_null, 1)
+        identifier_tokens = {"id", "key", "code", "invoice", "order", "transaction", "reference", "number", "uuid", "guid"}
+        if name_tokens.intersection(identifier_tokens) or unique_ratio >= 0.9:
+            semantic_role = "identifier"
+    metric_tokens = {"revenue", "sales", "amount", "quantity", "qty", "units", "price", "cost", "spend", "profit", "balance", "value", "count", "volume"}
+    has_explicit_key = normalized_name.endswith(("id", "key", "code", "uuid", "guid"))
+    if numeric_type and semantic_role == "identifier" and name_tokens.intersection(metric_tokens) and not has_explicit_key:
+        semantic_role = "numeric_measure"
+    additive: bool | None = None
+    if numeric_type:
+        non_additive_tokens = {"price", "rate", "ratio", "percent", "percentage", "average", "avg", "mean", "score", "index", "margin"}
+        additive = semantic_role != "identifier" and not bool(name_tokens.intersection(non_additive_tokens)) and not any(
+            token in normalized_name for token in ("unitprice", "unitcost", "conversionrate", "percent", "percentage")
+        )
     mean = median = None
     if numeric_type and semantic_role != "free_text":
         mean, median = con.execute(
@@ -1923,6 +1986,7 @@ def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, An
         "mean": mean,
         "median": median,
         "semantic_role": semantic_role,
+        "additive": additive,
         "text_profile": text_profile,
         **({"pii_redacted": True} if pii_redacted else {}),
     }
@@ -2709,8 +2773,8 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
     axis.set_xlim(0, 17.4)
     axis.set_ylim(figure_height, 0)
     axis.axis("off")
-    axis.text(0.45, 0.32, "Data model schema", color="#edf3ff", fontsize=20, fontweight="bold", va="center")
-    axis.text(0.47, 0.70, f"{len(tables)} tables · {len(relationships)} column relationships shown with arrows",
+    axis.text(0.45, 0.32, str(schema.get("modelName") or "Data model schema"), color="#edf3ff", fontsize=20, fontweight="bold", va="center")
+    axis.text(0.47, 0.70, f"{len(tables)} tables · {len(relationships)} validated column relationships shown with arrows",
               color="#a5b4cf", fontsize=10, va="center")
 
     for name, card in cards.items():
@@ -2775,7 +2839,9 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
                                       linewidth=1.25, color="#9aaee0", alpha=0.94,
                                       connectionstyle=f"arc3,rad={bend}", zorder=4.5))
 
-    fig.savefig(path, facecolor=background, bbox_inches="tight", pad_inches=0.22, dpi=130)
+    # Schema diagrams are embedded in DOCX/PDF exports and need enough pixels
+    # to remain legible when viewed or printed at page width.
+    fig.savefig(path, facecolor=background, bbox_inches="tight", pad_inches=0.22, dpi=260)
     plt.close(fig)
 def _retention_gate_exemption(name: str, item: dict[str, Any]) -> str | None:
     """Avoid a false retention failure for the Olist geolocation lookup.
@@ -2829,7 +2895,7 @@ def write_value_standardization_log(path: Path, quality: dict[str, Any]) -> int:
     return written
 
 
-def _business_rule_plan(columns: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _business_rule_plan(columns: list[dict[str, Any]], *, domain: str | None = None) -> list[dict[str, str]]:
     """Build high-confidence, auditable eligibility rules from schema semantics."""
     names = {str(column["name"]): column for column in columns}
     normalized = {
@@ -2844,7 +2910,7 @@ def _business_rule_plan(columns: list[dict[str, Any]]) -> list[dict[str, str]]:
                 "rule": f"{name} indicates a cancelled or void record",
                 "predicate": f"regexp_matches(LOWER(TRIM(CAST({qi(name)} AS VARCHAR))), '(^|[^a-z])(cancelled|canceled|void)([^a-z]|$)')",
             })
-        if "invoice" in normalized_name and not any(token in normalized_name for token in ("date", "time", "amount", "total")):
+        if domain == "retail" and "invoice" in normalized_name and not any(token in normalized_name for token in ("date", "time", "amount", "total")):
             plan.append({
                 "rule": f"{name} has a cancellation prefix",
                 "predicate": f"left(UPPER(TRIM(CAST({qi(name)} AS VARCHAR))), 1) = 'C'",
@@ -2866,7 +2932,7 @@ def _business_rule_plan(columns: list[dict[str, Any]]) -> list[dict[str, str]]:
             "rule": f"{name} is an embedded total/subtotal row",
             "predicate": f"regexp_matches({value}, '^(grand\\s+)?(sub-?)?total$|^sub-?total$|^note:|^(source|footnote|disclaimer):')",
         })
-        if any(token in normalized_name for token in ("description", "product", "item", "charge", "category", "label", "type", "name")):
+        if domain == "retail" and any(token in normalized_name for token in ("description", "product", "item", "charge", "category", "label", "type", "name")):
             plan.append({
                 "rule": f"{name} identifies a non-product adjustment row",
                 "predicate": f"regexp_matches({value}, '^(postage|shipping|bank charges?|discounts?|adjustments?|fees?)$')",
@@ -2895,11 +2961,11 @@ def _business_rule_plan(columns: list[dict[str, Any]]) -> list[dict[str, str]]:
 
     for name, column in names.items():
         normalized_name = re.sub(r"[^a-z0-9]", "", name.casefold())
-        if "price" in normalized_name and _numeric_type(str(column.get("type", ""))):
+        if domain == "retail" and "price" in normalized_name and _numeric_type(str(column.get("type", ""))):
             # Retained as an explicit review rule for existing callers; the exact
             # zero/negative exclusions are surfaced as caveats in the run audit.
             plan.append({"rule": f"{name} must be greater than zero", "predicate": f"TRY_CAST({qi(name)} AS DOUBLE) <= 0"})
-        if any(token in normalized_name for token in ("quantity", "qty", "units")) and _numeric_type(str(column.get("type", ""))):
+        if domain == "retail" and any(token in normalized_name for token in ("quantity", "qty", "units")) and _numeric_type(str(column.get("type", ""))):
             plan.append({"rule": f"{name} is a negative quantity adjustment", "predicate": f"TRY_CAST({qi(name)} AS DOUBLE) < 0"})
     return plan
 
@@ -2910,6 +2976,8 @@ def quarantine_business_rule_rows(
     table_name: str,
     columns: list[dict[str, Any]],
     quarantine_table: str = "_datapilot_business_quarantine",
+    *,
+    domain: str | None = None,
 ) -> dict[str, Any]:
     """Write rule violations to a shared audit table and exclude them from analysis.
 
@@ -2917,7 +2985,7 @@ def quarantine_business_rule_rows(
     JSON snapshot make each exclusion traceable without widening a union across
     tables with unrelated schemas.
     """
-    plan = _business_rule_plan(columns)
+    plan = _business_rule_plan(columns, domain=domain)
     if not plan:
         return {"rows": 0, "rules": [], "metric_impact": {}}
 
@@ -3064,10 +3132,35 @@ def _dataset_reconciliation(
         bridge = {"returns_netted": False, "returns_note": netting.get("skipped") or netting.get("error")}
     elif returns_excluded_not_netted(table_quality.get("business_rule_quarantine_rules") or [], netting):
         bridge = {"returns_netted": False, "returns_note": "Cancellation/negative-quantity rows were excluded, not netted against sales."}
+    # Unmatched credit notes are represented by an explicit synthetic adjustment row
+    # in the fact table, so this is already the canonical net merchandise total.
     if bridge.get("returns_netted") and merchandise_total is not None:
-        merchandise_total = json_safe(
-            float(merchandise_total) - float(bridge.get("unmatched_returns_value") or 0.0)
+        bridge["net_revenue_value"] = merchandise_total
+        bridge["net_before_unmatched_credits_value"] = netting.get("net_revenue")
+        bridge["net_after_all_credits_value"] = merchandise_total
+        bridge["net_reconciliation_difference"] = json_safe(
+            float(bridge.get("gross_sales_value") or 0.0)
+            - float(bridge.get("matched_returns_value") or 0.0)
+            - float(bridge.get("unmatched_returns_value") or 0.0)
+            - float(merchandise_total)
         )
+    elif merchandise_total is not None and charge_total is not None and eligible_metric_total is not None:
+        bridge["net_reconciled_revenue_value"] = eligible_metric_total
+        bridge["revenue_reconciliation_difference"] = json_safe(
+            float(merchandise_total) + float(charge_total) - float(eligible_metric_total)
+        )
+    if merchandise_total is not None:
+        primary_revenue_label = "Net Merchandise Revenue"
+        primary_revenue_value = merchandise_total
+    elif bridge.get("returns_netted") and bridge.get("net_revenue_value") is not None:
+        primary_revenue_label = "Net Revenue"
+        primary_revenue_value = bridge["net_revenue_value"]
+    else:
+        primary_revenue_label = f"Primary Metric: {metric}" if metric else "Primary Metric"
+        primary_revenue_value = eligible_metric_total
+    impact_by_column = table_quality.get("business_rule_metric_impact") or {}
+    impact_entry = impact_by_column.get(metric) if metric else None
+    impact_value = impact_entry.get("excluded_value") if isinstance(impact_entry, dict) else None
     return {
         "fact_table": fact_name,
         "metric_column": metric,
@@ -3092,6 +3185,11 @@ def _dataset_reconciliation(
             "net_merchandise_revenue": merchandise_total,
             "shipping_fees_manual_adjustments": charge_total,
             "non_merchandise_charge_rows": charge_rows,
+            "net_reconciled_revenue_value": eligible_metric_total,
+            "primary_revenue_label": primary_revenue_label,
+            "primary_revenue_value": primary_revenue_value,
+            "primary_revenue_currency_basis": "run currency" if primary_revenue_value is not None else None,
+            "quarantined_metric_value": impact_value,
             **bridge,
         },
         "entity_coverage": {
@@ -3169,12 +3267,14 @@ def run_pipeline(
             # Tables without reversals return None here and are left completely untouched.
             return_plan = None
             try:
-                return_plan = plan_return_matches(con, clean_table, quality[name]["columns"])
+                if quality[name].get("domain") == "retail":
+                    return_plan = plan_return_matches(con, clean_table, quality[name]["columns"])
             except Exception as exc:  # analytic enhancement: fall back to the documented exclusion, but say so
                 quality[name]["returns_netting"] = {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
             quarantine_result = quarantine_business_rule_rows(
-                con, clean_table, name, quality[name]["columns"]
+                con, clean_table, name, quality[name]["columns"], domain=quality[name].get("domain")
             )
+            quality[name]["business_rule_metric_impact"] = quarantine_result.get("metric_impact") or {}
             if return_plan is not None:
                 try:
                     netting, netting_audit = apply_return_netting(con, clean_table, name, quality[name]["columns"], return_plan)
@@ -4352,11 +4452,11 @@ def run_pipeline(
         )
         write_json(run_dir / "profile.json", profile_json)
         write_json(run_dir / "metric_verification.json", metric_verification_json)
-        write_json(run_dir / "ingestion_classification.json", {
+        write_json(run_dir / "ingestion_classification.json", _sanitize_ingestion_paths({
             "sources": source_metadata, "excel_sheets": sheet_classifications,
-        })
+        }))
         write_json(run_dir / "eda.json", eda_json)
-        write_json(run_dir / "quality_report.json", quality_report)
+        write_json(run_dir / "quality_report.json", _sanitize_ingestion_paths(quality_report))
         try:
             from .governance import finalize_reconciliation_signoff
             finalize_reconciliation_signoff(run_dir, dataset_reconciliation)
@@ -4364,9 +4464,21 @@ def run_pipeline(
             write_json(run_dir / "signoff_error.json", {"status": "FAILED", "error": str(exc)})
 
         # Flat Power BI deliverables.
+        schema_is_single_table = len(profiles) == 1
+        schema_has_relationships = bool(model_relationships)
+        if schema_is_single_table:
+            schema_name = "Single-Table Analytical Mart (Denormalized Fact)"
+            schema_design = "Single denormalized analytical fact table; no separate dimension relationships are claimed."
+        elif schema_has_relationships:
+            schema_name = "Validated Multi-Table Relational Model"
+            schema_design = "Multiple tables with validated many-to-one, single-direction relationships; dimension projections are bounded and fan-out checked."
+        else:
+            schema_name = "Multi-Table Analytical Model (No Validated Relationships)"
+            schema_design = "Multiple analytical tables are exported; no star-schema relationships passed validation."
         model_schema = {
-            "modelName": "Multi Dataset Star Schema",
+            "modelName": schema_name,
             "factTable": fact_name,
+            "cleanedColumnCount": len(actual_columns),
             "tables": [
                 {
                     "name": name,
@@ -4383,22 +4495,66 @@ def run_pipeline(
             "relationships": model_relationships,
             "masterTableRelationships": applied_relationships,
             "factTables": [name for name in profiles if table_model_role(name, profiles[name]["columns"], fact_name) == "fact"],
-            "design": "fact and dimension tables with validated many-to-one, single-direction relationships; master query caps dimension projections at 12 non-key, non-sensitive columns per dimension",
+            "design": schema_design,
             "powerQueryParameters": {
                 "FolderPath": "directory containing canonical analysis CSVs",
                 "FileName": "master_analytics.csv" if is_single_table else "cleaned_<table>.csv",
             },
         }
-        # final_analytics_dataset is an aggregate wide reporting view, excluded from relational star schema
+        # final_analytics_dataset is an aggregate wide reporting view, excluded from the relational model.
         write_json(run_dir / "model_schema.json", model_schema)
+        def _power_query_m_type(dtype: str) -> str:
+            dtype = str(dtype or "").upper()
+            if any(token in dtype for token in ("TIMESTAMP", "DATETIME")):
+                return "type datetime"
+            elif dtype == "DATE" or dtype.startswith("DATE "):
+                return "type date"
+            elif any(token in dtype for token in ("INT", "HUGEINT", "SMALLINT", "TINYINT")):
+                return "Int64.Type"
+            elif any(token in dtype for token in ("DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "REAL")):
+                return "type number"
+            elif "BOOL" in dtype:
+                return "type logical"
+            return "type text"
+
+        power_query_schemas: list[tuple[str, list[dict[str, Any]]]] = []
+        master_schema = [
+            column for column in columns_for(con, analysis_table)
+            if str(column.get("name")) in set(actual_columns)
+        ]
+        power_query_schemas.append(("master_analytics.csv", master_schema))
+        if not is_single_table:
+            for source_name, source_table in clean_tables.items():
+                source_schema = [
+                    column for column in columns_for(con, source_table)
+                    if not is_internal_column(str(column.get("name", "")))
+                ]
+                power_query_schemas.append((f"cleaned_{source_name}.csv", source_schema))
+        m_schema_rows = []
+        for file_name, schema_columns in power_query_schemas:
+            m_types = []
+            for column in schema_columns:
+                escaped_name = str(column["name"]).replace('"', '""')
+                m_types.append(f'{{"{escaped_name}", {_power_query_m_type(str(column.get("type", "")))}}}')
+            escaped_file = file_name.replace('"', '""')
+            m_schema_rows.append(f'        [File = "{escaped_file}", Columns = {{{", ".join(m_types)}}}]')
+        m_schema_rows = [
+            row + ("," if index < len(m_schema_rows) - 1 else "")
+            for index, row in enumerate(m_schema_rows)
+        ]
         power_query_template = [
             "// Define FolderPath and FileName as Text parameters in Power Query.",
             "// FolderPath is a user parameter; no computer-specific path is embedded.",
             "let",
             '    Source = Csv.Document(File.Contents(FolderPath & FileName), [Delimiter=",", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),',
-            '    Headers = Table.PromoteHeaders(Source, [PromoteAllScalars=true])',
+            '    Headers = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),',
+            "    TypeDefinitions = {",
+            *m_schema_rows,
+            "    },",
+            "    SelectedTypes = List.First(List.Select(TypeDefinitions, each [File] = FileName), [Columns = {}]),",
+            '    Typed = Table.TransformColumnTypes(Headers, SelectedTypes[Columns], "en-US")',
             "in",
-            "    Headers",
+            "    Typed",
         ]
         (run_dir / "power_query_parameters.m").write_text("\n".join(power_query_template) + "\n", encoding="utf-8")
         power_query_guide = [
@@ -4407,7 +4563,7 @@ def run_pipeline(
             "2. Set `FolderPath` to the run-output directory (include the trailing slash).",
             f"3. Set `FileName` to `{ 'master_analytics.csv' if is_single_table else 'cleaned_<table>.csv' }` for this run.",
             "4. Open Advanced Editor and paste `power_query_parameters.m`; refresh by changing the parameters.",
-            "5. Import fact tables at their documented grain and dimensions separately; create only the validated relationships in `model_schema.json`.",
+            "5. Import tables at their documented grain; create only the validated relationships listed in `model_schema.json`.",
             "No machine-specific path is embedded in the generated M template.",
         ]
         (run_dir / "powerbi_setup.md").write_text("\n".join(power_query_guide) + "\n", encoding="utf-8")
@@ -4421,6 +4577,7 @@ def run_pipeline(
             "table_count": len(profiles),
             "rows_received": sum(int(item.get("raw_rows", 0) or 0) for item in quality.values()),
             "rows_analyzed": int(quality[fact_name]["cleaned_rows"]),
+            "cleaned_column_count": len(actual_columns),
             "rows_retained": sum(int(item.get("cleaned_rows", 0) or 0) for item in quality.values()),
             "validated_relationships": len(applied_relationships),
             "relationships": model_relationships,
@@ -4434,7 +4591,7 @@ def run_pipeline(
             "relational_analysis": relational_analysis,
             "recommendations": business_recommendations,
         }
-        write_json(run_dir / "analysis_summary.json", analysis_summary)
+        write_json(run_dir / "analysis_summary.json", _sanitize_ingestion_paths(analysis_summary))
 
         if on_core_ready is not None:
             on_core_ready({
@@ -4456,10 +4613,11 @@ def run_pipeline(
                 if any(
                     term in column["name"].lower()
                     for term in (
-                        "revenue", "sales", "amount", "total", "price",
-                        "payment_value", "freight_value",
+                        "revenue", "sales", "gmv", "turnover", "bookings",
+                        "amount", "total_value", "payment_value",
                     )
                 )
+                and not re.search(r"(?:^|[^a-z])(?:unit[ _-]?)?price(?:$|[^a-z])", column["name"].lower())
                 and column.get("mean") is not None
             ),
             None,
@@ -4507,6 +4665,84 @@ def run_pipeline(
                     f"{aov_name} = DIVIDE([{total_measure}], DISTINCTCOUNT({dax_table}{order_ref}))",
                     [f"SUM uses the current filter context for {metric_name}.", f"DISTINCTCOUNT counts {order_col}; DIVIDE returns blank for a zero denominator."],
                 )
+
+        # Add common executive measures only when their source fields were
+        # actually detected in the exported fact schema. A unit price alone is
+        # never treated as revenue.
+        visible_fact_columns = [
+            item for item in fact_profile if not is_internal_column(str(item.get("name", "")))
+        ]
+        existing_dax_names = {str(item.get("name", "")).casefold() for item in dax_measures}
+        revenue_column = next(
+            (item for item in visible_fact_columns
+             if re.search(r"revenue|sales|gmv|turnover|bookings", str(item.get("name", "")), re.I)
+             and _numeric_type(str(item.get("type", "")))),
+            None,
+        )
+        if revenue_column:
+            revenue_ref = f"{dax_table}[{str(revenue_column['name']).replace(']', ']]')}]"
+            if "gross revenue" not in existing_dax_names:
+                add_dax_measure(
+                    "Gross Revenue",
+                    f"Sums the detected gross-revenue measure {revenue_column['name']} in the active filter context.",
+                    f"Gross Revenue = SUM({revenue_ref})",
+                    [f"SUM uses the observed revenue field {revenue_column['name']}.", "Report filters remain active."],
+                )
+                existing_dax_names.add("gross revenue")
+            return_column = next(
+                (item for item in visible_fact_columns
+                 if re.search(r"return|refund|chargeback|credit_note", str(item.get("name", "")), re.I)
+                 and _numeric_type(str(item.get("type", "")))),
+                None,
+            )
+            if return_column and "returns" not in existing_dax_names:
+                return_ref = f"{dax_table}[{str(return_column['name']).replace(']', ']]')}]"
+                add_dax_measure(
+                    "Returns",
+                    f"Sums the explicitly detected return/refund field {return_column['name']}; sign is preserved from source data.",
+                    f"Returns = SUM({return_ref})",
+                    [f"SUM uses the observed return field {return_column['name']} without changing its sign."],
+                )
+                existing_dax_names.add("returns")
+                net_expr = "[Gross Revenue] + [Returns]" if float(return_column.get("min") or 0) < 0 else "[Gross Revenue] - [Returns]"
+                if "net revenue" not in existing_dax_names:
+                    add_dax_measure(
+                        "Net Revenue",
+                        "Gross Revenue adjusted by the observed return/refund field using that field's source sign.",
+                        f"Net Revenue = {net_expr}",
+                        ["Returns retains the source sign; the formula subtracts positive refunds or adds negative credits."],
+                    )
+                    existing_dax_names.add("net revenue")
+            order_ref = f"{dax_table}[{str(order_col).replace(']', ']]')}]" if order_col else None
+            entity_column = next(
+                (item for item in visible_fact_columns
+                 if re.search(r"customer|client|account|subscriber|patient|employee|member|user", str(item.get("name", "")), re.I)
+                 and re.search(r"id|key|number|no$", str(item.get("name", "")).lower())),
+                None,
+            )
+            if order_ref and "distinct orders" not in existing_dax_names:
+                add_dax_measure(
+                    "Distinct Orders", "Counts distinct values in the detected order identifier.",
+                    f"Distinct Orders = DISTINCTCOUNT({order_ref})",
+                    [f"DISTINCTCOUNT uses {order_col} under the active filter context."],
+                )
+                existing_dax_names.add("distinct orders")
+            if entity_column and "active customers" not in existing_dax_names:
+                entity_ref = f"{dax_table}[{str(entity_column['name']).replace(']', ']]')}]"
+                add_dax_measure(
+                    "Active Customers", "Counts distinct identified entities in the active filter context.",
+                    f"Active Customers = DISTINCTCOUNT({entity_ref})",
+                    [f"DISTINCTCOUNT uses the detected entity identifier {entity_column['name']}."],
+                )
+                existing_dax_names.add("active customers")
+            if order_ref and "distinct orders" in existing_dax_names and "aov" not in existing_dax_names:
+                numerator = "[Net Revenue]" if "net revenue" in existing_dax_names else "[Gross Revenue]"
+                add_dax_measure(
+                    "AOV", "Divides the detected net or gross revenue measure by distinct orders.",
+                    f"AOV = DIVIDE({numerator}, [Distinct Orders])",
+                    [f"Numerator is {numerator}.", "DIVIDE returns blank when the order count is zero."],
+                )
+                existing_dax_names.add("aov")
 
         # Generic measures target the exported fact-grain master CSV and use
         # only fields detected in that actual final join.
@@ -4862,7 +5098,23 @@ def run_pipeline(
             f"SQL query documentation: master_join_query.sql; semantic DAX definitions ({len(dax_measures)} measures): measures.dax.",
             *limitations_lines,
         ]
-        pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_sections, report_images[:2])
+        summary_pdf_sections = list(summary_sections)
+        if total_reconciliation:
+            bridge_rows = [
+                ("Gross Merchandise Sales", total_reconciliation.get("gross_sales_value"), "Starting merchandise sales"),
+                ("Matched Merchandise Returns", total_reconciliation.get("matched_returns_value"), "Deducted from gross merchandise sales"),
+                ("Unmatched Merchandise Credits", total_reconciliation.get("unmatched_returns_value"), "Deducted separately from merchandise revenue"),
+                ("Net Merchandise Revenue", total_reconciliation.get("net_after_all_credits_value", total_reconciliation.get("net_merchandise_revenue")), "Canonical reconciled merchandise amount"),
+                ("Non-Merchandise Fees / Adjustments", total_reconciliation.get("shipping_fees_manual_adjustments"), "Reported as a separate line item"),
+            ]
+            bridge_rows = [(name, value, treatment) for name, value, treatment in bridge_rows if value is not None]
+            if bridge_rows:
+                summary_pdf_sections.extend([
+                    "## Canonical Revenue Reconciliation Bridge",
+                    "TABLE_HEADER | Component | Amount | Treatment",
+                    *[f"TABLE | {name} | {_display_number(value, 2)} | {treatment}" for name, value, treatment in bridge_rows],
+                ])
+        pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_pdf_sections, report_images[:2])
         md_lines = [
             "# Executive Summary",
             "",
@@ -5154,20 +5406,30 @@ def run_pipeline(
                 "quality_check_status": quality_check_status,
             }
         run_manifest["deliverables"] = deliverables
+        run_manifest["column_count"] = len(actual_columns)
+        run_manifest["cleaned_column_count"] = len(actual_columns)
         run_manifest["analyst_deliverables"] = [
             name for name in analyst_deliverables if (run_dir / name).is_file() and (run_dir / name).stat().st_size > 0
         ]
-        write_json(run_manifest_path, run_manifest)
+        privacy_actions = run_manifest.get("privacy_actions") or {}
+        retained = run_manifest.get("retained_unmasked_columns") or []
+        if retained:
+            privacy_actions.update({str(column): "retained_unmasked" for column in retained})
+        run_manifest["privacy_actions"] = privacy_actions
+        run_manifest["retained_unmasked_columns"] = retained
+        write_json(run_manifest_path, _sanitize_ingestion_paths(run_manifest))
 
         manifest = {
             "run_id": run_name,
-            "input_files": [str(path) for path in files],
+            "input_files": [Path(path).name for path in files],
             "input_rows": {
                 name: item["raw_rows"] for name, item in quality.items()
             },
             "cleaned_rows": {
                 name: item["cleaned_rows"] for name, item in quality.items()
             },
+            "column_count": len(actual_columns),
+            "cleaned_column_count": len(actual_columns),
             "business_rule_quarantine": quarantine_summary,
             "gate_status": analysis_status,
             "quality_check_status": quality_check_status,
@@ -5178,7 +5440,7 @@ def run_pipeline(
             "generated_files": sorted(set(generated) | {"manifest.json", "run_manifest.json"}),
             "deliverables": deliverables,
         }
-        write_json(run_dir / "manifest.json", manifest)
+        write_json(run_dir / "manifest.json", _sanitize_ingestion_paths(manifest))
 
         return {
             "output_dir": str(run_dir),

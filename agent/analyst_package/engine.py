@@ -108,6 +108,20 @@ def fmt_pct(value: Any, decimals: int = 1, signed: bool = False) -> str:
     return f"{float(value) * 100:{'+' if signed else ''}.{decimals}f}%"
 
 
+def include_headline_kpi(kpi: dict[str, Any]) -> bool:
+    """Exclude raw category labels and zero-variance trivia from headline KPI tables."""
+    if str(kpi.get("unit") or "").casefold() in {"text", "category", "label"}:
+        return False
+    key, value = str(kpi.get("key") or "").casefold(), kpi.get("value")
+    if "missing" in key:
+        try:
+            if float(value) == 0.0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
 def _finite(x: Any) -> float | None:
     try:
         v = float(x)
@@ -619,7 +633,7 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
         # Detect non-product line labels from their accounting/service meaning,
         # independent of the source system's product-code vocabulary.
         charge_label = df[desc_col].astype("string").str.contains(
-            r"\b(postage|shipping|freight|fee|fees|charge|charges|commission|adjustment|adjustments|discount|manual|sample|samples|carriage)\b",
+            r"\b(?:postage|shipping|freight|fee|fees|charge|charges|commission|adjustment|adjustments|discount|manual|sample|samples|carriage)\b",
             case=False, regex=True, na=False,
         )
         excluded_mask = excluded_mask | charge_label
@@ -655,6 +669,10 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
     else:
         df["_rev_val"] = 1.0
         agg_dict["Total Revenue"] = ("_rev_val", "sum")
+
+    # Keep a true record-level mean alongside the sum so generic segment
+    # consumers never mistake a total for an average.
+    agg_dict["Measure Average"] = ("_rev_val", "mean")
 
     if qty_col:
         df["_qty_val"] = pd.to_numeric(df[qty_col], errors="coerce").fillna(0)
@@ -694,12 +712,12 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
         grouped["Revenue Share %"] = 0.0
     grouped["Cumulative Pareto %"] = grouped["Revenue Share %"].cumsum().round(2)
 
-    out = grouped[cols].head(top_n).copy()
+    out = grouped[cols + ["Measure Average"]].head(top_n).copy()
     # Mirror the canonical metric name onto the generic aggregation schema so downstream
     # category/grouping writers can sort on a stable column regardless of the source metric.
     out["measure_total"] = out["Total Revenue"]
     out["records"] = out["Order Count"]
-    out["measure_average"] = out["Total Revenue"]
+    out["measure_average"] = out["Measure Average"]
     out["segment"] = out["StockCode"]
     out["dataset_dimension"] = "product"
     out["metric"] = "Total Revenue"
@@ -709,6 +727,11 @@ def compute_product_revenue(frame: pd.DataFrame, fields: Any = None, top_n: int 
         {str(stock_col): {str(key): str(value) for key, value in desc_map.items()}}
         if stock_col and desc_map else {}
     )
+    full_cumulative = grouped["Revenue Share %"].cumsum()
+    reached_80 = np.flatnonzero(full_cumulative.to_numpy(dtype=float) >= 80.0)
+    out.attrs["skus_for_80pct"] = int(reached_80[0] + 1) if len(reached_80) else int(len(grouped))
+    out.attrs["total_skus"] = int(grouped[group_col].nunique())
+    out.attrs["merchandise_revenue_total"] = round(float(grouped["Total Revenue"].sum()), 2)
     return out
 
 
@@ -1278,7 +1301,9 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
         first = dd.groupby(f.entity)["_m"].min().rename("cohort")
         dd = dd.join(first, on=f.entity)
         dd["age"] = (dd["_m"] - dd["cohort"]).apply(lambda x: x.n)
-        cohorts = sorted(dd["cohort"].unique())[-12:]
+        # Preserve every observed cohort; the workbook/report should not hide
+        # older cohorts merely because the display once used a 12-row window.
+        cohorts = sorted(dd["cohort"].unique())
         dd = dd[dd["cohort"].isin(cohorts) & (dd["age"] <= 11)]
         sizes = dd[dd["age"] == 0].groupby("cohort")[f.entity].nunique()
         act = dd.groupby(["cohort", "age"])[f.entity].nunique().unstack(fill_value=0)
@@ -1393,7 +1418,18 @@ def basket_pairs(df: pd.DataFrame, f: Fields, *, top_n: int = 25) -> pd.DataFram
         support = count / basket_count
         support_a, support_b = item_counts[item_a] / basket_count, item_counts[item_b] / basket_count
         lift = support / (support_a * support_b) if support_a and support_b else 0.0
-        if lift <= 1.0:
+        # One-off pairs are noisy. Keep pairs only when they clear the
+        # documented minimum support or have at least ten observed baskets.
+        if lift <= 1.0 or (support < 0.0025 and count < 10):
+            continue
+        # A terminal letter after a numeric SKU stem commonly denotes a
+        # variant (for example size/colour suffixes), not an independent item.
+        def variant_identity(value: str) -> tuple[str, str] | None:
+            value = value.split(" — ", 1)[0].strip()
+            match = re.fullmatch(r"(.+\d)([A-Za-z])", value)
+            return (match.group(1).casefold(), match.group(2).casefold()) if match else None
+        variant_a, variant_b = variant_identity(item_a), variant_identity(item_b)
+        if variant_a and variant_b and variant_a[0] == variant_b[0] and variant_a[1] != variant_b[1]:
             continue
         rows.append({
             "item_a": item_a, "item_b": item_b, "cooccurrence_count": count,
@@ -2124,6 +2160,28 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
     ml = label(f.metric) if f.metric else "performance"
     recs: list[dict[str, Any]] = []
 
+    def seasonal_growth_evidence(peak_month: int) -> str:
+        """Attach observed peak-month YoY and T12M rates when both are computable."""
+        details: list[str] = []
+        series = ts.get("series")
+        if isinstance(series, pd.DataFrame) and "yoy_pct" in series.columns:
+            try:
+                periods = pd.PeriodIndex(series.index, freq="M")
+                values = pd.to_numeric(series["yoy_pct"], errors="coerce")
+                candidates = [i for i, period in enumerate(periods) if period.month == int(peak_month) and pd.notna(values.iloc[i])]
+                if candidates:
+                    index = candidates[-1]
+                    period = periods[index]
+                    details.append(
+                        f"Latest complete {MONTHS[int(peak_month) - 1]} YoY ({period} vs {period - 12}) was "
+                        f"{fmt_pct(float(values.iloc[index]), signed=True)}"
+                    )
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if ts.get("t12m_growth") is not None:
+            details.append(f"trailing-12-month growth was {fmt_pct(ts['t12m_growth'], signed=True)}")
+        return "; ".join(details)
+
     def add(title: str, action: str, why: str, impact: str, effort: str, owner: str, kpi: str, ref: str) -> None:
         recs.append({"title": title, "action": action, "rationale": why, "impact": impact, "effort": effort,
                      "owner": owner, "kpi_to_track": kpi, "evidence": ref})
@@ -2182,8 +2240,12 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
                 f"{len(ts['anomalies'])} period(s) deviate strongly from their neighbours.", "Medium", "Low", "Data owner", "Anomaly count", "Trend")
         se = ts.get("seasonality")
         if se and se["peak_index"] / max(se["trough_index"], 1e-9) >= 1.3:
+            growth_evidence = seasonal_growth_evidence(int(se["peak_month"]))
+            rationale = "Seasonality is material."
+            if growth_evidence:
+                rationale += f" {growth_evidence}."
             add(f"Plan around the {MONTHS[se['peak_month'] - 1]} peak", f"Align stock, staffing and campaigns to the seasonal shape (peak {MONTHS[se['peak_month'] - 1]} {se['peak_index']:.2f}x, trough {MONTHS[se['trough_month'] - 1]} {se['trough_index']:.2f}x).",
-                "Seasonality is material.", "Medium", "Low", "Operations / Planning", "Forecast accuracy (MAPE)", "Trend")
+                rationale, "Medium", "Low", "Operations / Planning", "Forecast accuracy (MAPE)", "Trend")
 
     for s in a.segments[:2]:
         dim = label(s["dim"])

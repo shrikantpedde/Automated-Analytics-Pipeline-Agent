@@ -232,11 +232,15 @@ def test_excel_workbook_opens_and_has_core_tabs(built):
     assert len(wb["Trend"]._charts) >= 1
     header = [c.value for c in next(wb["Clean_Data_Sample"].iter_rows(min_row=4, max_row=4))]
     assert "customer_email" not in header, "PII must not appear in the workbook sample"
-    # no cell may be an executable formula
-    for ws in wb.worksheets:
-        for row in ws.iter_rows():
-            for c in row:
-                assert c.data_type != "f", (ws.title, c.coordinate)
+    # Workbook-authored formulas are limited to verified KPI, cohort and
+    # reconciliation cells; user-provided values must remain literal text.
+    formula_cells = [(ws.title, cell.coordinate, cell.value) for ws in wb.worksheets
+                     for row in ws.iter_rows() for cell in row if cell.data_type == "f"]
+    assert formula_cells
+    assert any(sheet == "Reconciliation" and str(formula).startswith("=IF(ABS(")
+               for sheet, _, formula in formula_cells)
+    assert not any("HYPERLINK" in str(formula).upper() or "HTTP://" in str(formula).upper()
+                   for _, _, formula in formula_cells)
 
 
 def test_dashboard_is_self_contained_and_safe(built):
@@ -270,7 +274,7 @@ def test_enterprise_dashboard_payload_excel_and_html_contracts(built):
 
     run_dir, _, _ = built
     payload = json.loads((run_dir / "dashboard_payload.json").read_text(encoding="utf-8"))
-    assert set(payload) == {"metadata", "filters", "kpis", "charts", "records"}
+    assert set(payload) == {"metadata", "filters", "kpis", "charts", "records", "rollup"}
     Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(payload)
     assert payload["metadata"]["row_count_clean"] == len(pd.read_csv(run_dir / "master_analytics.csv"))
     assert payload["metadata"]["generated_at"].endswith("Z")
@@ -459,7 +463,9 @@ def test_dashboard_escapes_hostile_values(tmp_path):
     assert "</script><img" not in html and "<img src=x" not in html
     from openpyxl import load_workbook
     wb = load_workbook(tmp_path / "analysis_workbook.xlsx")
-    assert all(c.data_type != "f" for ws in wb.worksheets for row in ws.iter_rows() for c in row)
+    formulas = [str(c.value) for ws in wb.worksheets for row in ws.iter_rows() for c in row if c.data_type == "f"]
+    assert formulas
+    assert not any("HYPERLINK" in formula.upper() or "HTTP://EVIL" in formula.upper() for formula in formulas)
 
 
 def test_quality_scorecard_improves_and_is_bounded(built):

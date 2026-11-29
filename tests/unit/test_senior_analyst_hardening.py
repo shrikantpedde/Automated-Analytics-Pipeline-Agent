@@ -20,13 +20,16 @@ from agent.analyst_package.engine import (
     Analysis,
     Fields,
     analyze,
+    basket_pairs,
     build_insights,
+    build_recommendations,
     compute_product_revenue,
     correlations,
     whale_core_split,
 )
 from agent.analyst_package.qa_gate import run_qa_audit
-from agent.analyst_package.workbook import _senior_analysis_sheets, _top_products
+from agent.analyst_package.workbook import _reference_sheets, _sample, _senior_analysis_sheets, _top_products
+from agent.analyst_package.quality import cleaning_log
 from agent.chat_context import MAX_CONTEXT_CHARS, build_compact_dataset_context
 from agent.currency import dashboard_currency
 from agent.insights import _build_deterministic_insights
@@ -79,6 +82,28 @@ def test_reconciliation_bridge_passes_and_qa_audit_records_failures(tmp_path: Pa
     assert not any("total_freight" in detail for detail in audit["checks"]["reconciliation"]["details"])
     report = json.loads((tmp_path / "qa_audit_report.json").read_text(encoding="utf-8"))
     assert "Reconciliation check failed" in " ".join(report["checks"]["reconciliation"]["details"])
+
+
+def test_workbook_assumptions_carry_canonical_metric_and_bridge(tmp_path: Path):
+    frame = _base_frame(12)
+    totals = {
+        "primary_revenue_label": "Net Merchandise Revenue", "primary_revenue_value": 92.5,
+        "gross_sales_value": 120.0, "matched_returns_value": 10.0,
+        "unmatched_returns_value": 17.5, "shipping_fees_manual_adjustments": 4.0,
+    }
+    ctx = _context(tmp_path, frame, audit={
+        "currency": {"code": "GBP", "symbol": "£"},
+        "dataset_reconciliation": {"metric_totals": totals},
+    })
+    book = Workbook()
+    book.remove(book.active)
+    _reference_sheets(book, ctx)
+    assumption_text = " ".join(str(cell.value) for row in book["Assumptions"].iter_rows() for cell in row if cell.value)
+
+    assert "Canonical primary metric: Net Merchandise Revenue = GBP 92.50" in assumption_text
+    assert "Gross Merchandise Sales: GBP 120.00" in assumption_text
+    assert "Unmatched Merchandise Credits: GBP 17.50" in assumption_text
+    assert "Non-Merchandise Fees / Adjustments (separate): GBP 4.00" in assumption_text
 
 
 def test_pascal_case_id_lookup_reaches_top_products_category_csv_and_ask_rows(tmp_path: Path):
@@ -143,6 +168,24 @@ def test_currency_is_propagated_to_dashboard_payload(tmp_path: Path, monkeypatch
     assert (dashboard_model["currency_code"], dashboard_model["currency_symbol"]) == (code, symbol)
 
 
+def test_dashboard_payload_keeps_full_data_rollup_beyond_bounded_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    frame = _base_frame(400)
+    monkeypatch.setenv("DATAPILOT_DASHBOARD_MAX_RECORDS", "50")
+    monkeypatch.setenv("DATAPILOT_CURRENCY", "GBP")
+    payload = create_dashboard_payload(_context(tmp_path, frame))
+
+    assert payload["metadata"]["currency_code"] == "GBP"
+    assert payload["metadata"]["currency_symbol"] == "£"
+    assert payload["metadata"]["row_count_clean"] == len(frame)
+    assert payload["metadata"]["cleaned_column_count"] == len(frame.columns)
+    assert len(payload["records"]) == 50
+    rollup = payload["rollup"]
+    rolled_metric = sum(row[-3] for row in rollup["rows"]) + sum(row[-3] for row in rollup["undated_rows"])
+    assert rollup["all_time_rows"] == len(frame)
+    assert rolled_metric == pytest.approx(float(frame["revenue"].sum()), abs=0.01)
+    assert rollup["all_time_value"] == pytest.approx(float(frame["revenue"].sum()), abs=0.01)
+
+
 def test_filtered_dashboard_summary_and_volume_share_one_cube_slice():
     source = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "dashboard")
     engine = (source / "engine.ts").read_text(encoding="utf-8")
@@ -151,13 +194,64 @@ def test_filtered_dashboard_summary_and_volume_share_one_cube_slice():
     assert "aggregateCube(m, f)" in engine
     assert "const a = aggregateCube(m, f);" in engine
     assert 'derived.cards.find((c) => c.key === "volume")?.value' in component
-    assert "buildKpis(model, filters, targets, money)" in component
-    assert "bottomLine(model, filters, money)" in component
+    assert "buildKpis(model, filters, targets, money, currencySymbol)" in component
+    assert "bottomLine(model, filters, money, currencySymbol)" in component
     assert "}, 1500);" in app
     assert "job.status === \"completed\" && job.result" in app
     assert "jobPollTimersRef.current.forEach((timer) => window.clearTimeout(timer))" in app
     assert 'run.files.some((file) => file.name === "dashboard_payload.json")' in app
+    assert 'status === "pending" || status === "running" || status === "building"' in app
+    assert "Generating interactive dashboard, visual charts, and office deliverables in background..." in app
+    assert 'status.exports_status === "completed" || exportState === "failed"' in app or 'exportState === "completed" || exportState === "failed"' in app
+    assert "exportsArePending(run.exports_status)" in app
+    assert 'run.exports_status || "complete"' in app
     assert '"$"' not in (source / "types.ts").read_text(encoding="utf-8")
+    assert "const rows = selected.length ? allRows.filter((row) => selected.includes(row.idx)) : allRows" in engine
+    assert "n = ${fmtInt(total)} of ${fmtInt(gov.row_count_clean)} cleaned rows" in component
+    assert "Download filtered CSV (n = ${fmtInt(total)} of ${fmtInt(gov.row_count_clean)} cleaned rows" in component
+    assert '"Correlation matrix"' in app and 'alt="Pearson correlation matrix"' in app
+    assert '"Sum of" : agg === "mean" ? "Average of"' in engine
+
+
+def test_ingestion_metadata_paths_are_sanitized_and_retail_rules_are_scoped():
+    from agent.multi_pipeline import _business_rule_plan, _sanitize_ingestion_paths
+
+    cleaned = _sanitize_ingestion_paths({
+        "source_path": r"C:\Users\Private Person\Downloads\source.csv",
+        "nested": {"local_path": "/home/private/source.xlsx"},
+    })
+    assert cleaned == {"source_path": "source.csv", "nested": {"local_path": "source.xlsx"}}
+
+    columns = [
+        {"name": "InvoiceNumber", "type": "VARCHAR"},
+        {"name": "UnitPrice", "type": "DOUBLE"},
+        {"name": "Amount", "type": "DOUBLE"},
+    ]
+    retail = _business_rule_plan(columns, domain="retail")
+    finance = _business_rule_plan(columns, domain="banking")
+    assert any("cancellation prefix" in rule["rule"] for rule in retail)
+    assert any("greater than zero" in rule["rule"] for rule in retail)
+    assert not any("cancellation prefix" in rule["rule"] or "greater than zero" in rule["rule"] for rule in finance)
+
+
+def test_canonical_revenue_qa_gate_fails_on_structured_artifact_mismatch(tmp_path: Path):
+    from agent.analyst_package.qa_gate import _check_canonical_revenue_consistency
+
+    run_dir = tmp_path / "run_20261128_000001"
+    run_dir.mkdir()
+    (run_dir / "metric_reconciliation_signoff.csv").write_text(
+        "primary_revenue_label,primary_revenue_value\nNet Merchandise Revenue,120.00\n", encoding="utf-8"
+    )
+    (run_dir / "analysis_summary.json").write_text(json.dumps({
+        "primary_revenue": {"label": "Net Merchandise Revenue", "value": 119.99}
+    }), encoding="utf-8")
+    ctx = SimpleNamespace(audit={"dataset_reconciliation": {"metric_totals": {
+        "primary_revenue_label": "Net Merchandise Revenue", "primary_revenue_value": 120.0,
+    }}})
+
+    issues = _check_canonical_revenue_consistency(run_dir, ctx)
+
+    assert any("analysis_summary.json" in issue and "expected Net Merchandise Revenue=120.00" in issue for issue in issues)
 
 
 def test_insights_are_complete_and_at_risk_proof_and_upside_are_honest(monkeypatch: pytest.MonkeyPatch):
@@ -205,6 +299,21 @@ def test_correlation_proof_reports_deterministic_sample_size():
     assert correlation_findings
     assert "deterministic 200,000-row sample" in correlation_findings[0]
     assert "paired observations" in correlation_findings[0]
+
+
+def test_seasonal_recommendation_includes_observed_peak_month_yoy_and_t12m_growth():
+    dates = pd.date_range("2021-01-31", periods=36, freq="ME")
+    revenue = [
+        (50.0 + 10.0 * (date.year - 2021)) if date.month == 12 else 10.0 + (date.year - 2021)
+        for date in dates
+    ]
+    analysis = analyze(pd.DataFrame({"event_date": dates, "revenue": revenue}), hints={"metric": "revenue", "date": "event_date"})
+
+    recommendation = next(item for item in build_recommendations(analysis) if "peak" in item["title"])
+
+    assert "YoY" in recommendation["rationale"]
+    assert "2023-12 vs 2022-12" in recommendation["rationale"]
+    assert "trailing-12-month growth was" in recommendation["rationale"]
 
 
 def _commerce_frame() -> tuple[pd.DataFrame, dict]:
@@ -286,6 +395,251 @@ def test_non_retail_target_analysis_and_saas_bridge_are_semantically_routed():
     )
     assert not subscription.recurring_revenue_bridge.empty
     assert {"new_mrr", "expansion_mrr", "contraction_mrr", "churned_mrr", "logo_retention", "net_revenue_retention"} <= set(subscription.recurring_revenue_bridge.columns)
+
+
+def test_product_measure_average_is_mean_and_non_merchandise_rows_are_excluded(tmp_path: Path):
+    frame = pd.DataFrame({
+        "ProductID": ["P1", "P1", "P2", "P2", "FEE"],
+        "ProductName": ["Oak table", "Oak table", "Blue lamp", "Blue lamp", "Service fee"],
+        "OrderID": ["O1", "O2", "O1", "O3", "O4"],
+        "Quantity": [1, 2, 1, 1, 1],
+        "Revenue": [10.0, 30.0, 20.0, 40.0, 7.0],
+        "__agent_revenue_class": ["merchandise"] * 4 + ["non_merchandise_charge"],
+    })
+    products = compute_product_revenue(frame, SimpleNamespace(metric="Revenue", order="OrderID"))
+    oak = products.loc[products["StockCode"] == "P1"].iloc[0]
+    assert oak["Description"] == "Oak table"
+    assert oak["Total Revenue"] == pytest.approx(40.0)
+    assert oak["Measure Average"] == pytest.approx(20.0)
+    assert oak["measure_average"] == pytest.approx(20.0)
+    assert "FEE" not in set(products["StockCode"])
+    assert products.attrs["total_skus"] == 2
+    assert products.attrs["skus_for_80pct"] == 2
+    from agent.analyst_package.docs import make_charts
+    chart_context = _context(tmp_path, _base_frame(100))
+    chart_context.product_revenue = products
+    output_dir = tmp_path / "charts"
+    output_dir.mkdir()
+    chart_paths = make_charts(chart_context, output_dir)
+    assert any(path.name == "product_pareto.png" for path in chart_paths)
+
+
+def test_summary_kpi_and_reconciliation_workbook_cells_use_live_formulas(tmp_path: Path):
+    from agent.analyst_package.workbook import _exec_summary, _kpis
+
+    ctx = _context(tmp_path, _base_frame(100), audit={"dataset_reconciliation": {"metric_totals": {
+        "primary_revenue_label": "Primary Revenue", "primary_revenue_value": 1234.5,
+    }}})
+    ctx.reconciliation = [{
+        "check": "Metric tie-out", "expected": 1234.5, "actual": 1234.5,
+        "difference": 0.0, "status": "PASS", "note": "Verified control totals",
+    }]
+    book = Workbook()
+    book.remove(book.active)
+
+    _exec_summary(book, ctx)
+    _kpis(book, ctx)
+    _reference_sheets(book, ctx)
+
+    summary_formulas = [cell.value for row in book["Executive_Summary"].iter_rows() for cell in row
+                        if cell.data_type == "f"]
+    kpi_formulas = [cell.value for row in book["KPI_Summary"].iter_rows() for cell in row
+                    if cell.data_type == "f"]
+    reconciliation = book["Reconciliation"]
+    reconciliation_formulas = [cell.value for row in reconciliation.iter_rows() for cell in row
+                               if cell.data_type == "f"]
+    assert any(formula.startswith("=SUM(") for formula in summary_formulas)
+    assert any(formula.startswith("=SUM(") for formula in kpi_formulas)
+    assert any(formula.startswith("=C") and "-B" in formula for formula in reconciliation_formulas)
+    assert any(formula.startswith("=IF(ABS(") for formula in reconciliation_formulas)
+
+
+def test_basket_support_floor_and_same_base_variant_filter():
+    rows = []
+    for index in range(400):
+        items = ["Tea", "Mug"] if index == 0 else [f"Solo-{index}"]
+        for item in items:
+            rows.append({"CustomerID": f"C{index}", "EventDate": pd.Timestamp("2024-01-01"),
+                         "OrderID": f"O{index}", "SKU": item, "Revenue": 1.0})
+    f = Fields(entity="CustomerID", date="EventDate", order="OrderID", metric="Revenue")
+    supported = basket_pairs(pd.DataFrame(rows), f)
+    assert len(supported) == 1
+    assert supported.iloc[0]["support"] == pytest.approx(0.0025)
+
+    variant_rows = []
+    for index in range(20):
+        items = ["72751A", "72751B"] if index < 10 else [f"OTHER{index}"]
+        for item in items:
+            variant_rows.append({"CustomerID": f"C{index}", "EventDate": pd.Timestamp("2024-01-01"),
+                                 "OrderID": f"O{index}", "SKU": item, "Revenue": 1.0})
+    variants = basket_pairs(pd.DataFrame(variant_rows), f)
+    assert variants.empty
+
+
+def test_full_rfm_cohorts_and_workbook_retention_formulas(tmp_path: Path):
+    frame = _base_frame(100)
+    ctx = _context(tmp_path, frame)
+    cohort_rows = []
+    for index, period in enumerate(pd.period_range("2020-01", periods=25, freq="M")):
+        cohort_rows.append({
+            "cohort_month": str(period), "cohort_size": 100,
+            "active_customers": {"M0": 100, "M1": 21 if index else 40, "M2": None},
+            "retention_pct": {"M0": 100.0, "M1": 21.0 if index else 40.0, "M2": None},
+        })
+    ctx.cohort_rfm = {"status": "ok", "retention": {
+        "cohorts": cohort_rows,
+        "left_censored_opening_cohort": "2020-01",
+        "benchmarks": {
+            "month_1": {"retention_pct": 21.8, "eligible_customers": 2400},
+            "month_1_excluding_opening_cohort": {"retention_pct": 21.0, "eligible_customers": 2400},
+        },
+    }}
+    book = Workbook()
+    book.remove(book.active)
+    created = _senior_analysis_sheets(book, ctx)
+    assert "Cohort_Retention" in created
+    sheet = book["Cohort_Retention"]
+    cohort_values = [str(row[0].value) for row in sheet.iter_rows() if str(row[0].value).startswith(("2020-", "2021-", "2022-"))]
+    assert cohort_values == [str(period) for period in pd.period_range("2020-01", periods=25, freq="M")]
+    assert any(cell.data_type == "f" and "IFERROR" in str(cell.value)
+               for row in sheet.iter_rows() for cell in row)
+    text = " ".join(str(cell.value) for row in sheet.iter_rows() for cell in row if cell.value)
+    assert "Left-censored" in text
+    assert "Raw Month-1 retention" in text and "Opening-cohort-adjusted Month-1 retention" in text
+
+
+def test_cleaning_log_rows_are_sequential_and_duplicates_are_exact_rows():
+    log = cleaning_log({"fact": {
+        "raw_rows": 100, "empty_rows_removed": 2, "sparse_rows_removed": 3,
+        "duplicate_rows_removed": 10, "cleaned_rows": 80,
+        "business_rule_quarantined": 5,
+        "returns_netting": {"rows_removed": 2},
+    }})
+    transitions = log.loc[log["rows_before"].notna() & log["rows_after"].notna(), ["rule", "rows_before", "rows_after"]]
+    duplicate = log.loc[log["rule"].str.contains("exact duplicate", case=False)].iloc[0]
+    assert duplicate["rows_after"] == 85
+    assert "no line-item sequence key" in duplicate["detail"]
+    final_rows = log.loc[log["rule"].isin(["Quarantine and non-product removal", "Remove fully reversed rows"])]
+    assert list(final_rows["rows_before"].astype(int)) == [85, 82]
+    assert list(final_rows["rows_after"].astype(int)) == [82, 80]
+
+
+def test_scorecard_carries_the_canonical_cleaned_analysis_column_count():
+    from agent.analyst_package.quality import table_scorecard
+
+    quality = {"fact": {"raw_rows": 10, "cleaned_rows": 10, "data_columns": ["a", "b"]}}
+    profiles = {"fact": {"rows": 10, "columns": [
+        {"name": "a", "type": "VARCHAR", "null_count": 0, "distinct_count": 3, "null_percent": 0},
+        {"name": "b", "type": "DOUBLE", "null_count": 0, "distinct_count": 10, "null_percent": 0},
+    ]}}
+    scorecard = table_scorecard(quality, profiles, analysis_column_count=4)
+
+    assert scorecard.iloc[0]["columns"] == 2
+    assert scorecard.iloc[0]["analysis_column_count"] == 4
+
+
+def test_clean_sample_is_deterministic_and_keeps_paired_product_description(tmp_path: Path):
+    frame = pd.DataFrame({
+        "ProductID": [f"P{i}" for i in range(1500)],
+        "Description": [f"Product {i}" for i in range(1500)],
+        "Customer ID": [f"C{i}" for i in range(1500)],
+        "revenue": np.arange(1500, dtype=float),
+    })
+    ctx = _context(tmp_path, frame)
+    ctx.safe_columns = ["ProductID", "Customer ID", "revenue"]
+    first_book = Workbook(); first_book.remove(first_book.active)
+    _sample(first_book, ctx)
+    first_values = [[cell.value for cell in row] for row in first_book["Clean_Data_Sample"].iter_rows(min_row=4)]
+    second_book = Workbook(); second_book.remove(second_book.active)
+    _sample(second_book, ctx)
+    second_values = [[cell.value for cell in row] for row in second_book["Clean_Data_Sample"].iter_rows(min_row=4)]
+    assert first_values == second_values
+    headers = first_values[0]
+    assert "Description" in headers and "Customer ID" in headers
+    sampled_ids = [row[headers.index("ProductID")] for row in first_values[1:]]
+    assert set(sampled_ids) != {f"P{i}" for i in range(1000)}
+
+
+def test_column_profile_marks_additivity_and_high_cardinality_identifier():
+    from agent.multi_pipeline import column_profile
+
+    connection = duckdb.connect()
+    connection.execute("CREATE TABLE fact AS SELECT 'INV-' || CAST(i AS VARCHAR) AS Invoice, CAST(i AS DOUBLE) AS Price, 1 AS Quantity, CAST(i * 2 AS DOUBLE) AS Revenue FROM range(1200) t(i)")
+    profiles = {
+        name: column_profile(connection, "fact", {"name": name, "type": typ})
+        for name, typ in (("Invoice", "VARCHAR"), ("Price", "DOUBLE"), ("Quantity", "INTEGER"), ("Revenue", "DOUBLE"))
+    }
+    assert profiles["Invoice"]["semantic_role"] == "identifier"
+    assert profiles["Price"]["additive"] is False
+    assert profiles["Quantity"]["additive"] is True
+    assert profiles["Revenue"]["additive"] is True
+    connection.close()
+
+
+def test_rfm_retention_includes_all_cohorts_and_partial_status_has_reason(tmp_path: Path):
+    from src.marts.rfm_analysis import RFMMart
+
+    activity = pd.DataFrame([
+        {"customer": f"C{month}", "date": pd.Timestamp(str(period))}
+        for month, period in enumerate(pd.period_range("2020-01", periods=25, freq="M"))
+    ] + [
+        {"customer": f"C{month}", "date": pd.Timestamp(str(period + 1))}
+        for month, period in enumerate(pd.period_range("2020-01", periods=24, freq="M"))
+    ])
+    retention = RFMMart._retention_payload(activity)
+    assert len(retention["cohorts"]) == 25
+    assert retention["left_censored_opening_cohort"] == "2020-01"
+    assert "month_1_excluding_opening_cohort" in retention["benchmarks"]
+
+    frame = pd.DataFrame({
+        "customer_id": [f"C{i}" for i in range(120)] + [None],
+        "event_date": pd.date_range("2024-01-01", periods=121, freq="D"),
+        "revenue": np.linspace(1.0, 121.0, 121),
+    })
+    result = RFMMart(tmp_path).build_customer_cohort_payload(
+        frame,
+        semantic_profile={
+            "domain": "retail", "primary_metric": "revenue", "primary_event_timestamp": "event_date",
+            "entity_ids": ["customer_id"],
+            "columns": [
+                {"name": "customer_id", "role": "identifier"},
+                {"name": "event_date", "role": "datetime"},
+                {"name": "revenue", "role": "metric", "unit": "currency"},
+            ],
+            "metrics": [{"column": "revenue", "aggregation": "sum", "unit": "currency"}],
+        },
+        metric_verification={"reportable": True, "metric_name": "revenue", "unit": "currency"},
+        metric_definition={"metric_name": "revenue", "result_unit": "currency", "exact_expression": "SUM(revenue)"},
+    )
+    assert result["status"] == "partial"
+    assert result["reason"] and result["reason"].strip()
+
+
+def test_deck_trend_chart_excludes_partial_period_and_has_notes(tmp_path: Path):
+    from zipfile import ZipFile
+    from pptx import Presentation
+    from agent.analyst_package.deck import build_deck
+
+    frame = _base_frame(100)
+    ctx = _context(tmp_path, frame)
+    periods = pd.Index(["2024-01", "2024-02", "2024-03", "2024-04"])
+    ctx.analysis.timeseries = {
+        "available": True, "series": pd.DataFrame({
+            "value": [10.0, 12.0, 11.0, 15.0], "ma3": [10.0, 11.0, 11.0, 12.0],
+            "partial": [False, False, False, True],
+        }, index=periods),
+        "first": pd.Timestamp("2024-01-01"), "last": pd.Timestamp("2024-04-04"),
+        "grain_name": "Month", "n_complete": 3, "trend": None, "mom": 0.1,
+        "yoy": None, "t12m_growth": None, "latest_period": "2024-03", "latest_value": 11.0,
+        "seasonality": None, "anomalies": [],
+    }
+    path = build_deck(tmp_path / "deck.pptx", ctx)
+    with ZipFile(path) as archive:
+        chart_xml = archive.read("ppt/charts/chart1.xml").decode("utf-8")
+    assert "2024-04" not in chart_xml
+    presentation = Presentation(path)
+    assert presentation.slides
+    assert all(slide.notes_slide.notes_text_frame.text.strip() for slide in presentation.slides)
 
 
 def test_chat_context_is_bounded_without_raw_rows_and_ollama_checks_tags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

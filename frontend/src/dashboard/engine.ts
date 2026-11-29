@@ -9,14 +9,17 @@ export const MISSING_LABEL = "(missing)";
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
-export function fmtCompact(v: number | null | undefined, currency?: string | null): string {
+export function fmtCompact(v: number | null | undefined, currency?: string | null, currencySymbol?: string | null): string {
   if (!finite(v)) return "\u2014";
   try {
-    return new Intl.NumberFormat("en", {
+    const formatter = new Intl.NumberFormat("en", {
       notation: Math.abs(v) >= 10_000 ? "compact" : "standard",
       maximumFractionDigits: Math.abs(v) >= 10_000 ? 2 : 2,
       ...(currency ? { style: "currency", currency } : {}),
-    }).format(v);
+    });
+    return currency && currencySymbol
+      ? formatter.formatToParts(v).map((part) => part.type === "currency" ? currencySymbol : part.value).join("")
+      : formatter.format(v);
   } catch {
     return `${currency ? currency + " " : ""}${v.toLocaleString("en", { maximumFractionDigits: 2 })}`;
   }
@@ -187,9 +190,12 @@ export function breakdown(m: DashboardModel, f: Filters, dim: number): Breakdown
     }
   }
   const selected = f.dims[dim] ?? [];
-  const rows = def.values.map((label, idx) => ({
+  const allRows = def.values.map((label, idx) => ({
     idx, label, value: metricOf(m.meta.agg, acc[idx]) ?? 0, n: acc[idx].n, selected: selected.includes(idx),
   })).filter((r) => r.n > 0);
+  // When the dimension itself is filtered, keep only selected members and
+  // calculate their shares against the same active slice used by the KPIs.
+  const rows = selected.length ? allRows.filter((row) => selected.includes(row.idx)) : allRows;
   const positive = rows.reduce((s, r) => s + Math.max(0, r.value), 0);
   const additive = m.meta.agg !== "mean";
   return rows
@@ -221,7 +227,7 @@ function pctChange(cur: number | null, base: number | null): number | null {
   return Number.isFinite(v) ? v : null;
 }
 
-export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string, number | null>, cur: string | null): KpiCard[] {
+export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string, number | null>, cur: string | null, currencySymbol?: string | null): KpiCard[] {
   const { cube, meta } = m;
   const agg = meta.agg;
   const money = agg === "count" ? null : cur;
@@ -232,9 +238,12 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
 
   const mk = (c: Omit<KpiCard, "status" | "display" | "exact"> & { fmt?: "money" | "int" | "pct" }): KpiCard => {
     const target = targets[c.key] ?? null;
-    const fmtC = c.fmt === "int" ? fmtInt(c.value) : c.fmt === "pct" ? fmtPct(c.value) : fmtCompact(c.value, money);
-    const fmtE = c.fmt === "int" ? fmtInt(c.value) : c.fmt === "pct" ? fmtPct(c.value, 2) : fmtExact(c.value, money);
-    return { ...c, display: fmtC, exact: fmtE, status: statusFor(c.variancePct, c.value, target) };
+    const fmtC = c.fmt === "int" ? fmtInt(c.value) : c.fmt === "pct" ? fmtPct(c.value) : fmtCompact(c.value, money, currencySymbol);
+    const fmtE = c.fmt === "int" ? fmtInt(c.value) : c.fmt === "pct" ? fmtPct(c.value, 2) : fmtExact(c.value, money, currencySymbol);
+    const status = c.variancePct === null && c.baselineDisplay !== null
+      ? { tone: "neutral" as const, label: "Baseline available; comparison unavailable", icon: "none" as const }
+      : statusFor(c.variancePct, c.value, target);
+    return { ...c, display: fmtC, exact: fmtE, status };
   };
 
   // 1) Primary metric for the current selection, versus the immediately preceding window of equal length.
@@ -254,7 +263,7 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
       if (completeOnly) note1 = "Variance uses complete periods only (selection includes a partial period).";
       cards.push(mk({
         key: "primary_metric", label: meta.metric, value: cur1, baselineLabel: baseLabel1,
-        baselineDisplay: base1 === null ? null : fmtCompact(base1, money), variancePct: pctChange(a, base1), note: note1,
+        baselineDisplay: base1 === null ? null : fmtCompact(base1, money, currencySymbol), variancePct: pctChange(a, base1), note: note1,
         definition: defs.get("primary_metric") ?? `${agg} of ${meta.metric}`, targetable: true,
       }));
     }
@@ -278,9 +287,9 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
       const yoy = lag > 0 && last.idx - lag >= 0 ? all[last.idx - lag] : null;
       const yoyPct = yoy && !yoy.partial ? pctChange(last.value, yoy.value) : null;
       cards.push(mk({
-        key: "latest_period", label: `Latest complete ${cube.grain.toLowerCase()} (${last.label})`, value: last.value,
+        key: "latest_period", label: `${agg === "sum" ? "Sum of" : agg === "mean" ? "Average of" : "Count of"} ${meta.metric} in ${last.label}`, value: last.value,
         baselineLabel: prior ? `Prior ${cube.grain.toLowerCase()} (${prior.label})` : "No prior period",
-        baselineDisplay: prior ? fmtCompact(prior.value, money) : null, variancePct: prior ? pctChange(last.value, prior.value) : null,
+        baselineDisplay: prior ? fmtCompact(prior.value, money, currencySymbol) : null, variancePct: prior ? pctChange(last.value, prior.value) : null,
         note: yoyPct !== null ? `${fmtPct(yoyPct, 1, true)} vs same ${cube.grain.toLowerCase()} last year` : "", targetable: true,
         definition: defs.get("latest_period") ?? "Latest complete period, compared with the immediately preceding period.",
       }));
@@ -303,7 +312,7 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
     const overall = cube.all_time_value !== null && cube.all_time_rows ? cube.all_time_value / cube.all_time_rows : null;
     cards.push(mk({
       key: "avg_per_row", label: `Avg per ${meta.row_unit ?? "row"}`, value: avg, baselineLabel: "Dataset average per row",
-      baselineDisplay: overall === null ? null : fmtCompact(overall, money), variancePct: pctChange(avg, overall),
+      baselineDisplay: overall === null ? null : fmtCompact(overall, money, currencySymbol), variancePct: pctChange(avg, overall),
       note: "", definition: `Sum of ${meta.metric} divided by the number of ${rowsLabel.toLowerCase()} in the selection.`, targetable: true,
     }));
   }
@@ -326,7 +335,7 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
 
 /* ------------------------------------------------------------------ declarative copy */
 
-export function bottomLine(m: DashboardModel, f: Filters, cur: string | null): string {
+export function bottomLine(m: DashboardModel, f: Filters, cur: string | null, currencySymbol?: string | null): string {
   const a = aggregateCube(m, f);
   if (a.n === 0) return "No data available for selected filters.";
   const { cube, meta } = m;
@@ -334,7 +343,7 @@ export function bottomLine(m: DashboardModel, f: Filters, cur: string | null): s
   const v = metricOf(meta.agg, a);
   const verb = meta.agg === "mean" ? "averages" : "totals";
   const scope = activeFilterCount(m, f) > 0 ? "For the selected filters, " : "";
-  let s = `${scope}${meta.metric} ${verb} ${fmtCompact(v, money)} across ${fmtInt(a.n)} ${(meta.rows_label ?? "rows").toLowerCase()}`;
+  let s = `${scope}${meta.metric} ${verb} ${fmtCompact(v, money, currencySymbol)} across ${fmtInt(a.n)} ${(meta.rows_label ?? "rows").toLowerCase()}`;
   if (cube.has_time && cube.periods.length) s += ` (${cube.periods[f.from]} \u2013 ${cube.periods[f.to]})`;
   s += ".";
   const pts = periodSeries(m, f).filter((p) => p.inRange && !p.partial && p.value !== null);
@@ -347,22 +356,22 @@ export function bottomLine(m: DashboardModel, f: Filters, cur: string | null): s
   return s;
 }
 
-export function trendTitle(m: DashboardModel, pts: PeriodPoint[], cur: string | null): string {
+export function trendTitle(m: DashboardModel, pts: PeriodPoint[], cur: string | null, currencySymbol?: string | null): string {
   const done = pts.filter((p) => !p.partial && p.value !== null);
   if (!done.length) return "No data available for selected filters";
   const money = m.meta.agg === "count" ? null : cur;
   const peak = done.reduce((a, b) => ((b.value as number) > (a.value as number) ? b : a));
   const last = done[done.length - 1];
   const chg = last.changePct !== null ? `, ${fmtPct(last.changePct, 1, true)} vs prior` : "";
-  return `${m.meta.metric} peaked in ${peak.label} at ${fmtCompact(peak.value, money)}; latest complete ${m.cube.grain.toLowerCase()} ${last.label} is ${fmtCompact(last.value, money)}${chg}`;
+  return `${m.meta.metric} peaked in ${peak.label} at ${fmtCompact(peak.value, money, currencySymbol)}; latest complete ${m.cube.grain.toLowerCase()} ${last.label} is ${fmtCompact(last.value, money, currencySymbol)}${chg}`;
 }
 
-export function breakdownTitle(m: DashboardModel, dim: number, rows: BreakdownRow[], cur: string | null): string {
+export function breakdownTitle(m: DashboardModel, dim: number, rows: BreakdownRow[], cur: string | null, currencySymbol?: string | null): string {
   const label = m.cube.dims[dim]?.label ?? "segment";
   if (!rows.length) return "No data available for selected filters";
   const named = rows.filter((r) => r.label !== OTHER_LABEL);
   const top = named[0] ?? rows[0];
-  if (m.meta.agg === "mean") return `${top.label} has the highest average ${m.meta.metric} by ${label} (${fmtCompact(top.value, cur)})`;
+  if (m.meta.agg === "mean") return `${top.label} has the highest average ${m.meta.metric} by ${label} (${fmtCompact(top.value, cur, currencySymbol)})`;
   const top3 = named.slice(0, 3).reduce((s, r) => s + (r.share ?? 0), 0);
   return `${top.label} contributes ${fmtPct(top.share)} of ${m.meta.metric} by ${label}; top ${Math.min(3, named.length)} = ${fmtPct(top3)}`;
 }

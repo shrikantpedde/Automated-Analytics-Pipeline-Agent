@@ -40,7 +40,13 @@ def _sign_error(item: dict[str, Any]) -> bool:
     return "sign error" in str(item.get("rule", ""))
 
 
-def table_scorecard(quality: dict[str, Any], profiles: dict[str, Any], date_validation: dict[str, Any] | None = None) -> pd.DataFrame:
+def table_scorecard(
+    quality: dict[str, Any],
+    profiles: dict[str, Any],
+    date_validation: dict[str, Any] | None = None,
+    *,
+    analysis_column_count: int | None = None,
+) -> pd.DataFrame:
     """One row per table: DQ dimensions before and after cleaning plus the weighted score."""
     rows = []
     for name, q in quality.items():
@@ -117,6 +123,7 @@ def table_scorecard(quality: dict[str, Any], profiles: dict[str, Any], date_vali
         before, after = score(comp_before, valid_before, uniq_before, cons_before), score(comp_native, valid_after, uniq_after, 1.0)
         rows.append({
             "table": name, "rows_raw": raw, "rows_clean": clean, "columns": n_cols,
+            "analysis_column_count": int(analysis_column_count if analysis_column_count is not None else n_cols),
             "completeness_before": comp_before, "completeness_after": comp_after, "imputed_cells": imputed,
             "completeness_after_native": comp_native,
             "validity_before": valid_before, "validity_after": valid_after,
@@ -230,7 +237,27 @@ def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, 
         add("Remove rows", t, "(row)", "Remove fully blank rows", "Rows with every field empty carry no information.", e, raw, raw - e, "", "Yes" if e else "No")
         add("Remove rows", t, "(row)", "Remove near-empty rows (<=25% of columns filled)",
             "Applied only when such rows are a small minority of a mostly-filled table, so naturally sparse tables are untouched.", s_, raw - e, raw - e - s_, "", "Yes" if s_ else "No")
-        add("Remove rows", t, "(row)", "Remove exact duplicate rows", "Entire row identical to another after standardisation (keeps the first).", d, raw - e - s_, clean, "", "Yes" if d else "No")
+        after_empty = max(0, raw - e)
+        after_sparse = max(0, after_empty - s_)
+        after_dedup = max(0, after_sparse - d)
+        add("Remove rows", t, "(row)", "Remove exact duplicate rows across all columns",
+            "Exact duplicate rows across all business columns; no line-item sequence key was excluded from the duplicate signature (keeps the first).",
+            d, after_sparse, after_dedup, "", "Yes" if d else "No")
+        removed_after_dedup = max(0, after_dedup - clean)
+        netting = q.get("returns_netting") if isinstance(q.get("returns_netting"), dict) else {}
+        full_reversal_rows = int(netting.get("rows_removed", 0) or 0)
+        # Counts in nested audit objects are evidence, while the cleaned table
+        # row count is the final authority. Reconcile the stages to that final
+        # row count if a provider/version reports overlapping rule counts.
+        full_reversal_rows = min(full_reversal_rows, removed_after_dedup)
+        quarantine_rows = max(0, removed_after_dedup - full_reversal_rows)
+        after_quarantine = max(0, after_dedup - quarantine_rows)
+        add("Eligibility", t, "(row)", "Quarantine and non-product removal",
+            "Rows excluded by detected eligibility, adjustment, service-line, or non-product rules.",
+            quarantine_rows, after_dedup, after_quarantine, "quarantined_rows.csv", "Yes" if quarantine_rows else "No")
+        add("Returns", t, "(row)", "Remove fully reversed rows",
+            "Fully reversed transactions removed after matched return/cancellation reconciliation.",
+            full_reversal_rows, after_quarantine, clean, "returns_netting_audit.csv", "Yes" if full_reversal_rows else "No")
         for c in q.get("imputation_checks", []):
             add("Impute missing", t, c["column"], f"Fill NULL with {c['strategy']}",
                 f"{c['strategy']} = {c['value']}" + (f" (skewness {c['skewness']:.2f})" if c.get("skewness") is not None else ""),

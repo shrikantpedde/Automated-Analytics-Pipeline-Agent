@@ -39,7 +39,7 @@ def _clean_num(x: float) -> float:
     return 0.0 if x is None or not np.isfinite(x) else round(float(x), 4)
 
 
-def build_cube(ctx: PackageContext) -> dict[str, Any]:
+def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
     a = ctx.analysis
     f = a.fields
     df = ctx.frame
@@ -158,6 +158,14 @@ def build_cube(ctx: PackageContext) -> dict[str, Any]:
         "grain": ts.get("grain_name", "Period") if ts.get("available") else "Period",
         "has_time": bool(ts.get("available")),
     }
+
+
+def build_cube(ctx: PackageContext) -> dict[str, Any]:
+    """Build the bounded dashboard rollup once per package context."""
+    with ctx.dashboard_cube_lock:
+        if ctx.dashboard_cube is None:
+            ctx.dashboard_cube = _build_cube_uncached(ctx)
+        return ctx.dashboard_cube
 
 def _table(headers: list[str], rows: list[list[str]], cls: str = "") -> str:
     head = "".join(f"<th scope='col'>{html.escape(h)}</th>" for h in headers)

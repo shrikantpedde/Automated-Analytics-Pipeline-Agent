@@ -14,7 +14,7 @@ import pandas as pd
 
 from ..currency import unit_statement
 from .context import PackageContext
-from .engine import Analysis, fmt_num, fmt_pct, is_sensitive, label, snake
+from .engine import Analysis, fmt_num, fmt_pct, include_headline_kpi, is_sensitive, label, snake
 
 BLUE, ORANGE, INK, MUTED, GRID = "#2a78d6", "#eb6834", "#0b0b0b", "#898781", "#e1e0d9"
 
@@ -146,11 +146,10 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             "Eligible primary metric excluding exact-matched non-merchandise charge codes.", info=True)
         add("Shipping / fees / manual adjustments recorded", float(metric_totals.get("shipping_fees_manual_adjustments") or 0), float(metric_totals.get("shipping_fees_manual_adjustments") or 0),
             "Eligible primary metric for exact-matched non-merchandise charge codes.", info=True)
-        unmatched_bridge = float(metric_totals.get("unmatched_returns_value") or 0.0)
-        add("Merchandise + charges + unmatched credits = all-eligible revenue",
+        add("Net merchandise revenue + non-merchandise charges = net reconciled revenue",
             float(metric_totals["all_eligible_revenue"]),
-            float(metric_totals["net_merchandise_revenue"]) + float(metric_totals.get("shipping_fees_manual_adjustments") or 0) + unmatched_bridge,
-            "Eligible merchandise plus tagged non-merchandise charges and unmatched credits tie to the full eligible fact total.", tol=1e-9)
+            float(metric_totals["net_merchandise_revenue"]) + float(metric_totals.get("shipping_fees_manual_adjustments") or 0),
+            "Net merchandise revenue plus separately classified fees and adjustments tie to the eligible fact total.", tol=0.01)
     _full_segs = (((ctx.cohort_rfm or {}).get("rfm") or {}).get("segments")) or []
     _risk_full = next((s for s in _full_segs if str(s.get("segment")) == "At Risk"), None)
     _seg_tbl = (ctx.analysis.customers or {}).get("segments") if isinstance(ctx.analysis.customers, dict) else None
@@ -169,14 +168,15 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         add("Matched Cancellations / Returns", matched, matched,
             f"Value of sales reversed by a traceable cancellation/return ({units_m:,.0f} of {units_r:,.0f} reversed units matched; "
             f"{int(metric_totals.get('sale_rows_fully_reversed') or 0):,} sale lines reversed in full, {int(metric_totals.get('sale_rows_partially_reversed') or 0):,} in part).", info=True)
-        add("Net Revenue = Gross Sales - Matched Returns", gross_sales - matched, net_rev,
-            "Revenue after netting matched cancellations/returns; this is the figure every KPI, chart and dashboard uses.", tol=0.01)
+        add("Net Merchandise Revenue = Gross Merchandise Sales - Matched Returns - Unmatched Credits",
+            gross_sales - matched - unmatched, net_rev,
+            "Canonical primary revenue after matched returns and explicit unmatched-credit adjustment.", tol=0.01)
         add("Unmatched returns / credits (no traceable original sale)", unmatched, unmatched,
             "Reversal value that could not be matched to a sale in the data (e.g. original sold before the data window, or no customer id). "
-            "Reported, not netted: Net after all credits = Net Revenue - this line.", info=True)
+            "It is posted as an explicit reconciliation adjustment and reduces canonical Net Merchandise Revenue.", info=True)
         if metric_totals.get("net_after_all_credits_value") is not None:
-            add("Net after all credits", float(metric_totals["net_after_all_credits_value"]), float(metric_totals["net_after_all_credits_value"]),
-                "Conservative net revenue if every unmatched credit also reduces the period total.", info=True)
+            add("Canonical Net Merchandise Revenue after all credits", float(metric_totals["net_after_all_credits_value"]), float(metric_totals["net_after_all_credits_value"]),
+                "Same primary revenue figure used in the signoff and executive deliverables.", info=True)
         for item in (metric_totals.get("largest_reversals") or [])[:3]:
             add(f"Largest reversed sale: {item.get('sku')} on invoice {item.get('invoice') or 'n/a'}", float(item.get("value") or 0), float(item.get("value") or 0),
                 f"{float(item.get('units') or 0):,.0f} units reversed ({'in full' if item.get('fully_reversed') else 'in part'}); excluded from Net Revenue.", info=True)
@@ -385,6 +385,8 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
     rows = []
 
     for k in a.kpis:
+        if not include_headline_kpi(k):
+            continue
         kpi_name = k.get("name", "")
         if kpi_name in seen_kpis:
             continue
@@ -406,7 +408,7 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
 
         rows.append({
             "kpi": kpi_name,
-            "value": k.get("display"),
+            "value": str(k.get("display") or "").removeprefix("'"),
             "unit": k.get("unit"),
             "definition": k.get("definition"),
             "formula": k.get("formula"),
@@ -606,7 +608,7 @@ def _mpl():
 
 def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
     plt = _mpl()
-    from matplotlib.ticker import FuncFormatter
+    from matplotlib.ticker import FuncFormatter, PercentFormatter
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     a, f = ctx.analysis, ctx.analysis.fields
@@ -749,7 +751,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             for j in range(len(p)):
                 v = p.iat[i, j]
                 ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=7, color="white" if abs(v) > 0.6 else INK)
-        ax.set_title("Correlation (Pearson)", loc="left", fontweight="bold", color=INK)
+        ax.set_title("Correlation matrix (Pearson)", loc="left", fontweight="bold", color=INK)
         fig.colorbar(im, ax=ax, fraction=0.046)
         save(fig, "chart_correlation.png")
 
@@ -787,8 +789,8 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
     # dataset structure instead of fabricated values.
     present = {path.name for path in files} | {path.name for path in out_dir.glob("*.png")}
 
-    def create_note_chart(filename: str, title: str, message: str) -> None:
-        if filename in present:
+    def create_note_chart(filename: str, title: str, message: str, *, overwrite: bool = False) -> None:
+        if filename in present and not overwrite:
             return
         fig, ax = plt.subplots(figsize=(9, 3.4))
         ax.axis("off")
@@ -817,34 +819,11 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             create_note_chart("chart_distribution.png", "Measure distribution availability",
                               "No numeric measure with sufficient observations was detected for a distribution chart.")
     if "chart_correlation.png" not in present:
-        if a.segments:
-            segment = a.segments[0]
-            table = segment["table"].iloc[:10]
-            if not table.empty:
-                values = table["value"].to_numpy(dtype=float)
-                shares = table["share"].to_numpy(dtype=float)
-                cumulative = np.cumsum(np.nan_to_num(shares, nan=0.0))
-                positions = np.arange(len(table))
-                fig, ax = plt.subplots(figsize=(9, 4.2))
-                ax.bar(positions, values, color=BLUE)
-                ax.set_ylabel(label(f.metric) if f.metric else "Records")
-                ax.set_xticks(positions)
-                ax.set_xticklabels([str(value) for value in table.index], rotation=35, ha="right", fontsize=8)
-                ax2 = ax.twinx()
-                ax2.plot(positions, cumulative * 100, color=ORANGE, marker="o", lw=1.6)
-                ax2.set_ylabel("Cumulative share (%)")
-                ax2.set_ylim(0, 105)
-                ax.set_title(
-                    f"Top {len(table)} {label(segment['dim'])} concentration (Pareto)",
-                    loc="left", fontweight="bold", color=INK,
-                )
-                save(fig, "chart_correlation.png", pyplot_managed=True)
-                present.add("chart_correlation.png")
-        if "chart_correlation.png" not in present:
-            create_note_chart(
-                "chart_correlation.png", "Concentration analysis availability",
-                "No eligible numeric measure and categorical dimension were detected for correlation or concentration analysis.",
-            )
+        create_note_chart(
+            "chart_correlation.png", "Correlation analysis availability",
+            "A Pearson correlation matrix was not calculated because fewer than three eligible numeric measures were available.",
+            overwrite=True,
+        )
     if "chart_data_quality.png" not in present:
         missing = a.missing.sort_values("missing_pct", ascending=True).tail(15)
         fig, ax = plt.subplots(figsize=(9, max(3.4, 0.34 * len(missing) + 1.2)))
@@ -859,7 +838,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
     # Category revenue and Pareto outputs use the selected real dimension and
     # measure, or row counts when no business measure was available.
     dimension = next((name for name in f.dims if name in ctx.frame.columns), None)
-    if dimension and "category_pareto.png" not in present:
+    if dimension:
         source = ctx.frame[[dimension] + ([f.metric] if f.metric and f.metric != dimension else [])].copy()
         source[dimension] = source[dimension].astype("string").fillna("(Missing)")
         if f.metric and f.metric in source:
@@ -877,12 +856,50 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ax.barh(positions, grouped.to_numpy()[::-1], color=BLUE)
             ax.set_yticks(positions, [str(value) for value in grouped.index[::-1]])
             ax.set_xlabel(metric_title)
-            ax.set_title(f"{metric_title} concentration by {label(dimension)}", loc="left", fontweight="bold", color=INK)
+            ax.set_title(f"{label(dimension)} Pareto", loc="left", fontweight="bold", color=INK)
             save(fig, "category_pareto.png", pyplot_managed=True)
             present.add("category_pareto.png")
     if "category_pareto.png" not in present:
         create_note_chart("category_pareto.png", "Category concentration availability",
                           "No eligible categorical dimension was detected for category concentration analysis.")
+
+    products = getattr(ctx, "product_revenue", pd.DataFrame())
+    if "product_pareto.png" not in present:
+        if not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
+            table = products.head(20).copy()
+            labels = table["Description"].fillna(table.get("StockCode", "")).astype(str)
+            if "StockCode" in table.columns:
+                labels = labels + " · " + table["StockCode"].astype(str)
+            values = pd.to_numeric(table["Total Revenue"], errors="coerce").fillna(0).to_numpy(dtype=float)
+            if len(values) and np.any(values):
+                fig, ax = plt.subplots(figsize=(12, 6.2))
+                positions = np.arange(len(values))
+                ax.bar(positions, values, color=BLUE, label="Merchandise revenue")
+                total_base = float((getattr(products, "attrs", {}) or {}).get("merchandise_revenue_total") or 0.0)
+                if total_base <= 0:
+                    total_base = float(values.sum())
+                if "Cumulative Pareto %" in table.columns:
+                    cumulative = pd.to_numeric(table["Cumulative Pareto %"], errors="coerce").fillna(0).to_numpy(dtype=float)
+                else:
+                    cumulative = np.cumsum(values) / total_base * 100 if total_base else np.zeros(len(values))
+                ax2 = ax.twinx()
+                ax2.plot(positions, cumulative, color=ORANGE, marker="o", linewidth=2, label="Cumulative share")
+                ax2.axhline(80, color=MUTED, linewidth=1, linestyle="--", label="80% threshold")
+                ax2.set_ylim(0, max(105, float(np.nanmax(cumulative)) + 5 if len(cumulative) else 105))
+                ax2.set_ylabel("Cumulative merchandise revenue (%)")
+                ax2.yaxis.set_major_formatter(PercentFormatter(xmax=100))
+                ax.set_xticks(positions, [str(value)[:32] for value in labels], rotation=60, ha="right")
+                ax.set_ylabel("Net merchandise revenue")
+                ax.set_title("Product / SKU Pareto", loc="left", fontweight="bold", color=INK)
+                ax.grid(axis="y", alpha=0.2)
+                handles, names = ax.get_legend_handles_labels()
+                handles2, names2 = ax2.get_legend_handles_labels()
+                ax.legend(handles + handles2, names + names2, loc="upper left", fontsize=8, frameon=False)
+                save(fig, "product_pareto.png", pyplot_managed=True)
+                present.add("product_pareto.png")
+        if "product_pareto.png" not in present:
+            create_note_chart("product_pareto.png", "Product / SKU Pareto availability",
+                              "No product identifier and verified measure were detected for a product-level Pareto chart. The product_revenue.csv table is generated when those roles are available.")
 
     segment_charts = list(out_dir.glob("chart_segment_*.png"))
     if not segment_charts:
@@ -907,7 +924,7 @@ DESCRIPTIONS = [
     ("analyst_package_status.json", "Audit", "Final package completion state, file-size checks, and deliverable validation results."),
     ("analysis_workbook.xlsx", "START HERE", "Multi-tab Excel workbook: executive summary, KPIs, trend, segments, correlations, customer analytics, insights, recommendations, data-quality tabs, reconciliation."),
     ("interactive_dashboard.html", "START HERE", "Self-contained interactive dashboard (open in any browser; filters, hover tooltips, table views, light/dark, print)."),
-    ("dashboard_payload.json", "Machine readable", "Schema-validated five-key dashboard payload with typed clean records, KPI definitions, filter dimensions, and pre-aggregated charts."),
+    ("dashboard_payload.json", "Machine readable", "Schema-validated dashboard payload with full-data pre-aggregated rollups, typed clean record previews, KPI definitions, filter dimensions, and charts."),
     ("executive_presentation.pptx", "START HERE", "Stakeholder deck: headline, KPIs, trend, segments, data quality, prioritised recommendations, next steps."),
     ("excel_interactive_dashboard.xlsx", "START HERE", "Interactive Excel dashboard with four governed model/presentation tabs, structured clean data, and legacy compatibility/domain analysis tabs."),
     ("executive_insight_report.pdf", "START HERE", "Written executive report: answer first, key numbers, findings with evidence, charts, ranked recommendations, caveats."),
@@ -988,15 +1005,15 @@ def reconciliation_markdown(ctx: PackageContext) -> str:
     if totals.get("returns_netted") and totals.get("gross_sales_value") is not None:
         g, m, n = (float(totals.get(k) or 0) for k in ("gross_sales_value", "matched_returns_value", "net_revenue_value"))
         u, na = float(totals.get("unmatched_returns_value") or 0), float(totals.get("net_after_all_credits_value") or 0)
-        lines += ["## Revenue bridge", "", "| Line | Amount |", "| --- | ---: |",
-                  f"| Gross Sales (eligible rows, before returns) | {money_text(g, cur)} |",
-                  f"| less: Matched Cancellations / Returns | {money_text(-m, cur)} |",
-                  f"| less: Unmatched Credit Notes (prior-period or orphan credits) | {money_text(-u, cur)} |",
+        lines += ["## Canonical revenue bridge", "", "| Line | Amount |", "| --- | ---: |",
+                  f"| Gross Merchandise Sales | {money_text(g, cur)} |",
+                  f"| less: Matched Merchandise Returns | {money_text(-m, cur)} |",
+                  f"| less: Unmatched Merchandise Credits | {money_text(-u, cur)} |",
                   f"| **Net Merchandise Revenue** | **{money_text(na, cur)}** |",
-                  f"| memo: **Net Revenue** before Unmatched returns / credits | {money_text(n, cur)} |", ""]
+                  f"| Non-Merchandise Fees / Adjustments (separate) | {money_text(float(totals.get('shipping_fees_manual_adjustments') or 0), cur)} |", ""]
         top = totals.get("largest_reversals") or []
         if top:
-            lines += ["Largest reversed sales (excluded from Net Revenue):", ""]
+            lines += ["Largest matched merchandise returns:", ""]
             lines += [f"- {t.get('sku')} on invoice {t.get('invoice') or 'n/a'}: {float(t.get('units') or 0):,.0f} units, {money_text(float(t.get('value') or 0), cur)} "
                       f"({'in full' if t.get('fully_reversed') else 'in part'})" for t in top[:5]]
             lines.append("")

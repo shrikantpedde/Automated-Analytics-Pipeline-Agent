@@ -47,10 +47,10 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     ml = label(f.metric) if f.metric else "Records"
     monetary_metric = any(k.get("key") == "metric_total" and k.get("unit") == "amount" for k in a.kpis)
 
-    def tb(slide, x, y, w, h, text, size=14, bold=False, color=INK, align=None, anchor=None):
+    def tb(slide, x, y, w, h, text, size=14, bold=False, color=INK, align=None, anchor=None, wrap=True):
         box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
         tf = box.text_frame
-        tf.word_wrap = True
+        tf.word_wrap = wrap
         if anchor:
             tf.vertical_anchor = anchor
         lines = text if isinstance(text, list) else [text]
@@ -109,13 +109,34 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         y += 1.25
 
     audit_lines = ctx.audit_lines()
-    if audit_lines:
-        s = slide("Metric & data eligibility audit", "Formula, verification findings and row-level scope")
-        tb(s, 0.8, 1.9, 11.8, 4.9, [f"• {line}" for line in audit_lines], size=12)
+    caveats = [str(item.get("finding") or "") for item in ctx.insights
+               if item.get("category") == "Data caveat" and item.get("finding")]
+    caveats.extend(str(item) for item in ctx.assumptions if item)
+    caveats = list(dict.fromkeys(caveats))
+    if caveats or audit_lines:
+        s = slide("Key caveats and metric eligibility", "Five concise caveats; full verification detail is in the workbook and reconciliation files")
+        caveat_lines = caveats[:5] or audit_lines[:5]
+        audit_bullets = [f"• {line[:180]}{'…' if len(line) > 180 else ''}" for line in caveat_lines]
+        tb(s, 0.8, 1.9, 11.8, 4.6, audit_bullets, size=13)
+        extra_count = max(0, len(caveats or audit_lines) - len(caveat_lines))
+        if extra_count:
+            tb(s, 0.8, 6.55, 11.8, 0.3, f"{extra_count} additional details are recorded in the workbook and reconciliation files.", size=9, color=MUTED)
 
     # 3 KPI tiles
     s = slide("Headline numbers", "Definitions are in kpi_definitions.csv")
     tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "repeat_rate", "customers", "top_share")][:8]
+    canonical_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    if canonical_totals.get("primary_revenue_value") is not None:
+        from ..currency import money_text
+        canonical_label = str(canonical_totals.get("primary_revenue_label") or "Primary Metric")
+        tiles = [item for item in tiles if str(item.get("name", "")).casefold() != canonical_label.casefold()]
+        tiles.insert(0, {
+            "key": "metric_total", "name": canonical_label,
+            "value": float(canonical_totals["primary_revenue_value"]),
+            "display": money_text(float(canonical_totals["primary_revenue_value"]), ctx.currency, decimals=2),
+            "definition": "Canonical full-dataset reconciliation control total.", "unit": "amount",
+        })
+        tiles = tiles[:8]
     for i, k in enumerate(tiles):
         x, yy = 0.6 + (i % 4) * 3.1, 2.0 + (i // 4) * 2.3
         box = s.shapes.add_shape(1, Inches(x), Inches(yy), Inches(2.9), Inches(2.0))
@@ -123,27 +144,41 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         box.fill.fore_color.rgb = rgb((0xEF, 0xF6, 0xFF))
         box.line.color.rgb = rgb((0xD9, 0xDE, 0xE5))
         tb(s, x + 0.15, yy + 0.2, 2.6, 0.5, k["name"], size=12, color=MUTED)
-        tb(s, x + 0.15, yy + 0.8, 2.6, 0.9, presentation_kpi_display(k), size=30, bold=True, color=NAVY)
+        value_text = presentation_kpi_display(k)
+        value_size = 26 if len(value_text) <= 11 else 20 if len(value_text) <= 15 else 15 if len(value_text) <= 20 else 12
+        tb(s, x + 0.08, yy + 0.8, 2.74, 0.9, value_text, size=value_size, bold=True, color=NAVY, wrap=False)
 
     # 3b revenue bridge (only when cancellations/returns were matched and netted)
     _mt = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
     if _mt.get("returns_netted") and _mt.get("gross_sales_value") is not None:
         from ..currency import money_text, unit_statement
-        s = slide("Net revenue after matched cancellations and returns", "Gross sales less the sales that customers later reversed; unmatched credits are shown separately")
+        s = slide("Canonical revenue bridge", "Gross → deduplicated → quarantined → matched returns → unmatched credits → net revenue")
+        quarantine_value = _mt.get("quarantined_metric_value")
+        primary_value = _mt.get("primary_revenue_value", _mt.get("net_after_all_credits_value", _mt.get("net_revenue_value")))
         bridge = [
-            ("Gross Sales", _mt.get("gross_sales_value")), ("Matched cancellations / returns", -float(_mt.get("matched_returns_value") or 0)),
-            ("Unmatched credit notes", -float(_mt.get("unmatched_returns_value") or 0)),
-            ("Net Merchandise Revenue", _mt.get("net_after_all_credits_value") or _mt.get("net_revenue_value")),
+            ("Gross", _mt.get("gross_sales_value")),
+            ("Deduplicated", _mt.get("after_deduplication_total")),
+            ("Quarantined", -abs(float(quarantine_value)) if quarantine_value is not None else None),
+            ("Matched Returns", -abs(float(_mt.get("matched_returns_value") or 0))),
+            ("Unmatched Credits", -abs(float(_mt.get("unmatched_returns_value") or 0))),
+            (str(_mt.get("primary_revenue_label") or "Net Revenue"), primary_value),
         ]
+        bridge = [(name, val) for name, val in bridge if val is not None]
         for i, (name, val) in enumerate(bridge):
-            x = 0.6 + i * 3.1
-            box = s.shapes.add_shape(1, Inches(x), Inches(2.0), Inches(2.9), Inches(2.0))
+            x = 0.45 + i * (12.45 / max(len(bridge), 1))
+            width = 12.0 / max(len(bridge), 1)
+            box = s.shapes.add_shape(1, Inches(x), Inches(2.0), Inches(width - 0.12), Inches(2.0))
             box.fill.solid()
-            box.fill.fore_color.rgb = rgb((0xEF, 0xF6, 0xFF) if name == "Net Revenue" else (0xF7, 0xF8, 0xFA))
+            box.fill.fore_color.rgb = rgb((0xE8, 0xF2, 0xFF) if i == len(bridge) - 1 else (0xF7, 0xF8, 0xFA))
             box.line.color.rgb = rgb((0xD9, 0xDE, 0xE5))
-            tb(s, x + 0.15, 2.2, 2.6, 0.5, name, size=12, color=MUTED)
-            tb(s, x + 0.15, 2.8, 2.6, 0.9, money_text(float(val or 0), ctx.currency, decimals=0), size=24, bold=True, color=NAVY)
+            tb(s, x + 0.08, 2.2, width - 0.28, 0.6, name, size=10, bold=True, color=MUTED)
+            amount_text = money_text(float(val), ctx.currency, decimals=2)
+            amount_size = 19 if len(amount_text) <= 12 else 15 if len(amount_text) <= 17 else 12
+            tb(s, x + 0.08, 2.9, width - 0.28, 0.8, amount_text, size=amount_size, bold=True, color=NAVY)
         note = [f"\u2022 {unit_statement(ctx.currency)}"]
+        fees = _mt.get("shipping_fees_manual_adjustments")
+        if fees is not None:
+            note.append(f"\u2022 Non-merchandise fees / adjustments (separate): {money_text(float(fees), ctx.currency, decimals=2)}")
         for item in (_mt.get("largest_reversals") or [])[:3]:
             note.append(f"\u2022 Reversed: {item.get('sku')} (invoice {item.get('invoice') or 'n/a'}) \u2013 {float(item.get('units') or 0):,.0f} units, {money_text(float(item.get('value') or 0), ctx.currency, decimals=0)}")
         tb(s, 0.8, 4.4, 11.8, 2.4, note, size=13)
@@ -151,44 +186,49 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     # 4 trend
     if ts.get("available"):
         ser = ts["series"]
+        if "partial" in ser.columns:
+            ser = ser.loc[~ser["partial"].astype(bool)]
         tr = ts.get("trend")
         headline = f"{title_case_metric(ml)} " + (f"is trending {tr['direction']}" if tr and tr["significant"] else "shows no reliable trend")
-        s = slide(headline, ("Partial periods excluded from growth maths; " if ser["partial"].any() else "") + f"{ts['n_complete']} complete {title_case_metric(ts['grain_name'].lower())}s")
-        cd = CategoryChartData()
-        cd.categories = [str(p) for p in ser.index]
-        cd.add_series(ml, [float(v) if v == v else None for v in ser["value"]])
-        cd.add_series("3-period average", [float(v) if v == v else None for v in ser["ma3"]])
-        gf = s.shapes.add_chart(XL_CHART_TYPE.LINE, Inches(0.6), Inches(1.9), Inches(8.6), Inches(4.9), cd)
-        ch = gf.chart
-        style_chart(ch, True)
-        ch.series[0].format.line.color.rgb = rgb(BLUE)
-        ch.series[0].format.line.width = Pt(2.5)
-        ch.series[0].smooth = False
-        ch.series[1].format.line.color.rgb = rgb(ORANGE)
-        ch.series[1].format.line.width = Pt(1.75)
-        ch.series[1].smooth = False
-        ch.value_axis.tick_labels.font.size = Pt(10)
-        monetary_metric = any(k.get("key") == "metric_total" and k.get("unit") == "amount" for k in a.kpis)
-        ch.value_axis.tick_labels.number_format = '#,##0.00' if monetary_metric else '#,##0'
-        ch.value_axis.tick_labels.number_format_is_linked = False
-        ch.value_axis.has_major_gridlines = True
-        ch.value_axis.major_gridlines.format.line.color.rgb = rgb((0xE1, 0xE0, 0xD9))
-        ch.category_axis.tick_labels.font.size = Pt(9)
-        bullets = []
-        if ts.get("mom") is not None:
-            latest_value = fmt_num(ts["latest_value"], 2) if monetary_metric else fmt_num(ts["latest_value"])
-            bullets.append(f"Latest complete {ts['grain_name'].lower()} ({ts['latest_period']}): {latest_value}, {fmt_pct(ts['mom'], signed=True)} vs prior")
-        if ts.get("yoy") is not None:
-            bullets.append(f"Year over year: {fmt_pct(ts['yoy'], signed=True)}")
-        if ts.get("t12m_growth") is not None:
-            bullets.append(f"Trailing 12 months: {fmt_pct(ts['t12m_growth'], signed=True)}")
-        se = ts.get("seasonality")
-        if se:
-            m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-            bullets.append(f"Seasonal peak {m[se['peak_month'] - 1]} ({se['peak_index']:.2f}x), trough {m[se['trough_month'] - 1]} ({se['trough_index']:.2f}x)")
-        if ts.get("anomalies"):
-            bullets.append("Unusual periods: " + ", ".join(x["period"] for x in ts["anomalies"][:3]))
-        tb(s, 9.5, 2.1, 3.4, 4.5, bullets or [""], size=14)
+        if ser.empty:
+            s = slide("Trend unavailable", "No complete periods are available for a comparable trend chart.")
+            tb(s, 0.8, 2.0, 11.8, 1.0, "The trailing period is partial, so it is excluded from this chart.", size=18, color=MUTED)
+        else:
+            s = slide(headline, ("Partial periods excluded; " if ts["series"]["partial"].any() else "") + f"{len(ser)} complete {title_case_metric(ts['grain_name'].lower())}s")
+            cd = CategoryChartData()
+            cd.categories = [str(p) for p in ser.index]
+            cd.add_series(ml, [float(v) if v == v else None for v in ser["value"]])
+            cd.add_series("3-period average", [float(v) if v == v else None for v in ser["ma3"]])
+            gf = s.shapes.add_chart(XL_CHART_TYPE.LINE, Inches(0.6), Inches(1.9), Inches(8.6), Inches(4.9), cd)
+            ch = gf.chart
+            style_chart(ch, True)
+            ch.series[0].format.line.color.rgb = rgb(BLUE)
+            ch.series[0].format.line.width = Pt(2.5)
+            ch.series[0].smooth = False
+            ch.series[1].format.line.color.rgb = rgb(ORANGE)
+            ch.series[1].format.line.width = Pt(1.75)
+            ch.series[1].smooth = False
+            ch.value_axis.tick_labels.font.size = Pt(10)
+            ch.value_axis.tick_labels.number_format = '#,##0.00' if monetary_metric else '#,##0'
+            ch.value_axis.tick_labels.number_format_is_linked = False
+            ch.value_axis.has_major_gridlines = True
+            ch.value_axis.major_gridlines.format.line.color.rgb = rgb((0xE1, 0xE0, 0xD9))
+            ch.category_axis.tick_labels.font.size = Pt(9)
+            bullets = []
+            if ts.get("mom") is not None:
+                latest_value = fmt_num(ts["latest_value"], 2) if monetary_metric else fmt_num(ts["latest_value"])
+                bullets.append(f"Latest complete {ts['grain_name'].lower()} ({ts['latest_period']}): {latest_value}, {fmt_pct(ts['mom'], signed=True)} vs prior")
+            if ts.get("yoy") is not None:
+                bullets.append(f"Year over year: {fmt_pct(ts['yoy'], signed=True)}")
+            if ts.get("t12m_growth") is not None:
+                bullets.append(f"Trailing 12 months: {fmt_pct(ts['t12m_growth'], signed=True)}")
+            se = ts.get("seasonality")
+            if se:
+                m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+                bullets.append(f"Seasonal peak {m[se['peak_month'] - 1]} ({se['peak_index']:.2f}x), trough {m[se['trough_month'] - 1]} ({se['trough_index']:.2f}x)")
+            if ts.get("anomalies"):
+                bullets.append("Unusual periods: " + ", ".join(x["period"] for x in ts["anomalies"][:3]))
+            tb(s, 9.5, 2.1, 3.4, 4.5, bullets or [""], size=14)
 
     # 5 segments
     if a.segments:
@@ -256,50 +296,6 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             summary_lines.append(f"Month-1 retention: {float(month_one['retention_pct']):.1f}%")
         summary_lines.extend(f"Caveat: {str(item)}" for item in caveats[:3])
         tb(s, 9.5, 2.1, 3.4, 4.5, summary_lines, size=13)
-
-    # 5b generic segment concentration
-    if a.segments:
-        segment = a.segments[0]
-        segment_table = segment["table"].head(8)
-        if not segment_table.empty:
-            dimension = str(segment["dim"])
-            leading_value = str(segment_table.index[0])
-            leading_share = float(segment_table.iloc[0].get("share", 0) or 0) * 100
-            metric_label = "Primary metric" if a.fields.metric else "Records"
-            s = slide(
-                f"Top {dimension} segment: {leading_value[:30]} ({leading_share:.1f}% share)",
-                f"Segment concentration across {len(segment_table)} leading groups",
-            )
-            headers = [dimension, metric_label, "Share", "Cumulative share"]
-            gt = s.shapes.add_table(
-                len(segment_table) + 1, len(headers), Inches(0.6), Inches(1.9),
-                Inches(8.2), Inches(0.5 * (len(segment_table) + 1)),
-            ).table
-            widths = (3.4, 1.8, 1.4, 1.6)
-            for j, (header, width) in enumerate(zip(headers, widths)):
-                gt.columns[j].width = Inches(width)
-                cell = gt.cell(0, j)
-                cell.text = header
-                cell.text_frame.paragraphs[0].font.size = Pt(11)
-                cell.text_frame.paragraphs[0].font.bold = True
-            for i, (value, row) in enumerate(segment_table.iterrows(), start=1):
-                vals = [
-                    str(value),
-                    fmt_num(row.get("value")),
-                    f"{float(row.get('share', 0) or 0) * 100:.1f}%",
-                    f"{float(row.get('cum_share', 0) or 0) * 100:.1f}%",
-                ]
-                for j, val in enumerate(vals):
-                    cell = gt.cell(i, j)
-                    cell.text = source_currency_text(val)
-                    cell.text_frame.paragraphs[0].font.size = Pt(10)
-                    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-            top_share = float(segment_table["share"].fillna(0).sum()) * 100
-            tb(s, 9.0, 2.1, 3.8, 4.5, [
-                f"Highest-contribution segment: {leading_value} ({leading_share:.1f}% share).",
-                f"Top {len(segment_table)} segments account for {top_share:.1f}% of the observed total.",
-                "Shares describe the analyzed dataset and do not establish causal effects.",
-            ], size=13)
 
     # 6 customers or distribution
     cu = a.customers
@@ -369,7 +365,64 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             lines += [f"• {r.category}: {r.description[:110]}" for r in iss.head(4).itertuples()]
         tb(s, 8.3, 2.1, 4.6, 4.7, lines or ["No issues detected."], size=13)
 
-    # 8 recommendations
+    # 8 cohort / product Pareto visual
+    s = slide("Cohort retention & product Pareto", "Observed cohort retention and the products driving verified merchandise value")
+    products = getattr(ctx, "product_revenue", None)
+    if products is not None and not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
+        prod = products.head(8)
+        cd = CategoryChartData()
+        cd.categories = [str(value)[:28] for value in prod["Description"].iloc[::-1]]
+        cd.add_series("Merchandise revenue", [float(value or 0) for value in prod["Total Revenue"].iloc[::-1]])
+        graph = s.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(0.55), Inches(1.9), Inches(6.0), Inches(4.6), cd)
+        style_chart(graph.chart)
+        graph.chart.has_title = False
+        graph.chart.value_axis.tick_labels.number_format = "#,##0.00"
+        graph.chart.value_axis.tick_labels.number_format_is_linked = False
+        graph.chart.value_axis.visible = False
+        graph.chart.series[0].format.fill.solid()
+        graph.chart.series[0].format.fill.fore_color.rgb = rgb(BLUE)
+        attrs = getattr(products, "attrs", {}) or {}
+        sku_80 = attrs.get("skus_for_80pct")
+        sku_total = attrs.get("total_skus")
+        pareto_note = f"{int(sku_80):,} of {int(sku_total or 0):,} SKUs drive at least 80% of merchandise revenue." if sku_80 is not None else "Pareto is calculated on the full product table."
+        tb(s, 0.7, 6.45, 5.8, 0.35, pareto_note, size=10, color=MUTED)
+    else:
+        tb(s, 0.7, 2.0, 5.7, 0.8, "No verified product-level revenue breakdown is available for this run.", size=15, color=MUTED)
+
+    retention = (cohort_payload.get("retention") or {}) if isinstance(cohort_payload, dict) else {}
+    cohort_rows = retention.get("cohorts") if isinstance(retention.get("cohorts"), list) else []
+    if cohort_rows:
+        shown_cohorts = cohort_rows[:7]
+        ages = range(3)
+        table = s.shapes.add_table(len(shown_cohorts) + 1, 5, Inches(6.8), Inches(1.95), Inches(5.9), Inches(0.48 * (len(shown_cohorts) + 1))).table
+        for j, header in enumerate(["Cohort", "Size", "M0", "M1", "M2"]):
+            table.cell(0, j).text = header
+            table.cell(0, j).text_frame.paragraphs[0].font.size = Pt(10)
+            table.cell(0, j).text_frame.paragraphs[0].font.bold = True
+        for i, item in enumerate(shown_cohorts, start=1):
+            table.cell(i, 0).text = str(item.get("cohort_month") or "")
+            table.cell(i, 1).text = f"{int(item.get('cohort_size') or 0):,}"
+            rates = item.get("retention_pct") or {}
+            for j, age in enumerate(ages, start=2):
+                value = rates.get(f"M{age}")
+                table.cell(i, j).text = "—" if value is None else f"{float(value):.1f}%"
+            for cell in table.rows[i].cells:
+                cell.text_frame.paragraphs[0].font.size = Pt(9)
+                cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+        if len(cohort_rows) > len(shown_cohorts):
+            tb(s, 6.9, 5.45, 5.7, 0.35, f"Showing {len(shown_cohorts)} of {len(cohort_rows)} cohorts; the workbook contains the full matrix.", size=9, color=MUTED)
+        opening = retention.get("left_censored_opening_cohort")
+        if opening:
+            tb(s, 6.9, 5.85, 5.7, 0.6, f"Opening cohort {opening} is left-censored; interpret its baseline with care.", size=10, color=MUTED)
+        totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+        if totals.get("matched_returns_value") is not None or totals.get("unmatched_returns_value") is not None:
+            tb(s, 6.9, 6.42, 5.7, 0.35,
+               f"Returns bridge: matched {fmt_num(totals.get('matched_returns_value') or 0, 2)}; unmatched credits {fmt_num(totals.get('unmatched_returns_value') or 0, 2)}.",
+               size=9, color=MUTED)
+    else:
+        tb(s, 6.9, 2.0, 5.6, 0.8, "Cohort retention was unavailable because the required entity and date evidence was not detected.", size=14, color=MUTED)
+
+    # 9 recommendations
     s = slide("Recommended actions", "Prioritised by impact vs effort; owners and KPIs in the Recommendations tab")
     recs = ctx.recommendations[:6]
     rows, cols = len(recs) + 1, 4
@@ -387,17 +440,30 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             c.text_frame.paragraphs[0].font.size = Pt(11)
             c.vertical_anchor = MSO_ANCHOR.MIDDLE
 
-    # 9 caveats
+    # 10 caveats
     s = slide("Caveats and next steps", "What to keep in mind when using these numbers")
-    cav = [i["finding"] for i in ctx.insights if i["category"] == "Data caveat"][:3]
-    cav += [x for x in ctx.assumptions[:3]]
-    tb(s, 0.6, 1.9, 6.0, 4.8, ["Caveats"] + [f"• {c}" for c in cav[:5]], size=13)
-    s.shapes[-1].text_frame.paragraphs[0].font.bold = True
-    nxt = ["Next steps", "• Validate KPI definitions with Finance", "• Confirm owners and timelines for the top 3 actions",
-           "• Fix the high-severity data issues at source", "• Schedule a monthly refresh of this analysis"]
-    tb(s, 7.0, 1.9, 5.7, 4.8, nxt, size=14)
-    s.shapes[-1].text_frame.paragraphs[0].font.bold = True
+    cav = [str(i["finding"]) for i in ctx.insights if i["category"] == "Data caveat"]
+    cav += [str(x) for x in ctx.assumptions]
+    cav = [text[:165] + ("…" if len(text) > 165 else "") for text in cav[:5]]
+    tb(s, 0.6, 1.9, 5.9, 0.4, "Top caveats", size=15, bold=True, color=NAVY)
+    for i, caveat in enumerate(cav):
+        tb(s, 0.75, 2.4 + i * 0.8, 5.7, 0.68, f"• {caveat}", size=11)
+    tb(s, 7.0, 1.9, 5.7, 0.4, "Next steps", size=15, bold=True, color=NAVY)
+    next_steps = ["Validate KPI definitions with owners", "Confirm owners and timelines for priority actions",
+                  "Resolve high-severity source issues", "Schedule a repeatable refresh"]
+    for i, step in enumerate(next_steps):
+        tb(s, 7.1, 2.4 + i * 0.9, 5.5, 0.72, f"• {step}", size=13)
 
     path.parent.mkdir(parents=True, exist_ok=True)
+    for slide_number, current_slide in enumerate(prs.slides, start=1):
+        try:
+            title_text = next((shape.text.strip() for shape in current_slide.shapes
+                               if getattr(shape, "has_text_frame", False) and shape.text.strip()), "Presentation summary")
+            current_slide.notes_slide.notes_text_frame.text = (
+                f"Slide {slide_number}: {title_text}. Present the displayed figures as deterministic outputs from the verified run; "
+                "use the workbook and reconciliation artifacts for definitions and detailed scope."
+            )
+        except (AttributeError, ValueError):
+            pass
     prs.save(path)
     return path

@@ -196,8 +196,8 @@ def detect_pii_columns(frame: pd.DataFrame) -> list[str]:
     return [item["column"] for item in pii_column_report(frame)]
 
 
-def _pseudonymous_id_columns(frame: pd.DataFrame, pii: list[str]) -> list[str]:
-    """Customer/user identifiers are pseudonymous personal data under GDPR-style regimes; disclose, do not hide."""
+def _retained_unmasked_identifier_columns(frame: pd.DataFrame, pii: list[str]) -> list[str]:
+    """Identify entity keys retained verbatim so the manifest can disclose that handling."""
     pattern = re.compile(r"(?:^|_)(?:customer|cust|client|user|member|patient|employee|account|subscriber)_?(?:id|key|no|number)(?:_|$)")
     return [str(c) for c in frame.columns if str(c) not in pii and pattern.search(snake_case(c))]
 
@@ -271,7 +271,7 @@ def apply_governance_outputs(
     # run_id alone is public (it is in file names and the manifest), so on its own it is a weak salt.
     salt, salt_source = pii_salt(run_id)
     pii_report = pii_column_report(frame)
-    pseudonymous_ids = _pseudonymous_id_columns(frame, pii_columns)
+    retained_unmasked_ids = _retained_unmasked_identifier_columns(frame, pii_columns)
     masked = frame.copy(deep=True)
 
     def _mask_any(value: object, s: str = salt) -> object:
@@ -341,9 +341,9 @@ def apply_governance_outputs(
          "business_rule": "PII excluded or protected in business handoff"}
         for column in pii_columns
     ] + [
-        {"column": column, "detection": "column-name", "kind": "pseudonymous-identifier",
-         "action": "retained_unmasked", "business_rule": "Pseudonymous ID kept for joins/RFM; treat as personal data and confirm lawful basis before sharing"}
-        for column in pseudonymous_ids
+        {"column": column, "detection": "column-name", "kind": "identifier-retained-unmasked",
+         "action": "retained_unmasked", "business_rule": "Identifier retained unmasked for joins/analysis; treat as personal data and confirm lawful basis before sharing"}
+        for column in retained_unmasked_ids
     ]
     pii_audit = pd.DataFrame(audit_rows, columns=["column", "detection", "kind", "action", "business_rule"])
     privacy_path = run_dir / "Privacy_&_PII_Audit.csv"
@@ -356,8 +356,14 @@ def apply_governance_outputs(
         "pipeline_version": "enterprise-governance-v1",
         "input_sha256": raw_checksums,
         "pii_columns": pii_columns,
-        "pseudonymous_id_columns": pseudonymous_ids,
-        "masking": {"method": "sha256-salted-truncated", "salt_source": salt_source},
+        # Deprecated field is empty: these identifiers are explicitly not pseudonymized.
+        "pseudonymous_id_columns": [],
+        "privacy_actions": {
+            **{str(column): "masked_or_hashed" for column in pii_columns},
+            **{str(column): "retained_unmasked" for column in retained_unmasked_ids},
+        },
+        "retained_unmasked_columns": retained_unmasked_ids,
+        "masking": {"method": "sha256-salted-truncated", "applies_to": pii_columns, "salt_source": salt_source},
         "raw_baseline_directory": "raw/",
         "row_count": int(len(frame)),
         "column_count": int(len(frame.columns)),
@@ -412,6 +418,8 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
         "matched_returns_credits": mt.get("matched_returns_value"),
         "unmatched_credit_notes": mt.get("unmatched_returns_value"),
         "net_merchandise_revenue": mt.get("net_merchandise_revenue"),
+        "primary_revenue_label": mt.get("primary_revenue_label"),
+        "primary_revenue_value": mt.get("primary_revenue_value"),
         "non_merchandise_shipping_fees": mt.get("shipping_fees_manual_adjustments"),
         "reconciliation_adjustment_rows": rc.get("reconciliation_adjustment_rows", 0),
         "eligible_minus_raw_net": None, "returns_netted": "UNKNOWN", "reconciliation_status": "NOT_VERIFIED",
@@ -455,6 +463,13 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
             row["returns_netted"] = "NO"
         elif mt.get("returns_netted") is None and not mt.get("returns_note") and abs(float(row["eligible_minus_raw_net"] or 0)) <= 0.01:
             row["returns_netted"] = "NOT_APPLICABLE"
+        for difference_key, bridge_name in (
+            ("net_reconciliation_difference", "gross merchandise - matched returns - unmatched credits = net merchandise"),
+            ("revenue_reconciliation_difference", "net merchandise + non-merchandise charges = net reconciled revenue"),
+        ):
+            difference = mt.get(difference_key)
+            if difference is not None and abs(float(difference)) >= 0.01:
+                problems.append(f"{bridge_name} difference is {float(difference):,.2f}")
         row["reconciliation_status"] = "FAIL" if problems else "PASS"
         row["status_reason"] = "; ".join(problems) if problems else (
             "Row counts tie out. " + (

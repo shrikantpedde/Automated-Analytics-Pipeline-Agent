@@ -83,9 +83,23 @@ type Run = {
     [key: string]: unknown;
   };
   files: OutputFile[];
+  exports_status?: "pending" | "running" | "completed" | "failed" | "building" | "ready";
   llm_calls?: number | null;
   domain_analysis?: { detected?: boolean; warnings?: string[] };
 };
+
+function exportsArePending(status?: string | null): boolean {
+  return status === "pending" || status === "running" || status === "building";
+}
+
+function ExportProgressBanner() {
+  return (
+    <div className="export-progress-banner" role="status" aria-live="polite">
+      <LoaderCircle className="spin" size={16} aria-hidden="true" />
+      <span>Generating interactive dashboard, visual charts, and office deliverables in background...</span>
+    </div>
+  );
+}
 
 type SchemaTable = {
   name: string;
@@ -108,6 +122,7 @@ type SchemaTable = {
 type Schema = {
   modelName?: string;
   factTable?: string;
+  cleanedColumnCount?: number;
   suggested_questions?: string[];
   tables?: SchemaTable[];
   relationships?: Array<{ from?: string; to?: string; left?: string; right?: string; [key: string]: unknown }>;
@@ -192,6 +207,19 @@ type DashboardData = {
 };
 
 type DashboardPayloadRecord = Record<string, string | number | boolean | null>;
+type DashboardRollup = {
+  periods: string[];
+  partial: boolean[];
+  dims: Array<{ key: string; label: string; values: string[] }>;
+  rows: number[][];
+  undated_rows: number[][];
+  missing_date_rows: number;
+  all_time_value: number | null;
+  all_time_rows: number;
+  order_unique: boolean;
+  grain: string;
+  has_time: boolean;
+};
 type DashboardPayload = {
   metadata: {
     generated_at: string;
@@ -201,6 +229,8 @@ type DashboardPayload = {
     data_source: string;
     currency_code: string;
     currency_symbol: string;
+    primary_revenue_label: string;
+    primary_revenue_value: number | null;
     kpi_definitions: Array<{ key: string; label: string; definition: string }>;
     caveats: string[];
   };
@@ -234,13 +264,14 @@ type DashboardPayload = {
     matrix_pairs?: Array<{ x: string; y: string; value: number }>;
   }>;
   records: DashboardPayloadRecord[];
+  rollup?: DashboardRollup;
 };
 
 function isDashboardPayload(value: unknown): value is DashboardPayload {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const payload = value as Record<string, unknown>;
   const keys = Object.keys(payload).sort();
-  if (keys.join(",") !== "charts,filters,kpis,metadata,records") return false;
+  if (!["charts,filters,kpis,metadata,records", "charts,filters,kpis,metadata,records,rollup"].includes(keys.join(","))) return false;
   const metadata = payload.metadata as Record<string, unknown> | null;
   const filters = payload.filters as Record<string, unknown> | null;
   const keyPattern = /^[a-z][a-z0-9_]*$/;
@@ -251,7 +282,7 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
     Object.keys(item).sort().join(",") === expected.slice().sort().join(",");
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)
     || !filters || typeof filters !== "object" || Array.isArray(filters)) return false;
-  if (!exactKeys(metadata, ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "currency_code", "currency_symbol", "kpi_definitions", "caveats"])
+  if (!exactKeys(metadata, ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "currency_code", "currency_symbol", "primary_revenue_label", "primary_revenue_value", "kpi_definitions", "caveats"])
     || typeof metadata.generated_at !== "string" || !Number.isFinite(Date.parse(metadata.generated_at))
     || typeof metadata.dataset_version !== "string"
     || !Number.isInteger(metadata.row_count_raw) || Number(metadata.row_count_raw) < 0
@@ -259,6 +290,8 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
     || typeof metadata.data_source !== "string"
     || typeof metadata.currency_code !== "string" || !/^[A-Z]{3}$/.test(metadata.currency_code)
     || typeof metadata.currency_symbol !== "string"
+    || typeof metadata.primary_revenue_label !== "string"
+    || !(metadata.primary_revenue_value === null || (typeof metadata.primary_revenue_value === "number" && Number.isFinite(metadata.primary_revenue_value)))
     || !Array.isArray(metadata.kpi_definitions) || !stringArray(metadata.caveats)) return false;
   if (!metadata.kpi_definitions.every((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
@@ -300,6 +333,24 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
       && chart.labels.length === chart.values.length
       && typeof chart.total_value === "number" && Number.isFinite(chart.total_value);
   })) return false;
+  if (payload.rollup !== undefined) {
+    if (!payload.rollup || typeof payload.rollup !== "object" || Array.isArray(payload.rollup)) return false;
+    const rollup = payload.rollup as Record<string, unknown>;
+    const rollupKeys = ["periods", "partial", "dims", "rows", "undated_rows", "missing_date_rows", "all_time_value", "all_time_rows", "order_unique", "grain", "has_time"];
+    if (!exactKeys(rollup, rollupKeys) || !stringArray(rollup.periods)
+      || !Array.isArray(rollup.partial) || !rollup.partial.every((item) => typeof item === "boolean")
+      || !Array.isArray(rollup.dims) || !Array.isArray(rollup.rows) || !Array.isArray(rollup.undated_rows)
+      || !rollup.rows.every(numberArray) || !rollup.undated_rows.every(numberArray)
+      || !Number.isInteger(rollup.missing_date_rows) || !Number.isInteger(rollup.all_time_rows)
+      || !numberOrNull(rollup.all_time_value) || typeof rollup.order_unique !== "boolean"
+      || typeof rollup.grain !== "string" || typeof rollup.has_time !== "boolean") return false;
+    if (!rollup.dims.every((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      const dim = item as Record<string, unknown>;
+      return exactKeys(dim, ["key", "label", "values"])
+        && typeof dim.key === "string" && typeof dim.label === "string" && stringArray(dim.values);
+    })) return false;
+  }
   if (!Array.isArray(payload.records)) return false;
   return payload.records.every((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
@@ -496,6 +547,14 @@ export default function App() {
       setDashboardPayloadError("");
       return;
     }
+    if (exportsArePending(run.exports_status)) {
+      setDashboardData(null);
+      setDashboardPayload(null);
+      setDashboardError("");
+      setDashboardPayloadError("");
+      setDashboardBusy(false);
+      return;
+    }
     let cancelled = false;
     setDashboardBusy(true);
     setDashboardError("");
@@ -524,7 +583,7 @@ export default function App() {
       setDashboardPayloadError("");
     }
     return () => { cancelled = true; };
-  }, [run?.run_id, run?.files?.length]);
+  }, [run?.run_id, run?.files?.length, run?.exports_status]);
 
   useEffect(() => {
     setChartGroup("All");
@@ -652,11 +711,12 @@ export default function App() {
     const refreshCompletedRun = async (jobId: string, runId: string) => {
       try {
         const status = await api<{ exports_status?: string }>("/api/jobs/" + jobId);
-        if (status.exports_status === "ready") {
+        const exportState = status.exports_status === "ready" ? "completed" : status.exports_status;
+        if (exportState === "completed" || exportState === "failed") {
           clearJobPolls();
           const refreshed = await api<Run>("/api/runs/" + encodeURIComponent(runId));
-          setRun((current) => current?.run_id === runId ? refreshed : current);
-        } else if (status.exports_status === "building") {
+          setRun((current) => current?.run_id === runId ? { ...refreshed, exports_status: exportState } : current);
+        } else if (exportState === "pending" || exportState === "running" || exportState === "building") {
           scheduleJobPoll(() => void refreshCompletedRun(jobId, runId));
         }
       } catch {
@@ -666,11 +726,12 @@ export default function App() {
 
     const poll = async (jobId: string) => {
       try {
-        const job = await api<{ status: string; message: string; result?: Run; exports_status?: string }>("/api/jobs/" + jobId);
+        const job = await api<{ status: string; phase?: string; message: string; result?: Run; exports_status?: string }>("/api/jobs/" + jobId);
         setRunMessage(job.message);
         if (job.status === "completed" && job.result) {
           clearJobPolls();
-          setRun(job.result);
+          const exportState = job.exports_status || job.result.exports_status || "completed";
+          setRun({ ...job.result, exports_status: exportState as Run["exports_status"] });
           setPreview(null);
           setPreviewFile("");
           setPreviewPage(1);
@@ -679,7 +740,9 @@ export default function App() {
           setShowUpload(false);
           setView("overview");
           setBusy(false);
-          if (job.exports_status === "building") void refreshCompletedRun(jobId, job.result.run_id);
+          if (exportsArePending(exportState) || exportState === "ready" || exportState === "failed") {
+            void refreshCompletedRun(jobId, job.result.run_id);
+          }
           return;
         }
         if (job.status === "failed") {
@@ -825,6 +888,11 @@ export default function App() {
   // Schema loader
   useEffect(() => {
     if (!run) return;
+    if (exportsArePending(run.exports_status)) {
+      setSchema(null);
+      setSchemaBusy(false);
+      return;
+    }
     let cancelled = false;
     setSchemaBusy(true);
     api<Schema>("/api/runs/" + encodeURIComponent(run.run_id) + "/model-schema")
@@ -832,7 +900,7 @@ export default function App() {
       .catch(() => { if (!cancelled) setSchema(null); })
       .finally(() => { if (!cancelled) setSchemaBusy(false); });
     return () => { cancelled = true; };
-  }, [run]);
+  }, [run?.run_id, run?.exports_status]);
 
   const tableRows = useMemo(() => {
     if (!run?.quality?.tables) return [];
@@ -961,19 +1029,22 @@ export default function App() {
   const reconciliationBridge = useMemo(() => {
     const audit = (run?.quality?.dataset_reconciliation || {}) as Record<string, unknown>;
     const totals = (audit.metric_totals || {}) as Record<string, unknown>;
-    const counts = (audit.row_counts || {}) as Record<string, unknown>;
     const entries = [
       ["Gross", totals.gross_sales_value ?? totals.raw_normalized_total],
-      ["After deduplication", totals.after_deduplication_total ?? counts.rows_after_deduplication],
-      ["Quarantined", counts.business_rule_quarantined_rows ?? counts.quarantined_rows],
-      ["Matched returns", totals.matched_returns_value],
-      ["Unmatched credits", totals.unmatched_returns_value],
-      ["Net business metric", totals.net_revenue_value ?? totals.all_eligible_revenue],
+      ["Deduplicated", totals.after_deduplication_total],
+      ["Quarantined", totals.quarantined_metric_value],
+      ["Matched Returns", totals.matched_returns_value],
+      ["Unmatched Credits", totals.unmatched_returns_value],
+      [String(totals.primary_revenue_label || "Net Revenue"), totals.primary_revenue_value ?? totals.net_revenue_value ?? totals.all_eligible_revenue],
     ].filter(([, value]) => value !== undefined && value !== null);
     return entries as Array<[string, number | string]>;
   }, [run]);
-  const profileTables = Object.entries(run?.quality.tables || {});
-  const profiledColumnCount = profileTables.reduce((total, [, table]) => total + (table.columns?.length || 0), 0);
+  const bridgeCurrencyCode = dashboardPayload?.metadata.currency_code || "USD";
+  const bridgeCurrencySymbol = dashboardPayload?.metadata.currency_symbol || "$";
+  const factSchemaTable = schema?.tables?.find((table) => table.name === schema.factTable);
+  const profiledColumnCount = schema?.cleanedColumnCount
+    ?? factSchemaTable?.columns?.filter((column) => !isInternalFieldName(column.name)).length
+    ?? 0;
 
   const totalBytes = files.reduce((total, file) => total + file.size, 0);
   const tooLarge = files.some((file) => file.size > 200 * 1024 * 1024);
@@ -1573,7 +1644,7 @@ export default function App() {
                         {reconciliationBridge.map(([label, value], index) => (
                           <div className="reconciliation-bridge-step" key={label}>
                             <span>{label}</span>
-                            <strong>{n(value)}</strong>
+                            <strong>{formatBridgeCurrency(value, bridgeCurrencyCode, bridgeCurrencySymbol)}</strong>
                             {index < reconciliationBridge.length - 1 && <ArrowRight size={14} aria-hidden="true" />}
                           </div>
                         ))}
@@ -1582,6 +1653,7 @@ export default function App() {
                   )}
 
                   {/* Visual Analysis Artifacts if any */}
+                  {exportsArePending(run.exports_status) && <ExportProgressBanner />}
                   {chartFiles.length > 0 && (
                     <Card className="panel visual-analysis" style={{ marginBottom: 14 }}>
                       <PanelTitle
@@ -1684,6 +1756,7 @@ export default function App() {
               {view === "deliverables" && (
                 <Deliverables
                   run={run}
+                  exportsStatus={run.exports_status}
                   recipient={recipient}
                   setRecipient={(value) => {
                     setRecipient(value);
@@ -1959,17 +2032,26 @@ function finiteNumber(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function formatPreviewValue(value: string | null | undefined): string {
+function formatPreviewValue(value: string | null | undefined, columnName = ""): string {
   if (value == null || value === "") return "";
   if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return value;
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return value;
+  if (/(?:^|[^a-z0-9])(?:id|identifier|uuid|guid|key|sku|code|reference|ref|number)(?:$|[^a-z0-9])/i.test(columnName)
+    && Number.isInteger(parsed)) return String(parsed);
   const hasFractionalPrecision = /[.e]/i.test(value.trim());
   if (!hasFractionalPrecision) return value;
   return new Intl.NumberFormat("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(parsed);
+}
+
+function formatBridgeCurrency(value: number | string, code: string, symbol: string): string {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return String(value);
+  const amount = Math.abs(parsed).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${parsed < 0 ? "−" : ""}${symbol || code}${amount}`;
 }
 
 function formatAnalyticValue(value: number, unit = "") {
@@ -2032,10 +2114,11 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
     ? retention === null ? null : Math.max(0, Math.min(100, retention * 100))
     : Math.max(0, Math.min(100, healthScore <= 1 ? healthScore * 100 : healthScore));
   const healthLabel = healthPercent === null ? "Not available" : `${healthPercent.toFixed(1)}%`;
+  const qualityGatePassed = ["PASS", "GREEN"].includes(String(run.gate_status || "").trim().toUpperCase());
 
   const kpis: Array<{ label: string; value: string; subtitle: string; trend?: string }> = [
     { label: "Rows analyzed", value: new Intl.NumberFormat("en-US").format(run.rows_kept), subtitle: `${new Intl.NumberFormat("en-US").format(run.rows_in)} source rows`, trend: healthPercent === null ? undefined : `${healthLabel} retained` },
-    { label: "Data quality", value: healthLabel, subtitle: run.gate_status === "PASS" ? "Quality gate passed" : `Quality gate ${run.gate_status.toLowerCase()}`, trend: run.gate_status === "PASS" ? "On target" : "Review" },
+    { label: "Data quality", value: healthLabel, subtitle: qualityGatePassed ? "Quality gate passed" : `Quality gate ${run.gate_status.toLowerCase()}`, trend: qualityGatePassed ? "On target" : "Review" },
     { label: "Tables analyzed", value: new Intl.NumberFormat("en-US").format(run.table_count), subtitle: "Source tables processed" },
     { label: "Missing values handled", value: data ? new Intl.NumberFormat("en-US").format(data.missing_values_handled) : "Loading", subtitle: "Imputation checks recorded" },
   ];
@@ -2225,7 +2308,9 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
         </div>
       </div>
       {error && <Notice tone="error" message={error} />}
-      <ExecutiveDashboard runId={run.run_id} />
+      {exportsArePending(run.exports_status)
+        ? <ExportProgressBanner />
+        : <ExecutiveDashboard key={`${run.run_id}:${run.exports_status || "complete"}`} runId={run.run_id} />}
       {!payload && payloadError && !data && (
         <p className="dashboard-payload-status" role="status">Interactive payload unavailable for this run: {payloadError}</p>
       )}
@@ -2245,7 +2330,10 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
                     {query.rows.slice(0, 8).map((row, index) => <tr key={`${query.id}-${index}`}>{query.columns.map((column) => {
                       const value = row[column];
                       const numeric = finiteNumber(value);
-                      const display = numeric === null ? String(value ?? "—") : new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(numeric);
+                      const isIdentifier = /(?:^|[^a-z0-9])(?:id|identifier|uuid|guid|key|sku|code|reference|ref|number)(?:$|[^a-z0-9])/i.test(column);
+                      const display = numeric === null ? String(value ?? "—") : isIdentifier && Number.isInteger(numeric)
+                        ? String(numeric)
+                        : new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(numeric);
                       return <td key={column} title={display}>{display}</td>;
                     })}</tr>)}
                   </tbody></table></div>
@@ -2279,8 +2367,8 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
                 <DashboardChartFrame title={cohortRows.length ? "Cohort / RFM segments" : "Segment distribution"} subtitle={cohortRows.length ? `${cohortRows.length} measured segments` : "Top observed values by the selected dimension"} hide={!cohortRows.length && !breakdownData.length}>
                   <ResponsiveContainer width="100%" height={240}><BarChart data={(cohortRows.length ? cohortRows : breakdownData).slice(0, 8)} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 12 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={120} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), cohortRows.length ? "Entities" : "Metric value"]} /><Bar dataKey="value" fill="var(--accent-purple)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer>
                 </DashboardChartFrame>
-                <DashboardChartFrame title="Correlation & outliers" subtitle="Exceptions flagged in the analysis" hide={!exceptionData.length && !correlationChart}>
-                  {exceptionData.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 6, 0, 0]} /></BarChart></ResponsiveContainer> : correlationChart ? <DashboardChartImage src={chartImage(correlationChart)} alt="Correlation & outliers" /> : <DashboardEmptyChart busy={busy} text="No correlation or outlier measures were flagged." />}
+              <DashboardChartFrame title={exceptionData.length ? "Exceptions and outliers" : "Correlation matrix"} subtitle={exceptionData.length ? "Detected measures requiring review" : "Pearson correlation across the profiled measures"} hide={!exceptionData.length && !correlationChart}>
+                  {exceptionData.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 7, 7, 6]} /></BarChart></ResponsiveContainer> : correlationChart ? <DashboardChartImage src={chartImage(correlationChart)} alt="Pearson correlation matrix" /> : <DashboardEmptyChart busy={busy} text="No correlation measures were available." />}
                 </DashboardChartFrame>
                 <DashboardChartFrame title="Top performers" subtitle="Leading measured segments or retained tables" hide={!topPerformers.length && !topPerformersChart}>
                   {topPerformers.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={topPerformers} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer> : topPerformersChart ? <DashboardChartImage src={chartImage(topPerformersChart)} alt="Top performers" /> : null}
@@ -2964,7 +3052,7 @@ function DataModelBox({
               <div className="fact-footer-cols">
                 {factTable.columns && factTable.columns.length > 5
                   ? `+${factTable.columns.length - 5} more business fields`
-                  : "Analytical star grain"}
+                  : "Denormalized analytical grain"}
               </div>
             </div>
           </div>
@@ -2972,7 +3060,7 @@ function DataModelBox({
 
         <div className="model-meta-col">
           <span>{rels.length > 0 ? `${rels.length} validated join${rels.length === 1 ? "" : "s"}` : "single-table"}</span>
-          <span>star schema</span>
+          <span>{rels.length > 0 ? "validated relational model" : "denormalized analytical mart"}</span>
           <button className="text-button" style={{ marginTop: 6 }} onClick={goModel}>
             Schema details <ArrowRight size={12} />
           </button>
@@ -3059,7 +3147,7 @@ function MasterTablePreview({
                     const isId = cIdx === 0 || col.toLowerCase().includes("id");
                     return (
                       <td key={col}>
-                        {isId ? <span className="order-badge">{val || "—"}</span> : (val == null || val === "" ? "—" : formatPreviewValue(val))}
+                        {isId ? <span className="order-badge">{val || "—"}</span> : (val == null || val === "" ? "—" : formatPreviewValue(val, col))}
                       </td>
                     );
                   })}
@@ -3177,7 +3265,7 @@ function PreviewPanel({
                       const value = row[column];
                       return (
                         <td key={column} title={value ?? ""}>
-                          {value == null || value === "" ? "" : formatPreviewValue(value)}
+                          {value == null || value === "" ? "" : formatPreviewValue(value, column)}
                         </td>
                       );
                     })}
@@ -3397,9 +3485,10 @@ function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; bu
 
 // ── Deliverables & Email Component ───────────────────────────────────────────
 function Deliverables({
-  run, recipient, setRecipient, email, send
+  run, exportsStatus, recipient, setRecipient, email, send
 }: {
   run: Run;
+  exportsStatus?: string;
   recipient: string;
   setRecipient: (value: string) => void;
   email: EmailState;
@@ -3427,6 +3516,7 @@ function Deliverables({
 
   return (
     <div className="stack">
+      {exportsArePending(exportsStatus) && <ExportProgressBanner />}
       {/* Email Card */}
       <Card className="panel email-card">
         <div className="email-title">
@@ -3707,7 +3797,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
                   <tr key={index}>
                     {(data.columns || []).filter((column) => !isGenericColumnHeader(column)).map((column) => {
                       const value = row[column];
-                      return <td key={column} title={value ?? ""}>{value == null || value === "" ? "" : formatPreviewValue(value)}</td>;
+                      return <td key={column} title={value ?? ""}>{value == null || value === "" ? "" : formatPreviewValue(value, column)}</td>;
                     })}
                   </tr>
                 ))}

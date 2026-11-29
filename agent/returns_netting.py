@@ -136,7 +136,10 @@ def apply_return_netting(
         return summary, pd.DataFrame()
     qty_ref, rid_ref = qi(cols["qty"]), qi(_ROW_ID)
     rev_ref = qi(rev_col) if rev_col else None
-    gross = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)), 0) FROM {qi(table)}").fetchall()[0][0]) if rev_ref else None
+    table_columns = [str(row[0]) for row in con.execute(f"DESCRIBE {qi(table)}").fetchall()]
+    revenue_class = next((name for name in table_columns if _norm(name) == "agentrevenueclass"), None)
+    merchandise_filter = f" FILTER (WHERE {qi(revenue_class)} = 'merchandise')" if revenue_class else ""
+    gross = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
     gross_units = float(con.execute(f"SELECT COALESCE(SUM({qty_ref}), 0) FROM {qi(table)}").fetchall()[0][0] or 0)
 
     con.register("_dp_matches_df", matches)
@@ -153,13 +156,14 @@ def apply_return_netting(
     ).df()
     if audit.empty:
         unmatched = float(plan["reversal_value"])
-        final_net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)), 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
+        final_net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
+        adjustment_rows = _append_unmatched_credit_adjustment(con, table, rev_col, unmatched)
         summary.update({
             "applied": True, "gross_sales": gross, "matched_returns": 0.0,
             "matched_net_revenue": gross, "net_revenue": final_net, "sale_rows_fully_reversed": 0,
             "sale_rows_partially_reversed": 0, "matched_reversal_units": 0.0,
             "reversal_value": plan["reversal_value"], "unmatched_returns": unmatched,
-            "unmatched_adjustment_rows": 0,
+            "unmatched_adjustment_rows": adjustment_rows,
             "net_after_all_credits": (final_net - unmatched) if final_net is not None else None, "largest_reversals": [],
         })
         return summary, audit
@@ -186,11 +190,12 @@ def apply_return_netting(
     if rev_ref:
         sets.append(f"{rev_ref} = CASE WHEN {qty_ref} > 0 THEN {rev_ref} * (({qty_ref} - m.reversed_qty) / {qty_ref}) ELSE {rev_ref} END")
     con.execute(f"UPDATE {qi(table)} SET {', '.join(sets)} FROM _dp_matches m WHERE CAST({rid_ref} AS BIGINT) = m.rid")
-    matched_net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)), 0) FROM {qi(table)}").fetchall()[0][0]) if rev_ref else None
+    matched_net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
     matched_value = (gross - matched_net) if gross is not None and matched_net is not None else None
     matched_units = float(audit["reversed_quantity"].sum())
     unmatched = max(0.0, plan["reversal_value"] - (matched_value or 0.0))
-    net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)), 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
+    net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
+    adjustment_rows = _append_unmatched_credit_adjustment(con, table, rev_col, unmatched)
     audit["reversed_value"] = audit["reversed_quantity"] * audit["unit_price"].fillna(0.0)
     top = audit.sort_values("reversed_value", ascending=False).head(5)
     summary.update({
@@ -198,7 +203,7 @@ def apply_return_netting(
         "gross_sales": gross, "gross_units": gross_units, "matched_returns": matched_value,
         "matched_net_revenue": matched_net, "net_revenue": net,
         "reversal_value": plan["reversal_value"], "unmatched_returns": unmatched,
-        "unmatched_adjustment_rows": 0, "net_after_all_credits": (net - unmatched) if net is not None else None,
+        "unmatched_adjustment_rows": adjustment_rows, "net_after_all_credits": (net - unmatched) if net is not None else None,
         "matched_reversal_units": matched_units, "reversal_units": plan["reversal_units"],
         "sale_rows_fully_reversed": full_rows, "sale_rows_partially_reversed": int(len(audit) - full_rows), "rows_removed": full_rows,
         "largest_reversals": [

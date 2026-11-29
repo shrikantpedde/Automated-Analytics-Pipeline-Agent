@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import pandas as pd
@@ -43,6 +44,8 @@ class PackageContext:
     domain: str = ""
     business_context: str = ""               # Optional free-text business context for LLM synthesis
     audit: dict[str, Any] = field(default_factory=dict)
+    dashboard_cube: dict[str, Any] | None = field(default=None, repr=False)
+    dashboard_cube_lock: Lock = field(default_factory=Lock, repr=False)
 
     @property
     def currency(self) -> dict[str, Any] | None:
@@ -97,16 +100,18 @@ class PackageContext:
             cur = self.currency
             if metric_totals.get("returns_netted") and metric_totals.get("gross_sales_value") is not None:
                 gross_v, matched_v = float(metric_totals["gross_sales_value"]), float(metric_totals.get("matched_returns_value") or 0)
-                net_v, unm_v = float(metric_totals.get("net_revenue_value") or 0), float(metric_totals.get("unmatched_returns_value") or 0)
+                net_v = float(metric_totals.get("net_revenue_value") or 0)
+                pre_credit = float(metric_totals.get("net_before_unmatched_credits_value") or net_v)
+                unm_v = float(metric_totals.get("unmatched_returns_value") or 0)
                 bridge_net = float(metric_totals.get("net_after_all_credits_value") or net_v)
                 lines.append(
-                    f"Revenue bridge: Gross Sales {money_text(gross_v, cur)} - Matched Cancellations / Returns "
-                    f"{money_text(matched_v, cur)} - Unmatched Credit Notes {money_text(unm_v, cur)} = "
+                    f"Revenue bridge: Gross Merchandise Sales {money_text(gross_v, cur)} - Matched Merchandise Returns "
+                    f"{money_text(matched_v, cur)} - Unmatched Merchandise Credits {money_text(unm_v, cur)} = "
                     f"Net Merchandise Revenue {money_text(bridge_net, cur)}."
                 )
                 lines.append(
                     f"Unmatched returns / credits with no traceable original sale: {money_text(unm_v, cur)}; "
-                    f"Net Revenue before unmatched credits: {money_text(net_v, cur)}."
+                    f"Net merchandise before unmatched-credit adjustment: {money_text(pre_credit, cur)}."
                 )
                 for item in (metric_totals.get("largest_reversals") or [])[:1]:
                     lines.append(
@@ -117,6 +122,11 @@ class PackageContext:
                 lines.append(f"Returns not netted: {metric_totals['returns_note']} Revenue shown is gross of returns.")
             if metric_totals.get("all_eligible_revenue") is not None:
                 lines.append(f"All-eligible revenue: {money_text(float(metric_totals['all_eligible_revenue']), cur)}.")
+            if metric_totals.get("primary_revenue_value") is not None:
+                lines.append(
+                    f"Canonical primary revenue: {metric_totals.get('primary_revenue_label') or 'Primary Metric'} = "
+                    f"{money_text(float(metric_totals['primary_revenue_value']), cur)}."
+                )
             if metric_totals.get("net_merchandise_revenue") is not None:
                 lines.append(
                     f"Net merchandise revenue: {float(metric_totals['net_merchandise_revenue']):,.2f}; "

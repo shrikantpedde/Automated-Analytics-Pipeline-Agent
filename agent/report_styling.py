@@ -381,9 +381,11 @@ def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iter
         elif name == "Heading 1":
             style.paragraph_format.space_before = Pt(18)
             style.paragraph_format.space_after = Pt(10)
+            style.paragraph_format.keep_with_next = True
         elif name == "Heading 2":
             style.paragraph_format.space_before = Pt(12)
             style.paragraph_format.space_after = Pt(8)
+            style.paragraph_format.keep_with_next = True
 
     document.add_heading(sanitize_for_docx(title), 0)
     image_paths = [Path(item) for item in images]

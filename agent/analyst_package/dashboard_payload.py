@@ -26,16 +26,19 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
     "properties": {
         "metadata": {
             "type": "object",
-            "required": ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "currency_code", "currency_symbol", "kpi_definitions", "caveats"],
+            "required": ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "cleaned_column_count", "data_source", "currency_code", "currency_symbol", "primary_revenue_label", "primary_revenue_value", "kpi_definitions", "caveats"],
             "additionalProperties": False,
             "properties": {
                 "generated_at": {"type": "string", "format": "date-time"},
                 "dataset_version": {"type": "string"},
                 "row_count_raw": {"type": "integer", "minimum": 0},
                 "row_count_clean": {"type": "integer", "minimum": 0},
+                "cleaned_column_count": {"type": "integer", "minimum": 0},
                 "data_source": {"type": "string"},
                 "currency_code": {"type": "string", "pattern": "^[A-Z]{3}$"},
                 "currency_symbol": {"type": "string"},
+                "primary_revenue_label": {"type": "string"},
+                "primary_revenue_value": {"type": ["number", "null"]},
                 "kpi_definitions": {"type": "array", "items": {"$ref": "#/$defs/kpi_definition"}},
                 "caveats": {"type": "array", "items": {"type": "string"}},
             },
@@ -59,6 +62,7 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
                 "additionalProperties": {"type": ["string", "number", "boolean", "null"]},
             },
         },
+        "rollup": {"$ref": "#/$defs/dashboard_cube"},
     },
     "$defs": {
         "kpi_definition": {
@@ -106,6 +110,25 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
                 "labels": {"type": "array", "items": {"type": "string"}},
                 "values": {"type": "array", "items": {"type": "number"}},
                 "total_value": {"type": "number"},
+            },
+        },
+        "dashboard_cube": {
+            "type": "object",
+            "required": ["periods", "partial", "dims", "rows", "undated_rows", "missing_date_rows", "all_time_value", "all_time_rows", "order_unique", "grain", "has_time"],
+            "additionalProperties": False,
+            "properties": {
+                "periods": {"type": "array", "items": {"type": "string"}},
+                "partial": {"type": "array", "items": {"type": "boolean"}},
+                "dims": {"type": "array", "items": {"type": "object", "required": ["key", "label", "values"], "additionalProperties": False,
+                    "properties": {"key": {"type": "string"}, "label": {"type": "string"}, "values": {"type": "array", "items": {"type": "string"}}}}},
+                "rows": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                "undated_rows": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                "missing_date_rows": {"type": "integer", "minimum": 0},
+                "all_time_value": {"type": ["number", "null"]},
+                "all_time_rows": {"type": "integer", "minimum": 0},
+                "order_unique": {"type": "boolean"},
+                "grain": {"type": "string"},
+                "has_time": {"type": "boolean"},
             },
         },
     },
@@ -157,8 +180,12 @@ def _number(value: Any) -> float | None:
 
 
 def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
-    """Create the exact five-key payload after validating its complete schema."""
+    """Create the schema-validated payload with full rollups and bounded row samples."""
     frame = ctx.frame
+    # The portable payload carries the same full-data aggregate cube as the HTML
+    # dashboard. Bounded records remain only a drill-down preview.
+    from .dashboard_html import build_cube
+    full_rollup = build_cube(ctx)
     fields = ctx.analysis.fields
     source_columns = [
         column for column in ctx.safe_columns
@@ -351,21 +378,43 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                 })
 
     caveats = list(dict.fromkeys([*ctx.audit_lines(), *ctx.assumptions]))
+    ts_series = (ctx.analysis.timeseries or {}).get("series") if isinstance(ctx.analysis.timeseries, dict) else None
+    if isinstance(ts_series, pd.DataFrame) and not ts_series.empty and "partial" in ts_series.columns and fields.date in frame.columns:
+        partial_periods = [str(period) for period, is_partial in ts_series["partial"].items() if bool(is_partial)]
+        if partial_periods:
+            latest_partial = partial_periods[-1]
+            observed_dates = parse_dates(frame[fields.date], utc=True).dropna()
+            if not observed_dates.empty:
+                last_observed = observed_dates.max()
+                observed_period = str(last_observed.tz_localize(None).to_period(ctx.analysis.timeseries.get("grain", "M")))
+                if observed_period == latest_partial:
+                    caveats.append(
+                        f"Partial-period coverage: {latest_partial} has observations through {last_observed.strftime('%Y-%m-%d')}; "
+                        "do not compare its raw total with a complete month without adjustment."
+                    )
     if ctx.analysis.sampled:
         caveats.append("Dashboard records represent the repeatable analysis sample, not the full source population.")
     if records_sampled:
         caveats.append(f"The drill-down table shows an evenly spaced sample of {len(records):,} of {len(frame):,} cleaned rows; "
                        "KPIs and charts are computed from all cleaned rows.")
     source_name = ", ".join(Path(name).name for name in ctx.input_files) or "Uploaded dataset"
+    metric_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    primary_revenue_label = str(metric_totals.get("primary_revenue_label") or (f"Primary Metric: {fields.metric}" if fields.metric else "Primary Metric"))
+    primary_revenue_value = _number(metric_totals.get("primary_revenue_value"))
+    if primary_revenue_value is None:
+        primary_revenue_value = current
     payload = {
         "metadata": {
             "generated_at": _utc_timestamp(ctx.generated_at),
             "dataset_version": str(ctx.run_id),
             "row_count_raw": int(ctx.source_row_count or len(frame)),
             "row_count_clean": int(len(frame)),
+            "cleaned_column_count": int(len(frame.columns)),
             "data_source": source_name,
             "currency_code": str((ctx.currency or {}).get("code") or "USD"),
             "currency_symbol": str((ctx.currency or {}).get("symbol") or "$"),
+            "primary_revenue_label": primary_revenue_label,
+            "primary_revenue_value": primary_revenue_value,
             "kpi_definitions": definitions,
             "caveats": caveats,
         },
@@ -373,6 +422,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         "kpis": kpis,
         "charts": charts,
         "records": records,
+        "rollup": full_rollup,
     }
 
     errors = sorted(Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(payload),

@@ -59,10 +59,10 @@ _DATE_NAME_TOKENS = {"date", "datetime", "time", "timestamp"}
 # domain score just because a header contains several similar words.
 _DOMAIN_CONCEPTS: dict[str, tuple[tuple[str, ...], ...]] = {
     "retail": (
-        ("basket", "cart", "merchandise", "product", "sku", "store", "retail"),
+        ("basket", "cart", "merchandise", "product", "sku", "stock", "store", "retail"),
         ("quantity", "qty", "unit", "units", "item"),
         ("discount", "promotion", "return", "refund", "coupon"),
-        ("order", "purchase", "sales", "sale"),
+        ("invoice", "order", "purchase", "sales", "sale"),
     ),
     "saas": (
         ("subscription", "recurring", "mrr", "arr", "saas"),
