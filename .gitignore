@@ -31,3 +31,6 @@ sample_data/
 data/aggregated/
 
 data/
+
+credentials.json
+*.duckdb

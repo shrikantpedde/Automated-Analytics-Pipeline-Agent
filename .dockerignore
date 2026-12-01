@@ -28,3 +28,10 @@ frontend/coverage
 *.tmp
 pip-unpack-*
 pip-metadata-*
+
+.env
+credentials.json
+*.duckdb
+work/
+outputs/
+.venv/
