@@ -25,3 +25,5 @@ pip-metadata-*/
 # Frontend
 frontend/node_modules/
 frontend/.pnpm-store/
+
+sample_data/
