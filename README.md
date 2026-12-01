@@ -1,193 +1,224 @@
-# DataPilot AI — Data Analytics & BI Agent
+# Automated Analytics Pipeline Agent
 
-DataPilot AI turns CSV, Excel, and multi-file ZIP uploads into an auditable analysis pack: cleaned data and quarantine logs, business metrics, charts, reports, SQL, a reproducible notebook, and interactive HTML/Excel dashboards.
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![DuckDB](https://img.shields.io/badge/Engine-DuckDB%20%2B%20Parquet-FFF000?logo=duckdb&logoColor=black)](https://duckdb.org/)
+[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![React + TypeScript](https://img.shields.io/badge/Frontend-React%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Test Suite](https://img.shields.io/badge/Pytest-650%20Tests%20Verified-2EA44F?logo=pytest&logoColor=white)](#verification--test-suite)
 
-## Architecture
+**An autonomous, schema-agnostic data engineering, reconciliation, and executive analytics engine.**  
+Upload any raw single-file dataset, multi-sheet workbook, or multi-table relational directory—across **Retail, Finance/GL, SaaS, Healthcare, HR, Supply Chain, Telecom Churn, or Messy Surveys**—and automatically generate a fully reconciled, PII-governed **Lead Data Analyst deliverable suite** alongside a guardrailed **Text-to-SQL Q&A interface**.
 
-```mermaid
-flowchart LR
-    U[React upload UI] --> A[FastAPI run API]
-    A --> I[Safe ingestion and schema profiling]
-    I --> D[DuckDB joins, quality checks, large-file scans]
-    D --> C[Clean tables and quarantined rows]
-    C --> M[Metrics, segments, cohorts, anomaly checks]
-    M --> R[PDF and DOCX reports with charts]
-    M --> H[Interactive HTML dashboard]
-    M --> X[Formula-driven Excel dashboard]
-    C --> V[Data Vault and Hive Parquet outputs]
-    R --> Z[Validated ZIP deliverables]
-    H --> Z
-    X --> Z
-    V --> Z
-```
+---
 
-The React app runs on Vite; FastAPI stages uploads, runs the pipeline, reports progress, and serves previews and downloads. DuckDB is used for file profiling and joins, while pandas-based analysis runs on a bounded sample when inputs exceed the in-memory analysis limit. For recognized e-commerce data, the package adds translated category rankings, price/freight economics, delivery/review comparisons, RFM, and cohort retention. Other domains use detected dates, measures, entities, and dimensions rather than Olist-only field names.
+## Why This Is Not Another "Chat With Your CSV" Wrapper
 
-## Run locally (Windows)
+Most AI data tools dump raw rows into an LLM prompt, hallucinate aggregations, double-count dirty joins, and break past 50,000 rows. **Automated Analytics Pipeline Agent** separates **deterministic computation** from **natural-language interaction**:
 
-Use Python 3.11 or 3.12 and Node.js 20 or newer.
+| Dimension | Typical AI CSV Chatbots | Automated Analytics Pipeline Agent |
+| :--- | :--- | :--- |
+| **Core Computation** | LLM guesses math from small row samples | **100% deterministic DuckDB + Python engine** (`0` LLM calls in batch) over full multi-million-row datasets |
+| **Multi-Sheet & Multi-Table** | Blindly concatenates or crashes on multiple files | Classifies **temporal partitions** (union with lineage) vs. **relational star/snowflake schemas** (`1:1` / `N:1` joins) and **hard-blocks `M:N` fanout** |
+| **Accounting & Data Hygiene** | Ignores duplicates, cancellations, subtotals, and returns | Cross-sheet & within-sheet deduplication, quarantine logs, FIFO/latest-prior-sale return netting, and **penny-exact reconciliation bridges** |
+| **Statistical Rigor** | Reports misleading trends on incomplete trailing months | Auto-detects **partial-period cutoffs**, runs like-for-like YoY/MoM, and reports **effect sizes** ($\epsilon^2$, Cohen's $d$) alongside $p$-values |
+| **Privacy & Security** | Leaks emails, phone numbers, and IDs into charts/prompts | **Fail-closed PII detection & masking** across sidecars, logs, charts, and reports; AST-validated read-only SQL sandbox |
+| **Deliverables** | A single chat box | **25+ boardroom-ready artifacts**: PDF reports, 14-slide PPTX deck, formula-driven Excel dashboard, Power BI DAX/M kit, SQL, and Jupyter Notebook |
 
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-Copy-Item .env.example .env
-Push-Location frontend
-npm ci
-Pop-Location
-.\start_dev.bat
-```
+---
 
-Open `http://127.0.0.1:5173`. Upload one or more CSV/Excel files or a ZIP, watch the run progress, inspect the generated analysis, then download individual outputs or the deliverables ZIP. LLM providers are optional; keep API keys in `.env` and use the deterministic summary fallback when no provider is configured.
+## Universal Dataset Coverage (Schema-Agnostic by Design)
 
-## Run the complete app in Docker
+The semantic profiler infers column roles (`measure`, `dimension`, `event_time`, `entity_id`, `transaction_id`, `status`, `pii`, `geographic`) dynamically—with **zero hardcoded column names** and **zero domain leakage**:
 
-With Docker Desktop and the Compose plugin installed, build and start the single-container frontend/API stack from the repository root:
+- **Multi-Sheet & Multi-Million-Row Retail / E-Commerce:** Unions overlapping temporal sheets with `source_sheet` lineage, segregates non-merchandise charges (shipping, manual adjustments), matches customer+SKU returns, and computes RFM, cohort retention, whale concentration, and market basket rules.
+- **Multi-Table Relational & Star-Schema Warehouses:** Discovers single and composite keys across separate CSV/Parquet/Excel tables, audits orphan foreign-key rates, validates `1:1` and `N:1` joins, and blocks `M:N` Cartesian fanout before metrics are computed.
+- **Finance & General Ledger (GL):** Preserves signed debits/credits and accounting negatives without corrupting ledger totals through retail cancellation rules.
+- **SaaS & Subscription Billing:** Computes MRR/ARR movements, expansion/contraction bridges, and cohort retention without imposing physical SKU assumptions.
+- **Customer Churn, HR Attrition & Healthcare:** Evaluates target rates, cohort/segment drivers, hypothesis tests, and feature importance with strict non-monetary guards (never attaching currency symbols to counts, rates, or vitals).
+- **Supply Chain, Operations & Dirty Surveys:** Normalizes mixed date formats (`YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY`, ISO-8601) without `NaT` collapse, strips Excel subtotal/footnote rows to prevent double-counting, and masks free-text/contact PII.
 
-```powershell
-docker compose up --build
-```
+---
 
-Open `http://localhost:8787`. FastAPI serves the compiled React app and API from the same origin; DuckDB runs in-process. Generated runs and DuckDB staging files persist in the `datapilot-outputs` and `datapilot-work` named volumes. Set `LLM_PROVIDER` and the corresponding provider key in the shell or `.env` before starting to enable LLM summaries. Stop the stack with `Ctrl+C`, or run `docker compose down` (named output volumes remain available).
+## End-to-End Architecture
 
-CLI self-check and batch run:
-
-```powershell
-python main.py --self-test
-python main.py --input-dir "C:\path\to\olist-csv-folder" --output-dir outputs
-```
-
-Run the complete test suite from the repository root:
-
-```powershell
-pytest
-```
-
-Execute a generated notebook from its run directory after installing the notebook dependencies in `requirements.txt`:
-
-```powershell
-jupyter nbconvert --to notebook --execute --inplace analysis_notebook.ipynb
-```
-
-## Verified Golden Outputs
-
-### Olist E-Commerce Dataset (Full Pipeline Run)
-
-A complete end-to-end run on the Brazilian Olist dataset (~100K orders, ~113K order items, 5 tables) produces **60 verified deliverables** in `examples/olist_golden_output/`:
-
-| Deliverable | Description | Verification |
-|-------------|-------------|--------------|
-| `analysis_workbook.xlsx` | Multi-tab Excel: executive summary, KPIs, trend, segments, correlations, customer analytics, insights, recommendations, data-quality, reconciliation | ✅ Opens in Excel, formulas recalc |
-| `interactive_dashboard.html` | Self-contained HTML: filters, hover tooltips, table views, light/dark, print | ✅ Opens in any browser |
-| `executive_presentation.pptx` | Stakeholder deck: headline, KPIs, trend, segments, DQ, recommendations, next steps | ✅ Native editable PPTX charts |
-| `excel_interactive_dashboard.xlsx` | Interactive Excel: period + 4 segment dropdowns, SUMIFS-driven KPI/trend/segment charts, domain tabs | ✅ Filters recalc in Excel |
-| `executive_insight_report.pdf` | Written executive report: answer-first, key numbers, findings with evidence, charts, ranked recommendations, caveats | ✅ PDF renders correctly |
-| `business_report.pdf` / `.docx` | Full business report with profiling, cleaning, EDA, methodology, charts | ✅ 100% DQ score |
-| `chart_trend.png` | Publication-quality trend (300 DPI): GMV by Month with partial-period handling | ✅ Fixed: no diagonal line, single legend, proper title case |
-| `chart_segment_1_customer_state.png` | Horizontal bar: GMV by Customer State (top 10) | ✅ Clean labels, values shown |
-| `chart_segment_2_month.png` | Horizontal bar: GMV by Month (top 10) | ✅ Clean labels, values shown |
-| `category_revenue.csv` | Category revenue with Revenue_Share_Pct summing to **100.00%** (zero-discrepancy) | ✅ Strict law enforced |
-| `reconciliation_report.csv` | 6 independent tie-out checks | ✅ **ALL CHECKS PASS** |
-| `analysis_queries.sql` | DuckDB SQL reproducing every headline number | ✅ Auditable |
-| `analysis_notebook.ipynb` | Commented Jupyter notebook, re-runnable on `master_analytics.csv` | ✅ Executable |
-| `deliverables.zip` | 60 files, 59 MB, SHA-256 manifest | ✅ CRC valid, no temp files |
-
-**Key KPIs from the golden run:**
-- **Total GMV:** R$ 13.49M
-- **Orders:** 98,199 (distinct order_id)
-- **Customers:** 94,983 (distinct customer_unique_id)
-- **Data Quality:** 100.0/100 (GREEN) after cleaning
-- **Reconciliation:** ALL CHECKS PASS
-- **Grain Detection:** "order grain" correctly identified (order_id present in analysis frame)
-
-### Non-Olist Dataset Test (Generic Sales)
-
-A non-Olist dataset (40 orders, 8 customers, 3 categories, 5 months) produces **41 deliverables** in `outputs/non_olist_test/` with:
-- **Reconciliation:** ALL CHECKS PASS
-- **Data Quality:** 100.0/100 (GREEN)
-- Dynamic field detection works correctly (metric=`price`, date=`order_purchase_timestamp`, dimensions=`category`, `customer_state`, `month`)
-
-## Analysis and Safeguards
-
-- **Semantic role detection** — comments, coordinates, bounded ratings, and lifecycle status fields avoid inappropriate numeric, IQR, or segment-concentration checks.
-- **Quarantine, don't drop** — invalid business-rule rows are flagged into quarantine with row-level reasons; data-health and cleaning summaries are emitted.
-- **Join cardinality validation** — plausible keys discovered and validated before dimension joins to limit row fanout.
-- **Partial period handling** — incomplete boundary periods are marked, excluded from MoM/YoY/anomaly maths, and shown with dashed connectors to nearest complete neighbor.
-- **LLM grounding** — numeric claims in generated summaries validated against deterministic computed facts; unverifiable claims fall back to rules-based summary.
-- **Data Vault + Hive Parquet** — hub/link/satellite metadata and year/month/day partitions where dates are available.
-- **Evidence-based findings** — recommendations with no supported operational lever are suppressed.
-
-## Deliverables
-
-Each run folder under `outputs/` contains generated files. Depending on available fields and input shape, these include:
-
-- `analysis_summary.json`, `advanced_metrics.csv`, `analysis_queries.sql`, `analysis_notebook.ipynb`
-- `business_report.pdf` / `.docx`, executive summary, profile and cleaning/quality reports, with generated charts
-- `interactive_dashboard.html` and `excel_interactive_dashboard.xlsx`
-- cleaned tables, `quarantined_rows.csv`, a data dictionary, model schema/lineage, and Hive Parquet exports
-- a manifest-backed ZIP containing the deliverables for download
-
-The Excel dashboard uses formula-driven filter controls, `SUMIFS`, KPI cards, conditional formatting, native Excel charts, and separate domain analysis tabs. It is designed to recalculate in Excel when the dropdown filters change. Excel's native PivotTable and Slicer objects are not currently generated; the filter controls provide the same interactive slice-and-dice workflow without a pivot cache.
-
-## Chart Quality (Fixed Bugs)
-
-The following chart bugs were fixed and verified:
-
-| Bug | Before | After |
-|-----|--------|-------|
-| Giant diagonal dashed line | Single line connecting all partials across full x-range | Each partial connects individually to nearest complete neighbor |
-| Duplicate legend entries | "Partial period" shown N times | Only first partial gets label; rest use `_nolegend_` |
-| Incorrect title casing | "Gmv by Month" | "GMV by Month" (acronyms preserved: GMV, KPI, ROI, etc.) |
-
-## Example Analytical Visuals
-
-The panels below are chart previews from the verified Olist golden run:
-
-[Open the self-contained interactive dashboard example](examples/olist_golden_output/interactive_dashboard.html) in a browser. It embeds its chart data and JavaScript and works without a CDN or external requests.
-
-![Trend chart](examples/olist_golden_output/chart_trend.png)
-*Trend: GMV by Month with partial periods correctly connected (dashed) to adjacent complete months.*
-
-![Segment: Customer State](examples/olist_golden_output/chart_segment_1_customer_state.png)
-*Segment: GMV by Customer State — SP leads with 38% share.*
-
-![Segment: Month](examples/olist_golden_output/chart_segment_2_month.png)
-*Segment: GMV by Month — top periods highlighted.*
-
-![Distribution](examples/olist_golden_output/chart_distribution.png)
-*Distribution: price is highly skewed (skewness 7.9), median 74.99 vs mean 136.*
-
-![Category Revenue](examples/olist_golden_output/category_revenue.png)
-*Category revenue Pareto with share annotations.*
-
-## CI
-
-`.github/workflows/tests.yml` runs `pytest` on pushes and pull requests. Generated outputs and local configuration are excluded from source control; `.env.example` documents supported configuration without secrets.
-
-## Quick Verification Commands
-
-```bash
-# Self-test (synthetic data + pandas oracle)
-python main.py --self-test
-
-# Full Olist golden run
-python main.py --input-dir work/web_uploads/bd418b0f-1b31-4689-be89-33f7bcfb85d9/archive --output-dir outputs/olist_golden_run
-
-# Check reconciliation
-cat outputs/olist_golden_run/reconciliation_report.csv
-
-# Verify zero-discrepancy law
-python -c "import pandas as pd; df=pd.read_csv('outputs/olist_golden_run/category_revenue.csv'); print('Share sum:', df['Revenue_Share_Pct'].sum()); print('Revenue sum:', df['Total_Revenue'].sum())"
-
-# Verify chart_trend.png title
-python -c "
-from PIL import Image
-img = Image.open('outputs/olist_golden_run/chart_trend.png')
-print('Chart size:', img.size)
-"
+```text
++---------------------------------------------------------------------------------------------------+
+| 1. UNIVERSAL INGESTION & ENCODING ENGINE                                                          |
+|    CSV (UTF-8/16, CP1252, Latin-1, GBK, Shift-JIS, auto-delimiter) | XLSX/XLS | Parquet | JSON    |
++---------------------------------------------------------------------------------------------------+
+                                                 |
+                                                 v
++---------------------------------------------------------------------------------------------------+
+| 2. SEMANTIC PROFILER & MULTI-TABLE RELATIONSHIP ENGINE                                            |
+|    Role Inference | Temporal Partition Union vs. 1:1 / N:1 Relational Join | M:N Fanout Blocker   |
++---------------------------------------------------------------------------------------------------+
+                                                 |
+                                                 v
++---------------------------------------------------------------------------------------------------+
+| 3. ACCOUNTING HYGIENE, RECONCILIATION & PII GOVERNANCE                                            |
+|    Exact Dedup | Mixed-Date Parser | Business-Rule Quarantine | Return Netting | Fail-Closed PII  |
++---------------------------------------------------------------------------------------------------+
+                                                 |
+                                                 v
++---------------------------------------------------------------------------------------------------+
+| 4. DETERMINISTIC DUCKDB ANALYTICS & STATISTICAL ENGINE (ZERO HALLUCINATION)                       |
+|    Canonical KPIs | Partial-Period Like-for-Like YoY/MoM | Kruskal-Wallis / t-test + Effect Size  |
+|    MAD/IQR Outliers | RFM & Cohort Retention | Pareto Concentration | Market Basket Affinity    |
++---------------------------------------------------------------------------------------------------+
+                         |                                                 |
+                         v                                                 v
++-------------------------------------------------+   +---------------------------------------------+
+| 5A. 25+ EXECUTIVE & BI DELIVERABLES             |   | 5B. GUARDRAILED ASK AI (TEXT-TO-SQL)        |
+|  - PDF & DOCX Executive Reports + EDA           |   |  - Multi-Provider LLM Waterfall + Local     |
+|  - 14-Slide Executive PPTX + Speaker Notes      |   |    Deterministic Fallback                   |
+|  - Interactive React & Offline HTML Dashboards  |   |  - Read-Only DuckDB AST Sandbox             |
+|  - Formula-Driven Excel Workbook (.xlsx)        |   |  - Numeric Claim Verifier (Zero Fabrication)|
+|  - Power BI DAX + Power Query M Kit             |   +---------------------------------------------+
+|  - Reconciliation Report, Audit Logs, SQL, IPYNB|
++-------------------------------------------------+
 ```
 
 ---
 
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
+## Complete Output Pack (Lead Data Analyst Deliverables)
+
+Every completed run writes a self-contained, cross-reconciled deliverable bundle where **every chart, table, slide, and workbook cell ties back to the exact same canonical DuckDB metrics**:
+
+### 1. Executive Reports & Boardroom Presentations
+| Artifact | Description |
+| :--- | :--- |
+| `executive_insight_report.pdf` | Comprehensive management report with canonical KPIs, statistical proofs, segment drivers, risk quantification, and prioritized recommendations |
+| `executive_summary.pdf` | C-suite one-to-two page decision brief with headline findings and financial/operational impact |
+| `eda.pdf` | Technical Exploratory Data Analysis detailing schema profiling, distributions, hypothesis tests, outlier bounds, and relationship discovery |
+| `executive_report.docx` | Editable Microsoft Word executive report mirroring the canonical findings and audit caveats |
+| `executive_presentation.pptx` | 14-slide executive slide deck with high-DPI embedded visuals, clean callouts, and data-grounded speaker notes |
+
+### 2. Interactive Dashboards & Self-Service BI Kits
+| Artifact | Description |
+| :--- | :--- |
+| **Live React Web Workspace** | Interactive multi-tab analytics UI (Overview, Data Quality & Reconciliation, Segments & Cohorts, Visual Explorer, Deliverables, and Ask AI) |
+| `interactive_dashboard.html` | Zero-dependency, self-contained offline HTML dashboard powered by a bounded pre-aggregated OLAP cube |
+| `excel_interactive_dashboard.xlsx` | Multi-tab workbook with live dynamic Excel formulas (`SUMIFS`, `INDEX/MATCH`, dropdown slicers), cached values, reconciliation bridge, and domain tabs |
+| `powerbi_connector_kit/` | Ready-to-import Power BI package containing star-schema metadata, DAX measure definitions, and Power Query M ingestion scripts |
+| `visualizations.pdf` & `images/*.png` | Publication-grade, 300-DPI Matplotlib/Seaborn charts (time-series trends with partial-period exclusion, Pareto curves, distributions, cohort heatmaps) |
+
+### 3. Data Engineering, Audit, Governance & Reproducible Code
+| Artifact | Description |
+| :--- | :--- |
+| `reconciliation_report.md` | Line-by-line accounting bridge from raw ingested rows/totals to deduplicated, quarantined, return-netted canonical metrics (`33/33` automated checks) |
+| `cleaning_log.csv` | Sequential audit trail of every row removed, normalized, or quarantined with exact rule IDs and pre/post counts |
+| `data_issues_register.csv` | Severity-ranked data quality register with affected row counts, quantified metric impact, and remediation owners |
+| `data_dictionary.csv` & `kpi_definitions.csv` | Column-level lineage, semantic roles, null rates, additivity rules, and exact KPI formulas/denominators |
+| `quality_scorecard.json` & `pii_audit.json` | Machine-readable before/after data quality scorecard, release gate sign-off, and PII masking audit log |
+| `analysis.sql` & `analysis_notebook.ipynb` | Pure DuckDB SQL transformation script and executable, markdown-documented Jupyter Notebook reproducing the full analysis |
+| `00_README_deliverables_index.md` | Run manifest and executive index summarizing headline KPIs and linking every generated deliverable |
+
+---
+
+## Key Engineering & Statistical Guardrails
+
+1. **Multi-Table Join & Fanout Protection:** Automatically distinguishes temporal file partitions from relational dimension tables. Evaluates key uniqueness before joining and **hard-blocks many-to-many (`M:N`) joins** that would silently inflate sums.
+2. **Canonical Reconciliation Bridge:** Separates gross volume, exact duplicates, cancellations, non-positive anomalies, non-merchandise fees, and matched reversals so net metrics never suffer from silent row drops or plug rows.
+3. **Partial-Period & Effect-Size Discipline:** Trailing incomplete periods (e.g., a partial final month) are flagged and excluded from MoM/YoY/trend regressions. Large-sample hypothesis tests pair $p$-values with practical effect sizes ($\epsilon^2$, Cohen's $d$) so trivial noise is never misrepresented as business signal.
+4. **Zero-Hallucination Numeric Verification:** Both the batch narrative generator and live **Ask AI** endpoint validate every numeric token and currency claim against executed DuckDB query rows and verified run artifacts—failing closed to deterministic evidence if an unverified number is detected.
+
+---
+
+## Quickstart
+
+### 1. Local Setup (Windows / macOS / Linux)
+
+```bash
+# Clone the repository
+git clone https://github.com/shrikantpedde/Automated-Analytics-Pipeline-Agent.git
+cd Automated-Analytics-Pipeline-Agent
+
+# Create and activate a virtual environment
+python -m venv .venv
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+# macOS / Linux:
+# source .venv/bin/activate
+
+# Install Python dependencies
+pip install -r requirements.txt
+
+# Copy environment template and add optional LLM API keys
+cp .env.example .env
+```
+
+### 2. Build Frontend & Launch the Web Application
+
+```bash
+# Build the React + TypeScript frontend (if modifying UI)
+cd frontend
+npm install
+npm run build
+cd ..
+
+# Start the FastAPI server (do not use --reload during large dataset runs)
+uvicorn agent.api:app --host 127.0.0.1 --port 8000
+```
+
+Open **`[http://127.0.0.1:8000](http://127.0.0.1:8000)`** in your browser, upload any CSV, Excel workbook, Parquet, JSON, or ZIP archive, and download the complete deliverable pack.
+
+### 3. CLI Batch Execution (Headless Mode)
+
+```bash
+python main.py --input path/to/dataset.xlsx --output outputs/custom_run
+```
+
+### 4. Run with Docker
+
+```bash
+docker build -t automated-analytics-pipeline-agent .
+docker run -p 8000:8000 --env-file .env automated-analytics-pipeline-agent
+```
+
+---
+
+## Configuration & Multi-Provider LLM Waterfall
+
+The core batch analytics, reconciliation, charting, Excel, PDF, and PPTX pipeline runs **100% deterministically with zero API keys**. For interactive **Ask AI** natural-language querying, configure one or more providers in `.env`:
+
+```env
+# Primary / Secondary Hosted Providers (Automatic Model Rotation on 429/503)
+GROQ_API_KEY=your_groq_key
+GEMINI_API_KEY=your_gemini_key
+NVIDIA_API_KEY=your_nvidia_nim_key
+OPENAI_API_KEY=your_openai_key
+ANTHROPIC_API_KEY=your_anthropic_key
+
+# Optional Local Offline Provider
+OLLAMA_BASE_URL=http://localhost:11434
+```
+
+If all external LLM providers are unconfigured or rate-limited, Ask AI automatically degrades to a **local deterministic DuckDB SQL planner** backed by `data_dictionary.csv` and pre-computed run aggregates.
+
+---
+
+## Repository Structure
+
+```text
+Automated-Analytics-Pipeline-Agent/
+├── agent/                  # FastAPI routes, Ask AI Text-to-SQL sandbox, LLM router, numeric verifier
+├── src/                    # Core ingestion, semantic profiler, multi-table joiner, reconciler,
+│                           # statistical engine, chart/PDF/DOCX/PPTX/Excel/PowerBI builders
+├── frontend/               # React + TypeScript + Vite interactive analytics UI
+├── dashboard/              # Bounded OLAP cube & offline HTML dashboard generator
+├── tools/                  # CLI utilities, validation helpers, and packaging scripts
+├── tests/                  # 650 automated unit, integration, and end-to-end archetype tests
+├── main.py                 # CLI entrypoint for headless batch runs
+├── Dockerfile              # Production container build (FastAPI + built React UI)
+└── requirements.txt        # Locked Python dependencies
+```
+
+---
+
+## Verification & Test Suite
+
+The codebase is validated by **650 automated tests** covering multi-encoding ingestion, mixed date formats, accounting reconciliation bridges, star-schema joins, `M:N` fanout blocking, PII redaction, SQL injection defense, workbook formula integrity, and universal domain generalization (Retail, Finance GL, HR Attrition, SaaS Billing, Supply Chain, Healthcare, Churn, and Surveys):
+
+```bash
+pytest -q -p no:cacheprovider
+```
