@@ -29,3 +29,5 @@ frontend/.pnpm-store/
 sample_data/
 
 data/aggregated/
+
+data/
