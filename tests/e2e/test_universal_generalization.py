@@ -1,4 +1,4 @@
-"""Any-dataset regression: retail heuristics must never fire on non-retail data.
+﻿"""Any-dataset regression: retail heuristics must never fire on non-retail data.
 
 Finance/GL (negative postings), HR attrition, SaaS billing (free tier + credit notes) and supply chain (negative stock
 adjustments) are run end-to-end. Each must keep every source row and every signed amount, quarantine nothing for being
@@ -130,5 +130,6 @@ def test_no_internal_retail_class_column_and_package_integrity(archetype_run):
     _, _, _, run = archetype_run
     master = pd.read_csv(run / "master_analytics.csv")
     assert not any("revenue_class" in c.lower() for c in master.columns)
-    status = json.loads((run / "analyst_package_status.json").read_text())
+    status = json.loads((run / "analyst_package_status.json").read_text(encoding="utf-8"))
     assert not status.get("delivery_blocked"), status.get("warnings")
+
