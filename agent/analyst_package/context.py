@@ -110,7 +110,7 @@ class PackageContext:
                     f"Net Merchandise Revenue {money_text(bridge_net, cur)}."
                 )
                 lines.append(
-                    f"Unmatched returns / credits with no traceable original sale: {money_text(unm_v, cur)}; "
+                    f"Unmatched Merchandise Credits with no traceable original sale: {money_text(unm_v, cur)}; "
                     f"Net merchandise before unmatched-credit adjustment: {money_text(pre_credit, cur)}."
                 )
                 for item in (metric_totals.get("largest_reversals") or [])[:1]:

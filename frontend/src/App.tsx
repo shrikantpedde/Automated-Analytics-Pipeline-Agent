@@ -64,6 +64,7 @@ type Run = {
   run_id: string;
   created_at?: string;
   gate_status: string;
+  quality_badge?: { status: "PASS" | "REVIEW" | "FAIL"; label: string; reasons: string[] };
   quality_check_status?: string;
   quality_warnings?: string[];
   minimum_retention?: number;
@@ -426,12 +427,22 @@ const ext = (name: string) => "." + (name.split(".").pop() || "").toLowerCase();
 const n = (value: unknown) => Number.isFinite(Number(value)) ? new Intl.NumberFormat("en-US").format(Number(value)) : "Not available";
 const pct = (value: number | undefined | null) => Number.isFinite(Number(value)) ? (Number(value) * 100).toFixed(1) + "%" : "Not available";
 const size = (value: number) => value < 1048576 ? Math.round(value / 1024) + " KB" : (value / 1048576).toFixed(1) + " MB";
-const prettify = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
-const formatColumnHeader = (value: string) => value.split(/[\s_-]+/).filter(Boolean).map((part) => {
-  const token = part.toLowerCase();
-  if (["id", "gmv", "sku", "zip", "sql", "url", "api"].includes(token)) return token.toUpperCase();
-  return token.charAt(0).toUpperCase() + token.slice(1);
-}).join(" ");
+const ACRONYM_TOKENS = new Set(["id", "gmv", "sku", "zip", "sql", "url", "api", "dax", "csv", "pdf", "kpi", "rfm", "uk", "usa", "eu", "gbp", "usd", "eur", "ytd", "mtd", "yoy", "mom"]);
+const ROMAN_TOKENS = /^(?:ii|iii|iv|vi|vii|viii|ix|xi|xii)$/i;     // "online_retail_ii" -> "Online Retail II", never "Ii"
+const titleToken = (token: string) => {
+  const lower = token.toLowerCase();
+  if (ACRONYM_TOKENS.has(lower) || ROMAN_TOKENS.test(lower)) return lower.toUpperCase();
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+};
+const prettify = (value: string) => value.replaceAll("_", " ").split(/(\s+)/).map((part) => (/^\s+$/.test(part) || !part ? part : (/^[A-Z0-9]{2,}$/.test(part) ? part : titleToken(part)))).join("");
+const formatColumnHeader = (value: string) => value.split(/[\s_-]+/).filter(Boolean).map(titleToken).join(" ");
+// Whole-number identifiers must never show a float tail ("18102.0").
+const formatIdentifierValue = (value: unknown, columnName = ""): string => {
+  const text = value == null ? "" : String(value).trim();
+  if (/^-?\d+\.0+$/.test(text) && /(?:^|[^a-z0-9])(?:id|identifier|uuid|guid|key|sku|code|reference|ref|number|no)(?:$|[^a-z0-9])/i.test(columnName)) return text.replace(/\.0+$/, "");
+  return text;
+};
+const CURRENCY_SYMBOLS: Record<string, string> = { GBP: "£", EUR: "€", USD: "$", INR: "₹", JPY: "¥", BRL: "R$", CAD: "C$", AUD: "A$", CHF: "CHF ", CNY: "¥", MXN: "MX$", SEK: "kr ", NZD: "NZ$", ZAR: "R", SGD: "S$", AED: "AED " };
 
 const isGenericColumnHeader = (header: string): boolean => {
   if (!header) return false;
@@ -966,7 +977,7 @@ export default function App() {
       { id: "ingest", label: "Ingest", sub: `${tableCount} ${tableCount === 1 ? "file" : "files"} · ${n(run.rows_in)} rows`, icon: Upload, done: true },
       { id: "clean",  label: "Clean",  sub: dupsRemoved > 0 ? `${n(dupsRemoved)} duplicates removed` : `${n(run.rows_kept)} rows kept`, icon: Sparkles, done: true },
       { id: "join",   label: "Join",   sub: rels.length > 0 ? `${rels.length} ${rels.length === 1 ? "key" : "keys"} · ${pct(run.retention)} match` : "Single table grain", icon: ArrowLeftRight, done: true },
-      { id: "model",  label: "Model",  sub: hasDax ? "star schema · DAX" : "relational schema", icon: Layers, done: true },
+      { id: "model",  label: "Model",  sub: hasDax ? (rels.length > 0 ? "Star schema · DAX" : "Single Denormalized Fact · DAX") : (rels.length > 0 ? "Relational schema" : "Single denormalized fact"), icon: Layers, done: true },
       { id: "report", label: "Report", sub: fileExts.join(" · ") || `${run.files.length} deliverables`, icon: Database, done: true },
     ];
   }, [run]);
@@ -1029,6 +1040,11 @@ export default function App() {
   const reconciliationBridge = useMemo(() => {
     const audit = (run?.quality?.dataset_reconciliation || {}) as Record<string, unknown>;
     const totals = (audit.metric_totals || {}) as Record<string, unknown>;
+    const footed = Array.isArray(totals.revenue_bridge) ? (totals.revenue_bridge as Array<{ label?: string; amount?: number }>) : [];
+    if (footed.length > 0) {
+      // One footed bridge built by the backend: every step is signed and the last line is the canonical figure.
+      return footed.filter((step) => step.label && Number.isFinite(Number(step.amount))).map((step) => [String(step.label), Number(step.amount)] as [string, number | string]);
+    }
     const entries = [
       ["Gross", totals.gross_sales_value ?? totals.raw_normalized_total],
       ["Deduplicated", totals.after_deduplication_total],
@@ -1039,8 +1055,13 @@ export default function App() {
     ].filter(([, value]) => value !== undefined && value !== null);
     return entries as Array<[string, number | string]>;
   }, [run]);
-  const bridgeCurrencyCode = dashboardPayload?.metadata.currency_code || "USD";
-  const bridgeCurrencySymbol = dashboardPayload?.metadata.currency_symbol || "$";
+  // Currency comes from the run metadata (declared via DATAPILOT_CURRENCY or inferred from the data), never a hard-coded "$".
+  const bridgeCurrencyCode = String(dashboardPayload?.metadata.currency_code || run?.currency?.code || "").toUpperCase();
+  const bridgeCurrencySymbol = dashboardPayload?.metadata.currency_symbol || run?.currency?.symbol || CURRENCY_SYMBOLS[bridgeCurrencyCode] || "";
+  const qualityBadge: NonNullable<Run["quality_badge"]> = run?.quality_badge
+    ?? (["PASS", "GREEN"].includes(String(run?.gate_status || "").trim().toUpperCase())
+      ? { status: "PASS", label: "Quality gate passed", reasons: [] }
+      : { status: "REVIEW", label: `Quality: ${run?.gate_status ?? "UNKNOWN"}`, reasons: [] });
   const factSchemaTable = schema?.tables?.find((table) => table.name === schema.factTable);
   const profiledColumnCount = schema?.cleanedColumnCount
     ?? factSchemaTable?.columns?.filter((column) => !isInternalFieldName(column.name)).length
@@ -1367,11 +1388,12 @@ export default function App() {
 
                   <div className="hero-btns">
                     <button
-                      className={`hero-action-btn ${run.gate_status === "PASS" ? "hero-action-green" : "hero-action-amber"}`}
+                      className={`hero-action-btn ${qualityBadge.status === "PASS" ? "hero-action-green" : "hero-action-amber"}`}
                       onClick={() => setView("overview")}
+                      title={qualityBadge.reasons.length ? qualityBadge.reasons.join(" · ") : "Pipeline gate, QA audit and data-quality scorecard all pass"}
                     >
-                      {run.gate_status === "PASS" ? <Check size={14} /> : <AlertCircle size={14} />}
-                      {run.gate_status === "PASS" ? "Quality gate passed" : `Quality: ${run.gate_status}`}
+                      {qualityBadge.status === "PASS" ? <Check size={14} /> : <AlertCircle size={14} />}
+                      {qualityBadge.label}
                     </button>
 
                     <button className="hero-action-btn hero-action-outline" onClick={() => setView("dashboard")} title="View Interactive Dynamic Dashboard">
@@ -1532,7 +1554,7 @@ export default function App() {
                             <BarChart data={cleaningWaterfallData} layout="vertical" margin={{ top: 8, right: 24, left: 8, bottom: 6 }}>
                               <CartesianGrid stroke="var(--border-subtle)" horizontal={false} />
                               <XAxis type="number" domain={[0, "dataMax"]} tick={{ fill: "var(--text-secondary)", fontSize: 10 }} tickFormatter={(v) => formatAnalyticValue(Number(v))} axisLine={false} tickLine={false} />
-                              <YAxis type="category" dataKey="stage" tick={{ fill: "var(--text-primary)", fontSize: 10.5 }} axisLine={false} tickLine={false} width={132} />
+                              <YAxis type="category" dataKey="stage" interval={0} tick={{ fill: "var(--text-primary)", fontSize: 10.5 }} axisLine={false} tickLine={false} width={150} />
                               <Tooltip
                                 contentStyle={{ background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 11.5 }}
                                 formatter={(value: number | string | Array<number | string> | undefined) => {
@@ -1542,7 +1564,12 @@ export default function App() {
                               />
                               <Bar dataKey="range" radius={[0, 5, 5, 0]} maxBarSize={18}>
                                 {cleaningWaterfallData.map((_, index) => (
-                                  <Cell key={index} fill={index === 0 ? "var(--accent-purple)" : index === cleaningWaterfallData.length - 1 ? "var(--accent-green)" : "var(--accent-blue)"} />
+                                  <Cell
+                                    key={index}
+                                    fill={index === 0 ? "#8b7cf6" : index === cleaningWaterfallData.length - 1 ? "#22c55e" : index === 1 ? "#38bdf8" : "#f59e0b"}
+                                    stroke="rgba(255,255,255,0.35)"
+                                    strokeWidth={1}
+                                  />
                                 ))}
                               </Bar>
                             </BarChart>
@@ -1598,7 +1625,7 @@ export default function App() {
                                 axisLine={false}
                                 tickLine={false}
                               />
-                              <YAxis type="category" dataKey="shortName" tick={{ fill: "var(--text-primary)", fontSize: 10.5 }} axisLine={false} tickLine={false} width={132} />
+                              <YAxis type="category" dataKey="shortName" interval={0} tick={{ fill: "var(--text-primary)", fontSize: 10.5 }} axisLine={false} tickLine={false} width={132} />
                               <Tooltip
                                 contentStyle={{ background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 11.5 }}
                                 labelFormatter={(_label, items) => String(items?.[0]?.payload?.name || _label || "")}
@@ -1773,7 +1800,7 @@ export default function App() {
 
           <footer className="footer">
             <strong>DataPilot AI</strong>
-            <span>Local-first analytics workspace. DuckDB embedded engine & automated star schema.</span>
+            <span>Local-first analytics workspace. DuckDB embedded engine & automated semantic model.</span>
             <span>v1.0.0</span>
           </footer>
         </main>
@@ -2114,7 +2141,7 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
     ? retention === null ? null : Math.max(0, Math.min(100, retention * 100))
     : Math.max(0, Math.min(100, healthScore <= 1 ? healthScore * 100 : healthScore));
   const healthLabel = healthPercent === null ? "Not available" : `${healthPercent.toFixed(1)}%`;
-  const qualityGatePassed = ["PASS", "GREEN"].includes(String(run.gate_status || "").trim().toUpperCase());
+  const qualityGatePassed = (run.quality_badge?.status ?? (["PASS", "GREEN"].includes(String(run.gate_status || "").trim().toUpperCase()) ? "PASS" : "REVIEW")) === "PASS";
 
   const kpis: Array<{ label: string; value: string; subtitle: string; trend?: string }> = [
     { label: "Rows analyzed", value: new Intl.NumberFormat("en-US").format(run.rows_kept), subtitle: `${new Intl.NumberFormat("en-US").format(run.rows_in)} source rows`, trend: healthPercent === null ? undefined : `${healthLabel} retained` },
@@ -2840,7 +2867,7 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
             </div>
           </div>
           <div className="payload-records-table-wrap"><table><thead><tr>{columns.map((column) => <th key={column}>{column.replaceAll("_", " ")}</th>)}</tr></thead>
-            <tbody>{pageRows.map((row, rowIndex) => <tr key={`${page}-${rowIndex}`}>{columns.map((column) => <td key={column} title={String(row[column] ?? "")}>{String(row[column] ?? "—")}</td>)}</tr>)}</tbody>
+            <tbody>{pageRows.map((row, rowIndex) => <tr key={`${page}-${rowIndex}`}>{columns.map((column) => <td key={column} title={formatIdentifierValue(row[column], column)}>{formatIdentifierValue(row[column], column) || "—"}</td>)}</tr>)}</tbody>
           </table></div>
         </Card>
       </>}
@@ -3147,7 +3174,7 @@ function MasterTablePreview({
                     const isId = cIdx === 0 || col.toLowerCase().includes("id");
                     return (
                       <td key={col}>
-                        {isId ? <span className="order-badge">{val || "—"}</span> : (val == null || val === "" ? "—" : formatPreviewValue(val, col))}
+                        {isId ? <span className="order-badge">{formatIdentifierValue(val, col) || "—"}</span> : (val == null || val === "" ? "—" : formatPreviewValue(val, col))}
                       </td>
                     );
                   })}

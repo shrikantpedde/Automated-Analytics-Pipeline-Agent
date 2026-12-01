@@ -317,6 +317,11 @@ def _csv_safe(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+# Item-key detection must ignore separators: "stock_code", "Stock Code" and "StockCode" are the same column. Missing this
+# dropped the product Description column, so every product label silently fell back to its own code.
+_ITEM_KEY_RE = re.compile(r"(stockcode|itemcode|sku|productcode|itemid|productid|articleid)")
+
+
 def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool]:
     """Read a bounded, repeatable analysis sample through DuckDB.
 
@@ -334,7 +339,7 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
         """Get column list for analysis."""
         if described is not None:
             column_names = [str(column[0]) for column in described]
-            has_stock_code = any(re.search(r"(stockcode|itemcode|sku|productcode|itemid)", str(col[0]).casefold()) for col in described)
+            has_stock_code = any(_ITEM_KEY_RE.search(re.sub(r"[^a-z0-9]", "", str(col[0]).casefold())) for col in described)
             return [
                 str(column[0]) for column in described
                 if classify_column_role(str(column[0]), dtype=str(column[1])) != "free_text"
@@ -342,7 +347,7 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
             ] or column_names
         else:
             column_names = [str(column) for column in header.columns]
-            has_stock_code = any(re.search(r"(stockcode|itemcode|sku|productcode|itemid)", str(col).casefold()) for col in column_names)
+            has_stock_code = any(_ITEM_KEY_RE.search(re.sub(r"[^a-z0-9]", "", str(col).casefold())) for col in column_names)
             return [
                 str(column) for column in header.columns
                 if classify_column_role(str(column)) != "free_text"
@@ -1189,7 +1194,17 @@ def build_analyst_package(
         status["files"].append("qa_audit_report.json")
         if qa_result.get("overall") == "FAIL":
             status["warnings"].append("QA Gate FAILED: " + "; ".join(qa_result.get("summary", [])))
-            # Don't fail the whole package on QA failure, just warn
+    else:
+        status["warnings"].append("QA Gate DID NOT RUN (the audit crashed); the package is unverified.")
+    # A failed or crashed gate blocks delivery: the package is marked "partial", the ZIP download is refused and the
+    # e-mail/Drive job is refused (see agent/api.py). Set DATAPILOT_QA_BLOCKING=0 only for local debugging.
+    from .qa_gate import blocking_failures
+    qa_blocked = bool(blocking_failures(qa_result)) and os.getenv("DATAPILOT_QA_BLOCKING", "1").strip().lower() not in {"0", "false", "no"}
+    try:
+        from ..governance import apply_qa_result
+        apply_qa_result(run_dir, qa_result)
+    except Exception:  # pragma: no cover - governance sync must never hide the QA outcome itself
+        log.exception("could not propagate QA result into the sign-off / manifest")
 
     # Build final status dict for strict validation
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1211,6 +1226,11 @@ def build_analyst_package(
         "qa_audit": qa_result,
     }
 
+    if qa_blocked:
+        final_status["status"] = "partial"
+        final_status["delivery_blocked"] = True
+        final_status["warnings"].append("Delivery blocked: integrity checks failed (" + ", ".join(blocking_failures(qa_result)) + "). Fix them and re-run.")
+
     # Run existing verification
     verification = _verify_package(run_dir)
     final_status["verification"] = verification.model_dump()
@@ -1223,7 +1243,7 @@ def build_analyst_package(
         )
     elif final_status["failed"]:
         final_status["status"] = "partial"
-    else:
+    elif not qa_blocked:
         final_status["completion"] = "completed"
 
     # Enforce strict pydantic schema + deterministic sync check

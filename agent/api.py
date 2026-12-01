@@ -1242,6 +1242,41 @@ def _sanitize_public_payload(value: Any) -> Any:
     return value
 
 
+def _quality_badge(run_dir: Path, gate_status: Any, package_status: dict[str, Any]) -> dict[str, Any]:
+    """One header badge from the three quality signals: pipeline gate, package QA audit, data-quality scorecard.
+
+    FAIL  - an integrity check failed or delivery is blocked;  REVIEW - any other signal is not clean;  PASS - all clean.
+    """
+    from .analyst_package.qa_gate import blocking_failures
+
+    qa = (package_status or {}).get("qa_audit") or {}
+    reasons: list[str] = []
+    status = "PASS"
+    blocking = blocking_failures(qa) if qa else []
+    if (package_status or {}).get("delivery_blocked") or blocking:
+        status = "FAIL"
+        reasons.append("Integrity checks failed: " + (", ".join(blocking) or "delivery blocked"))
+    gate = str(gate_status or "UNKNOWN").strip().upper()
+    if gate not in {"PASS", "GREEN"}:
+        status = "REVIEW" if status == "PASS" else status
+        reasons.append(f"Pipeline quality gate: {gate}")
+    failed_checks = [name for name, check in (qa.get("checks") or {}).items() if (check or {}).get("status") not in (None, "PASS") and name not in blocking]
+    if failed_checks:
+        status = "REVIEW" if status == "PASS" else status
+        reasons.append("QA audit warnings: " + ", ".join(failed_checks))
+    try:
+        import pandas as _pd
+        scorecard = _pd.read_csv(run_dir / "data_quality_scorecard.csv")
+        rag = str(scorecard["rag_after"].iloc[0]).strip().upper() if "rag_after" in scorecard and len(scorecard) else ""
+        if rag and rag not in {"GREEN", "PASS"}:
+            status = "REVIEW" if status == "PASS" else status
+            reasons.append(f"Data-quality scorecard: {rag}")
+    except Exception:
+        pass
+    labels = {"PASS": "Quality gate passed", "REVIEW": "Quality: REVIEW", "FAIL": "Quality: FAIL"}
+    return {"status": status, "label": labels[status], "reasons": reasons}
+
+
 def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, Any]:
 
     quality = quality if quality is not None else (_read_json(run_dir / "quality_report.json", {}) or {})
@@ -1292,6 +1327,8 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
         "created_at": datetime.fromtimestamp(run_dir.stat().st_mtime, timezone.utc).isoformat(),
 
         "gate_status": quality.get("gate_status", manifest.get("gate_status", "UNKNOWN")),
+
+        "quality_badge": _quality_badge(run_dir, quality.get("gate_status", manifest.get("gate_status", "UNKNOWN")), package_status),
 
         "minimum_retention": quality.get("minimum_retention"),
 
@@ -3728,6 +3765,24 @@ def _run_email_job(email_job_id: str, run_id: str, run_dir: Path,
 
             )
 
+def _delivery_gate(run_dir: Path) -> str | None:
+    """Return a refusal message when the package QA gate has not passed (None = delivery allowed)."""
+    if os.getenv("DATAPILOT_ALLOW_UNVERIFIED_DELIVERY", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    path = run_dir / "analyst_package_status.json"
+    status = _read_json(path, {}) if path.is_file() else {}
+    if not isinstance(status, dict) or not status:
+        return "This run has no analyst_package_status.json, so its deliverables cannot be verified for delivery."
+    from .analyst_package.qa_gate import blocking_failures
+    qa = status.get("qa_audit") or {}
+    failed = blocking_failures(qa) if qa else ["qa_gate_did_not_run"]
+    if status.get("delivery_blocked") or status.get("status") == "failed" or failed:
+        return ("Delivery blocked: package integrity checks did not pass"
+                + (f" ({', '.join(failed)})" if failed else "")
+                + ". Review qa_audit_report.json and re-run before sending to stakeholders.")
+    return None
+
+
 @app.post("/api/runs/{run_id}/email", status_code=202)
 
 def email_run(run_id: str, request: EmailRequest) -> dict[str, str]:
@@ -3747,6 +3802,10 @@ def email_run(run_id: str, request: EmailRequest) -> dict[str, str]:
             status_code=503,
             detail="Email delivery is not configured. Set SMTP_USER and SMTP_PASS (a Google App Password) in .env, then restart the backend.",
         )
+
+    gate_message = _delivery_gate(run_dir)
+    if gate_message:
+        raise HTTPException(status_code=409, detail=gate_message)
 
     attachments = [
         path for path in run_dir.iterdir()

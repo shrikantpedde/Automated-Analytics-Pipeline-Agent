@@ -96,6 +96,50 @@ def currency_from_excel_formats(files: list[Path], max_rows: int = 40) -> dict[s
     return found
 
 
+_COUNTRY_CURRENCY = {
+    "united kingdom": "GBP", "uk": "GBP", "great britain": "GBP", "england": "GBP", "gb": "GBP",
+    "united states": "USD", "usa": "USD", "us": "USD", "united states of america": "USD",
+    "germany": "EUR", "france": "EUR", "spain": "EUR", "italy": "EUR", "netherlands": "EUR", "ireland": "EUR", "eire": "EUR",
+    "belgium": "EUR", "austria": "EUR", "portugal": "EUR", "finland": "EUR", "greece": "EUR",
+    "india": "INR", "brazil": "BRL", "canada": "CAD", "australia": "AUD", "japan": "JPY", "switzerland": "CHF",
+    "china": "CNY", "mexico": "MXN", "sweden": "SEK", "new zealand": "NZD", "south africa": "ZAR",
+    "singapore": "SGD", "united arab emirates": "AED", "uae": "AED",
+}
+
+
+def currency_from_dominant_country(parquet_path: Path | None, min_share: float = 0.75) -> dict[str, str] | None:
+    """Infer a currency from a country column dominated (>= 75 % of rows) by one country.
+
+    It is evidence, not proof, so confidence is "medium" and the source says exactly what was seen; a declared
+    ``DATAPILOT_CURRENCY`` or an explicit currency column/symbol always wins over it.
+    """
+    if not parquet_path or not Path(parquet_path).is_file():
+        return None
+    try:
+        import duckdb
+
+        con = duckdb.connect()
+        try:
+            columns = [row[0] for row in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{str(parquet_path).replace(chr(39), chr(39) * 2)}')").fetchall()]
+            for name in columns:
+                if "country" not in _tokens(name) and name.casefold() not in {"country", "nation"}:
+                    continue
+                quoted = '"' + name.replace('"', '""') + '"'
+                rows = con.execute(
+                    f"SELECT lower(trim(CAST({quoted} AS VARCHAR))) AS v, COUNT(*) AS n FROM read_parquet('{str(parquet_path).replace(chr(39), chr(39) * 2)}') "
+                    f"WHERE {quoted} IS NOT NULL GROUP BY 1 ORDER BY n DESC LIMIT 1").fetchall()
+                total = con.execute(f"SELECT COUNT({quoted}) FROM read_parquet('{str(parquet_path).replace(chr(39), chr(39) * 2)}')").fetchone()[0]
+                if rows and total and rows[0][1] / total >= min_share and rows[0][0] in _COUNTRY_CURRENCY:
+                    code = _COUNTRY_CURRENCY[rows[0][0]]
+                    return {"code": code, "locale": KNOWN_CODES[code], "symbol": CODE_SYMBOLS.get(code, code), "confidence": "medium",
+                            "source": f"the dominant country '{rows[0][0]}' ({rows[0][1] / total:.0%} of rows)"}
+        finally:
+            con.close()
+    except Exception:
+        return None
+    return None
+
+
 def detect_currency(
     parquet_path: Path | None, domain_id: str | None, semantic_profiles: dict[str, Any] | None, input_files: list[Path] | None,
 ) -> dict[str, str] | None:
@@ -109,6 +153,9 @@ def detect_currency(
     found = infer_currency_metadata(parquet_path, domain_id) if parquet_path else None
     if found:
         found.setdefault("confidence", "high")
+        return found
+    found = currency_from_dominant_country(parquet_path)
+    if found:
         return found
     symbol = ""
     try:

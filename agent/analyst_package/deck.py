@@ -1,6 +1,8 @@
 """Stakeholder deck (.pptx) with native, editable charts. Optional: needs python-pptx."""
 from __future__ import annotations
 
+import re
+
 from pathlib import Path
 
 from .context import PackageContext
@@ -29,6 +31,54 @@ def title_case_metric(text: str) -> str:
         else:
             result.append(w.capitalize())
     return " ".join(result)
+
+
+_NOTE_QUESTIONS = (
+    ("bridge", "Does the bridge foot? Every step carries a running total and the last line equals the canonical figure; any difference is flagged in the reconciliation report, not hidden."),
+    ("headline", "How is revenue defined? One canonical figure: gross merchandise sales less matched merchandise returns and unmatched merchandise credits; shipping, manual and fee lines are reported separately."),
+    ("summary", "Where does each number come from? kpi_definitions.csv and the Reconciliation tab give the formula, source columns and tie-out for every figure on this page."),
+    ("caveat", "Which caveat could change the decision? Name the one that touches the number you are quoting; the full register is in data_issues_register.csv."),
+    ("trend", "Is the latest month comparable? Partial trailing periods are excluded from growth, so only complete months drive the percentage change."),
+    ("pareto", "Are postage or manual lines in this ranking? No: non-merchandise lines are quarantined and reported separately, so every bar is a real product."),
+    ("cohort", "Is retention flattered? The opening cohort is left-censored, so quote the opening-cohort-adjusted Month-1 figure when comparing periods."),
+    ("recommend", "Who owns each action and how do we know it worked? Owners, KPIs and review dates are in the Recommendations tab."),
+    ("next", "What is the single decision needed today? Pick the first action, agree an owner and a date, and treat the rest as the backlog."),
+)
+
+
+def _write_speaker_notes(prs, ctx) -> None:
+    """Slide-specific talking points: message, what to say, numbers to quote, and the likely question with its answer."""
+    footer = "DataPilot AI"
+    for number, slide_obj in enumerate(prs.slides, start=1):
+        title, lines = "", []
+        for shape in slide_obj.shapes:
+            if getattr(shape, "has_text_frame", False):
+                text = shape.text_frame.text.strip()
+                if not text or text.startswith(footer):
+                    continue
+                if not title:
+                    title = text.split("\n")[0]
+                    continue
+                lines.extend(part.strip() for part in text.split("\n") if part.strip())
+            elif getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    lines.append(" | ".join(cell.text.strip() for cell in row.cells))
+        if not title:
+            title = f"Slide {number}"
+        numbers = []
+        for line in lines:
+            numbers.extend(re.findall(r"[£$€]?-?\d[\d,]*(?:\.\d+)?%?", line))
+        numbers = [token for token in dict.fromkeys(numbers) if len(re.sub(r"\D", "", token)) >= 2][:5]
+        say = [line[:150] + ("…" if len(line) > 150 else "") for line in lines[:4]]
+        question = next((q for key, q in _NOTE_QUESTIONS if key in title.casefold()), "What would change this conclusion? Point to the caveat that bounds the figure and to the reconciliation file that proves it.")
+        parts = [f"Slide {number} — {title}.", "Say: " + (" • ".join(say) if say else "Introduce the topic and the question the data was asked."),]
+        if numbers:
+            parts.append("Numbers to quote: " + ", ".join(numbers) + ".")
+        parts.append("If asked: " + question)
+        try:
+            slide_obj.notes_slide.notes_text_frame.text = "\n".join(parts)
+        except (AttributeError, ValueError):
+            pass
 
 
 def build_deck(path: Path, ctx: PackageContext) -> Path:
@@ -152,17 +202,20 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     _mt = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
     if _mt.get("returns_netted") and _mt.get("gross_sales_value") is not None:
         from ..currency import money_text, unit_statement
-        s = slide("Canonical revenue bridge", "Gross → deduplicated → quarantined → matched returns → unmatched credits → net revenue")
+        _steps = list(_mt.get("revenue_bridge") or [])
+        s = slide("Canonical revenue bridge", "Raw total → duplicates → ineligible rows → non-merchandise lines → gross → returns → net" if _steps else "Gross → matched returns → unmatched credits → net revenue")
         quarantine_value = _mt.get("quarantined_metric_value")
         primary_value = _mt.get("primary_revenue_value", _mt.get("net_after_all_credits_value", _mt.get("net_revenue_value")))
-        bridge = [
-            ("Gross", _mt.get("gross_sales_value")),
-            ("Deduplicated", _mt.get("after_deduplication_total")),
-            ("Quarantined", -abs(float(quarantine_value)) if quarantine_value is not None else None),
-            ("Matched Returns", -abs(float(_mt.get("matched_returns_value") or 0))),
-            ("Unmatched Credits", -abs(float(_mt.get("unmatched_returns_value") or 0))),
-            (str(_mt.get("primary_revenue_label") or "Net Revenue"), primary_value),
-        ]
+        if _steps:
+            # Footed bridge built once in revenue_bridge.py; every step is signed and carries a running total.
+            bridge = [(str(step["label"]), step["amount"]) for step in _steps]
+        else:
+            bridge = [
+                ("Gross", _mt.get("gross_sales_value")),
+                ("Matched Returns", -abs(float(_mt.get("matched_returns_value") or 0))),
+                ("Unmatched Credits", -abs(float(_mt.get("unmatched_returns_value") or 0))),
+                (str(_mt.get("primary_revenue_label") or "Net Revenue"), primary_value),
+            ]
         bridge = [(name, val) for name, val in bridge if val is not None]
         for i, (name, val) in enumerate(bridge):
             x = 0.45 + i * (12.45 / max(len(bridge), 1))
@@ -172,10 +225,12 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             box.fill.fore_color.rgb = rgb((0xE8, 0xF2, 0xFF) if i == len(bridge) - 1 else (0xF7, 0xF8, 0xFA))
             box.line.color.rgb = rgb((0xD9, 0xDE, 0xE5))
             tb(s, x + 0.08, 2.2, width - 0.28, 0.6, name, size=10, bold=True, color=MUTED)
-            amount_text = money_text(float(val), ctx.currency, decimals=2)
-            amount_size = 19 if len(amount_text) <= 12 else 15 if len(amount_text) <= 17 else 12
+            amount_text = money_text(float(val), ctx.currency, decimals=2).replace(" -", " \u2212").replace(" ", "\u00a0")   # no wrap between code and number
+            amount_size = (19 if len(amount_text) <= 12 else 15 if len(amount_text) <= 17 else 12) if len(bridge) <= 5 else (13 if len(amount_text) <= 12 else 10 if len(amount_text) > 16 else 11)
             tb(s, x + 0.08, 2.9, width - 0.28, 0.8, amount_text, size=amount_size, bold=True, color=NAVY)
         note = [f"\u2022 {unit_statement(ctx.currency)}"]
+        if _steps:
+            note.append("\u2022 Bridge foots to the cent." if _mt.get("revenue_bridge_foots") else f"\u2022 WARNING: bridge does not foot (difference {_mt.get('revenue_bridge_difference')}).")
         fees = _mt.get("shipping_fees_manual_adjustments")
         if fees is not None:
             note.append(f"\u2022 Non-merchandise fees / adjustments (separate): {money_text(float(fees), ctx.currency, decimals=2)}")
@@ -366,14 +421,14 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         tb(s, 8.3, 2.1, 4.6, 4.7, lines or ["No issues detected."], size=13)
 
     # 8 cohort / product Pareto visual
-    s = slide("Cohort retention & product Pareto", "Observed cohort retention and the products driving verified merchandise value")
+    s = slide("Product Pareto", "The products driving verified merchandise value (charge and bookkeeping lines excluded)")
     products = getattr(ctx, "product_revenue", None)
     if products is not None and not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
         prod = products.head(8)
         cd = CategoryChartData()
-        cd.categories = [str(value)[:28] for value in prod["Description"].iloc[::-1]]
+        cd.categories = [str(value)[:48] for value in prod["Description"].iloc[::-1]]
         cd.add_series("Merchandise revenue", [float(value or 0) for value in prod["Total Revenue"].iloc[::-1]])
-        graph = s.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(0.55), Inches(1.9), Inches(6.0), Inches(4.6), cd)
+        graph = s.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(0.6), Inches(1.9), Inches(12.1), Inches(4.5), cd)
         style_chart(graph.chart)
         graph.chart.has_title = False
         graph.chart.value_axis.tick_labels.number_format = "#,##0.00"
@@ -385,42 +440,55 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         sku_80 = attrs.get("skus_for_80pct")
         sku_total = attrs.get("total_skus")
         pareto_note = f"{int(sku_80):,} of {int(sku_total or 0):,} SKUs drive at least 80% of merchandise revenue." if sku_80 is not None else "Pareto is calculated on the full product table."
-        tb(s, 0.7, 6.45, 5.8, 0.35, pareto_note, size=10, color=MUTED)
+        tb(s, 0.7, 6.45, 11.8, 0.35, pareto_note, size=11, color=MUTED)
     else:
         tb(s, 0.7, 2.0, 5.7, 0.8, "No verified product-level revenue breakdown is available for this run.", size=15, color=MUTED)
 
+    # 8b cohort retention: every cohort, two side-by-side blocks so nothing is truncated
     retention = (cohort_payload.get("retention") or {}) if isinstance(cohort_payload, dict) else {}
     cohort_rows = retention.get("cohorts") if isinstance(retention.get("cohorts"), list) else []
     if cohort_rows:
-        shown_cohorts = cohort_rows[:7]
-        ages = range(3)
-        table = s.shapes.add_table(len(shown_cohorts) + 1, 5, Inches(6.8), Inches(1.95), Inches(5.9), Inches(0.48 * (len(shown_cohorts) + 1))).table
-        for j, header in enumerate(["Cohort", "Size", "M0", "M1", "M2"]):
-            table.cell(0, j).text = header
-            table.cell(0, j).text_frame.paragraphs[0].font.size = Pt(10)
-            table.cell(0, j).text_frame.paragraphs[0].font.bold = True
-        for i, item in enumerate(shown_cohorts, start=1):
-            table.cell(i, 0).text = str(item.get("cohort_month") or "")
-            table.cell(i, 1).text = f"{int(item.get('cohort_size') or 0):,}"
-            rates = item.get("retention_pct") or {}
-            for j, age in enumerate(ages, start=2):
-                value = rates.get(f"M{age}")
-                table.cell(i, j).text = "—" if value is None else f"{float(value):.1f}%"
-            for cell in table.rows[i].cells:
-                cell.text_frame.paragraphs[0].font.size = Pt(9)
-                cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-        if len(cohort_rows) > len(shown_cohorts):
-            tb(s, 6.9, 5.45, 5.7, 0.35, f"Showing {len(shown_cohorts)} of {len(cohort_rows)} cohorts; the workbook contains the full matrix.", size=9, color=MUTED)
         opening = retention.get("left_censored_opening_cohort")
-        if opening:
-            tb(s, 6.9, 5.85, 5.7, 0.6, f"Opening cohort {opening} is left-censored; interpret its baseline with care.", size=10, color=MUTED)
-        totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
-        if totals.get("matched_returns_value") is not None or totals.get("unmatched_returns_value") is not None:
-            tb(s, 6.9, 6.42, 5.7, 0.35,
-               f"Returns bridge: matched {fmt_num(totals.get('matched_returns_value') or 0, 2)}; unmatched credits {fmt_num(totals.get('unmatched_returns_value') or 0, 2)}.",
-               size=9, color=MUTED)
+        s = slide(f"Cohort retention — all {len(cohort_rows)} cohorts",
+                  "Share of each first-purchase cohort active in later months; the opening cohort is left-censored")
+        ages = (0, 1, 2, 3, 6, 12)
+        headers = ["Cohort", "Size"] + [f"M{age}" for age in ages]
+        half = (len(cohort_rows) + 1) // 2
+        blocks = [cohort_rows[:half], cohort_rows[half:]]
+        for block_index, block in enumerate(blocks):
+            if not block:
+                continue
+            left = 0.6 + block_index * 6.15
+            row_h = 0.3
+            table = s.shapes.add_table(len(block) + 1, len(headers), Inches(left), Inches(1.9), Inches(5.95), Inches(row_h * (len(block) + 1))).table
+            for j, header in enumerate(headers):
+                table.cell(0, j).text = header
+                table.cell(0, j).text_frame.paragraphs[0].font.size = Pt(9)
+                table.cell(0, j).text_frame.paragraphs[0].font.bold = True
+            for i, item in enumerate(block, start=1):
+                month = str(item.get("cohort_month") or "")
+                table.cell(i, 0).text = month + (" *" if opening and month == str(opening) else "")
+                table.cell(i, 1).text = f"{int(item.get('cohort_size') or 0):,}"
+                rates = item.get("retention_pct") or {}
+                for j, age in enumerate(ages, start=2):
+                    value = rates.get(f"M{age}")
+                    table.cell(i, j).text = "—" if value is None else f"{float(value):.1f}%"
+                table.rows[i].height = Inches(row_h)
+                for cell in table.rows[i].cells:
+                    cell.text_frame.paragraphs[0].font.size = Pt(8)
+                    cell.margin_top = cell.margin_bottom = Inches(0.02)
+                    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+        footnote = f"* {opening} is the opening cohort and is left-censored: its customers may have bought before the data starts. " if opening else ""
+        benchmarks = retention.get("benchmarks") or {}
+        adjusted = (benchmarks.get("month_1_excluding_opening_cohort") or {}).get("retention_pct") if isinstance(benchmarks, dict) else None
+        raw_m1 = (benchmarks.get("month_1") or {}).get("retention_pct") if isinstance(benchmarks, dict) else None
+        if adjusted is not None and raw_m1 is not None:
+            footnote += f"Month-1 retention: {float(raw_m1):.1f}% raw, {float(adjusted):.1f}% excluding the opening cohort. "
+        footnote += "— = not yet observed."
+        tb(s, 0.6, 6.3, 12.1, 0.6, footnote, size=10, color=MUTED)
     else:
-        tb(s, 6.9, 2.0, 5.6, 0.8, "Cohort retention was unavailable because the required entity and date evidence was not detected.", size=14, color=MUTED)
+        s = slide("Cohort retention", "Observed cohort retention by first-activity month")
+        tb(s, 0.9, 2.0, 11.5, 0.8, "Cohort retention was unavailable because the required entity and date evidence was not detected.", size=14, color=MUTED)
 
     # 9 recommendations
     s = slide("Recommended actions", "Prioritised by impact vs effort; owners and KPIs in the Recommendations tab")
@@ -455,15 +523,6 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         tb(s, 7.1, 2.4 + i * 0.9, 5.5, 0.72, f"• {step}", size=13)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    for slide_number, current_slide in enumerate(prs.slides, start=1):
-        try:
-            title_text = next((shape.text.strip() for shape in current_slide.shapes
-                               if getattr(shape, "has_text_frame", False) and shape.text.strip()), "Presentation summary")
-            current_slide.notes_slide.notes_text_frame.text = (
-                f"Slide {slide_number}: {title_text}. Present the displayed figures as deterministic outputs from the verified run; "
-                "use the workbook and reconciliation artifacts for definitions and detailed scope."
-            )
-        except (AttributeError, ValueError):
-            pass
+    _write_speaker_notes(prs, ctx)
     prs.save(path)
     return path

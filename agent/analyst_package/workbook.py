@@ -6,6 +6,7 @@ proves the totals tie out. Charts are native Excel charts, heat-maps are conditi
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from datetime import date, datetime, timezone
@@ -23,6 +24,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from .context import PackageContext
+from .xlsx_cache import add_cached_values, register_cached, registry_for
 from .engine import fmt_num, fmt_pct, include_headline_kpi, label, MONTHS
 from agent.insights import strategic_memo_fields
 
@@ -34,14 +36,32 @@ THIN = Side(style="thin", color="D9DEE5")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "Calibri"
 MAX_SAMPLE_ROWS = 1_000
+log = logging.getLogger(__name__)
 
 
-def _formula_cell(ws, row: int, col: int, formula: str, number_format: str | None = None) -> None:
-    """Write a trusted workbook formula (user text is always written via _put)."""
+def _formula_cell(ws, row: int, col: int, formula: str, number_format: str | None = None, cached: Any = None) -> None:
+    """Write a trusted workbook formula (user text is always written via _put).
+
+    ``cached`` is the value the formula evaluates to; it is written into the saved file so viewers that do not
+    recalculate (previews, mobile, pandas/openpyxl ``data_only``) show the number instead of a blank cell.
+    """
     cell = ws.cell(row=row, column=col, value=formula)
     cell.data_type = "f"
     if number_format:
         cell.number_format = number_format
+    if cached is not None:
+        register_cached(ws, cell.coordinate, cached)
+
+
+def _live_cached(value: Any, operation: str) -> float | None:
+    """Value of the single-cell formulas produced by ``_live_formula``."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return (number if number >= 0 else 0.0) if operation == "IF" else number
 
 
 def _formula_source(wb: Workbook, name: str, value: Any) -> int:
@@ -335,12 +355,17 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
         formula = _live_formula(wb, f"Executive Summary — {k['name']}", k.get("value"), operation=operation)
         if formula:
             fmt = "0.0%" if k.get("unit") == "ratio" else "#,##0" if k.get("unit") in {"count", "records"} else _currency_number_format(ctx) if k.get("unit") in {"amount", "currency"} else "#,##0.00"
-            _formula_cell(ws, row + 1, col, formula, fmt)
+            _formula_cell(ws, row + 1, col, formula, fmt, cached=_live_cached(k.get("value"), operation))
             ws.cell(row=row + 1, column=col).font = Font(name=FONT, size=18, bold=True, color=NAVY)
             ws.cell(row=row + 1, column=col).fill = PatternFill("solid", fgColor=LIGHT)
             ws.cell(row=row + 1, column=col).alignment = Alignment(horizontal="center", vertical="center")
         else:
-            _put(ws, row + 1, col, k["display"], bold=True, size=18, color=NAVY, fill=LIGHT, align="center")
+            _tile_value = _live_cached(k.get("value"), "SUM")
+            if _tile_value is not None:          # numeric cell + number format, not the display string
+                _put(ws, row + 1, col, _tile_value, bold=True, size=18, color=NAVY, fill=LIGHT, align="center")
+                ws.cell(row=row + 1, column=col).number_format = "0.0%" if k.get("unit") == "ratio" else "#,##0" if k.get("unit") in {"count", "records"} else _currency_number_format(ctx) if k.get("unit") in {"amount", "currency"} else "#,##0.00"
+            else:
+                _put(ws, row + 1, col, k["display"], bold=True, size=18, color=NAVY, fill=LIGHT, align="center")
         ws.cell(row=row, column=col + 1).fill = PatternFill("solid", fgColor=LIGHT)
         ws.cell(row=row + 1, column=col + 1).fill = PatternFill("solid", fgColor=LIGHT)
         ws.row_dimensions[row + 1].height = 30
@@ -391,6 +416,7 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
     r = _title(ws, "KPI Summary & Definitions", "Verified KPIs, full-dataset reconciliation, and customer-coverage caveats.")
     rows = []
     live_values: dict[str, tuple[Any, str]] = {}
+    numeric_values: dict[str, tuple[float, str]] = {}      # KPI -> (true numeric value, Excel number format)
     seen = set()
     for k in ctx.analysis.kpis:
         if not include_headline_kpi(k):
@@ -407,6 +433,13 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
         rows.append({"KPI": name, "Value": k["display"], "Definition": k["definition"], "Formula": k["formula"],
                      "Source columns": k["source_columns"], "Grain": k["grain"]})
         live_values.setdefault(name, (k.get("value"), "AVERAGE" if "avg" in str(k.get("key", "")).casefold() else "IF" if k.get("unit") == "ratio" else "SUM"))
+        try:
+            _num = float(k.get("value"))
+        except (TypeError, ValueError):
+            _num = None
+        if _num is not None and math.isfinite(_num):
+            _unit = k.get("unit")
+            numeric_values.setdefault(name, (_num, "0.0%" if _unit == "ratio" else _currency_number_format(ctx) if _unit in {"amount", "currency"} else "#,##0" if _unit in {"count", "records"} else "#,##0.00"))
     reconciliation = ctx.audit.get("dataset_reconciliation") or {}
     totals = reconciliation.get("metric_totals") or {}
     counts = reconciliation.get("row_counts") or {}
@@ -420,6 +453,7 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
             "Grain": "Full eligible dataset",
         })
         live_values[str(totals.get("primary_revenue_label") or "Primary Metric")] = (float(totals["primary_revenue_value"]), "SUM")
+        numeric_values[str(totals.get("primary_revenue_label") or "Primary Metric")] = (float(totals["primary_revenue_value"]), _currency_number_format(ctx))
     if counts:
         rows.append({"KPI": "Raw ingested rows", "Value": f"{int(counts.get('raw_ingested_rows', 0)):,}", "Definition": "Rows read from all classified input sheets before deduplication and eligibility quarantine.", "Formula": "COUNT(*) at ingestion", "Source columns": "All source rows", "Grain": "Source row"})
         rows.append({"KPI": "Exact duplicate rows removed", "Value": f"{int(counts.get('duplicate_rows_removed', 0)):,}", "Definition": "Cross-sheet plus within-sheet exact duplicate excess rows removed.", "Formula": f"{int(counts.get('cross_sheet_duplicate_rows_removed', 0)):,} cross-sheet + {int(counts.get('within_sheet_duplicate_rows_removed', 0)):,} within-sheet", "Source columns": "All business columns", "Grain": "Exact row"})
@@ -433,6 +467,11 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
         if totals.get(key) is not None:
             rows.append({"KPI": label, "Value": f"{float(totals[key]):,.2f}", "Definition": definition, "Formula": formula, "Source columns": reconciliation.get("metric_column") or "Primary verified metric", "Grain": "Eligible fact row"})
             live_values[label] = (float(totals[key]), "SUM")
+            numeric_values[label] = (float(totals[key]), _currency_number_format(ctx))
+    for _label, _key in (("Raw ingested rows", "raw_ingested_rows"), ("Exact duplicate rows removed", "duplicate_rows_removed"),
+                         ("Business-rule quarantines", "business_rule_quarantined_rows"), ("Eligible rows analyzed", "eligible_rows")):
+        if counts and counts.get(_key) is not None:
+            numeric_values[_label] = (float(counts[_key]), "#,##0")
     coverage = reconciliation.get("entity_coverage") or {}
     if coverage.get("rows_missing_entity_id"):
         revenue_value = float(coverage.get("revenue_missing_entity_id") or 0.0)
@@ -448,6 +487,11 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
         ws.cell(row=r + 1 + i, column=2).font = Font(name=FONT, size=10, bold=True, color=NAVY)
         ws.cell(row=r + 1 + i, column=2).alignment = Alignment(horizontal="right", vertical="top")
         kpi_name = str(df.iloc[i].get("KPI") or "")
+        if kpi_name in numeric_values:
+            # True numeric cell with an Excel number format - never a formatted string.
+            _number, _fmt = numeric_values[kpi_name]
+            ws.cell(row=r + 1 + i, column=2).value = int(_number) if _fmt == "#,##0" and float(_number).is_integer() else _number
+            ws.cell(row=r + 1 + i, column=2).number_format = _fmt
         value_and_op = live_values.get(kpi_name)
         if value_and_op:
             value, operation = value_and_op
@@ -458,7 +502,7 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
                     token in kpi_name.casefold() for token in ("revenue", "value", "sales", "fees", "adjustment")
                 )
                 fmt = "0.00%" if operation == "IF" else _currency_number_format(ctx) if is_amount else "#,##0.00" if operation == "AVERAGE" else "#,##0"
-                _formula_cell(ws, r + 1 + i, len(df.columns), formula_value, fmt)
+                _formula_cell(ws, r + 1 + i, len(df.columns), formula_value, fmt, cached=_live_cached(value, operation))
                 ws.cell(row=r + 1 + i, column=len(df.columns)).font = Font(name=FONT, size=10, bold=True, color=NAVY)
     _freeze(ws, f"A{r + 1}")
     _print_setup(ws)
@@ -903,8 +947,13 @@ def _senior_analysis_sheets(wb: Workbook, ctx: PackageContext) -> list[str]:
                     retention_col = headers.index(f"M{age} retention") + 1
                     active_count = (item.get("active_customers") or {}).get(f"M{age}")
                     if active_count is not None:
+                        _size = ws.cell(row=row_index, column=size_col).value
+                        try:
+                            _ratio = float(active_count) / float(_size) if float(_size) else 0.0
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            _ratio = 0.0
                         _formula_cell(ws, row_index, retention_col,
-                                      f"=IFERROR({get_column_letter(active_col)}{row_index}/{get_column_letter(size_col)}{row_index},0)", "0.00%")
+                                      f"=IFERROR({get_column_letter(active_col)}{row_index}/{get_column_letter(size_col)}{row_index},0)", "0.00%", cached=_ratio)
         else:
             headers = list(retention.columns)
             for row_index, row in enumerate(retention_rows, start=first):
@@ -914,7 +963,7 @@ def _senior_analysis_sheets(wb: Workbook, ctx: PackageContext) -> list[str]:
                     if isinstance(value, (int, float)) and math.isfinite(float(value)):
                         formula = _live_formula(wb, f"Cohort retention {row['cohort_period']} M{age}", value, operation="IF")
                         if formula:
-                            _formula_cell(ws, row_index, retention_col, formula, "0.00%")
+                            _formula_cell(ws, row_index, retention_col, formula, "0.00%", cached=_live_cached(value, "IF"))
         pct_cols = {column for column in retention.columns if str(column).endswith("retention")}
         for col_name in pct_cols:
             col_idx = headers.index(col_name) + 1
@@ -947,7 +996,7 @@ def _senior_analysis_sheets(wb: Workbook, ctx: PackageContext) -> list[str]:
         )
         basket = analysis.basket_analysis.copy()
         if basket.empty:
-            basket = pd.DataFrame([{"status": "No multi-item pairs met the minimum support threshold (0.25% or 10 baskets) after excluding same-base SKU variants."}])
+            basket = pd.DataFrame([{"status": "Informational: no item pair met the minimum support floor (co-occurrence in at least max(30, 0.1% of baskets) baskets) after excluding charge/bookkeeping lines and same-base-SKU variants, so no market-basket pairs are reported rather than noise."}])
         first, last = _write_df(
             ws, basket, r, 1,
             pct_cols={"support", "confidence_a_to_b", "confidence_b_to_a"},
@@ -1163,12 +1212,16 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
     # Keep this sheet to comparable control checks; narrative-only INFO rows
     # remain available in reconciliation_report.csv and the report.
     rc_rows = []
+    info_rows = []          # non-numeric INFO rows (e.g. BLOCKED JOIN) stay visible, after the numeric controls
     for source_row in raw_rc_rows:
         row = dict(source_row)
         try:
             expected_value = float(row.get("expected"))
             actual_value = float(row.get("actual"))
         except (TypeError, ValueError):
+            if str(row.get("status") or "").upper() == "INFO" and row.get("check"):
+                info_rows.append({"check": row["check"], "expected": None, "actual": None, "difference": None,
+                                  "status": "INFO", "note": row.get("note") or ""})
             continue
         difference = actual_value - expected_value
         row["difference"] = difference
@@ -1186,16 +1239,19 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
             "status": "PASS",
             "note": "Same full-dataset value is required by every executive deliverable.",
         })
-    rc = pd.DataFrame(rc_rows)
+    rc = pd.DataFrame(rc_rows + info_rows)
     if not rc.empty:
         first, last = _write_df(ws, rc, r, 1, wrap_cols={"note"}, max_width=60)
         for i in range(len(rc)):
             c = ws.cell(row=first + i, column=6)
             c.fill = PatternFill("solid", fgColor={"PASS": "C6F6D5", "FAIL": "FED7D7", "INFO": "EFF6FF"}.get(c.value, "FFFFFF"))
+            if rc.iloc[i]["status"] == "INFO" and pd.isna(rc.iloc[i]["expected"]):
+                continue                      # narrative row: no numbers to tie out
             for j in (2, 3, 4):
                 ws.cell(row=first + i, column=j).number_format = "#,##0.00"
-            _formula_cell(ws, first + i, 4, f"=C{first + i}-B{first + i}", "#,##0.00")
-            _formula_cell(ws, first + i, 5, f'=IF(ABS(D{first + i})<0.01,"PASS","FAIL")')
+            _diff = float(rc.iloc[i]["actual"]) - float(rc.iloc[i]["expected"])
+            _formula_cell(ws, first + i, 4, f"=C{first + i}-B{first + i}", "#,##0.00", cached=_diff)
+            _formula_cell(ws, first + i, 5, f'=IF(ABS(D{first + i})<0.01,"PASS","FAIL")', cached="PASS" if abs(_diff) < 0.01 else "FAIL")
     _print_setup(ws)
 
     ws = wb.create_sheet("Assumptions")
@@ -1326,4 +1382,8 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
         pass
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
+    cache_report = add_cached_values(path, registry_for(wb))
+    if cache_report["unresolved"]:
+        log.warning("analysis_workbook.xlsx: %s formula cell(s) have no cached value (%s)", cache_report["unresolved"], cache_report["method"])
+    ctx.audit.setdefault("workbook_cache", cache_report) if isinstance(getattr(ctx, "audit", None), dict) else None
     return path

@@ -498,6 +498,41 @@ def finalize_reconciliation_signoff(run_dir: Path, dataset_reconciliation: dict 
     return result
 
 
+def apply_qa_result(run_dir: Path, qa_result: dict | None) -> dict[str, object]:
+    """Propagate the package QA gate outcome into the sign-off CSV and run manifest.
+
+    Before this existed the sign-off said ``reconciliation_status = PASS`` while ``qa_audit_report.json`` said FAIL.
+    A crashed or missing gate counts as FAIL: an unverified package must never read as verified.
+    """
+    run_dir = Path(run_dir)
+    checks = (qa_result or {}).get("checks") or {}
+    failed = [name for name, check in checks.items() if (check or {}).get("status") != "PASS"]
+    if not qa_result:
+        failed = ["qa_gate_did_not_run"]
+    qa_status = "PASS" if qa_result and qa_result.get("overall") == "PASS" and not failed else "FAIL"
+    reconciliation_failed = any(name in failed for name in ("reconciliation", "canonical_revenue_consistency"))
+    signoff_path = run_dir / "metric_reconciliation_signoff.csv"
+    outcome: dict[str, object] = {"qa_status": qa_status, "qa_failed_checks": "; ".join(failed)}
+    if signoff_path.is_file():
+        frame = pd.read_csv(signoff_path)
+        if not frame.empty:
+            frame["qa_status"], frame["qa_failed_checks"] = qa_status, outcome["qa_failed_checks"]
+            if reconciliation_failed:
+                frame.loc[0, "reconciliation_status"] = "FAIL"
+                reason = str(frame.loc[0, "status_reason"]) if "status_reason" in frame.columns and pd.notna(frame.loc[0, "status_reason"]) else ""
+                frame.loc[0, "status_reason"] = (reason + " " if reason else "") + "Package QA gate failed: " + "; ".join(failed) + "."
+            frame.to_csv(signoff_path, index=False, encoding="utf-8")
+            outcome["reconciliation_status"] = frame.loc[0, "reconciliation_status"]
+    manifest_path = run_dir / "run_manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["qa_status"], manifest["qa_failed_checks"] = qa_status, failed
+        if reconciliation_failed:
+            manifest["reconciliation_status"] = "FAIL"
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return outcome
+
+
 # --------------------------------------------------------------------------------------------------
 # Sidecar exports (quarantined_rows.csv, outlier_flags.csv, invalid_timestamp_flags.csv, future_date_flags.csv)
 # These carry row snapshots / raw values and were previously written unmasked. They are written to a temporary

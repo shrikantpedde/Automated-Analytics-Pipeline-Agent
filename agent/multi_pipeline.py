@@ -48,6 +48,8 @@ from .domains import olist_plugin  # noqa: F401
 from .governance import apply_governance_outputs, finalize_sidecar, is_pii_column_name, protected_output_path, redact_profile_stats
 from .yoy import like_for_like_from_duckdb
 from .returns_netting import apply_return_netting, plan_return_matches, returns_excluded_not_netted
+from .charge_segregation import segregate_non_merchandise_charges
+from .revenue_bridge import build_revenue_bridge
 
 
 LLM_CALLS = 0
@@ -1212,6 +1214,34 @@ def _numeric_text_expression(source_col: str) -> str:
     )
 
 
+_ID_SUFFIXES = ("id", "key", "number", "num", "no", "code")
+
+
+def integerize_identifier_columns(con: duckdb.DuckDBPyConnection, table: str, columns: list[dict[str, Any]]) -> list[str]:
+    """Store whole-number identifier columns as BIGINT, never DOUBLE.
+
+    Spreadsheet readers type an integer ID column as float as soon as it contains one blank, so ``Customer ID`` would
+    be exported as ``13085.0`` in the CSV, the preview, Ask AI answers and every join. A column is converted only when
+    its name says it is an identifier AND every non-null value is a whole number within BIGINT range.
+    """
+    changed: list[str] = []
+    for column in columns:
+        name, dtype = str(column["name"]), str(column["type"]).upper()
+        if not (dtype in {"DOUBLE", "FLOAT", "REAL"} or dtype.startswith("DECIMAL")):
+            continue
+        normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+        if not normalized.endswith(_ID_SUFFIXES) or name.startswith("__agent_"):
+            continue
+        ref = qi(name)
+        non_null, fractional = con.execute(
+            f"SELECT COUNT({ref}), COUNT(*) FILTER (WHERE {ref} IS NOT NULL AND (NOT isfinite({ref}::DOUBLE) "
+            f"OR {ref}::DOUBLE <> floor({ref}::DOUBLE) OR abs({ref}::DOUBLE) > 9e15)) FROM {qi(table)}").fetchone()
+        if non_null and not fractional:
+            con.execute(f"ALTER TABLE {qi(table)} ALTER COLUMN {ref} SET DATA TYPE BIGINT")
+            changed.append(name)
+    return changed
+
+
 def impute_missing_values(
     con: Any,
     table: str,
@@ -1807,6 +1837,8 @@ def make_clean_table(
         within_sheet_duplicates = int(sheet_counts[1] or 0)
 
     clean_columns = columns_for(con, clean_table)
+    if integerize_identifier_columns(con, clean_table, clean_columns):
+        clean_columns = columns_for(con, clean_table)
     imputation_checks = impute_missing_values(con, clean_table, clean_columns)
     cleaned_rows = int(
         con.execute(f"SELECT COUNT(*) FROM {qi(clean_table)}").fetchone()[0]
@@ -2961,13 +2993,29 @@ def _business_rule_plan(columns: list[dict[str, Any]], *, domain: str | None = N
 
     for name, column in names.items():
         normalized_name = re.sub(r"[^a-z0-9]", "", name.casefold())
-        if domain == "retail" and "price" in normalized_name and _numeric_type(str(column.get("type", ""))):
+        if _is_sales_transaction(domain, normalized) and "price" in normalized_name and _numeric_type(str(column.get("type", ""))):
             # Retained as an explicit review rule for existing callers; the exact
             # zero/negative exclusions are surfaced as caveats in the run audit.
             plan.append({"rule": f"{name} must be greater than zero", "predicate": f"TRY_CAST({qi(name)} AS DOUBLE) <= 0"})
         if domain == "retail" and any(token in normalized_name for token in ("quantity", "qty", "units")) and _numeric_type(str(column.get("type", ""))):
             plan.append({"rule": f"{name} is a negative quantity adjustment", "predicate": f"TRY_CAST({qi(name)} AS DOUBLE) < 0"})
     return plan
+
+
+def _is_sales_transaction(domain: str | None, normalized: dict[str, str]) -> bool:
+    """True for sales-transaction tables, where a zero/negative UNIT PRICE is not a valid sale line.
+
+    Retail and e-commerce qualify. An unclassified table also qualifies when it carries an ORDER key next to a price
+    column (e.g. ``orders.csv`` with ``order_id`` + ``price``). Ledgers, HR, clinical, SaaS-billing (``invoice_id`` with
+    free-tier zero prices and credit notes) and supply-chain tables do not: a zero or negative amount there is a
+    legitimate posting and is never quarantined.
+    """
+    if domain in {"retail", "ecommerce"}:
+        return True
+    if domain not in (None, "", "unknown"):
+        return False
+    keys = list(normalized)
+    return any("price" in k for k in keys) and any(k in {"orderid", "ordernumber", "orderno"} for k in keys)
 
 
 def quarantine_business_rule_rows(
@@ -3098,6 +3146,16 @@ def _dataset_reconciliation(
             ).fetchone()
             merchandise_total, charge_total = json_safe(splits[0]), json_safe(splits[1])
             charge_rows = int(splits[2] or 0)
+    fact_metric_total = eligible_metric_total          # real rows in the analysis table only
+    segregated = table_quality.get("non_merchandise_charges") or {}
+    if segregated.get("applied"):
+        # Charge lines were moved out of the fact table (quarantined_rows.csv); their net value is still reported.
+        charge_total = json_safe(segregated.get("value"))
+        charge_rows = int(segregated.get("rows") or 0)
+        if eligible_metric_total is not None:
+            eligible_metric_total = json_safe(float(eligible_metric_total) + float(charge_total or 0.0))
+        if merchandise_total is None and fact_metric_total is not None:
+            merchandise_total = fact_metric_total
     missing_entity_rows = 0
     missing_entity_metric = None
     missing_entity_rate = 0.0
@@ -3114,8 +3172,8 @@ def _dataset_reconciliation(
             missing_entity_metric = json_safe(con.execute(
                 f"SELECT SUM(TRY_CAST({qi(metric)} AS DOUBLE)) FROM {qi(fact_table)} WHERE {entity_ref} IS NULL"
             ).fetchone()[0])
-            if eligible_metric_total not in (None, 0):
-                missing_entity_metric_rate = float(missing_entity_metric or 0) / float(eligible_metric_total)
+            if fact_metric_total not in (None, 0):
+                missing_entity_metric_rate = float(missing_entity_metric or 0) / float(fact_metric_total)
     distinct_orders = int(con.execute(f"SELECT COUNT(DISTINCT {qi(order)}) FROM {qi(fact_table)} WHERE {qi(order)} IS NOT NULL").fetchone()[0] or 0) if order else None
     netting = table_quality.get("returns_netting") or {}
     bridge: dict[str, Any] = {}
@@ -3132,18 +3190,29 @@ def _dataset_reconciliation(
         bridge = {"returns_netted": False, "returns_note": netting.get("skipped") or netting.get("error")}
     elif returns_excluded_not_netted(table_quality.get("business_rule_quarantine_rules") or [], netting):
         bridge = {"returns_netted": False, "returns_note": "Cancellation/negative-quantity rows were excluded, not netted against sales."}
-    # Unmatched credit notes are represented by an explicit synthetic adjustment row
-    # in the fact table, so this is already the canonical net merchandise total.
+    # The fact table holds real rows only. Canonical net = merchandise in the fact table less any unmatched
+    # MERCHANDISE credits (credits on non-merchandise codes never reduce merchandise revenue).
+    canonical_net = None
     if bridge.get("returns_netted") and merchandise_total is not None:
-        bridge["net_revenue_value"] = merchandise_total
-        bridge["net_before_unmatched_credits_value"] = netting.get("net_revenue")
-        bridge["net_after_all_credits_value"] = merchandise_total
+        unmatched_merch = float(netting.get("unmatched_returns") or 0.0)
+        canonical_net = float(merchandise_total) - unmatched_merch
+        bridge["net_before_unmatched_credits_value"] = float(merchandise_total)
+        bridge["unmatched_returns_value"] = unmatched_merch
+        bridge["net_revenue_value"] = float(merchandise_total)      # Gross - Matched (before unmatched credits)
+        bridge["net_after_all_credits_value"] = canonical_net        # canonical: also after unmatched MERCHANDISE credits
+        bridge["unmatched_non_merchandise_credits_value"] = netting.get("unmatched_non_merchandise_credits")
+        bridge["matched_non_merchandise_returns_value"] = netting.get("matched_non_merchandise_returns")
+        bridge["matched_price_drift_value"] = netting.get("matched_price_drift")
+        bridge["non_merchandise_gross_value"] = netting.get("non_merchandise_gross")
         bridge["net_reconciliation_difference"] = json_safe(
             float(bridge.get("gross_sales_value") or 0.0)
             - float(bridge.get("matched_returns_value") or 0.0)
-            - float(bridge.get("unmatched_returns_value") or 0.0)
-            - float(merchandise_total)
+            - unmatched_merch
+            - canonical_net
         )
+        if charge_total is not None and netting.get("unmatched_non_merchandise_credits") is not None:
+            bridge["non_merchandise_net_after_credits_value"] = json_safe(
+                float(charge_total) - float(netting.get("unmatched_non_merchandise_credits") or 0.0))
     elif merchandise_total is not None and charge_total is not None and eligible_metric_total is not None:
         bridge["net_reconciled_revenue_value"] = eligible_metric_total
         bridge["revenue_reconciliation_difference"] = json_safe(
@@ -3151,7 +3220,7 @@ def _dataset_reconciliation(
         )
     if merchandise_total is not None:
         primary_revenue_label = "Net Merchandise Revenue"
-        primary_revenue_value = merchandise_total
+        primary_revenue_value = canonical_net if canonical_net is not None else merchandise_total
     elif bridge.get("returns_netted") and bridge.get("net_revenue_value") is not None:
         primary_revenue_label = "Net Revenue"
         primary_revenue_value = bridge["net_revenue_value"]
@@ -3161,7 +3230,7 @@ def _dataset_reconciliation(
     impact_by_column = table_quality.get("business_rule_metric_impact") or {}
     impact_entry = impact_by_column.get(metric) if metric else None
     impact_value = impact_entry.get("excluded_value") if isinstance(impact_entry, dict) else None
-    return {
+    result = {
         "fact_table": fact_name,
         "metric_column": metric,
         "customer_column": entity,
@@ -3182,7 +3251,7 @@ def _dataset_reconciliation(
             "raw_normalized_total": raw_metric_total,
             "after_deduplication_total": deduplicated_metric_total,
             "all_eligible_revenue": eligible_metric_total,
-            "net_merchandise_revenue": merchandise_total,
+            "net_merchandise_revenue": (canonical_net if canonical_net is not None else merchandise_total),
             "shipping_fees_manual_adjustments": charge_total,
             "non_merchandise_charge_rows": charge_rows,
             "net_reconciled_revenue_value": eligible_metric_total,
@@ -3202,6 +3271,11 @@ def _dataset_reconciliation(
             "eligible_orders": distinct_orders,
         },
     }
+    revenue_bridge = build_revenue_bridge(result["metric_totals"])
+    result["metric_totals"]["revenue_bridge"] = revenue_bridge["steps"]
+    result["metric_totals"]["revenue_bridge_foots"] = bool(revenue_bridge["foots"])
+    result["metric_totals"]["revenue_bridge_difference"] = revenue_bridge.get("difference")
+    return result
 
 
 def run_pipeline(
@@ -3288,6 +3362,16 @@ def run_pipeline(
                         quarantine_result["rules"] = list(quarantine_result["rules"]) + [
                             {"rule": "Sale fully reversed by a matched cancellation/return (netted to zero)", "rows": int(netting["rows_removed"])}]
                 quarantine_result["returns_netting"] = {k: v for k, v in netting.items() if k != "columns"}
+            # Non-merchandise charge lines (postage, manual, fees) leave the merchandise fact table but stay auditable.
+            try:
+                charges = segregate_non_merchandise_charges(con, clean_table, name, quality[name]["columns"])
+            except Exception as exc:
+                charges = {"applied": False, "rows": 0, "value": 0.0, "error": f"{type(exc).__name__}: {exc}"}
+            quality[name]["non_merchandise_charges"] = charges
+            if charges.get("rows"):
+                quarantine_result["rows"] = int(quarantine_result["rows"]) + int(charges["rows"])
+                quarantine_result["rules"] = list(quarantine_result["rules"]) + [
+                    {"rule": charges["rule"], "rows": int(charges["rows"])}]
             quarantine_by_table[name] = quarantine_result
             quality[name]["business_rule_quarantined"] = int(quarantine_result["rows"])
             quality[name]["business_rule_quarantine_rules"] = quarantine_result["rules"]
@@ -5100,17 +5184,20 @@ def run_pipeline(
         ]
         summary_pdf_sections = list(summary_sections)
         if total_reconciliation:
-            bridge_rows = [
-                ("Gross Merchandise Sales", total_reconciliation.get("gross_sales_value"), "Starting merchandise sales"),
-                ("Matched Merchandise Returns", total_reconciliation.get("matched_returns_value"), "Deducted from gross merchandise sales"),
-                ("Unmatched Merchandise Credits", total_reconciliation.get("unmatched_returns_value"), "Deducted separately from merchandise revenue"),
-                ("Net Merchandise Revenue", total_reconciliation.get("net_after_all_credits_value", total_reconciliation.get("net_merchandise_revenue")), "Canonical reconciled merchandise amount"),
-                ("Non-Merchandise Fees / Adjustments", total_reconciliation.get("shipping_fees_manual_adjustments"), "Reported as a separate line item"),
-            ]
+            _steps = total_reconciliation.get("revenue_bridge") or []
+            if _steps:
+                bridge_rows = [(str(step["label"]), step["amount"], str(step.get("note") or "")) for step in _steps]
+            else:
+                bridge_rows = [(str(total_reconciliation.get("primary_revenue_label") or "Primary Metric"),
+                                total_reconciliation.get("primary_revenue_value"),
+                                "Canonical primary metric: sum over eligible rows")]
+            if total_reconciliation.get("shipping_fees_manual_adjustments") is not None and _steps:
+                bridge_rows.append(("Non-Merchandise Fees / Adjustments (separate)", total_reconciliation.get("shipping_fees_manual_adjustments"),
+                                    "Reported as a separate line item, not part of merchandise revenue"))
             bridge_rows = [(name, value, treatment) for name, value, treatment in bridge_rows if value is not None]
             if bridge_rows:
                 summary_pdf_sections.extend([
-                    "## Canonical Revenue Reconciliation Bridge",
+                    "## Canonical Reconciliation Bridge",
                     "TABLE_HEADER | Component | Amount | Treatment",
                     *[f"TABLE | {name} | {_display_number(value, 2)} | {treatment}" for name, value, treatment in bridge_rows],
                 ])

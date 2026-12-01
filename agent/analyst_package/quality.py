@@ -122,7 +122,9 @@ def table_scorecard(
 
         before, after = score(comp_before, valid_before, uniq_before, cons_before), score(comp_native, valid_after, uniq_after, 1.0)
         rows.append({
-            "table": name, "rows_raw": raw, "rows_clean": clean, "columns": n_cols,
+            "table": name, "rows_raw": raw, "rows_clean": clean,
+            # Canonical column count = business columns the user sees; internal lineage columns are not counted.
+            "columns": len([c for c in prof.get("columns", []) if not str(c.get("name", "")).startswith(("__agent_", "_source_"))]) or n_cols,
             "analysis_column_count": int(analysis_column_count if analysis_column_count is not None else n_cols),
             "completeness_before": comp_before, "completeness_after": comp_after, "imputed_cells": imputed,
             "completeness_after_native": comp_native,
@@ -270,7 +272,7 @@ def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, 
     if outlier_summary:
         for c in outlier_summary.get("columns", []):
             if c.get("flagged_rows"):
-                add("Flag only", c["table"], c["column"], "IQR 1.5x outlier flag", "Flagged for review; values retained.", int(c["flagged_rows"]),
+                add("Flag only", c["table"], c["column"], f"{c.get('method') or 'IQR 1.5x'} outlier flag", "Flagged for review; values retained.", int(c["flagged_rows"]),
                     int(c.get("non_null_values", 0)), int(c.get("non_null_values", 0)), "outlier_flags.csv")
     if date_validation and date_validation.get("future_date_values"):
         for k, v in (date_validation.get("future_date_by_column") or {}).items():

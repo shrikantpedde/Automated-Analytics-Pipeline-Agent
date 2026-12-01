@@ -455,16 +455,20 @@ def test_summary_kpi_and_reconciliation_workbook_cells_use_live_formulas(tmp_pat
 
 
 def test_basket_support_floor_and_same_base_variant_filter():
+    # Floor = max(30, 0.1% of baskets): a pair seen in a single basket is noise, a pair seen in 40 of 400 baskets is real.
     rows = []
     for index in range(400):
-        items = ["Tea", "Mug"] if index == 0 else [f"Solo-{index}"]
+        items = ["Tea", "Mug"] if index < 40 else ["Tea"] if index < 50 else ["Mug"] if index < 60 else [f"Solo-{index}"]
+        if index == 399:
+            items = ["Rare", "Solo-399"]          # a one-off pair must be excluded
         for item in items:
             rows.append({"CustomerID": f"C{index}", "EventDate": pd.Timestamp("2024-01-01"),
                          "OrderID": f"O{index}", "SKU": item, "Revenue": 1.0})
     f = Fields(entity="CustomerID", date="EventDate", order="OrderID", metric="Revenue")
     supported = basket_pairs(pd.DataFrame(rows), f)
     assert len(supported) == 1
-    assert supported.iloc[0]["support"] == pytest.approx(0.0025)
+    assert supported.iloc[0]["support"] == pytest.approx(0.10)
+    assert supported.iloc[0]["cooccurrence_count"] >= 30
 
     variant_rows = []
     for index in range(20):

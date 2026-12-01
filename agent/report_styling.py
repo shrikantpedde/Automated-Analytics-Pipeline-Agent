@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 from xml.sax.saxutils import escape
 
 # C-Suite Executive Color Palette
@@ -19,6 +19,55 @@ ZEBRA_LIGHT = "#F7FAFC"  # Zebra striping - even rows
 ZEBRA_WHITE = "#FFFFFF"  # Zebra striping - odd rows
 HEADER_BG = "#1B365D"    # Table header background
 HEADER_TEXT = "#FFFFFF"  # Table header text
+
+
+_EMPTY_TOKENS = {"none", "nan", "nat", "null", "<na>", "none%", "nan%", "n/a%"}
+_RAW_FLOAT = re.compile(r"(?<![\w.])-?\d{4,}\.\d{3,}(?![\d%])")
+
+
+def clean_display(text: Any) -> str:
+    """Make machine values presentable: no "None"/"nan" cells, no 15-digit raw floats.
+
+    * a cell that is exactly None / nan / NaT / null (optionally with a trailing %) becomes ``N/A``;
+    * inline ``None%`` / ``nan%`` tokens become ``N/A``;
+    * raw floats with 4+ integer digits and 3+ decimals (``-1494127.198997125``) are shown as ``-1,494,127.20``.
+    """
+    value = str(text)
+    if value.strip().casefold() in _EMPTY_TOKENS:
+        return "N/A"
+    value = re.sub(r"(?<![\w])(?:None|nan|NaN)%", "N/A", value)
+    return _RAW_FLOAT.sub(lambda match: f"{float(match.group(0)):,.2f}", value)
+
+
+def protect_headings(story: list, min_height_mm: float = 55.0) -> list:
+    """Never leave a heading stranded at the bottom of a page.
+
+    * heading followed by a table or image: the two are wrapped in ``KeepTogether`` so the heading travels with its
+      table (a long table still splits normally once it starts on a fresh page);
+    * heading followed by text: a ``CondPageBreak`` moves the heading to the next page when less than
+      ``min_height_mm`` remains, so at least a few lines of body text sit under it.
+    """
+    from reportlab.lib.units import mm
+    from reportlab.platypus import CondPageBreak, Image, KeepTogether, Paragraph, Spacer, Table
+
+    protected: list = []
+    skip_until = -1
+    for index, flowable in enumerate(story):
+        if index <= skip_until:
+            continue
+        style = getattr(flowable, "style", None)
+        is_heading = index and isinstance(flowable, Paragraph) and style is not None and getattr(style, "keepWithNext", 0)
+        if is_heading:
+            j = index + 1
+            while j < len(story) and isinstance(story[j], Spacer):          # heading, spacer(s), table
+                j += 1
+            if j < len(story) and isinstance(story[j], (Table, Image, KeepTogether)):
+                protected.append(KeepTogether(list(story[index:j + 1])))
+                skip_until = j
+                continue
+            protected.append(CondPageBreak(min_height_mm * mm))
+        protected.append(flowable)
+    return protected
 
 
 def sanitize_for_pdf(text: str) -> str:
@@ -47,7 +96,7 @@ _INLINE_MARKDOWN = re.compile(r"(\*\*[^*]+\*\*|(?<!\*)\*[^*]+\*|`[^`]+`)")
 def _markdown_pdf(text: str) -> str:
     """Render a small safe subset of Markdown as ReportLab inline markup."""
     parts = []
-    for token in _INLINE_MARKDOWN.split(str(text)):
+    for token in _INLINE_MARKDOWN.split(clean_display(text)):
         if not token:
             continue
         if token.startswith("**") and token.endswith("**"):
@@ -63,7 +112,7 @@ def _markdown_pdf(text: str) -> str:
 
 def _markdown_docx(paragraph, text: str) -> None:
     """Add sanitized plain and inline Markdown runs to a python-docx paragraph."""
-    for token in _INLINE_MARKDOWN.split(sanitize_for_docx(str(text))):
+    for token in _INLINE_MARKDOWN.split(sanitize_for_docx(clean_display(text))):
         if not token:
             continue
         if token.startswith("**") and token.endswith("**"):
@@ -343,7 +392,7 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
 
     SimpleDocTemplate(str(path), pagesize=A4, rightMargin=25 * mm, leftMargin=25 * mm,
         topMargin=25 * mm, bottomMargin=25 * mm, title=title, author="DataPilot AI").build(
-        story, onFirstPage=page, onLaterPages=page)
+        protect_headings(story), onFirstPage=page, onLaterPages=page)
 
 
 def docx_report(path: str | Path, title: str, lines: Iterable[str], images: Iterable[str | Path] = ()) -> None:

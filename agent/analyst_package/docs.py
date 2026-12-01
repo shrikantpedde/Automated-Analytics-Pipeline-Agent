@@ -148,8 +148,9 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             "Eligible primary metric for exact-matched non-merchandise charge codes.", info=True)
         add("Net merchandise revenue + non-merchandise charges = net reconciled revenue",
             float(metric_totals["all_eligible_revenue"]),
-            float(metric_totals["net_merchandise_revenue"]) + float(metric_totals.get("shipping_fees_manual_adjustments") or 0),
-            "Net merchandise revenue plus separately classified fees and adjustments tie to the eligible fact total.", tol=0.01)
+            float(metric_totals["net_merchandise_revenue"]) + float(metric_totals.get("shipping_fees_manual_adjustments") or 0)
+            + float(metric_totals.get("unmatched_returns_value") or 0),
+            "Net merchandise revenue, unmatched merchandise credits (deducted in the bridge, never inserted as a row) and separately classified fees tie to the eligible total.", tol=0.01)
     _full_segs = (((ctx.cohort_rfm or {}).get("rfm") or {}).get("segments")) or []
     _risk_full = next((s for s in _full_segs if str(s.get("segment")) == "At Risk"), None)
     _seg_tbl = (ctx.analysis.customers or {}).get("segments") if isinstance(ctx.analysis.customers, dict) else None
@@ -163,17 +164,17 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         net_rev = float(metric_totals.get("net_revenue_value") or 0.0)
         unmatched = float(metric_totals.get("unmatched_returns_value") or 0.0)
         units_m, units_r = float(metric_totals.get("matched_reversal_units") or 0), float(metric_totals.get("reversal_units") or 0)
-        add("Gross Sales (eligible rows, before returns)", gross_sales, gross_sales,
+        add("Gross Merchandise Sales (eligible rows, before returns)", gross_sales, gross_sales,
             "Sale lines that passed eligibility, before any cancellation/return is netted.", info=True)
-        add("Matched Cancellations / Returns", matched, matched,
+        add("Matched Merchandise Returns", matched, matched,
             f"Value of sales reversed by a traceable cancellation/return ({units_m:,.0f} of {units_r:,.0f} reversed units matched; "
             f"{int(metric_totals.get('sale_rows_fully_reversed') or 0):,} sale lines reversed in full, {int(metric_totals.get('sale_rows_partially_reversed') or 0):,} in part).", info=True)
-        add("Net Merchandise Revenue = Gross Merchandise Sales - Matched Returns - Unmatched Credits",
-            gross_sales - matched - unmatched, net_rev,
-            "Canonical primary revenue after matched returns and explicit unmatched-credit adjustment.", tol=0.01)
-        add("Unmatched returns / credits (no traceable original sale)", unmatched, unmatched,
+        add("Gross Merchandise Sales - Matched Merchandise Returns - Unmatched Merchandise Credits = Net Merchandise Revenue",
+            gross_sales - matched - unmatched, float(metric_totals.get("net_after_all_credits_value") if metric_totals.get("net_after_all_credits_value") is not None else net_rev),
+            "Canonical primary revenue after matched returns and the deduction of unmatched merchandise credits.", tol=0.01)
+        add("Unmatched Merchandise Credits (no traceable original sale)", unmatched, unmatched,
             "Reversal value that could not be matched to a sale in the data (e.g. original sold before the data window, or no customer id). "
-            "It is posted as an explicit reconciliation adjustment and reduces canonical Net Merchandise Revenue.", info=True)
+            "Only merchandise-coded credits are deducted from canonical Net Merchandise Revenue, in the bridge; no synthetic row is added to the fact table.", info=True)
         if metric_totals.get("net_after_all_credits_value") is not None:
             add("Canonical Net Merchandise Revenue after all credits", float(metric_totals["net_after_all_credits_value"]), float(metric_totals["net_after_all_credits_value"]),
                 "Same primary revenue figure used in the signoff and executive deliverables.", info=True)
@@ -186,6 +187,14 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
     if coverage.get("rows_missing_entity_id"):
         add("Rows without entity ID recorded", float(coverage["rows_missing_entity_id"]), float(coverage["rows_missing_entity_id"]),
             f"{float(coverage.get('missing_entity_row_rate') or 0):.1%} of eligible rows lack {coverage.get('entity_column')}; RFM uses identified entities.", tol=0.0, info=True)
+    # Invariant: the analysis table must hold real rows only (a synthetic/plug row has every text field null).
+    _frame = getattr(ctx, "frame", None)
+    if _frame is not None and len(_frame):
+        _text_cols = [c for c in _frame.columns if not pd.api.types.is_numeric_dtype(_frame[c])]
+        if _text_cols:
+            _synthetic = int(_frame[_text_cols].isna().all(axis=1).sum())
+            add("Synthetic / all-null rows in analysis table", 0.0, float(_synthetic),
+                "Every row must trace to a source row; plug or adjustment rows are not allowed in the fact table.", tol=0.0)
     for join in ctx.audit.get("blocked_joins", []) or []:
         if isinstance(join, dict):
             source = f"{join.get('fact_table') or join.get('fromTable') or '(source)'}.{join.get('fact_column') or join.get('fromColumn') or '?'}"
@@ -441,10 +450,10 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
 
     if metric_totals.get("returns_netted") and metric_totals.get("gross_sales_value") is not None:
         for kpi, key, definition, formula in (
-            ("Gross Sales", "gross_sales_value", "Eligible sale lines before any cancellation or return is netted.", "SUM(revenue) over eligible sale rows before return matching"),
-            ("Matched Cancellations / Returns", "matched_returns_value", "Value of sales reversed by a traceable cancellation/return (same customer and SKU, latest prior sale first).", "Gross Sales - Net Revenue"),
-            ("Net Revenue", "net_revenue_value", "Gross Sales less matched cancellations/returns. Fully reversed orders are excluded; partial returns reduce quantity and revenue pro rata.", "Gross Sales - Matched Cancellations / Returns"),
-            ("Unmatched Returns / Credits", "unmatched_returns_value", "Reversal value with no traceable original sale in the data. Reported separately, not netted.", "Total reversal value - Matched Returns"),
+            ("Gross Merchandise Sales", "gross_sales_value", "Eligible sale lines before any cancellation or return is netted.", "SUM(revenue) over eligible sale rows before return matching"),
+            ("Matched Merchandise Returns", "matched_returns_value", "Value of sales reversed by a traceable cancellation/return (same customer and SKU, latest prior sale first).", "Gross Sales - Net Revenue"),
+            ("Net Revenue before Unmatched Credits", "net_revenue_value", "Gross Merchandise Sales less matched merchandise returns, before unmatched credits. Fully reversed orders are excluded; partial returns reduce quantity and revenue pro rata. Credits booked on non-merchandise codes (manual lines, fees, bank charges) are never deducted from merchandise revenue.", "Gross Merchandise Sales - Matched Merchandise Returns"),
+            ("Unmatched Merchandise Credits", "unmatched_returns_value", "Merchandise reversal value with no traceable original sale in the data. It is deducted from Net Merchandise Revenue in the bridge (no synthetic row is added to the fact table).", "Merchandise reversal value - Matched Returns"),
         ):
             value = metric_totals.get(key)
             rows.append({"kpi": kpi, "value": f"{float(value):,.2f}" if value is not None else "Not available", "unit": "currency",
@@ -460,8 +469,8 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
             "kpi": "Merchandise Revenue (eligible rows)",
             "value": display_net,
             "unit": "currency",
-            "definition": "Eligible revenue excluding exact-matched non-merchandise charge codes (shipping, fees, manual adjustments). Returns and cancellations are excluded from this figure, not netted against it.",
-            "formula": "SUM(revenue) over eligible rows WHERE revenue_class = 'merchandise'",
+            "definition": "Merchandise sales net of matched returns and unmatched merchandise credits; non-merchandise charge lines (shipping, fees, manual adjustments) are reported separately.",
+            "formula": "Gross Merchandise Sales - Matched Returns - Unmatched Merchandise Credits",
             "source_columns": "revenue, revenue_class",
             "grain": "transaction",
             "owner": "Finance"

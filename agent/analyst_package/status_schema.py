@@ -56,6 +56,7 @@ class AnalystPackageStatus(BaseModel):
     sync_verification: dict[str, Any] | None = Field(default=None)
     recommendations: list[dict[str, Any]] = Field(default_factory=list)
     qa_audit: dict[str, Any] = Field(default_factory=dict)
+    delivery_blocked: bool = Field(default=False)   # True when the QA gate failed or crashed
 
     @field_validator("status")
     @classmethod

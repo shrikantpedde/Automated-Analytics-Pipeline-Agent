@@ -152,17 +152,22 @@ def test_partial_return_is_netted_pro_rata(retail_run):
 
 def test_retail_reports_show_the_revenue_bridge_everywhere(retail_run):
     md = (retail_run / "reconciliation_report.md").read_text(encoding="utf-8")
-    assert "Gross Sales" in md and "Matched Cancellations / Returns" in md and "**Net Revenue**" in md and "Unmatched returns" in md
+    assert "Gross Merchandise Sales" in md and "Matched Merchandise Returns" in md and "Net Merchandise Revenue" in md and "Unmatched Merchandise Credits" in md
     csv = pd.read_csv(retail_run / "reconciliation_report.csv")
     assert not (csv["status"] == "FAIL").any()
-    assert {"Net Revenue = Gross Sales - Matched Returns"} <= set(csv["check"])
+    bridge = csv[csv["check"] == "Gross Merchandise Sales - Matched Merchandise Returns - Unmatched Merchandise Credits = Net Merchandise Revenue"]
+    assert len(bridge) == 1 and float(bridge["difference"].iloc[0]) == pytest.approx(0.0, abs=0.005)
+    # the fact table must hold real rows only: no synthetic/plug row
+    synthetic = csv[csv["check"] == "Synthetic / all-null rows in analysis table"]
+    assert len(synthetic) == 1 and float(synthetic["actual"].iloc[0]) == 0.0
     report = (retail_run / "executive_insight_report.md").read_text(encoding="utf-8")
-    assert "net revenue (gross sales" in report and "Revenue bridge: Gross Sales" in report and "PAPER CRAFT" not in report.split("Top Revenue-Generating Products")[-1][:1500]
+    assert "Revenue bridge: Gross Merchandise Sales" in report and "Net Merchandise Revenue" in report and "PAPER CRAFT" not in report.split("Top Revenue-Generating Products")[-1][:1500]
     kpis = pd.read_csv(retail_run / "kpi_definitions.csv")
-    assert {"Gross Sales", "Matched Cancellations / Returns", "Net Revenue"} <= set(kpis["kpi"])
-    assert "Net revenue after matched cancellations and returns" in _text(retail_run / "executive_presentation.pptx")
+    assert {"Gross Merchandise Sales", "Matched Merchandise Returns", "Unmatched Merchandise Credits"} <= set(kpis["kpi"])
+    deck = _text(retail_run / "executive_presentation.pptx")
+    assert "Net Merchandise Revenue" in deck and "Raw source total" in deck
     wb = _text(retail_run / "analysis_workbook.xlsx")
-    assert "Matched Cancellations / Returns" in wb and "Gross Sales" in wb
+    assert "Matched Merchandise Returns" in wb and "Gross Merchandise Sales" in wb
 
 
 def test_mixed_date_formats_never_become_null(retail_run, retail):
@@ -434,10 +439,12 @@ def test_survey_pii_audit_lists_every_pii_column(survey_run):
 def test_survey_non_pii_analysis_columns_are_preserved(survey_run, survey):
     master = pd.read_csv(survey_run / "master_analytics.csv")
     income = next(c for c in master.columns if "income" in c.lower())
-    # Missing incomes are median-imputed (documented assumption) - so the total moves by exactly (#missing x median),
-    # and the scorecard must disclose the imputed cells rather than hide them.
+    # Financial amounts are never fabricated: missing incomes stay NULL (the total equals the source total exactly) and
+    # the shortfall is disclosed through completeness rather than hidden behind an imputed median.
     missing = int(survey["Annual Income"].isna().sum())
-    expected = float(survey["Annual Income"].sum()) + missing * float(survey["Annual Income"].median())
-    assert master[income].sum() == pytest.approx(expected, rel=2e-3)
-    assert int(pd.read_csv(survey_run / "data_quality_scorecard.csv").iloc[0]["imputed_cells"]) >= missing
+    assert missing > 0
+    assert master[income].sum() == pytest.approx(float(survey["Annual Income"].sum()), rel=1e-9)
+    assert int(master[income].isna().sum()) == missing
+    scorecard = pd.read_csv(survey_run / "data_quality_scorecard.csv").iloc[0]
+    assert float(scorecard["completeness_after"]) < 1.0
     assert set(master[next(c for c in master.columns if c.lower() == "city")]) == set(survey["City"])

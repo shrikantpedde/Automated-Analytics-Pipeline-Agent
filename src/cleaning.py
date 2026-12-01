@@ -23,6 +23,7 @@ class ColumnProfileContract(BaseModel):
     mean: Any = None
     median: Any = None
     semantic_role: str | None = None
+    additive: bool | None = None            # emitted by the profiler: may this measure be summed?
     text_profile: dict[str, Any] | None = None
 
 
@@ -30,6 +31,23 @@ class TableProfileContract(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     rows: int = Field(ge=0)
     columns: list[ColumnProfileContract]
+
+
+def describe_validation_error(table_name: str, exc: ValidationError) -> str:
+    """One readable sentence per problem - never a raw Pydantic/Python error dump in a user-facing file."""
+    problems = []
+    for item in exc.errors(include_url=False)[:3]:
+        location = ".".join(str(part) for part in item.get("loc", ()) if part != "columns")
+        kind = item.get("type", "")
+        if kind == "extra_forbidden":
+            reason = "has a field the profile contract does not define"
+        elif kind == "missing":
+            reason = "is missing a required profile field"
+        else:
+            reason = "has an invalid profile value"
+        problems.append(f"{location or 'profile'} {reason}")
+    more = len(exc.errors()) - len(problems)
+    return f"{table_name}: " + "; ".join(problems) + (f" (+{more} more)" if more > 0 else "")
 
 
 def validate_schema_profiles(profiles: dict[str, Any]) -> dict[str, Any]:
@@ -59,7 +77,7 @@ def validate_schema_profiles(profiles: dict[str, Any]) -> dict[str, Any]:
                 if is_date_like_column(column.name) and "VARCHAR" in dtype:
                     errors.append(f"{table_name}.{column.name}: date-like column remains text; review invalid timestamp flags")
         except ValidationError as exc:
-            errors.append(f"{table_name}: {exc.errors(include_url=False)}")
+            errors.append(describe_validation_error(table_name, exc))
     return {"valid": not errors, "errors": errors, "tables_checked": len(profiles), "validator": "pydantic strict profile contract"}
 
 
@@ -79,6 +97,61 @@ def _sql_literal(value: str) -> str:
 
 def _sql_identifier(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
+
+
+SKEW_LIMIT = 1.5
+
+
+def _outlier_query(con: Any, source_name: str, name: str, col: str, table: str) -> tuple[str, str]:
+    """Pick the outlier rule from the column's shape and return (SELECT sql, method label).
+
+    Raw 1.5x IQR assumes a roughly symmetric distribution. On the heavily right-skewed quantity/price/amount
+    measures typical of B2B and retail data it flags ordinary large orders by the hundred thousand. So:
+    |skewness| <= 1.5 -> IQR 1.5x; skewed and strictly positive -> IQR 1.5x on ln(value);
+    skewed with zero/negative values -> median +/- 3.5 scaled MAD (modified z-score > 3.5).
+    """
+    row_id = _sql_identifier("__agent_source_row__")
+    base = (f"SELECT CAST(t.{row_id} AS BIGINT) AS source_row, TRY_CAST(t.{col} AS DOUBLE) AS value FROM {table} t "
+            f"WHERE t.{col} IS NOT NULL AND isfinite(TRY_CAST(t.{col} AS DOUBLE))")
+    skew, low, median, n = con.execute(
+        f"WITH v AS ({base}) SELECT skewness(value), MIN(value), median(value), COUNT(*) FROM v").fetchone()
+    skew = float(skew) if skew is not None and skew == skew else 0.0
+    head = f"{_sql_literal(source_name)} AS source_table, source_row, {_sql_literal(name)} AS column_name, value"
+    if n and abs(skew) > SKEW_LIMIT and low is not None and float(low) > 0:
+        query = (
+            f"WITH vals AS ({base}), logv AS (SELECT source_row, value, ln(value) AS lv FROM vals), "
+            "lb AS (SELECT quantile_cont(lv, 0.25) AS q1l, quantile_cont(lv, 0.75) AS q3l FROM logv), "
+            "rb AS (SELECT quantile_cont(value, 0.25) AS q1, quantile_cont(value, 0.75) AS q3 FROM vals) "
+            f"SELECT {head}, rb.q1, rb.q3, rb.q3 - rb.q1 AS iqr, "
+            "exp(q1l - 1.5 * (q3l - q1l)) AS lower_bound, exp(q3l + 1.5 * (q3l - q1l)) AS upper_bound "
+            "FROM logv CROSS JOIN lb CROSS JOIN rb "
+            "WHERE lv < q1l - 1.5 * (q3l - q1l) OR lv > q3l + 1.5 * (q3l - q1l)"
+        )
+        return query, f"log-scale IQR 1.5x (skewness {skew:.1f})"
+    if n and abs(skew) > SKEW_LIMIT:
+        mad = con.execute(
+            f"WITH v AS ({base}), m AS (SELECT median(value) AS m FROM v) SELECT median(abs(value - m)) FROM v CROSS JOIN m").fetchone()[0]
+        if mad:
+            half_width = 3.5 * float(mad) / 0.6745
+            lower, upper = float(median) - half_width, float(median) + half_width
+            query = (
+                f"WITH vals AS ({base}), rb AS (SELECT quantile_cont(value, 0.25) AS q1, quantile_cont(value, 0.75) AS q3 FROM vals) "
+                f"SELECT {head}, rb.q1, rb.q3, rb.q3 - rb.q1 AS iqr, {lower}::DOUBLE AS lower_bound, {upper}::DOUBLE AS upper_bound "
+                f"FROM vals CROSS JOIN rb WHERE value < {lower} OR value > {upper}"
+            )
+            return query, f"MAD 3.5 (skewness {skew:.1f})"
+    query = (
+        f"WITH numeric_values AS ({base}), scale AS (SELECT NULLIF(MAX(ABS(value)), 0.0) AS factor FROM numeric_values), "
+        "scaled AS (SELECT source_row, value, CASE WHEN factor IS NULL THEN value ELSE value / factor END AS scaled_value "
+        "FROM numeric_values CROSS JOIN scale), "
+        "bounds AS (SELECT quantile_cont(scaled_value, 0.25) AS q1, quantile_cont(scaled_value, 0.75) AS q3 FROM scaled), "
+        "scored AS (SELECT scaled.source_row, scaled.value, scaled.scaled_value, bounds.q1, bounds.q3, (bounds.q3 - bounds.q1) AS iqr, scale.factor "
+        "FROM scaled CROSS JOIN bounds CROSS JOIN scale) "
+        f"SELECT {head}, q1 * COALESCE(factor, 1.0) AS q1, q3 * COALESCE(factor, 1.0) AS q3, iqr * COALESCE(factor, 1.0) AS iqr, "
+        "(q1 - 1.5 * iqr) * COALESCE(factor, 1.0) AS lower_bound, (q3 + 1.5 * iqr) * COALESCE(factor, 1.0) AS upper_bound "
+        "FROM scored WHERE scaled_value < q1 - 1.5 * iqr OR scaled_value > q3 + 1.5 * iqr"
+    )
+    return query, "IQR 1.5x"
 
 
 def detect_iqr_outliers(
@@ -140,29 +213,7 @@ def detect_iqr_outliers(
                 continue
             col = _sql_identifier(name)
             table = _sql_identifier(physical_table)
-            query = (
-                "WITH numeric_values AS (SELECT "
-                f"CAST(t.{_sql_identifier('__agent_source_row__')} AS BIGINT) AS source_row, "
-                f"TRY_CAST(t.{col} AS DOUBLE) AS value FROM {table} t "
-                f"WHERE t.{col} IS NOT NULL AND isfinite(TRY_CAST(t.{col} AS DOUBLE))"
-                "), scale AS (SELECT NULLIF(MAX(ABS(value)), 0.0) AS factor FROM numeric_values), "
-                "scaled AS (SELECT source_row, value, "
-                "CASE WHEN factor IS NULL THEN value ELSE value / factor END AS scaled_value "
-                "FROM numeric_values CROSS JOIN scale), "
-                "bounds AS (SELECT quantile_cont(scaled_value, 0.25) AS q1, "
-                "quantile_cont(scaled_value, 0.75) AS q3 FROM scaled), scored AS (SELECT "
-                "scaled.source_row, scaled.value, scaled.scaled_value, bounds.q1, bounds.q3, "
-                "(bounds.q3 - bounds.q1) AS iqr, scale.factor "
-                "FROM scaled CROSS JOIN bounds CROSS JOIN scale) SELECT "
-                f"{_sql_literal(source_name)} AS source_table, source_row, "
-                f"{_sql_literal(name)} AS column_name, value, "
-                "q1 * COALESCE(factor, 1.0) AS q1, q3 * COALESCE(factor, 1.0) AS q3, "
-                "iqr * COALESCE(factor, 1.0) AS iqr, "
-                "(q1 - 1.5 * iqr) * COALESCE(factor, 1.0) AS lower_bound, "
-                "(q3 + 1.5 * iqr) * COALESCE(factor, 1.0) AS upper_bound "
-                "FROM scored WHERE scaled_value < q1 - 1.5 * iqr "
-                "OR scaled_value > q3 + 1.5 * iqr"
-            )
+            query, method = _outlier_query(con, source_name, name, col, table)
             count, non_null = con.execute(
                 f"SELECT (SELECT COUNT(*) FROM ({query}) flagged), "
                 f"(SELECT COUNT(*) FROM {table} WHERE {col} IS NOT NULL)"
@@ -171,7 +222,7 @@ def detect_iqr_outliers(
             summary.append({
                 "table": source_name,
                 "column": name,
-                "method": "IQR 1.5x",
+                "method": method,
                 "flagged_rows": count,
                 "non_null_values": non_null,
                 "flagged_percent": round(count * 100 / non_null, 3) if non_null else 0.0,
@@ -185,7 +236,7 @@ def detect_iqr_outliers(
     else:
         output_path.write_text("source_table,source_row,column_name,value,q1,q3,iqr,lower_bound,upper_bound\n", encoding="utf-8")
     return {
-        "method": "IQR 1.5x",
+        "method": "Skew-aware: IQR 1.5x (|skew| <= 1.5), log-scale IQR 1.5x (right-skewed positive), MAD 3.5 (skewed with non-positive values)",
         "flagged_rows": sum(item["flagged_rows"] for item in summary),
         "columns": summary,
         "file": output_path.name,

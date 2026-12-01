@@ -59,7 +59,11 @@ def label(name: str) -> str:
     text = str(name)
     if "__" in text:  # dimension__column from the master join
         text = text.split("__", 1)[1]
-    return re.sub(r"\s+", " ", text.replace("_", " ")).strip().title()
+    words = re.sub(r"\s+", " ", text.replace("_", " ")).strip().split(" ")
+    # Title-case, but keep identifiers and numerals readable: "customer id" -> "Customer ID", "retail ii" -> "Retail II".
+    return " ".join(
+        word.upper() if word.casefold() in {"id", "sku", "uk", "gmv", "kpi", "rfm"} or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", word)
+        else word.capitalize() for word in words if word)
 
 
 def entity_label(name: str | None, plural: bool = True) -> str:
@@ -1369,8 +1373,41 @@ def whale_core_split(df: pd.DataFrame, f: Fields) -> pd.DataFrame:
     ])
 
 
+# Codes/labels that are charges or bookkeeping lines, never products a customer chose to put in a basket.
+# Unambiguous multi-letter markers only. Single letters (M, S, D, B) are legitimate item codes elsewhere (clothing sizes),
+# so those lines are caught by their LABEL ("Manual", "Discount", "Samples", "Adjust bad debt") instead of their code.
+_NON_ITEM_CODES = frozenset({"POST", "DOT", "AMAZONFEE", "BANK CHARGES", "ADJUST", "ADJUST2", "CRUK",
+                             "TEST001", "TEST002", "MANUAL", "CARRIAGE", "SHIPPING", "POSTAGE"})
+_NON_ITEM_LABEL = re.compile(r"\b(?:postage|carriage|shipping|freight|manual|bank charges?|amazon fee|adjust(?:ment)?|discount|commission|samples?|test)\b", re.I)
+
+
+def basket_support_floor(basket_count: int) -> int:
+    """Minimum co-occurrence count for a pair to be reported: max(30, 0.1% of baskets)."""
+    return max(30, int(math.ceil(0.001 * max(0, int(basket_count)))))
+
+
+def _same_item_family(item_a: str, item_b: str) -> bool:
+    """True when two items are variants of one base item (suffix letter, adjacent numeric code, near-identical label)."""
+    code_a, _, label_a = item_a.partition(" — ")
+    code_b, _, label_b = item_b.partition(" — ")
+    code_a, code_b = code_a.strip(), code_b.strip()
+    stem_a, stem_b = re.fullmatch(r"(.+\d)([A-Za-z])", code_a), re.fullmatch(r"(.+\d)([A-Za-z])", code_b)
+    if stem_a and stem_b and stem_a.group(1).casefold() == stem_b.group(1).casefold() and stem_a.group(2).casefold() != stem_b.group(2).casefold():
+        return True
+    if code_a.isdigit() and code_b.isdigit() and len(code_a) >= 5 and len(code_a) == len(code_b) and abs(int(code_a) - int(code_b)) <= 5:
+        return True                      # adjacent codes (22879 / 22880) are colourways of one design
+    tokens_a, tokens_b = set(re.findall(r"[a-z0-9]+", label_a.casefold())), set(re.findall(r"[a-z0-9]+", label_b.casefold()))
+    if len(tokens_a) >= 3 and len(tokens_b) >= 3:
+        return len(tokens_a & tokens_b) / len(tokens_a | tokens_b) >= 0.5
+    return False
+
+
 def basket_pairs(df: pd.DataFrame, f: Fields, *, top_n: int = 25) -> pd.DataFrame:
-    """Calculate exact item co-occurrence metrics from detected transaction fields."""
+    """Calculate exact item co-occurrence metrics from detected transaction fields.
+
+    Noise controls: charge/bookkeeping lines are dropped before baskets are formed; a pair must co-occur in at least
+    ``basket_support_floor`` baskets (max(30, 0.1% of baskets)); variants of one base item are never paired.
+    """
     if not (f.entity and f.date and f.entity in df and f.date in df):
         return pd.DataFrame()
     item_terms = {"product", "item", "sku", "article", "service", "offering", "asset", "stock", "inventory"}
@@ -1389,6 +1426,14 @@ def basket_pairs(df: pd.DataFrame, f: Fields, *, top_n: int = 25) -> pd.DataFram
     transaction_key = f.order if f.order and f.order in df else None
     columns = [f.entity, f.date, item_col] + ([transaction_key] if transaction_key else [])
     transactions = df[columns].dropna(subset=[f.entity, f.date, item_col]).copy()
+    if transactions.empty:
+        return pd.DataFrame()
+    _codes = transactions[item_col].astype(str).str.strip().str.upper()
+    _keep = ~_codes.isin(_NON_ITEM_CODES)
+    if label_column and item_labels:
+        _labels = transactions[item_col].astype(str).map(lambda value: item_labels.get(str(value), ""))
+        _keep &= ~_labels.str.contains(_NON_ITEM_LABEL, na=False)
+    transactions = transactions[_keep]
     if transactions.empty:
         return pd.DataFrame()
     if label_column and item_labels:
@@ -1420,16 +1465,9 @@ def basket_pairs(df: pd.DataFrame, f: Fields, *, top_n: int = 25) -> pd.DataFram
         lift = support / (support_a * support_b) if support_a and support_b else 0.0
         # One-off pairs are noisy. Keep pairs only when they clear the
         # documented minimum support or have at least ten observed baskets.
-        if lift <= 1.0 or (support < 0.0025 and count < 10):
+        if lift <= 1.0 or count < basket_support_floor(basket_count):
             continue
-        # A terminal letter after a numeric SKU stem commonly denotes a
-        # variant (for example size/colour suffixes), not an independent item.
-        def variant_identity(value: str) -> tuple[str, str] | None:
-            value = value.split(" — ", 1)[0].strip()
-            match = re.fullmatch(r"(.+\d)([A-Za-z])", value)
-            return (match.group(1).casefold(), match.group(2).casefold()) if match else None
-        variant_a, variant_b = variant_identity(item_a), variant_identity(item_b)
-        if variant_a and variant_b and variant_a[0] == variant_b[0] and variant_a[1] != variant_b[1]:
+        if _same_item_family(item_a, item_b):
             continue
         rows.append({
             "item_a": item_a, "item_b": item_b, "cooccurrence_count": count,

@@ -9,7 +9,7 @@ from typing import Any
 from .context import PackageContext
 from .engine import entity_label, fmt_num, label
 from .presentation_format import source_currency_text
-from ..report_styling import build_executive_presentation
+from ..report_styling import build_executive_presentation, clean_display, protect_headings
 
 log = logging.getLogger(__name__)
 
@@ -197,7 +197,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     CELL = ParagraphStyle("CELL", parent=B, fontSize=8, leading=10, spaceAfter=0)
     CELLB = ParagraphStyle("CELLB", parent=CELL, fontName="Helvetica-Bold", textColor=colors.white)
 
-    esc = lambda t: html.escape(source_currency_text(t))
+    esc = lambda t: html.escape(clean_display(source_currency_text(t)))
 
     def table(rows: list[list[str]], widths: list[float]) -> Table:
         data = [[Paragraph(esc(c), CELLB if r == 0 else CELL) for c in row] for r, row in enumerate(rows)]
@@ -354,7 +354,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         bottomMargin=1.8 * cm,
         title="Executive Insight Report",
         author="DataPilot AI",
-    ).build(story, onFirstPage=footer, onLaterPages=footer)
+    ).build(protect_headings(story), onFirstPage=footer, onLaterPages=footer)
 
 
 def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
@@ -494,7 +494,14 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
                 docx_lines.append(f"TABLE | {component} | {float(value):,.2f} | {treatment}")
     if ctx.analysis.kpis:
         docx_lines.extend(["", "## KPI Summary", "TABLE_HEADER | KPI | Value | Definition"])
-        for item in ctx.analysis.kpis[:10]:
+        _seen_kpis: set[tuple[str, str]] = set()
+        for item in ctx.analysis.kpis:
+            _key = (str(item.get("name", "")), str(item.get("display", "")))
+            if _key in _seen_kpis:                 # the same KPI can be registered under two keys; list it once
+                continue
+            _seen_kpis.add(_key)
+            if len(_seen_kpis) > 10:
+                break
             docx_lines.append(f"TABLE | {item.get('name', '')} | {item.get('display', '')} | {item.get('definition', '')}")
     retention_data = (ctx.cohort_rfm or {}).get("retention") if isinstance(ctx.cohort_rfm, dict) else None
     if isinstance(retention_data, dict) and retention_data.get("cohorts"):
@@ -502,7 +509,9 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         for item in retention_data["cohorts"]:
             active = item.get("active_customers") or {}
             retained = item.get("retention_pct") or {}
-            docx_lines.append(f"TABLE | {item.get('cohort_month', '')} | {item.get('cohort_size', '')} | {active.get('M1', 'Not observed')} | {retained.get('M1', 'Not observed')}%")
+            _m1_active, _m1_pct = active.get("M1"), retained.get("M1")
+            _m1_pct_text = f"{float(_m1_pct):.1f}%" if isinstance(_m1_pct, (int, float)) and _m1_pct == _m1_pct else "N/A"
+            docx_lines.append(f"TABLE | {item.get('cohort_month', '')} | {item.get('cohort_size', '')} | {_m1_active if _m1_active is not None else 'N/A'} | {_m1_pct_text}")
     products = getattr(ctx, "product_revenue", None)
     if products is not None and not products.empty:
         docx_lines.extend(["", "## Product Pareto", "TABLE_HEADER | SKU | Product | Merchandise Revenue | Cumulative Pareto"])

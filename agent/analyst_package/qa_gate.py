@@ -126,6 +126,11 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
     totals = reconciliation.get("metric_totals") or {}
     expected_label = totals.get("primary_revenue_label")
     expected_value = totals.get("primary_revenue_value")
+    if not totals or (expected_value is None and not reconciliation.get("metric_column")):
+        # The dataset has no monetary primary metric (e.g. an HR, ops or survey table): there is no canonical figure
+        # to cross-check, so this check is not applicable. It is a hard FAIL only when a metric exists but its
+        # canonical value is missing.
+        return []
     if expected_label is None or expected_value is None:
         return ["Canonical primary metric is missing from dataset reconciliation."]
     expected_value = float(expected_value)
@@ -248,7 +253,9 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                 for index, value in enumerate(row):
                     if str(value) == str(expected_label) and index + 1 < len(row):
                         try:
-                            found = abs(float(row[index + 1]) - expected_value) < 0.005
+                            cell = row[index + 1]
+                            number = float(re.sub(r"[^0-9.+-]", "", cell)) if isinstance(cell, str) else float(cell)
+                            found = abs(number - expected_value) < 0.005
                         except (TypeError, ValueError):
                             found = False
                         if found:
@@ -392,16 +399,20 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             # against the pipeline's primary aggregation (which may be 'sum' for a
             # dataset whose headline KPIs include mean/median/p90).
             full_total = None
-            if is_sum_kpi or (kpi.get("key") in ("metric_total", "total_gmv", "Total Revenue")):
+            headline_key = kpi.get("key") in ("metric_total", "total_gmv", "Total Revenue")
+            if is_missing_kpi:
+                full_total = float(series.isna().mean())
+            elif is_sum_kpi or (headline_key and metric_agg not in ("mean", "average", "median")):
                 full_total = full_sum
-            elif is_avg_kpi or (metric_agg in ("mean", "average") and not is_sum_kpi and not is_median_kpi and not is_p90_kpi):
+            elif is_avg_kpi or (headline_key and metric_agg in ("mean", "average")):
+                # Headline of a non-additive measure (unit price, rate, score) is its mean, not its sum.
                 full_total = full_mean
-            elif is_median_kpi or (metric_agg == "median" and not is_sum_kpi and not is_avg_kpi and not is_p90_kpi):
+            elif is_median_kpi or (headline_key and metric_agg == "median"):
                 full_total = full_median
             elif is_p90_kpi:
                 full_total = p90
-            elif is_missing_kpi:
-                full_total = float(series.isna().mean())
+            # Anything else (month-over-month change, growth, shares, counts) is not a statistic of the metric column
+            # and is verified by its own checks, never against the metric's mean or sum.
 
             if full_total is None:
                 continue
@@ -588,3 +599,16 @@ def _check_narrative(run_dir: Path) -> list[str]:
 def run_qa_gate(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[str, Any]:
     """Alias for run_qa_audit."""
     return run_qa_audit(run_dir, fact_table, context)
+
+
+# Checks whose failure means the NUMBERS in the package cannot be trusted. They block delivery (ZIP download, e-mail,
+# Drive). Cosmetic completeness checks (empty optional chart, placeholder wording) are reported but do not block.
+BLOCKING_CHECKS = ("formula_integrity", "reconciliation", "canonical_revenue_consistency")
+
+
+def blocking_failures(qa_result: dict | None) -> list[str]:
+    """Names of blocking checks that did not PASS. A missing/crashed gate returns ['qa_gate_did_not_run']."""
+    if not qa_result:
+        return ["qa_gate_did_not_run"]
+    checks = qa_result.get("checks") or {}
+    return [name for name in BLOCKING_CHECKS if (checks.get(name) or {}).get("status") not in (None, "PASS")]

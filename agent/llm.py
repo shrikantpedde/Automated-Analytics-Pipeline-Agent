@@ -1679,7 +1679,10 @@ def answer_dataset_question(
     1. Every numeric claim must match a value in the evidence; allow only rounding implied by the digits shown, and omit any figure that cannot be verified.
     2. Cite evidence IDs in square brackets like [E1, E2] for every claim
     3. Never compute ratios or multiples in your head if they are not explicitly provided in the evidence; report the exact verified figures directly.
-    4. Return JSON only: {"answer": "...", "citations": ["E1", "E2"], "model": "..."}"""
+    4. For every percentage or share, state its denominator in words (for example "share of revenue from identified customers" versus "share of total revenue including rows with no customer") using the denominator the evidence actually uses; if the evidence offers both, give both.
+    5. Never list a NULL / missing / "unassigned" bucket as a ranked entity (customer, product, country ...); report the missing-value rows separately as a data-quality note.
+    6. Print identifiers exactly as whole numbers or text (18102, never 18102.0), and when a returned row is a manual, postage, fee or other non-merchandise entry, say so plainly.
+    7. Return JSON only: {"answer": "...", "citations": ["E1", "E2"], "model": "..."}"""
 
     provider_name = settings.llm_provider
     if provider_name == "disabled":

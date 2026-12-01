@@ -226,6 +226,8 @@ def execute_read_only_analytical_query(
                 if (identifier_pattern.search(name) and isinstance(value, (int, float))
                         and not isinstance(value, bool) and math.isfinite(float(value)) and float(value).is_integer()):
                     result_row[name] = str(int(value))
+                elif identifier_pattern.search(name) and isinstance(value, str) and re.fullmatch(r"-?\d+\.0+", value.strip()):
+                    result_row[name] = value.strip().split(".")[0]          # "18102.0" -> "18102"
                 else:
                     result_row[name] = _json_value(value)
             rows.append(result_row)
@@ -680,7 +682,36 @@ def plan_deterministic_analytical_sql(
         unit_hint = ""
 
     def m_label(col: str | None) -> str:
-        return re.sub(r"[_\-]+", " ", str(col or "Value")).strip().title()
+        return _humanize_sql_header(re.sub(r"[_\-]+", " ", str(col or "Value")).strip() and str(col or "Value").replace(" ", "_"))
+
+    # 0. Exact row / line-item lookup: "which single row has the highest revenue, and what are its invoice, code ...?"
+    row_noun = r"(?:rows?|line\s*items?|lines|transactions?|records?|entries|order\s+lines?)"
+    row_noun_singular = r"(?:row|line\s*item|line|transaction|record|entry|order\s+line)"
+    extreme = r"(?:highest|largest|biggest|top|maximum|max|lowest|smallest|minimum|min)"
+    is_row_lookup = bool(
+        re.search(rf"\b(?:single|individual|one)\s+{row_noun}\b", q_lower)
+        or re.search(rf"\b{extreme}\s+(?:\d+\s+)?(?:single\s+)?{row_noun}\b", q_lower)
+        or re.search(rf"\bwhich\s+(?:single\s+)?{row_noun_singular}[^?]*\b{extreme}\b", q_lower)
+    )
+    if is_row_lookup and qm and not re.search(r"\b(group|grouped|by\s+(?:country|month|category|segment))\b", q_lower):
+        n_rows = re.search(r"\b(?:top|highest|largest|biggest|lowest|smallest)\s+(\d+)\b", q_lower)
+        limit = max(1, min(10, int(n_rows.group(1)))) if n_rows else 1
+        ascending = bool(re.search(r"\b(lowest|smallest|minimum|min)\b", q_lower))
+        visible = [c["name"] for c in schema["all_visible"] if not _planner_is_internal(c["name"])][:12]
+        select_list = ", ".join(_q_ident(name) for name in visible)
+        sql = (f"SELECT {select_list} FROM active_dataset WHERE {qm} IS NOT NULL "
+               f"ORDER BY {qm} {'ASC' if ascending else 'DESC'} NULLS LAST LIMIT {limit}")
+        return {
+            "intent": "row_lookup",
+            "sql": sql,
+            "title": f"{'Lowest' if ascending else 'Highest'} {metric_label} {'row' if limit == 1 else f'{limit} rows'}",
+            "metric": metric,
+            "dimension": None,
+            "time_col": time_col,
+            "grain": None,
+            "top_n": limit,
+            "unit_hint": unit_hint,
+        }
 
     # 1. Missing / Data Quality Intent
     if re.search(r"\b(missing|null|nulls|empty|incomplete|completeness|quality|duplicate|duplicates|unattributed)\b", q_lower):
@@ -1110,6 +1141,8 @@ def plan_deterministic_analytical_sql(
                 agg_fn = "AVG"
             else:
                 agg_fn = "SUM"
+            all_total = f"(SELECT SUM({qm}) FROM active_dataset WHERE {qm} IS NOT NULL)"
+            share_of_total = (f", ROUND(100.0 * sum_val / NULLIF({all_total}, 0), 2) AS \"Share of Total (%)\"" if agg_fn == "SUM" else "")
             sql = (
                 f"WITH tot AS (SELECT SUM({qm}) AS g_tot FROM active_dataset WHERE {qm} IS NOT NULL AND {where_clause}), "
                 f"agg AS ("
@@ -1118,8 +1151,12 @@ def plan_deterministic_analytical_sql(
                 f" FROM active_dataset WHERE {qm} IS NOT NULL AND {where_clause} GROUP BY 1"
                 f") SELECT seg AS \"{dl}\", records AS \"Records\", "
                 f"sum_val AS \"Total {ml}\", avg_val AS \"Avg {ml}\", "
-                f"ROUND(100.0 * sum_val / NULLIF((SELECT g_tot FROM tot), 0), 2) AS \"Share (%)\" "
+                f"ROUND(100.0 * sum_val / NULLIF((SELECT g_tot FROM tot), 0), 2) AS \"Share (%)\"{share_of_total} "
                 f"FROM agg ORDER BY {'avg_val' if agg_fn == 'AVG' else 'sum_val'} {order_dir} LIMIT {top_n}"
+            )
+            denominator_note = (
+                f"Share (%) is measured against {ml} from records that have a known {dl} only (records with no {dl} are excluded from the ranking and from this denominator)"
+                + ("; Share of Total (%) is measured against all " + ml + ", including records with no " + dl + "." if agg_fn == "SUM" else ".")
             )
         else:
             sql = (
@@ -1130,6 +1167,7 @@ def plan_deterministic_analytical_sql(
             )
         return {
             "intent": "bottom_n" if is_bottom else ("top_n" if is_top_n else "breakdown"),
+            "denominator_note": locals().get("denominator_note", f"Share (%) is measured against all records with a known {dl}."),
             "sql": sql,
             "title": f"{'Bottom' if is_bottom else 'Top'} {top_n} {dl} by {metric_label if qm else 'Records'}",
             "metric": metric,
@@ -1247,6 +1285,11 @@ def execute_planned_analytical_query(
         return None
 
 
+_NON_MERCHANDISE_CODES = frozenset({"POST", "DOT", "AMAZONFEE", "BANK CHARGES", "ADJUST", "ADJUST2", "CRUK", "MANUAL",
+                                    "DOTCOM POSTAGE", "POSTAGE", "CARRIAGE"})
+_NON_MERCHANDISE_LABEL = re.compile(r"\b(?:manual|postage|carriage|shipping|bank charges?|amazon fee|adjust(?:ment)?|discount|commission)\b", re.I)
+
+
 def _fmt_cell(val: Any, col_name: str, unit_hint: str = "") -> str:
     if val is None or (isinstance(val, float) and not math.isfinite(val)):
         return "—"
@@ -1271,6 +1314,8 @@ def _fmt_cell(val: Any, col_name: str, unit_hint: str = "") -> str:
         return f"{prefix}{fval:,.2f}"
     # Handle numeric string in kpi_summary Value column nicely
     s = str(val).strip()
+    if re.fullmatch(r"-?\d+\.0+", s) and re.sub(r"[^a-z0-9]", "", c_low).endswith(("id", "identifier", "uuid", "guid", "key", "sku", "code", "reference", "ref", "number")):
+        return s.split(".")[0]
     return s or "—"
 
 
@@ -1280,7 +1325,10 @@ def _humanize_sql_header(name: str) -> str:
         return "Value"
     if " " in s or "(" in s or "%" in s:
         return s
-    return re.sub(r"[_\-]+", " ", s).strip().title()
+    return " ".join(
+        part.upper() if part.lower() in {"id", "sku", "uk", "gmv", "kpi", "rfm"} or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", part) else part.capitalize()
+        for part in re.sub(r"[_\-]+", " ", s).strip().split()
+    )
 
 
 def format_deterministic_analyst_response(
@@ -1357,6 +1405,8 @@ def format_deterministic_analyst_response(
         top_val = _fmt_cell(first_row[col_idx[val_col]], val_col, unit_hint)
         top_share = f" ({_fmt_cell(first_row[col_idx[share_col]], share_col)})" if share_col else ""
         verb = "ranks lowest" if intent == "bottom_n" else "leads"
+        if plan.get("denominator_note"):
+            takeaways.append(f"Basis: {plan['denominator_note']}{cite}")
         headline = f"**{top_name} {verb} `{cols[0]}` at {top_val}{top_share}.**{cite}"
         if share_col and len(rows) >= 2:
             top3_share = sum(float(r[col_idx[share_col]] or 0) for r in rows[:min(3, len(rows))] if isinstance(r[col_idx[share_col]], (int, float)))
@@ -1367,6 +1417,21 @@ def format_deterministic_analyst_response(
             v1, v2 = float(first_row[col_idx[val_col]]), float(rows[1][col_idx[val_col]])
             if v2 > 0 and v1 > v2 and intent != "bottom_n":
                 takeaways.append(f"`{top_name}` outperforms runner-up `{rows[1][0]}` by **{v1 / v2:.1f}x** ({top_val} vs {_fmt_cell(v2, val_col, unit_hint)}){cite}.")
+
+    elif intent == "row_lookup":
+        pairs = []
+        for idx, name in enumerate(cols):
+            shown = _fmt_cell(first_row[idx], name, unit_hint) if first_row[idx] is not None else "none recorded (NULL)"
+            pairs.append(f"**{name}:** {shown}")
+        headline = f"**{plan.get('title') or 'Row lookup'}**{cite}"
+        takeaways.append(" · ".join(pairs) + f"{cite}.")
+        flagged = [str(v) for v in first_row if isinstance(v, str) and (v.strip().upper() in _NON_MERCHANDISE_CODES or _NON_MERCHANDISE_LABEL.search(v))]
+        if flagged:
+            takeaways.append(
+                f"⚠ This is a manual / non-merchandise entry ({', '.join(dict.fromkeys(flagged))}), not a product sale; exclude such lines when ranking products or customers{cite}."
+            )
+        if any(v is None for v in first_row):
+            takeaways.append(f"Fields shown as NULL are blank in the source row (for example no customer was recorded){cite}.")
 
     elif intent == "time_trend":
         val_col = next((c for c in cols if c.startswith("Total ")), cols[min(2, len(cols) - 1)])

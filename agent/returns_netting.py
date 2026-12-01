@@ -34,25 +34,13 @@ def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).casefold())
 
 
-def _append_unmatched_credit_adjustment(con: Any, table: str, revenue_column: str | None, amount: float) -> int:
-    if not revenue_column or amount <= 0.01:
-        return 0
-    columns = [str(row[0]) for row in con.execute(f"DESCRIBE {qi(table)}").fetchall()]
-    if revenue_column not in columns:
-        return 0
-    values: list[Any] = []
-    for column in columns:
-        normalized = _norm(column)
-        if column == revenue_column:
-            values.append(-float(amount))
-        elif normalized == "agentrevenueclass":
-            values.append("merchandise")
-        else:
-            values.append(None)
-    column_sql = ", ".join(qi(column) for column in columns)
-    placeholders = ", ".join("?" for _ in columns)
-    con.execute(f"INSERT INTO {qi(table)} ({column_sql}) VALUES ({placeholders})", values)
-    return 1
+def _class_column(con: Any, table: str) -> str | None:
+    """Name of the internal revenue-class column (merchandise vs non_merchandise_charge), if the table has one."""
+    names = [str(row[0]) for row in con.execute(f"DESCRIBE {qi(table)}").fetchall()]
+    return next((name for name in names if _norm(name) == "agentrevenueclass"), None)
+
+
+NON_MERCHANDISE = "non_merchandise_charge"
 
 
 def _is_numeric(col: dict[str, Any]) -> bool:
@@ -114,10 +102,16 @@ def plan_return_matches(con: Any, table: str, columns: list[dict[str, Any]]) -> 
     matches = pd.DataFrame({"rid": df.loc[hit, "rid"].astype("int64"), "reversed_qty": reversed_q[hit].astype(float)})
     # Reversal totals (what the cancellations are worth) for the unmatched-credits line.
     value_expr = f"-TRY_CAST({qi(cols['revenue'])} AS DOUBLE)" if cols["revenue"] else (f"ABS({qty}) * TRY_CAST({qi(cols['price'])} AS DOUBLE)" if cols["price"] else "0")
-    rev_value, rev_units = con.execute(
-        f"SELECT COALESCE(SUM({value_expr}) FILTER (WHERE {reversal_sql}), 0), COALESCE(SUM(ABS({qty})) FILTER (WHERE {reversal_sql}), 0) FROM {qi(table)}"
+    class_col = _class_column(con, table)
+    nm_sql = f"{qi(class_col)} = '{NON_MERCHANDISE}'" if class_col else "FALSE"
+    rev_value, rev_units, rev_value_nm = con.execute(
+        f"SELECT COALESCE(SUM({value_expr}) FILTER (WHERE {reversal_sql}), 0), COALESCE(SUM(ABS({qty})) FILTER (WHERE {reversal_sql}), 0), "
+        f"COALESCE(SUM({value_expr}) FILTER (WHERE {reversal_sql} AND {nm_sql}), 0) FROM {qi(table)}"
     ).fetchall()[0]
-    return {**base, "matches": matches, "reversal_value": abs(float(rev_value or 0.0)), "reversal_units": float(rev_units or 0.0)}
+    total_value = abs(float(rev_value or 0.0))
+    nm_value = abs(float(rev_value_nm or 0.0))
+    return {**base, "matches": matches, "reversal_value": total_value, "reversal_units": float(rev_units or 0.0),
+            "reversal_value_non_merchandise": nm_value, "reversal_value_merchandise": max(0.0, total_value - nm_value)}
 
 
 def apply_return_netting(
@@ -136,11 +130,34 @@ def apply_return_netting(
         return summary, pd.DataFrame()
     qty_ref, rid_ref = qi(cols["qty"]), qi(_ROW_ID)
     rev_ref = qi(rev_col) if rev_col else None
-    table_columns = [str(row[0]) for row in con.execute(f"DESCRIBE {qi(table)}").fetchall()]
-    revenue_class = next((name for name in table_columns if _norm(name) == "agentrevenueclass"), None)
+    revenue_class = _class_column(con, table)
     merchandise_filter = f" FILTER (WHERE {qi(revenue_class)} = 'merchandise')" if revenue_class else ""
-    gross = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
+    charge_filter = f" FILTER (WHERE {qi(revenue_class)} = '{NON_MERCHANDISE}')" if revenue_class else " FILTER (WHERE FALSE)"
+
+    def class_totals() -> tuple[float | None, float]:
+        if not rev_ref:
+            return None, 0.0
+        merch, charge = con.execute(
+            f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0), "
+            f"COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){charge_filter}, 0) FROM {qi(table)}"
+        ).fetchone()
+        return float(merch or 0.0), float(charge or 0.0)
+
+    gross, gross_charges = class_totals()
     gross_units = float(con.execute(f"SELECT COALESCE(SUM({qty_ref}), 0) FROM {qi(table)}").fetchall()[0][0] or 0)
+    rv_merch = float(plan.get("reversal_value_merchandise", plan["reversal_value"]) or 0.0)
+    rv_charge = float(plan.get("reversal_value_non_merchandise", 0.0) or 0.0)
+
+    def credit_split(matched_merch: float, matched_charge: float) -> dict[str, float]:
+        """Per-class unmatched credits. ``matched_price_drift`` = netted value above credit value (sale vs credit price)."""
+        return {
+            "unmatched_merchandise": max(0.0, rv_merch - matched_merch),
+            "unmatched_non_merchandise": max(0.0, rv_charge - matched_charge),
+            "matched_price_drift": max(0.0, matched_merch - rv_merch),
+        }
+
+    policy_note = ("Fact table holds real rows only (no plug row). Unmatched merchandise credits are deducted in the bridge; "
+                   "credits on non-merchandise codes stay with the separately reported fees.")
 
     con.register("_dp_matches_df", matches)
     con.execute("CREATE OR REPLACE TEMP TABLE _dp_matches AS SELECT * FROM _dp_matches_df")
@@ -155,16 +172,21 @@ def apply_return_netting(
         f"FROM {qi(table)} t JOIN _dp_matches m ON CAST(t.{rid_ref} AS BIGINT) = m.rid"
     ).df()
     if audit.empty:
-        unmatched = float(plan["reversal_value"])
-        final_net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
-        adjustment_rows = _append_unmatched_credit_adjustment(con, table, rev_col, unmatched)
+        split = credit_split(0.0, 0.0)
+        final_net, _ = class_totals()
         summary.update({
             "applied": True, "gross_sales": gross, "matched_returns": 0.0,
             "matched_net_revenue": gross, "net_revenue": final_net, "sale_rows_fully_reversed": 0,
             "sale_rows_partially_reversed": 0, "matched_reversal_units": 0.0,
-            "reversal_value": plan["reversal_value"], "unmatched_returns": unmatched,
-            "unmatched_adjustment_rows": adjustment_rows,
-            "net_after_all_credits": (final_net - unmatched) if final_net is not None else None, "largest_reversals": [],
+            "reversal_value": plan["reversal_value"],
+            "reversal_value_merchandise": rv_merch, "reversal_value_non_merchandise": rv_charge,
+            "matched_non_merchandise_returns": 0.0, "non_merchandise_gross": gross_charges,
+            "unmatched_returns": split["unmatched_merchandise"],
+            "unmatched_non_merchandise_credits": split["unmatched_non_merchandise"],
+            "matched_price_drift": split["matched_price_drift"],
+            "unmatched_adjustment_rows": 0, "unmatched_credit_policy": policy_note,
+            "net_after_all_credits": (final_net - split["unmatched_merchandise"]) if final_net is not None else None,
+            "largest_reversals": [],
         })
         return summary, audit
 
@@ -190,20 +212,25 @@ def apply_return_netting(
     if rev_ref:
         sets.append(f"{rev_ref} = CASE WHEN {qty_ref} > 0 THEN {rev_ref} * (({qty_ref} - m.reversed_qty) / {qty_ref}) ELSE {rev_ref} END")
     con.execute(f"UPDATE {qi(table)} SET {', '.join(sets)} FROM _dp_matches m WHERE CAST({rid_ref} AS BIGINT) = m.rid")
-    matched_net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
-    matched_value = (gross - matched_net) if gross is not None and matched_net is not None else None
+    net, net_charges = class_totals()
+    matched_value = (gross - net) if gross is not None and net is not None else 0.0
+    matched_charges = max(0.0, gross_charges - net_charges)
     matched_units = float(audit["reversed_quantity"].sum())
-    unmatched = max(0.0, plan["reversal_value"] - (matched_value or 0.0))
-    net = float(con.execute(f"SELECT COALESCE(SUM(TRY_CAST({rev_ref} AS DOUBLE)){merchandise_filter}, 0) FROM {qi(table)}").fetchone()[0]) if rev_ref else None
-    adjustment_rows = _append_unmatched_credit_adjustment(con, table, rev_col, unmatched)
+    split = credit_split(matched_value, matched_charges)
     audit["reversed_value"] = audit["reversed_quantity"] * audit["unit_price"].fillna(0.0)
     top = audit.sort_values("reversed_value", ascending=False).head(5)
     summary.update({
         "applied": True, "match_rule": "customer + SKU, latest prior sale first (anonymous: SKU + price + exact quantity)",
         "gross_sales": gross, "gross_units": gross_units, "matched_returns": matched_value,
-        "matched_net_revenue": matched_net, "net_revenue": net,
-        "reversal_value": plan["reversal_value"], "unmatched_returns": unmatched,
-        "unmatched_adjustment_rows": adjustment_rows, "net_after_all_credits": (net - unmatched) if net is not None else None,
+        "matched_net_revenue": net, "net_revenue": net,
+        "reversal_value": plan["reversal_value"],
+        "reversal_value_merchandise": rv_merch, "reversal_value_non_merchandise": rv_charge,
+        "matched_non_merchandise_returns": matched_charges, "non_merchandise_gross": gross_charges,
+        "unmatched_returns": split["unmatched_merchandise"],
+        "unmatched_non_merchandise_credits": split["unmatched_non_merchandise"],
+        "matched_price_drift": split["matched_price_drift"],
+        "unmatched_adjustment_rows": 0, "unmatched_credit_policy": policy_note,
+        "net_after_all_credits": (net - split["unmatched_merchandise"]) if net is not None else None,
         "matched_reversal_units": matched_units, "reversal_units": plan["reversal_units"],
         "sale_rows_fully_reversed": full_rows, "sale_rows_partially_reversed": int(len(audit) - full_rows), "rows_removed": full_rows,
         "largest_reversals": [
