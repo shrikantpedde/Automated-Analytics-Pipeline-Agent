@@ -98,7 +98,7 @@ def _inject(path: Path, values: dict[tuple[str, str], Any]) -> tuple[int, list[t
         if changed:
             files[part] = etree.tostring(tree, xml_declaration=True, encoding="UTF-8", standalone=True)
     tmp = path.with_suffix(".tmp")
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as out:
         for name in names:
             out.writestr(name, files[name])
     tmp.replace(path)
@@ -124,13 +124,18 @@ def _libreoffice_values(path: Path, wanted: list[tuple[str, str]]) -> dict[tuple
             return {}
 
 
-def add_cached_values(path: Path, registry: dict[tuple[str, str], Any]) -> dict[str, Any]:
+def add_cached_values(
+    path: Path,
+    registry: dict[tuple[str, str], Any],
+    *,
+    recalculate: bool = True,
+) -> dict[str, Any]:
     """Fill every formula cell's cached value. Returns {formulas, cached, recalculated, unresolved, method}."""
     path = Path(path)
     written, missing = _inject(path, registry)
     recalculated = 0
     method = "registered values"
-    if missing and os.getenv("DATAPILOT_WORKBOOK_RECALC", "1").strip().lower() not in {"0", "false", "no"}:
+    if recalculate and missing and os.getenv("DATAPILOT_WORKBOOK_RECALC", "1").strip().lower() not in {"0", "false", "no"}:
         values = _libreoffice_values(path, missing)
         if values:
             extra, missing = _inject(path, {**registry, **values})

@@ -427,10 +427,10 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                         "do not compare its raw total with a complete month without adjustment."
                     )
     if ctx.analysis.sampled:
-        caveats.append("Dashboard records represent the repeatable analysis sample, not the full source population.")
+        caveats.append("Exploratory findings use a bounded analysis sample; canonical metrics and dashboard rollups use full-population DuckDB aggregates.")
     if records_sampled:
-        caveats.append(f"The drill-down table shows an evenly spaced sample of {len(records):,} of {len(frame):,} cleaned rows; "
-                       "KPIs and charts are computed from all cleaned rows.")
+        caveats.append(f"The drill-down table shows {len(records):,} bounded preview rows from {int(ctx.source_row_count or len(frame)):,} cleaned rows; "
+                       "canonical metrics and dashboard rollups use the full cleaned table.")
     for adjustment in country_shares.get("reconciliation_adjustments") or []:
         caveats.append(
             f"Country-share attribution: {adjustment.get('label')} = "
@@ -446,7 +446,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "generated_at": _utc_timestamp(ctx.generated_at),
             "dataset_version": str(ctx.run_id),
             "row_count_raw": int(ctx.source_row_count or len(frame)),
-            "row_count_clean": int(len(frame)),
+            "row_count_clean": int(ctx.source_row_count or len(frame)),
             "cleaned_column_count": int(len(frame.columns)),
             "data_source": source_name,
             "currency_code": str((ctx.currency or {}).get("code") or "USD"),

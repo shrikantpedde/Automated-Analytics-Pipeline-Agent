@@ -149,6 +149,14 @@ def excel_content_hash(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def excel_cache_key(path: str | Path) -> str:
+    """Key parsed sheets by both workbook content and its filesystem revision."""
+    source = Path(path)
+    content_hash = excel_content_hash(source)
+    modified_ns = source.stat().st_mtime_ns
+    return hashlib.sha256(f"{content_hash}:{modified_ns}".encode("ascii")).hexdigest()
+
+
 def workbook_cache_directory(content_hash: str) -> Path:
     if len(content_hash) != 64 or any(char not in "0123456789abcdef" for char in content_hash.casefold()):
         raise ValueError("Invalid Excel cache content hash.")

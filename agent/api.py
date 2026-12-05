@@ -3726,7 +3726,7 @@ def download_file(run_id: str, filename: str, inline: bool = False) -> FileRespo
 def download_archive(run_id: str) -> StreamingResponse:
     """
     Stream a zip archive of all deliverables for a run.
-    Uses ZIP_STORED for fast, zero-CPU archiving of already-compressed files (Parquet, XLSX, PDF).
+    Uses low-level DEFLATE compression to reduce archive size with a small CPU cost.
     """
     run_dir = _run_directory(run_id)
     package_status_path = run_dir / "analyst_package_status.json"
@@ -3780,8 +3780,7 @@ def download_archive(run_id: str) -> StreamingResponse:
                 descriptor, raw_temp_path = tempfile.mkstemp(prefix=".datapilot-archive-", suffix=".tmp", dir=run_dir)
                 os.close(descriptor)
                 temp_zip = Path(raw_temp_path)
-                # Use ZIP_STORED (no compression) for speed on already-compressed files
-                with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_STORED) as archive:
+                with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
                     for item, relative, _ in inventory:
                         archive.write(item, arcname=relative.as_posix())
                 if temp_zip.stat().st_size == 0:

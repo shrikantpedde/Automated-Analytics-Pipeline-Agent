@@ -17,11 +17,13 @@ from agent.analyst_package.metrics_registry import build_metrics_registry
 from agent.analyst_package.qa_gate import _compare_registry_sections
 from agent.analyst_package.workbook import build_workbook
 from agent.format_ingest import _excel_xlsx_to_csv
+from agent.sql_utils import qi, ql
 from agent.multi_pipeline import (
     _correlation_identifier_column,
     _full_population_quantiles,
     _reservoir_numeric_sample,
     make_clean_table,
+    register_sources,
 )
 
 
@@ -74,6 +76,71 @@ def test_excel_ingest_finds_bannered_header_and_uses_observed_width(tmp_path: Pa
     assert result.iloc[1, 2] == "00007"
     assert metadata["footer_rows_skipped"] == 1
     assert metadata["uncached_formula_cells"] == 1
+
+
+def test_csv_ingest_handles_quoted_newlines_and_ragged_rows(tmp_path: Path):
+    parallel_csv = tmp_path / "parallel_multiline.csv"
+    parallel_csv.write_text(
+        'zip,review_comment_message,amount\n'
+        '00123,"line 1\nline 2",12.5\n'
+        '00007,"one line",8\n',
+        encoding="utf-8",
+    )
+    parallel_staging = tmp_path / "parallel_staging"
+    parallel_staging.mkdir()
+    parallel_connection = duckdb.connect()
+    try:
+        parallel_registry = register_sources(parallel_connection, [parallel_csv], parallel_staging)
+        parallel_table = parallel_registry["parallel_multiline"]
+        parallel_types = {
+            row[0]: row[1]
+            for row in parallel_connection.execute(f"DESCRIBE SELECT * FROM {qi(parallel_table)}").fetchall()
+        }
+        loaded = parallel_connection.execute(
+            f"SELECT {qi('zip')}, {qi('review_comment_message')}, {qi('amount')} "
+            f"FROM {qi(parallel_table)} ORDER BY {qi('__agent_source_row__')}"
+        ).fetchall()
+        assert parallel_types["zip"].upper().startswith("VARCHAR")
+        assert any(token in parallel_types["amount"].upper() for token in ("DOUBLE", "DECIMAL", "INT"))
+        assert [(zip_code, comment.replace("\r\n", "\n"), amount) for zip_code, comment, amount in loaded] == [
+            ("00123", "line 1\nline 2", 12.5), ("00007", "one line", 8.0)
+        ]
+    finally:
+        parallel_connection.close()
+
+    ragged_csv = tmp_path / "ragged_multiline.csv"
+    ragged_csv.write_text(
+        'zip,review_comment_message,amount\n'
+        '00012,"line 1\nline 2",10.5\n'
+        '00013,"short row"\n',
+        encoding="utf-8",
+    )
+    ragged_staging = tmp_path / "ragged_staging"
+    ragged_staging.mkdir()
+    ragged_connection = duckdb.connect()
+    try:
+        ragged_registry = register_sources(ragged_connection, [ragged_csv], ragged_staging)
+        ragged_table = ragged_registry["ragged_multiline"]
+        loaded = ragged_connection.execute(
+            f"SELECT {qi('zip')}, {qi('review_comment_message')}, {qi('amount')} "
+            f"FROM {qi(ragged_table)} ORDER BY {qi('__agent_source_row__')}"
+        ).fetchall()
+        assert [(zip_code, comment.replace("\r\n", "\n"), amount) for zip_code, comment, amount in loaded] == [
+            ("00012", "line 1\nline 2", 10.5), ("00013", "short row", None)
+        ]
+        fallback_scan = (
+            f"read_csv_auto({ql(str(ragged_csv))}, header=true, parallel=false, null_padding=true, "
+            f"sample_size=20480, types={{{ql('zip')}: {ql('VARCHAR')}}})"
+        )
+        fallback_rows = ragged_connection.execute(
+            f"SELECT {qi('zip')}, {qi('review_comment_message')}, {qi('amount')} "
+            f"FROM {fallback_scan} ORDER BY 1"
+        ).fetchall()
+        assert [(zip_code, comment.replace("\r\n", "\n"), amount) for zip_code, comment, amount in fallback_rows] == [
+            ("00012", "line 1\nline 2", 10.5), ("00013", "short row", None)
+        ]
+    finally:
+        ragged_connection.close()
 
 
 def _clean(con: duckdb.DuckDBPyConnection, raw: str = "raw") -> dict:

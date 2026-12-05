@@ -19,7 +19,7 @@ from typing import Any, Iterable, Iterator
 from urllib.parse import quote
 
 from .excel_warnings import suppress_openpyxl_extension_warnings
-from .excel_cache import excel_content_hash, read_workbook_cache
+from .excel_cache import excel_cache_key, read_workbook_cache
 from .ingest import detect_file_encoding
 
 
@@ -135,6 +135,26 @@ def _is_excel_footer(row: Iterable[Any]) -> bool:
     first = next((_cell_text(value) for value in row if _cell_text(value)), "")
     return bool(_EXCEL_FOOTER.search(first))
 
+
+def csv_identifier_type_overrides(path: str | Path, delimiter: str) -> dict[str, str]:
+    """Keep identifier-looking CSV headers as text so leading zeroes survive inference."""
+    source = Path(path)
+    with source.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
+        headers = next(csv.reader(stream, delimiter=delimiter, quotechar='"'), [])
+
+    overrides: dict[str, str] = {}
+    preserved_tokens = {"zip", "postal", "postcode", "code", "account", "phone", "sku", "invoice"}
+    entity_id_prefixes = ("customer", "order", "product", "user", "employee", "vendor", "record", "transaction", "invoice")
+    for header in headers:
+        name = str(header).strip()
+        words = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).casefold()))
+        normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+        has_id = bool(words.intersection({"id", "identifier", "uuid", "guid"})) or normalized in {"id", "uuid", "guid"}
+        has_compact_entity_id = any(normalized == f"{prefix}id" for prefix in entity_id_prefixes)
+        if words.intersection(preserved_tokens) or has_id or has_compact_entity_id:
+            overrides[name] = "VARCHAR"
+    return overrides
+
 def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = False) -> list[tuple[Any, ...]]:
     from openpyxl import load_workbook
 
@@ -162,12 +182,13 @@ def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fa
                 continue
             target = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_{index}.csv"
             header_signature = tuple(re.sub(r"\W+", "", str(value).casefold()) for value in headers)
-            formula_rows = formula_sheet.iter_rows()
+            formula_rows = formula_sheet.iter_rows(values_only=True)
             for _ in range(header_index + 1):
                 next(formula_rows, None)
             body_rows = itertools.chain(preview[header_index + 1 :], rows)
             uncached_formula_cells = 0
             footers_skipped = 0
+            row_buffer: list[list[Any]] = []
             with target.open("w", encoding="utf-8-sig", newline="") as stream:
                 writer = csv.writer(stream)
                 writer.writerow(headers)
@@ -184,10 +205,15 @@ def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fa
                         continue
                     cached_row = values
                     uncached_formula_cells += sum(
-                        1 for cell, cached in zip(formula_row, cached_row)
-                        if getattr(cell, "data_type", None) == "f" and cached is None
+                        1 for formula, cached in zip(formula_row, cached_row)
+                        if isinstance(formula, str) and formula.startswith("=") and cached is None
                     )
-                    writer.writerow(values)
+                    row_buffer.append(values)
+                    if len(row_buffer) >= 50_000:
+                        writer.writerows(row_buffer)
+                        row_buffer.clear()
+                if row_buffer:
+                    writer.writerows(row_buffer)
             record = (safe_name(f"{path.stem}_{sheet.title}"), target)
             metadata = {"source_file": str(path), "sheet_name": sheet.title, "source_kind": "excel"}
             warnings = []
@@ -618,7 +644,7 @@ def expand_sources(
             )
 
         if suffix in {".xlsx", ".xlsm"}:
-            cache_key = excel_content_hash(path)
+            cache_key = excel_cache_key(path)
             cached_sheets = read_workbook_cache(path, cache_key)
             if cached_sheets is not None:
                 for item in cached_sheets:

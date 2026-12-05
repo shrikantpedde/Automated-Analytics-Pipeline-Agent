@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 import math
+import re
 
 try:
     import duckdb
@@ -13,9 +14,18 @@ def _is_numeric_type(dtype: str) -> bool:
     return any(tok in dtype.upper() for tok in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT"))
 
 
-def _coerce_numeric_expr(col: str) -> str:
-    """Return a SQL expression that tries to cast a column to DOUBLE."""
-    return f"TRY_CAST({col} AS DOUBLE)"
+def _identifier_like(name: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", str(name).casefold())
+    words = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name)).casefold()))
+    return bool(
+        words.intersection({"id", "uuid", "guid", "key", "code", "zip", "postal", "phone", "sku", "invoice"})
+        or normalized in {"id", "uuid", "guid", "key", "code", "sku", "zipcode", "postalcode", "postcode"}
+        or normalized.endswith((
+            "customerid", "orderid", "productid", "userid", "invoiceid", "transactionid",
+            "recordid", "accountid", "employeeid", "vendorid", "storeid", "sessionid",
+            "eventid", "rowid", "lineid", "customerkey", "productkey", "orderkey",
+        ))
+    )
 
 
 def numeric_correlation_analysis(
@@ -45,77 +55,74 @@ def numeric_correlation_analysis(
     # Filter for numeric columns
     numeric_columns = [
         col for col in columns
-        if _is_numeric_type(str(col.get("type", "")))
+        if _is_numeric_type(str(col.get("type", ""))) and not _identifier_like(str(col.get("name", "")))
     ]
 
     if len(numeric_columns) < 2:
         result["warnings"].append("Need at least 2 numeric columns for correlation analysis")
         return result
 
-    result["columns"] = [col["name"] for col in numeric_columns]
-
-    # Build correlation query - compute all pairs
     qi = quote_identifier
     table_q = qi(table)
-
-    # Get column names
-    col_names = [col["name"] for col in numeric_columns]
-
-    # Build pairwise correlation queries
-    pairs = []
-    for i, col_a in enumerate(col_names):
-        for col_b in col_names[i+1:]:
-            pairs.append((col_a, col_b))
-
-    if not pairs:
+    variance_sql = "SELECT " + ", ".join(
+        f"VAR_SAMP({qi(str(column['name']))})" for column in numeric_columns
+    ) + f" FROM {table_q}"
+    try:
+        variances = con.execute(variance_sql).fetchone() or ()
+    except Exception as exc:
+        result["warnings"].append(f"Numeric variance ranking failed: {exc}")
         return result
 
-    # For each pair, compute correlation
-    for col_a, col_b in pairs:
-        a_q = qi(col_a)
-        b_q = qi(col_b)
+    ranked = []
+    for column, variance in zip(numeric_columns, variances):
+        if variance is None:
+            continue
+        value = float(variance)
+        if math.isfinite(value):
+            ranked.append((value, str(column["name"])))
+    col_names = [name for _, name in sorted(ranked, key=lambda item: item[0], reverse=True)[:15]]
+    result["columns"] = col_names
+    if len(col_names) < 2:
+        result["warnings"].append("Need at least 2 non-identifier numeric columns with variance for correlation analysis")
+        return result
 
-        # Use DuckDB's corr function
-        sql = f"""
-            SELECT
-                CORR({_coerce_numeric_expr(a_q)}, {_coerce_numeric_expr(b_q)}) AS pearson_r,
-                COUNT(*) FILTER (WHERE {_coerce_numeric_expr(a_q)} IS NOT NULL AND {_coerce_numeric_expr(b_q)} IS NOT NULL) AS n
-            FROM {table_q}
-        """
+    pairs = [(col_a, col_b) for index, col_a in enumerate(col_names) for col_b in col_names[index + 1:]]
+    expressions: list[str] = []
+    for index, (col_a, col_b) in enumerate(pairs):
+        a_q, b_q = qi(col_a), qi(col_b)
+        expressions.extend((
+            f"CORR({a_q}, {b_q}) AS corr_{index}",
+            f"COUNT(*) FILTER (WHERE {a_q} IS NOT NULL AND {b_q} IS NOT NULL) AS n_{index}",
+        ))
+    try:
+        aggregate = con.execute(f"SELECT {', '.join(expressions)} FROM {table_q}").fetchone() or ()
+    except Exception as exc:
+        result["warnings"].append(f"Batched correlation analysis failed: {exc}")
+        return result
 
-        try:
-            row = con.execute(sql).fetchone()
-            if row and row[0] is not None:
-                pearson_r = float(row[0])
-                n = int(row[1]) if row[1] is not None else 0
-
-                if n >= 2 and math.isfinite(pearson_r):
-                    pairs_data = {
-                        "x": col_a,
-                        "y": col_b,
-                        "pearson_r": pearson_r,
-                        "n": n,
-                        "paired_rows": n,  # Alias for backward compatibility
-                    }
-
-                    # Add interpretation
-                    if abs(pearson_r) >= 0.7:
-                        pairs_data["strength"] = "strong"
-                    elif abs(pearson_r) >= 0.3:
-                        pairs_data["strength"] = "moderate"
-                    else:
-                        pairs_data["strength"] = "weak"
-
-                    if pearson_r > 0:
-                        pairs_data["direction"] = "positive"
-                    elif pearson_r < 0:
-                        pairs_data["direction"] = "negative"
-                    else:
-                        pairs_data["direction"] = "none"
-
-                    result["pairs"].append(pairs_data)
-        except Exception as e:
-            result["warnings"].append(f"Correlation {col_a} vs {col_b} failed: {e}")
+    for index, (col_a, col_b) in enumerate(pairs):
+        pearson_value, paired_count = aggregate[index * 2:index * 2 + 2]
+        if pearson_value is None:
+            continue
+        pearson_r = float(pearson_value)
+        n = int(paired_count or 0)
+        if n < 2 or not math.isfinite(pearson_r):
+            continue
+        pairs_data = {
+            "x": col_a,
+            "y": col_b,
+            "pearson_r": pearson_r,
+            "n": n,
+            "paired_rows": n,
+        }
+        if abs(pearson_r) >= 0.7:
+            pairs_data["strength"] = "strong"
+        elif abs(pearson_r) >= 0.3:
+            pairs_data["strength"] = "moderate"
+        else:
+            pairs_data["strength"] = "weak"
+        pairs_data["direction"] = "positive" if pearson_r > 0 else "negative" if pearson_r < 0 else "none"
+        result["pairs"].append(pairs_data)
 
     # Sort by absolute correlation descending
     result["pairs"].sort(key=lambda p: abs(p.get("pearson_r", 0)), reverse=True)

@@ -3,11 +3,32 @@ from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
 import re
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from .engine import label
+from agent.sql_utils import qi, ql
+
+
+def _duckdb_source(ctx: Any) -> str | None:
+    source = getattr(ctx, "data_source_path", None)
+    if not source:
+        return None
+    path = Path(source)
+    if not path.is_file():
+        return None
+    if path.suffix.casefold() == ".parquet":
+        return f"read_parquet({ql(str(path))})"
+    return f"read_csv_auto({ql(str(path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
+
+
+def _full_metric_expression(ctx: Any, metric: str) -> str:
+    column = qi(metric)
+    if metric in ctx.frame.columns and pd.api.types.is_numeric_dtype(ctx.frame[metric].dtype):
+        return f"CAST({column} AS DOUBLE)"
+    return f"TRY_CAST({column} AS DOUBLE)"
 
 
 def _cents(value: Any) -> float | None:
@@ -40,17 +61,41 @@ def _country_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
     if not metric or metric not in frame.columns or not dimension:
         return {"dimension": dimension, "denominator": canonical_value, "values": [], "reconciles": None}
 
-    values = pd.to_numeric(frame[metric], errors="coerce").replace(
-        [float("inf"), float("-inf")], pd.NA
-    )
-    labels = frame[dimension].astype("string").fillna("(missing)").replace("", "(missing)")
-    grouped = values.groupby(labels, dropna=False).sum(min_count=1).dropna()
-    denominator = canonical_value if canonical_value is not None else _cents(grouped.sum())
     records: list[dict[str, Any]] = []
-    for label, raw_value in grouped.items():
-        amount = _cents(raw_value)
-        share = round((amount / denominator * 100), 2) if amount is not None and denominator not in (None, 0) else None
-        records.append({"label": str(label), "value": amount, "share_pct": share})
+    source = _duckdb_source(ctx)
+    if source:
+        import duckdb
+        metric_expr = _full_metric_expression(ctx, metric)
+        dimension_expr = f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
+        connection = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+        try:
+            grouped_rows = connection.execute(
+                f"SELECT {dimension_expr} AS label, "
+                f"SUM({metric_expr}) FILTER (WHERE {metric_expr} IS NOT NULL AND isfinite({metric_expr})) AS value "
+                f"FROM {source} GROUP BY 1 HAVING value IS NOT NULL ORDER BY ABS(value) DESC, label"
+            ).fetchall()
+        finally:
+            connection.close()
+        grouped_total_source = sum(float(value) for _name, value in grouped_rows if value is not None)
+        for country_label, raw_value in grouped_rows:
+            amount = _cents(raw_value)
+            share = round((amount / canonical_value * 100), 2) if amount is not None and canonical_value not in (None, 0) else None
+            records.append({"label": str(country_label), "value": amount, "share_pct": share})
+    else:
+        values = pd.to_numeric(frame[metric], errors="coerce").replace(
+            [float("inf"), float("-inf")], pd.NA
+        )
+        labels = frame[dimension].astype("string").fillna("(missing)").replace("", "(missing)")
+        grouped = values.groupby(labels, dropna=False).sum(min_count=1).dropna()
+        grouped_total_source = float(grouped.sum()) if not grouped.empty else 0.0
+        for country_label, raw_value in grouped.items():
+            amount = _cents(raw_value)
+            share = round((amount / canonical_value * 100), 2) if amount is not None and canonical_value not in (None, 0) else None
+            records.append({"label": str(country_label), "value": amount, "share_pct": share})
+    denominator = canonical_value if canonical_value is not None else _cents(grouped_total_source)
+    if canonical_value is None:
+        for item in records:
+            item["share_pct"] = round(item["value"] / denominator * 100, 2) if item["value"] is not None and denominator not in (None, 0) else None
     records.sort(key=lambda item: (item["value"] is not None, abs(item["value"] or 0)), reverse=True)
     grouped_total = _cents(sum(item["value"] or 0.0 for item in records))
     reconciliation = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
@@ -87,6 +132,55 @@ def _periods(ctx: Any) -> dict[str, Any]:
     timeseries = candidate if isinstance(candidate, dict) else {}
     series = timeseries.get("series")
     rows: list[dict[str, Any]] = []
+    source = _duckdb_source(ctx)
+    date = getattr(ctx.analysis.fields, "date", None)
+    metric = getattr(ctx.analysis.fields, "metric", None)
+    grain = str(timeseries.get("grain") or "M")
+    if source and date and date in ctx.frame.columns:
+        import duckdb
+        date_column = qi(date)
+        if pd.api.types.is_datetime64_any_dtype(ctx.frame[date].dtype):
+            date_expr = f"CAST({date_column} AS TIMESTAMP)"
+        else:
+            date_expr = f"TRY_CAST({date_column} AS TIMESTAMP)"
+        grain_units = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year", "A": "year"}
+        unit = grain_units.get(grain.upper(), "month")
+        period_expr = f"DATE_TRUNC('{unit}', {date_expr})"
+        if metric and metric in ctx.frame.columns:
+            metric_expr = _full_metric_expression(ctx, metric)
+            aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum").casefold()
+            finite = f"{metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))"
+            aggregate = f"AVG({metric_expr}) FILTER (WHERE {finite})" if aggregation == "mean" else f"SUM({metric_expr}) FILTER (WHERE {finite})"
+        else:
+            aggregate = "COUNT(*)"
+        connection = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+        try:
+            period_rows = connection.execute(
+                f"SELECT {period_expr} AS period_start, {aggregate} AS value "
+                f"FROM {source} WHERE {date_expr} IS NOT NULL GROUP BY 1 ORDER BY 1"
+            ).fetchall()
+        finally:
+            connection.close()
+        partial_by_period = {}
+        if isinstance(series, pd.DataFrame) and not series.empty:
+            for period, record in series.iterrows():
+                partial_by_period[str(period)] = bool(record.get("partial", record.get("excluded_from_growth", False)))
+        for period_start, raw_value in period_rows:
+            period_text = str(pd.Period(pd.Timestamp(period_start), freq=grain))
+            partial = partial_by_period.get(period_text, False)
+            rows.append({
+                "period": period_text,
+                "value": _cents(raw_value),
+                "status": "partial" if partial else "complete",
+                "label": f"{period_text} ({'partial' if partial else 'complete'})",
+            })
+        latest = rows[-1] if rows else None
+        return {
+            "grain": str(timeseries.get("grain_name") or timeseries.get("grain") or ""),
+            "values": rows,
+            "latest_period": latest,
+            "latest_period_label": latest["label"] if latest else None,
+        }
     if isinstance(series, pd.DataFrame) and not series.empty and "value" in series.columns:
         for period, row in series.iterrows():
             partial = bool(row.get("partial", row.get("excluded_from_growth", False)))

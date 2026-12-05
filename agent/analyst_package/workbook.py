@@ -35,7 +35,7 @@ EFFORT_FILL = {"Low": "C6F6D5", "Medium": "FEEBC8", "High": "FED7D7"}
 THIN = Side(style="thin", color="D9DEE5")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "Calibri"
-MAX_SAMPLE_ROWS = 1_000
+MAX_SAMPLE_ROWS = 5_000
 log = logging.getLogger(__name__)
 
 
@@ -181,17 +181,16 @@ def _write_df(ws, df: pd.DataFrame, row: int = 4, col: int = 1, *, index: bool =
         _put(ws, row, col + j, str(name).replace("_", " ").title() if str(name) == str(name).lower() else str(name),
              bold=True, color=WHITE, fill=header_fill, align="center", wrap=True, border=True)
     ws.row_dimensions[row].height = 30
-    fmts = [("0.0%" if str(df.columns[j]) in pct_cols else "#,##0" if str(df.columns[j]) in int_cols else _fmt_for(str(df.columns[j]), df.iloc[:, j]))
-            for j in range(df.shape[1])]
-    if plain:   # fast path for very large sheets: plain cells, number format only, no fonts/borders
+    fmts = ([None] * df.shape[1] if plain else
+            [("0.0%" if str(df.columns[j]) in pct_cols else "#,##0" if str(df.columns[j]) in int_cols else _fmt_for(str(df.columns[j]), df.iloc[:, j]))
+             for j in range(df.shape[1])])
+    if plain:   # fast path for large detail sheets: plain values without per-cell styling
         for rec in df.itertuples(index=False):
             cells: list[Any] = [None] * (col - 1)
             for j, v in enumerate(rec):
                 c = Cell(ws, value=_clean(v))
                 if isinstance(c.value, str) and c.value.startswith("="):
                     c.data_type = "s"          # untrusted text must never become a formula
-                if fmts[j] and fmts[j] != "yyyy-mm-dd":
-                    c.number_format = fmts[j]
                 cells.append(c)
             ws.append(cells)
     else:
@@ -204,11 +203,14 @@ def _write_df(ws, df: pd.DataFrame, row: int = 4, col: int = 1, *, index: bool =
                 _put(ws, row + i, col + j, v, fmt=fmt, wrap=name in wrap_cols, border=True,
                      fill=(ZEBRA if zebra and i % 2 == 0 else None))
     last = row + len(df)
-    # widths: header and the first 200 values
+    # Large raw-data sheets use header-based widths; summary tables may size to a small sample.
     for j, name in enumerate(df.columns):
-        sample = [len(str(name))] + [len(f"{x:,.2f}") if isinstance(x, float) else len(str(x)) for x in df.iloc[:200, j].tolist()]
         letter = get_column_letter(col + j)
-        width = min(max_width, max(10, int(np.percentile(sample, 90)) + 3 if sample else 12))
+        if plain:
+            width = min(max_width, max(12, len(str(name)) + 2))
+        else:
+            sample = [len(str(name))] + [len(f"{x:,.2f}") if isinstance(x, float) else len(str(x)) for x in df.iloc[:200, j].tolist()]
+            width = min(max_width, max(10, int(np.percentile(sample, 90)) + 3 if sample else 12))
         if ws.column_dimensions[letter].width is None or ws.column_dimensions[letter].width < width:
             ws.column_dimensions[letter].width = width
     return row + 1, last
@@ -1481,14 +1483,14 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
     wb.properties.title = f"DataPilot AI analysis workbook - {ctx.run_id}"
     wb.properties.creator = "DataPilot AI"
     try:
-        wb.calculation.fullCalcOnLoad = True
-        wb.calculation.forceFullCalc = True
-        wb.calculation.calcMode = "auto"
+        wb.calculation.fullCalcOnLoad = False
+        wb.calculation.forceFullCalc = False
+        wb.calculation.calcMode = "manual"
     except AttributeError:
         pass
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
-    cache_report = add_cached_values(path, registry_for(wb))
+    cache_report = add_cached_values(path, registry_for(wb), recalculate=False)
     if cache_report["unresolved"]:
         log.warning("analysis_workbook.xlsx: %s formula cell(s) have no cached value (%s)", cache_report["unresolved"], cache_report["method"])
     ctx.audit.setdefault("workbook_cache", cache_report) if isinstance(getattr(ctx, "audit", None), dict) else None

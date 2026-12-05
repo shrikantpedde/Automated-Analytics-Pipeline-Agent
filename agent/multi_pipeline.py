@@ -19,8 +19,9 @@ from typing import Any, Callable
 from xml.sax.saxutils import escape
 
 import duckdb
+import numpy as np
 import pandas as pd
-from .format_ingest import SUPPORTED_FORMATS, detect_delimiter, expand_sources, safe_name
+from .format_ingest import SUPPORTED_FORMATS, csv_identifier_type_overrides, detect_delimiter, expand_sources, safe_name
 from .excel_cache import (
     publish_cached_file,
     temporary_parquet_path,
@@ -41,7 +42,7 @@ from src.cleaning import (
     detect_iqr_outliers, is_date_like_column, validate_schema_profiles,
     write_timestamp_flags,
 )
-from src.analytics_guardrails import classify_column_role, is_free_text_column, is_internal_column
+from src.analytics_guardrails import classify_column_role, is_free_text_column, is_internal_column, verified_primary_metric
 
 # Register Olist plugin (import triggers registration)
 from .domains import olist_plugin  # noqa: F401
@@ -342,7 +343,7 @@ def _generic_joined_dataset(
         result_keys.append("distinct_customers")
     metric_name = str(metric.get("name")) if metric else None
     if metric_name:
-        expressions.append(f"SUM(TRY_CAST({qi(metric_name)} AS DOUBLE)) AS metric_total")
+        expressions.append(f"SUM(CAST({qi(metric_name)} AS DOUBLE)) AS metric_total")
         result_keys.append("metric_total")
 
     result = con.execute(
@@ -384,7 +385,7 @@ def _generic_joined_dataset(
         fact_rows = int(con.execute(f"SELECT COUNT(*) FROM {qi(fact_table)}").fetchone()[0]) if fact_table else joined_rows
         fact_total = None
         if fact_table:
-            fact_total = con.execute(f"SELECT SUM(TRY_CAST({qi(metric_name)} AS DOUBLE)) FROM {qi(fact_table)}").fetchone()[0]
+            fact_total = con.execute(f"SELECT SUM(CAST({qi(metric_name)} AS DOUBLE)) FROM {qi(fact_table)}").fetchone()[0]
         exclusions: dict[str, ExclusionImpact] = {}
         for key, label in (("empty_rows_removed", "blank rows"), ("sparse_rows_removed", "near-empty rows"),
                            ("duplicate_rows_removed", "exact duplicates"), ("business_rule_quarantined", "eligibility quarantine")):
@@ -522,7 +523,7 @@ def analyze_joined_business_metrics(
         metric = qi(metric_name)
         row = query_one(
             "revenue summary",
-            f"SELECT SUM(TRY_CAST({metric} AS DOUBLE)), COUNT({metric}) FROM {qi(table)}",
+            f"SELECT SUM(CAST({metric} AS DOUBLE)), COUNT({metric}) FROM {qi(table)}",
         )
         if row:
             total = json_safe(row[0])
@@ -534,14 +535,14 @@ def analyze_joined_business_metrics(
     if revenue and (profit or cost):
         revenue_col = qi(str(revenue["name"]))
         if profit:
-            numerator = f"SUM(TRY_CAST({qi(str(profit['name']))} AS DOUBLE))"
+            numerator = f"SUM(CAST({qi(str(profit['name']))} AS DOUBLE))"
             numerator_name = str(profit["name"])
         else:
-            numerator = f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) - SUM(TRY_CAST({qi(str(cost['name']))} AS DOUBLE))"
+            numerator = f"SUM(CAST({revenue_col} AS DOUBLE)) - SUM(CAST({qi(str(cost['name']))} AS DOUBLE))"
             numerator_name = f"{revenue['name']} minus {cost['name']}"
         row = query_one(
             "profit margin",
-            f"SELECT {numerator} / NULLIF(SUM(TRY_CAST({revenue_col} AS DOUBLE)), 0) FROM {qi(table)}",
+            f"SELECT {numerator} / NULLIF(SUM(CAST({revenue_col} AS DOUBLE)), 0) FROM {qi(table)}",
         )
         if row and row[0] is not None and math.isfinite(float(row[0])):
             kpis["profit_margin_pct"] = float(row[0])
@@ -552,11 +553,17 @@ def analyze_joined_business_metrics(
     if revenue and order_date:
         date_col = qi(str(order_date["name"]))
         revenue_col = qi(str(revenue["name"]))
+        date_type = str(order_date.get("type", "")).upper()
+        date_expr = (
+            f"CAST({date_col} AS TIMESTAMP)"
+            if any(token in date_type for token in ("DATE", "TIME", "TIMESTAMP"))
+            else f"TRY_CAST({date_col} AS TIMESTAMP)"
+        )
         try:
             years = con.execute(
-                f"SELECT EXTRACT(YEAR FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS year, "
-                f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
-                f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+                f"SELECT EXTRACT(YEAR FROM {date_expr})::INTEGER AS year, "
+                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1 DESC LIMIT 2"
             ).fetchall()
         except Exception as exc:
@@ -569,7 +576,7 @@ def analyze_joined_business_metrics(
                 lfl = None
                 if latest_year - prior_year == 1:
                     # Like-for-like: never compare a full year with a partial one (Jan-Nov vs Jan-Nov instead).
-                    lfl = like_for_like_from_duckdb(con, qi(table), f"TRY_CAST({date_col} AS TIMESTAMP)", f"TRY_CAST({revenue_col} AS DOUBLE)")
+                    lfl = like_for_like_from_duckdb(con, qi(table), date_expr, f"CAST({revenue_col} AS DOUBLE)")
                     growth = lfl["growth"] if lfl and lfl.get("status") == "ok" else latest_total / prior_total - 1
                 else:
                     growth = None
@@ -594,9 +601,9 @@ def analyze_joined_business_metrics(
 
         try:
             values = con.execute(
-                f"SELECT EXTRACT(MONTH FROM TRY_CAST({date_col} AS TIMESTAMP))::INTEGER AS month, "
-                f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
-                f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+                f"SELECT EXTRACT(MONTH FROM {date_expr})::INTEGER AS month, "
+                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1"
             ).fetchall()
         except Exception as exc:
@@ -610,9 +617,9 @@ def analyze_joined_business_metrics(
 
         try:
             series = con.execute(
-                f"SELECT strftime(date_trunc('month', TRY_CAST({date_col} AS TIMESTAMP)), '%Y-%m') AS period, "
-                f"SUM(TRY_CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
-                f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL AND {revenue_col} IS NOT NULL "
+                f"SELECT strftime(date_trunc('month', {date_expr}), '%Y-%m') AS period, "
+                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1 DESC LIMIT 120"
             ).fetchall()
         except Exception as exc:
@@ -620,8 +627,8 @@ def analyze_joined_business_metrics(
             warnings.append(f"Skipped monthly time series: {exc}")
         if series:
             latest_observation = con.execute(
-                f"SELECT MAX(TRY_CAST({date_col} AS TIMESTAMP)) FROM {qi(table)} "
-                f"WHERE TRY_CAST({date_col} AS TIMESTAMP) IS NOT NULL"
+                f"SELECT MAX({date_expr}) FROM {qi(table)} "
+                f"WHERE {date_expr} IS NOT NULL"
             ).fetchone()[0]
             excluded_partial_period = None
             if latest_observation is not None:
@@ -692,7 +699,7 @@ def analyze_joined_business_metrics(
         rows = query_one(
             "regional variance",
             f"WITH region_totals AS (SELECT CAST({region_col} AS VARCHAR) AS region, "
-            f"SUM(TRY_CAST({metric_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+            f"SUM(CAST({metric_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
             f"WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL GROUP BY 1) "
             "SELECT (MAX(metric_total) - MIN(metric_total)) / NULLIF(ABS(AVG(metric_total)), 0), "
             "COUNT(*), MAX_BY(region, metric_total), MAX(metric_total), MIN_BY(region, metric_total), MIN(metric_total) "
@@ -703,7 +710,7 @@ def analyze_joined_business_metrics(
                 kpis["regional_variance_pct"] = float(rows[0])
             findings.append(f"Regional {revenue['name']} ranges from {rows[4]} ({_display_number(rows[5], 2)}) to {rows[2]} ({_display_number(rows[3], 2)}); relative max-to-min spread is {_display_number(rows[0] * 100, 1) if rows[0] is not None else 'not defined'}% of the mean regional total.")
             region_rows = con.execute(
-                f"SELECT CAST({region_col} AS VARCHAR) AS region, SUM(TRY_CAST({metric_col} AS DOUBLE)) AS metric_total "
+                f"SELECT CAST({region_col} AS VARCHAR) AS region, SUM(CAST({metric_col} AS DOUBLE)) AS metric_total "
                 f"FROM {qi(table)} WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
             ).fetchall()
@@ -721,7 +728,7 @@ def analyze_joined_business_metrics(
         )
         if values and int(values[0] or 0) > 1:
             category_rows = con.execute(
-                f"SELECT CAST({category_col} AS VARCHAR) AS label, SUM(TRY_CAST({metric_col} AS DOUBLE)) AS metric_total "
+                f"SELECT CAST({category_col} AS VARCHAR) AS label, SUM(CAST({metric_col} AS DOUBLE)) AS metric_total "
                 f"FROM {qi(table)} WHERE {category_col} IS NOT NULL AND {metric_col} IS NOT NULL{merchandise_filter} "
                 "GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
             ).fetchall()
@@ -733,12 +740,12 @@ def analyze_joined_business_metrics(
             profit_expression = None
             profit_label = None
             if profit:
-                profit_expression = f"SUM(TRY_CAST({qi(str(profit['name']))} AS DOUBLE))"
+                profit_expression = f"SUM(CAST({qi(str(profit['name']))} AS DOUBLE))"
                 profit_label = str(profit["name"])
             elif cost:
                 profit_expression = (
-                    f"SUM(TRY_CAST({metric_col} AS DOUBLE)) - "
-                    f"SUM(TRY_CAST({qi(str(cost['name']))} AS DOUBLE))"
+                    f"SUM(CAST({metric_col} AS DOUBLE)) - "
+                    f"SUM(CAST({qi(str(cost['name']))} AS DOUBLE))"
                 )
                 profit_label = f"{revenue['name']} minus {cost['name']}"
             if profit_expression:
@@ -758,10 +765,10 @@ def analyze_joined_business_metrics(
                         f"{label} ({_display_number(value, 2)})."
                     )
                 row_profit_expression = (
-                    f"TRY_CAST({qi(str(profit['name']))} AS DOUBLE)"
+                    f"CAST({qi(str(profit['name']))} AS DOUBLE)"
                     if profit else
-                    f"TRY_CAST({metric_col} AS DOUBLE) - "
-                    f"TRY_CAST({qi(str(cost['name']))} AS DOUBLE)"
+                    f"CAST({metric_col} AS DOUBLE) - "
+                    f"CAST({qi(str(cost['name']))} AS DOUBLE)"
                 )
                 profit_loss_rows = con.execute(
                     f"SELECT CAST({category_col} AS VARCHAR) AS label, "
@@ -882,6 +889,18 @@ def register_sources(
     workbook_groups: dict[str, list[dict[str, Any]]] = {}
     workbook_cache_keys: dict[str, str] = {}
     workbook_cache_sheets: dict[str, list[dict[str, str]]] = {}
+
+    def is_column_count_error(exc: Exception) -> bool:
+        message = str(exc).casefold()
+        return (
+            any(token in message for token in (
+                "null_padding", "column count", "number of columns", "expected number of columns",
+                "expected columns", "found more columns", "found fewer columns", "different number of columns",
+            ))
+            or re.search(r"\bexpected\s+\d+\s+columns?\b", message) is not None
+            or re.search(r"\bfound\s+\d+\s+columns?\b", message) is not None
+        )
+
     for proposed_name, source_path, reader_kind, provenance in sources:
         name = proposed_name
         suffix = 2
@@ -899,11 +918,17 @@ def register_sources(
                 delimiter_option = f", delim={ql(detect_delimiter(Path(source_path)))}"
             else:
                 delimiter_option = ""
+            delimiter = chr(9) if reader_kind == "tsv" else detect_delimiter(Path(source_path)) if reader_kind == "csv" else ","
+            type_overrides = csv_identifier_type_overrides(source_path, delimiter)
+            types_option = ""
+            if type_overrides:
+                types_sql = "{" + ", ".join(f"{ql(name)}: {ql(dtype)}" for name, dtype in type_overrides.items()) + "}"
+                types_option = f", types={types_sql}"
             source_query = (
                 "read_csv_auto("
                 f"{ql(source_path)}, header=true{delimiter_option}, "
-                "sample_size=20480, all_varchar=true, null_padding=true, "
-                "quote='\"', escape='\"', ignore_errors=true)"
+                f"sample_size=20480{types_option}, parallel=true, null_padding=false, "
+                "quote='\"', escape='\"', ignore_errors=false)"
             )
         elif reader_kind == "json":
             source_query = f"read_json_auto({ql(source_path)})"
@@ -917,11 +942,36 @@ def register_sources(
         else:
             raise ValueError(f"No DuckDB reader is configured for {reader_kind}.")
 
-        con.execute(
+        create_source = (
             f"CREATE TABLE {qi(raw_table)} AS "
             "SELECT row_number() OVER () AS __agent_source_row__, * "
             f"FROM {source_query}"
         )
+        try:
+            con.execute(create_source)
+        except Exception as first_error:
+            column_count_error = is_column_count_error(first_error)
+            if reader_kind not in {"csv", "tsv", "txt"}:
+                raise
+            if column_count_error:
+                fallback_source = source_query.replace("parallel=true", "parallel=false").replace("null_padding=false", "null_padding=true")
+                fallback_create = create_source.replace(source_query, fallback_source)
+                try:
+                    con.execute(fallback_create)
+                except Exception as padded_error:
+                    if not is_column_count_error(padded_error):
+                        raise
+                    padded_tolerant = fallback_source.replace("ignore_errors=false", "ignore_errors=true")
+                    con.execute(create_source.replace(source_query, padded_tolerant))
+            else:
+                tolerant_source = source_query.replace("ignore_errors=false", "ignore_errors=true")
+                try:
+                    con.execute(create_source.replace(source_query, tolerant_source))
+                except Exception as tolerant_error:
+                    if not is_column_count_error(tolerant_error):
+                        raise
+                    fallback_source = tolerant_source.replace("parallel=true", "parallel=false").replace("null_padding=false", "null_padding=true")
+                    con.execute(create_source.replace(source_query, fallback_source))
         registry[name] = raw_table
         metadata = dict(provenance or {})
         cache_key = metadata.pop("_excel_cache_sha256", None)
@@ -1925,57 +1975,94 @@ def make_clean_table(
     }
 
 
-def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, Any]:
-    name = column["name"]
-    col = '"' + name.replace(chr(34), chr(34)*2) + '"'
-    rows = int(con.execute(f'SELECT COUNT(*) FROM {qi(table)}').fetchone()[0])
+def _batch_column_profile_stats(
+    con: Any,
+    table: str,
+    columns: list[dict[str, str]],
+) -> tuple[int, dict[str, dict[str, Any]]]:
+    """Compute exact per-column profile aggregates in one DuckDB scan per table."""
+    expressions = ["COUNT(*)"]
+    offsets: dict[str, dict[str, int | None]] = {}
+    for column in columns:
+        name, dtype = str(column["name"]), str(column.get("type", ""))
+        col = qi(name)
+        upper_type = dtype.upper()
+        numeric_type = any(token in upper_type for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT"))
+        textual_type = upper_type.startswith(("VARCHAR", "STRING", "TEXT", "CHAR"))
+        comparable_type = numeric_type or textual_type or any(token in upper_type for token in ("DATE", "TIME", "TIMESTAMP", "BOOL"))
+        stat_col = col if comparable_type else f"CAST({col} AS VARCHAR)"
+        entry: dict[str, int | None] = {}
+        for key, expression in (
+            ("non_null", f"COUNT({col})"),
+            ("distinct", f"COUNT(DISTINCT {col})"),
+            ("min", f"MIN({stat_col})"),
+            ("max", f"MAX({stat_col})"),
+        ):
+            entry[key] = len(expressions)
+            expressions.append(expression)
+        if numeric_type:
+            entry["mean"] = len(expressions)
+            expressions.append(f"AVG({col})")
+            entry["median"] = len(expressions)
+            expressions.append(f"quantile_cont({col}, 0.5)")
+        if classify_column_role(name, dtype=dtype) == "free_text":
+            text = f"CAST({col} AS VARCHAR)"
+            entry["average_length"] = len(expressions)
+            expressions.append(f"AVG(LENGTH({text}))")
+            entry["median_length"] = len(expressions)
+            expressions.append(f"quantile_cont(LENGTH({text}), 0.5)")
+            entry["max_length"] = len(expressions)
+            expressions.append(f"MAX(LENGTH({text}))")
+            entry["replacement_character_rows"] = len(expressions)
+            expressions.append(f"COUNT(*) FILTER (WHERE contains({text}, '�'))")
+            entry["control_character_rows"] = len(expressions)
+            expressions.append(f"COUNT(*) FILTER (WHERE regexp_matches({text}, '[[:cntrl:]]'))")
+        offsets[name] = entry
+
+    row = con.execute(f"SELECT {', '.join(expressions)} FROM {qi(table)}").fetchone() or ()
+    row_count = int(row[0] or 0)
+    result: dict[str, dict[str, Any]] = {}
+    for name, positions in offsets.items():
+        result[name] = {key: row[position] for key, position in positions.items()}
+        result[name]["rows"] = row_count
+    return row_count, result
+
+
+def column_profile(
+    con: Any,
+    table: str,
+    column: dict[str, str],
+    *,
+    profile_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    name = str(column["name"])
+    col = qi(name)
+    if profile_stats is None:
+        _rows, stats_by_name = _batch_column_profile_stats(con, table, [column])
+        profile_stats = stats_by_name[name]
+    rows = int(profile_stats.get("rows", 0) or 0)
+    non_null = int(profile_stats.get("non_null", 0) or 0)
+    distinct_count = int(profile_stats.get("distinct", 0) or 0)
+    minimum, maximum = profile_stats.get("min"), profile_stats.get("max")
     role_values = None
     normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
     if "status" in normalized or "state" in normalized:
         role_values = [row[0] for row in con.execute(
             f"SELECT DISTINCT CAST({col} AS VARCHAR) FROM {qi(table)} WHERE {col} IS NOT NULL LIMIT 100"
         ).fetchall()]
-    semantic_role = classify_column_role(name, role_values, column["type"])
+    semantic_role = classify_column_role(name, role_values, str(column["type"]))
     text_profile = None
     if semantic_role == "free_text":
-        non_null = int(con.execute(f"SELECT COUNT({col}) FROM {qi(table)}").fetchone()[0])
-        lengths = con.execute(
-            f"SELECT AVG(LENGTH(CAST({col} AS VARCHAR))), MEDIAN(LENGTH(CAST({col} AS VARCHAR))), "
-            f"MAX(LENGTH(CAST({col} AS VARCHAR))), "
-            f"COUNT(*) FILTER (WHERE contains(CAST({col} AS VARCHAR), '�')), "
-            f"COUNT(*) FILTER (WHERE regexp_matches(CAST({col} AS VARCHAR), '[[:cntrl:]]')) "
-            f"FROM {qi(table)} WHERE {col} IS NOT NULL"
-        ).fetchone()
         text_profile = {
-            "average_length": float(lengths[0]) if lengths[0] is not None else None,
-            "median_length": float(lengths[1]) if lengths[1] is not None else None,
-            "max_length": int(lengths[2] or 0),
-            "replacement_character_rows": int(lengths[3] or 0),
-            "control_character_rows": int(lengths[4] or 0),
+            "average_length": float(profile_stats["average_length"]) if profile_stats.get("average_length") is not None else None,
+            "median_length": float(profile_stats["median_length"]) if profile_stats.get("median_length") is not None else None,
+            "max_length": int(profile_stats.get("max_length") or 0),
+            "replacement_character_rows": int(profile_stats.get("replacement_character_rows") or 0),
+            "control_character_rows": int(profile_stats.get("control_character_rows") or 0),
         }
-        stats = con.execute(
-            f"SELECT COUNT(DISTINCT {col}), MIN(CAST({col} AS VARCHAR)), MAX(CAST({col} AS VARCHAR)) FROM {qi(table)}"
-        ).fetchone()
-        distinct_count, minimum, maximum = int(stats[0] or 0), stats[1], stats[2]
-    else:
-        # Non-free-text columns also include free-text-like text that was not classified
-        # as free_text (e.g. a Description column whose name did not match the free-text
-        # token list). COUNT(DISTINCT) on a VARCHAR is exact in DuckDB, so always
-        # compute it for text types instead of trusting a stale distinct count.
-        if str(column.get("type", "")).upper().startswith(("VARCHAR", "STRING", "TEXT")):
-            stats = con.execute(
-                f"SELECT COUNT(DISTINCT {col}), MIN(CAST({col} AS VARCHAR)), MAX(CAST({col} AS VARCHAR)) "
-                f"FROM {qi(table)}"
-            ).fetchone()
-            distinct_count, minimum, maximum = int(stats[0] or 0), stats[1], stats[2]
-        stats = con.execute(
-            f"SELECT COUNT({col}), COUNT(DISTINCT {col}), MIN({col}), MAX({col}) FROM {qi(table)}"
-        ).fetchone()
-        non_null = int(stats[0])
-        distinct_count, minimum, maximum = int(stats[1]), stats[2], stats[3]
 
     numeric_type = any(
-        token in column["type"].upper()
+        token in str(column["type"]).upper()
         for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")
     )
     normalized_name = re.sub(r"[^a-z0-9]", "", name.casefold())
@@ -1995,15 +2082,12 @@ def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, An
         additive = semantic_role != "identifier" and not bool(name_tokens.intersection(non_additive_tokens)) and not any(
             token in normalized_name for token in ("unitprice", "unitcost", "conversionrate", "percent", "percentage")
         )
-    mean = median = None
-    if numeric_type and semantic_role != "free_text":
-        mean, median = con.execute(
-            f"SELECT AVG({col}), MEDIAN({col}) FROM {qi(table)}"
-        ).fetchone()
+    mean = profile_stats.get("mean") if numeric_type else None
+    median = profile_stats.get("median") if numeric_type else None
 
     # Never publish raw PII through the profile (an email column's alphabetical min/max IS an email).
     pii_samples: list[str] | None = None
-    if str(column.get("type", "")).upper().startswith(("VARCHAR", "STRING", "TEXT")) and non_null:
+    if str(column.get("type", "")).upper().startswith(("VARCHAR", "STRING", "TEXT", "CHAR")) and non_null:
         pii_samples = [r[0] for r in con.execute(
             f"SELECT CAST({col} AS VARCHAR) FROM {qi(table)} WHERE {col} IS NOT NULL LIMIT 500").fetchall()]
     minimum, maximum, mean, median, pii_redacted = redact_profile_stats(name, str(column["type"]), minimum, maximum, mean, median, pii_samples)
@@ -2023,6 +2107,419 @@ def column_profile(con: Any, table: str, column: dict[str, str]) -> dict[str, An
         "text_profile": text_profile,
         **({"pii_redacted": True} if pii_redacted else {}),
     }
+
+
+def _retention_payload_from_duckdb(con: Any, base: str) -> tuple[dict[str, Any], int]:
+    """Build the cohort matrix from bounded cohort-month aggregates, never customer rows."""
+    activity_cte = f"""
+        WITH base AS ({base}), activity AS (
+            SELECT customer_value, DATE_TRUNC('month', event_date) AS activity_month
+            FROM base
+            WHERE customer_value IS NOT NULL AND event_date IS NOT NULL
+            GROUP BY customer_value, activity_month
+        ), cohorts AS (
+            SELECT customer_value, MIN(activity_month) AS cohort_month
+            FROM activity GROUP BY customer_value
+        )
+    """
+    size_rows = con.execute(
+        activity_cte + "SELECT cohort_month, COUNT(*) FROM cohorts GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    if not size_rows:
+        return ({
+            "method": "unique customers active by calendar month from first observed purchase",
+            "month_columns": [f"M{month}" for month in range(13)],
+            "cohorts": [],
+            "benchmarks": {"month_1": None, "month_1_excluding_opening_cohort": None, "month_3": None},
+            "left_censored_opening_cohort": None,
+        }, 0)
+
+    observed_rows = con.execute(
+        activity_cte + """
+        SELECT c.cohort_month,
+               DATE_DIFF('month', c.cohort_month, a.activity_month) AS month_index,
+               COUNT(*) AS active_customers
+        FROM activity a JOIN cohorts c USING (customer_value)
+        WHERE DATE_DIFF('month', c.cohort_month, a.activity_month) BETWEEN 0 AND 12
+        GROUP BY 1, 2 ORDER BY 1, 2
+        """
+    ).fetchall()
+    cohort_sizes = {
+        pd.Period(pd.Timestamp(month), freq="M"): int(count)
+        for month, count in size_rows
+    }
+    observed = {
+        (pd.Period(pd.Timestamp(month), freq="M"), int(index)): int(count)
+        for month, index, count in observed_rows
+    }
+    latest_month = max(cohort_month + max(
+        (index for month, index in observed if month == cohort_month), default=0
+    ) for cohort_month in cohort_sizes)
+    latest_ordinal = latest_month.year * 12 + latest_month.month
+    ordered_cohorts = sorted(cohort_sizes)
+    active_by_cohort: dict[Any, dict[int, int]] = {}
+    cohort_rows = []
+    for cohort_month in ordered_cohorts:
+        cohort_ordinal = cohort_month.year * 12 + cohort_month.month
+        cohort_size = cohort_sizes[cohort_month]
+        available_age = min(12, max(0, latest_ordinal - cohort_ordinal))
+        active_counts: dict[int, int] = {}
+        active_customers: dict[str, int | None] = {}
+        retention_pct: dict[str, float | None] = {}
+        for month_index in range(13):
+            key = f"M{month_index}"
+            if month_index > available_age:
+                active_customers[key] = None
+                retention_pct[key] = None
+            else:
+                count = observed.get((cohort_month, month_index), 0)
+                active_counts[month_index] = count
+                active_customers[key] = count
+                retention_pct[key] = round(count / cohort_size * 100, 2) if cohort_size else None
+        active_by_cohort[cohort_month] = active_counts
+        cohort_rows.append({
+            "cohort_month": str(cohort_month),
+            "cohort_size": cohort_size,
+            "active_customers": active_customers,
+            "retention_pct": retention_pct,
+        })
+
+    opening_cohort = ordered_cohorts[0]
+
+    def benchmark(month_index: int, *, exclude_opening: bool = False) -> dict[str, Any]:
+        eligible = [
+            cohort for cohort in ordered_cohorts
+            if cohort.year * 12 + cohort.month + month_index <= latest_ordinal
+            and not (exclude_opening and cohort == opening_cohort)
+        ]
+        denominator = sum(cohort_sizes[cohort] for cohort in eligible)
+        numerator = sum(active_by_cohort.get(cohort, {}).get(month_index, 0) for cohort in eligible)
+        return {
+            "retention_pct": round(numerator / denominator * 100, 2) if denominator else None,
+            "active_customers": int(numerator),
+            "eligible_customers": int(denominator),
+            "eligible_cohort_count": int(len(eligible)),
+            "reason": None if denominator else f"No cohort has complete {month_index}-month follow-up.",
+        }
+
+    adjusted_month_one = benchmark(1, exclude_opening=True)
+    if not adjusted_month_one["eligible_customers"]:
+        adjusted_month_one["reason"] = "No non-opening cohort has complete one-month follow-up."
+    payload = {
+        "method": "unique customers active by calendar month from first observed purchase",
+        "month_columns": [f"M{month}" for month in range(13)],
+        "cohorts": cohort_rows,
+        "benchmarks": {
+            "month_1": benchmark(1),
+            "month_1_excluding_opening_cohort": adjusted_month_one,
+            "month_3": benchmark(3),
+        },
+        "left_censored_opening_cohort": str(opening_cohort),
+        "latest_observed_month": str(latest_month),
+    }
+    return payload, sum(cohort_sizes.values())
+
+
+def _cohort_rfm_from_duckdb(
+    con: Any,
+    table: str,
+    columns: list[dict[str, Any]],
+    customer_column: str,
+    date_column: str,
+    metric_column: str,
+    order_column: str | None,
+    semantic_profile: dict[str, Any],
+    metric_verification: dict[str, Any] | None,
+    metric_definition: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build the full-population cohort/RFM payload from DuckDB customer aggregates."""
+    definition = metric_definition or {}
+    profile = semantic_profile or {}
+    result: dict[str, Any] = {
+        "module": "cohort_rfm", "schema_version": 1, "status": "skipped", "reason": None,
+        "columns": {"customer_id": customer_column, "date": date_column, "monetary": metric_column, "transaction_id": order_column},
+        "data_quality": {}, "verification": metric_verification, "rfm": None, "retention": None,
+    }
+
+    audit = metric_verification or {}
+    if isinstance(audit, dict) and "reportable" not in audit and "metric_name" not in audit:
+        candidate = audit.get(profile.get("primary_metric"))
+        if isinstance(candidate, dict) and "reportable" in candidate:
+            audit = candidate
+    available_columns = {str(column.get("name")) for column in columns}
+    selection = verified_primary_metric(profile, audit, available_columns=available_columns)
+    if selection.get("reportable") is False:
+        result.update(status="blocked", reason=selection.get("block_reason") or "The verified primary metric is hard-blocked.", metric_block=selection.get("block_reason"))
+        result["verification"] = audit
+        return result
+
+    profile_columns = {str(item.get("name")): item for item in profile.get("columns", []) if isinstance(item, dict)}
+    profile_metrics = {str(item.get("column")): item for item in profile.get("metrics", []) if isinstance(item, dict)}
+    unit = (profile_columns.get(metric_column, {}).get("unit")
+            or profile_metrics.get(metric_column, {}).get("unit")
+            or definition.get("result_unit"))
+    if not (unit == "currency" or str(unit or "").startswith("currency:")):
+        result.update(
+            status="blocked",
+            reason=f"RFM monetary analysis is blocked: verified primary metric {metric_column!r} has unverified currency units ({unit or 'unknown'}).",
+            metric_block=f"Verified primary metric {metric_column!r} has unverified currency units ({unit or 'unknown'}).",
+        )
+        result["verification"] = verify_metric(MetricEvidence(
+            metric_name=metric_column, value=None, unit=str(unit or "unknown"),
+            expected_unit="currency", units_compatible=False,
+        )).to_dict()
+        return result
+
+    type_by_name = {str(column.get("name")): str(column.get("type", "")) for column in columns}
+    date_q, customer_q, metric_q = qi(date_column), qi(customer_column), qi(metric_column)
+    date_expr = date_q if any(token in type_by_name.get(date_column, "").upper() for token in ("DATE", "TIME", "TIMESTAMP")) else f"TRY_CAST({date_q} AS TIMESTAMP)"
+    metric_expr = metric_q if any(token in type_by_name.get(metric_column, "").upper() for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")) else f"TRY_CAST({metric_q} AS DOUBLE)"
+    order_q = qi(order_column) if order_column else None
+    base = (
+        f"SELECT {customer_q} AS customer_value, CAST({date_expr} AS TIMESTAMP) AS event_date, "
+        f"CAST({metric_expr} AS DOUBLE) AS amount_value"
+        + (f", {order_q} AS transaction_value" if order_q else "")
+        + f" FROM {qi(table)}"
+    )
+    summary_sql = f"""
+        WITH base AS ({base})
+        SELECT COUNT(*) AS input_rows,
+               COUNT(*) FILTER (WHERE customer_value IS NULL) AS missing_customer_rows,
+               COUNT(DISTINCT customer_value) AS identified_customers,
+               SUM(CASE WHEN customer_value IS NULL AND amount_value IS NOT NULL AND isfinite(amount_value) THEN amount_value END) AS missing_customer_revenue,
+               SUM(CASE WHEN amount_value IS NOT NULL AND isfinite(amount_value) THEN amount_value END) AS total_revenue,
+               COUNT(*) FILTER (WHERE customer_value IS NOT NULL AND event_date IS NOT NULL) AS valid_customer_date_rows,
+               COUNT(*) FILTER (WHERE customer_value IS NOT NULL AND event_date IS NOT NULL AND amount_value IS NOT NULL AND isfinite(amount_value)) AS valid_monetary_rows,
+               COUNT(*) FILTER (WHERE customer_value IS NOT NULL AND event_date IS NULL) AS invalid_customer_dates,
+               COUNT(*) FILTER (WHERE customer_value IS NOT NULL AND event_date IS NOT NULL AND (amount_value IS NULL OR NOT isfinite(amount_value))) AS invalid_customer_metrics
+        FROM base
+    """
+    summary_row = con.execute(summary_sql).fetchone() or (0,) * 9
+    (input_rows, missing_customer_rows, identified_customers, missing_customer_revenue, total_revenue,
+     valid_rows, valid_monetary_rows, invalid_dates, invalid_metrics) = summary_row
+    input_rows = int(input_rows or 0)
+    missing_customer_rows = int(missing_customer_rows or 0)
+    identified_customers = int(identified_customers or 0)
+    valid_rows = int(valid_rows or 0)
+    valid_monetary_rows = int(valid_monetary_rows or 0)
+    invalid_dates, invalid_metrics = int(invalid_dates or 0), int(invalid_metrics or 0)
+    missing_rate = missing_customer_rows / max(1, input_rows)
+    missing_customer_revenue = float(missing_customer_revenue) if missing_customer_revenue is not None and math.isfinite(float(missing_customer_revenue)) else None
+    total_revenue = float(total_revenue) if total_revenue is not None and math.isfinite(float(total_revenue)) else None
+    missing_revenue_rate = missing_customer_revenue / total_revenue if missing_customer_revenue is not None and total_revenue not in (None, 0.0) else None
+    result["data_quality"] = {
+        "input_rows": input_rows,
+        "rows_missing_customer_id": missing_customer_rows,
+        "missing_customer_id_rate": round(missing_rate, 6),
+        "distinct_identified_customers": identified_customers,
+        "revenue_missing_customer_id": missing_customer_revenue,
+        "missing_customer_revenue_rate": round(missing_revenue_rate, 6) if missing_revenue_rate is not None else None,
+        "total_revenue": total_revenue,
+        "monetary_unit": unit,
+        "metric_formula": definition.get("exact_expression"),
+    }
+    if identified_customers < 100:
+        reason = f"RFM is blocked because only {identified_customers:,} distinct non-null customer IDs are available; at least 100 are required for stable segmentation."
+        result.update(status="blocked", reason=reason, metric_block=reason)
+        return result
+    if valid_rows == 0 or valid_monetary_rows == 0:
+        result["reason"] = "No rows have valid customer, date, and monetary values."
+        result["data_quality"].update(valid_customer_date_rows=valid_rows, valid_monetary_rows=valid_monetary_rows)
+        return result
+
+    # A transaction field is only used when it has at least two non-null values, matching
+    # RFMMart._infer_transaction_column. Missing IDs still count as one transaction per row.
+    transaction_column = order_column
+    if transaction_column:
+        tx_stats = con.execute(
+            f"SELECT COUNT({order_q}), COUNT(DISTINCT CAST({order_q} AS VARCHAR)) FROM {qi(table)}"
+        ).fetchone()
+        if not tx_stats or int(tx_stats[0] or 0) == 0 or int(tx_stats[1] or 0) < 2:
+            transaction_column = None
+            order_q = None
+    if transaction_column:
+        frequency_expr = f"COUNT(DISTINCT CAST(transaction_value AS VARCHAR)) + COUNT(*) FILTER (WHERE transaction_value IS NULL)"
+        frequency_basis = f"distinct values in {transaction_column}; rows with missing transaction IDs counted individually"
+    else:
+        frequency_expr = "COUNT(*)"
+        frequency_basis = "valid customer/date rows because no transaction ID was inferred"
+
+    customer_ctes = f"""
+        WITH base AS ({base}),
+        customer_orders AS (
+            SELECT customer_value, MAX(event_date) AS latest_date,
+                   {frequency_expr} AS frequency,
+                   SUM(CASE WHEN amount_value IS NOT NULL AND isfinite(amount_value) THEN amount_value END) AS monetary,
+                   COUNT(*) FILTER (WHERE amount_value IS NOT NULL AND isfinite(amount_value)) AS valid_amount_rows
+            FROM base
+            WHERE customer_value IS NOT NULL AND event_date IS NOT NULL
+            GROUP BY customer_value
+        ), eligible_customers AS (
+            SELECT customer_value, latest_date, frequency, COALESCE(monetary, 0.0) AS monetary
+            FROM customer_orders WHERE valid_amount_rows > 0
+        ), latest_reference AS (
+            SELECT DATE_TRUNC('day', MAX(latest_date)) + INTERVAL '1 day' AS reference_date
+            FROM eligible_customers
+        ), recency_values AS (
+            SELECT customer_value, latest_date, frequency, monetary,
+                   CAST(FLOOR(DATE_DIFF('microsecond', latest_date, reference_date) / 86400000000.0) AS BIGINT) AS recency
+            FROM eligible_customers CROSS JOIN latest_reference
+        ), ranked_values AS (
+            SELECT *,
+                   RANK() OVER (ORDER BY recency) AS r_rank,
+                   COUNT(*) OVER (PARTITION BY recency) AS r_ties,
+                   RANK() OVER (ORDER BY frequency) AS f_rank,
+                   COUNT(*) OVER (PARTITION BY frequency) AS f_ties,
+                   RANK() OVER (ORDER BY monetary) AS m_rank,
+                   COUNT(*) OVER (PARTITION BY monetary) AS m_ties,
+                   COUNT(*) OVER () AS population,
+                   MIN(recency) OVER () AS min_recency, MAX(recency) OVER () AS max_recency,
+                   MIN(frequency) OVER () AS min_frequency, MAX(frequency) OVER () AS max_frequency,
+                   MIN(monetary) OVER () AS min_monetary, MAX(monetary) OVER () AS max_monetary
+            FROM recency_values
+        ), scored AS (
+            SELECT *,
+                   CASE WHEN min_recency = max_recency THEN 3 ELSE 6 - CAST(LEAST(5, GREATEST(1, CEIL(((r_rank + (r_ties - 1) / 2.0) / population) * 5))) AS INTEGER) END AS r_score,
+                   CASE WHEN min_frequency = max_frequency THEN 3 ELSE CAST(LEAST(5, GREATEST(1, CEIL(((f_rank + (f_ties - 1) / 2.0) / population) * 5))) AS INTEGER) END AS f_score,
+                   CASE WHEN min_monetary = max_monetary THEN 3 ELSE CAST(LEAST(5, GREATEST(1, CEIL(((m_rank + (m_ties - 1) / 2.0) / population) * 5))) AS INTEGER) END AS m_score
+            FROM ranked_values
+        ), segmented AS (
+            SELECT *, CASE
+                WHEN r_score >= 4 AND f_score >= 4 AND m_score >= 4 THEN 'Champions'
+                WHEN r_score >= 3 AND f_score >= 4 AND m_score >= 3 THEN 'Loyal'
+                WHEN r_score <= 2 AND (frequency > 1 OR m_score >= 4) THEN 'At Risk'
+                WHEN r_score <= 2 AND frequency <= 1 AND m_score <= 3 THEN 'Hibernating'
+                WHEN r_score >= 4 AND f_score >= 2 AND m_score >= 2 THEN 'New/Promising'
+                ELSE 'New/Promising' END AS segment
+            FROM scored
+        )
+    """
+    aggregate_rows = con.execute(
+        customer_ctes + """
+        SELECT segment, COUNT(*) AS customer_count, SUM(frequency) AS orders,
+               SUM(monetary) AS monetary_total, AVG(recency) AS average_recency_days,
+               AVG(frequency) AS average_frequency_orders, AVG(monetary) AS average_monetary_per_customer,
+               AVG(r_score) AS average_r_score, AVG(f_score) AS average_f_score, AVG(m_score) AS average_m_score
+        FROM segmented GROUP BY segment
+        """
+    ).fetchall()
+    if not aggregate_rows:
+        result["reason"] = "No customers remained after RFM eligibility checks."
+        return result
+    summary = con.execute(
+        customer_ctes + """
+        SELECT SUM(customer_count), SUM(orders), SUM(monetary_total), MAX(reference_date)
+        FROM (
+            SELECT segment, COUNT(*) AS customer_count, SUM(frequency) AS orders,
+                   SUM(monetary) AS monetary_total
+            FROM segmented GROUP BY segment
+        ) totals CROSS JOIN latest_reference
+        """
+    ).fetchone()
+    customer_count, total_orders, total_monetary, latest_date = summary
+    customer_count = int(customer_count or 0)
+    total_orders = int(total_orders or 0)
+    total_monetary = float(total_monetary or 0.0)
+    latest_date = pd.Timestamp(latest_date).tz_localize("UTC") if pd.Timestamp(latest_date).tzinfo is None else pd.Timestamp(latest_date).tz_convert("UTC")
+    score_rows = con.execute(
+        customer_ctes + """
+        SELECT 'recency' AS score_type, r_score AS score, COUNT(*) AS customers FROM segmented GROUP BY 1, 2
+        UNION ALL
+        SELECT 'frequency', f_score, COUNT(*) FROM segmented GROUP BY 1, 2
+        UNION ALL
+        SELECT 'monetary', m_score, COUNT(*) FROM segmented GROUP BY 1, 2
+        """
+    ).fetchall()
+    score_distribution = {
+        score_type: {str(score): 0 for score in range(1, 6)}
+        for score_type in ("recency", "frequency", "monetary")
+    }
+    for score_type, score, count in score_rows:
+        score_distribution[str(score_type)][str(int(score))] = int(count)
+    segment_rows = []
+    for segment in ("Champions", "Loyal", "At Risk", "Hibernating", "New/Promising"):
+        aggregate = next((row for row in aggregate_rows if row[0] == segment), None)
+        if aggregate is None:
+            count, orders, monetary = 0, 0, 0.0
+            averages = (None,) * 6
+        else:
+            (_name, count, orders, monetary, *averages) = aggregate
+            count, orders, monetary = int(count or 0), int(orders or 0), float(monetary or 0.0)
+        segment_rows.append({
+            "segment": segment, "customer_count": count,
+            "customer_share_pct": round(count / customer_count * 100, 2) if customer_count else None,
+            "orders": orders, "monetary_total": round(monetary, 2),
+            "revenue_share_pct": round(monetary / total_monetary * 100, 2) if total_monetary != 0 else None,
+            "average_order_value": round(monetary / orders, 2) if orders else None,
+            "average_recency_days": round(float(averages[0]), 2) if count else None,
+            "average_frequency_orders": round(float(averages[1]), 2) if count else None,
+            "average_monetary_per_customer": round(float(averages[2]), 2) if count else None,
+            "average_r_score": round(float(averages[3]), 2) if count else None,
+            "average_f_score": round(float(averages[4]), 2) if count else None,
+            "average_m_score": round(float(averages[5]), 2) if count else None,
+        })
+
+    retention, valid_cohort_customers = _retention_payload_from_duckdb(con, base)
+    result.update({
+        "status": "ok", "reason": None, "frequency_basis": frequency_basis,
+        "data_quality": {
+            "input_rows": input_rows,
+            "valid_customer_date_rows": valid_rows,
+            "valid_monetary_rows": valid_monetary_rows,
+            "rows_missing_customer_id": missing_customer_rows,
+            "missing_customer_id_rate": round(missing_rate, 6),
+            "distinct_identified_customers": identified_customers,
+            "revenue_missing_customer_id": missing_customer_revenue,
+            "missing_customer_revenue_rate": round(missing_revenue_rate, 6) if missing_revenue_rate is not None else None,
+            "total_revenue": total_revenue,
+            "rows_with_invalid_date_for_customer": invalid_dates,
+            "rows_with_missing_or_invalid_monetary_value": invalid_metrics,
+            "rfm_customers": customer_count,
+            "cohort_customers": valid_cohort_customers,
+        },
+        "rfm": {
+            "score_scale": {"minimum": 1, "maximum": 5, "recency": "5 is most recent", "frequency": "5 is most frequent", "monetary": "5 is highest monetary value"},
+            "segmentation_rules": {
+                "Champions": "R >= 4, F >= 4, M >= 4",
+                "Loyal": "R >= 3, F >= 4, M >= 3 after Champions",
+                "At Risk": "R <= 2 and more than one distinct order or M >= 4",
+                "Hibernating": "R <= 2, at most one distinct order, and M <= 3",
+                "New/Promising": "All remaining customers not assigned to Champions, Loyal, At Risk, or Hibernating",
+            },
+            "recency_reference_date": latest_date.isoformat(),
+            "summary": {
+                "customer_count": customer_count, "order_count": total_orders,
+                "monetary_total": round(total_monetary, 2),
+                "average_order_value": round(total_monetary / total_orders, 2) if total_orders else None,
+                "segment_counts": {row["segment"]: row["customer_count"] for row in segment_rows},
+                "score_distribution": score_distribution,
+            },
+            "segments": segment_rows,
+        },
+        "retention": retention,
+    })
+    if valid_rows < input_rows or valid_monetary_rows < valid_rows:
+        caveats = []
+        if missing_customer_rows:
+            revenue_note = (
+                f"; excluded revenue was {missing_customer_revenue:,.2f} source-currency units ({missing_revenue_rate:.1%} of total revenue)"
+                if missing_revenue_rate is not None else
+                f"; excluded revenue was {missing_customer_revenue:,.2f} source-currency units"
+                if missing_customer_revenue is not None else
+                "; excluded revenue amount is unavailable because no finite metric values were observed"
+            )
+            caveats.append(
+                f"Excluded {missing_customer_rows:,} of {input_rows:,} rows ({missing_rate:.1%}) with missing customer IDs{revenue_note}. "
+                f"RFM includes all {identified_customers:,} distinct identified customers."
+            )
+        if invalid_dates:
+            caveats.append(f"Excluded {invalid_dates:,} rows with invalid event dates for identified entities.")
+        if invalid_metrics:
+            caveats.append(f"Excluded {invalid_metrics:,} rows with missing or invalid primary metric values.")
+        result["status"] = "partial"
+        result["caveats"] = caveats
+        result["reason"] = "Partial cohort coverage: " + (caveats[0] if caveats else "some rows lacked a usable entity, timestamp, or primary metric value.")
+    return result
 
 
 def key_like(name: str) -> bool:
@@ -2436,10 +2933,12 @@ if __name__ == "__main__":
 def _full_population_quantiles(con: Any, table: str, column: str) -> tuple[float, float, float]:
     """Calculate exact continuous quartiles over every valid row in DuckDB."""
     ref = qi(column)
+    type_row = con.execute(f"DESCRIBE SELECT {ref} FROM {qi(table)}").fetchone()
+    value_expr = ref if type_row and _numeric_type(str(type_row[1])) else f"TRY_CAST({ref} AS DOUBLE)"
     values = con.execute(
         f"SELECT quantile_cont(value, 0.25), quantile_cont(value, 0.50), "
-        f"quantile_cont(value, 0.75) FROM (SELECT TRY_CAST({ref} AS DOUBLE) AS value "
-        f"FROM {qi(table)} WHERE {ref} IS NOT NULL AND isfinite(TRY_CAST({ref} AS DOUBLE))) population"
+        f"quantile_cont(value, 0.75) FROM (SELECT CAST({value_expr} AS DOUBLE) AS value "
+        f"FROM {qi(table)} WHERE {value_expr} IS NOT NULL AND isfinite(CAST({value_expr} AS DOUBLE))) population"
     ).fetchone()
     if not values or any(value is None for value in values):
         raise ValueError(f"No valid numeric values for {table}.{column} quantiles")
@@ -2449,9 +2948,11 @@ def _full_population_quantiles(con: Any, table: str, column: str) -> tuple[float
 def _reservoir_numeric_sample(con: Any, table: str, column: str, sample_rows: int = 10_000):
     """Return a deterministic reservoir sample for plotting, never for statistics."""
     ref = qi(column)
+    type_row = con.execute(f"DESCRIBE SELECT {ref} FROM {qi(table)}").fetchone()
+    value_expr = ref if type_row and _numeric_type(str(type_row[1])) else f"TRY_CAST({ref} AS DOUBLE)"
     return con.execute(
-        f"SELECT value FROM (SELECT TRY_CAST({ref} AS DOUBLE) AS value "
-        f"FROM {qi(table)} WHERE {ref} IS NOT NULL AND isfinite(TRY_CAST({ref} AS DOUBLE))) valid "
+        f"SELECT value FROM (SELECT CAST({value_expr} AS DOUBLE) AS value "
+        f"FROM {qi(table)} WHERE {value_expr} IS NOT NULL AND isfinite(CAST({value_expr} AS DOUBLE))) valid "
         f"USING SAMPLE {int(sample_rows)} ROWS (reservoir, 42)"
     ).fetchdf()
 
@@ -2566,7 +3067,7 @@ def make_charts_pdf(
                 if primary_metric_col:
                     m_ref = '"' + primary_metric_col.replace('"', '""') + '"'
                     query = (
-                        f"SELECT CAST({col_ref} AS VARCHAR) AS label, SUM(TRY_CAST({m_ref} AS DOUBLE)) AS val "
+                        f"SELECT CAST({col_ref} AS VARCHAR) AS label, SUM(CAST({m_ref} AS DOUBLE)) AS val "
                         f"FROM {qi(clean_tables[fact_name])} "
                         f"WHERE {col_ref} IS NOT NULL AND TRIM(CAST({col_ref} AS VARCHAR)) <> '' AND {m_ref} IS NOT NULL "
                         f"GROUP BY 1 ORDER BY val DESC LIMIT 10"
@@ -3025,9 +3526,13 @@ def _business_rule_plan(columns: list[dict[str, Any]], *, domain: str | None = N
         delivery_dates.sort(key=lambda pair: ("delivered" not in pair[0], "delivery" not in pair[0], pair[0]))
         order_col, delivery_col = order_dates[0][1], delivery_dates[0][1]
         order_ref, delivery_ref = qi(order_col), qi(delivery_col)
+        order_type = str(names[order_col].get("type", "")).upper()
+        delivery_type = str(names[delivery_col].get("type", "")).upper()
+        order_expr = f"CAST({order_ref} AS TIMESTAMP)" if any(token in order_type for token in ("DATE", "TIME", "TIMESTAMP")) else f"TRY_CAST({order_ref} AS TIMESTAMP)"
+        delivery_expr = f"CAST({delivery_ref} AS TIMESTAMP)" if any(token in delivery_type for token in ("DATE", "TIME", "TIMESTAMP")) else f"TRY_CAST({delivery_ref} AS TIMESTAMP)"
         plan.append({
             "rule": f"{delivery_col} is earlier than {order_col}",
-            "predicate": f"TRY_CAST({delivery_ref} AS TIMESTAMP) < TRY_CAST({order_ref} AS TIMESTAMP)",
+            "predicate": f"{delivery_expr} < {order_expr}",
         })
 
     for name, column in names.items():
@@ -3035,9 +3540,9 @@ def _business_rule_plan(columns: list[dict[str, Any]], *, domain: str | None = N
         if _is_sales_transaction(domain, normalized) and "price" in normalized_name and _numeric_type(str(column.get("type", ""))):
             # Retained as an explicit review rule for existing callers; the exact
             # zero/negative exclusions are surfaced as caveats in the run audit.
-            plan.append({"rule": f"{name} must be greater than zero", "predicate": f"TRY_CAST({qi(name)} AS DOUBLE) <= 0"})
+            plan.append({"rule": f"{name} must be greater than zero", "predicate": f"CAST({qi(name)} AS DOUBLE) <= 0"})
         if domain == "retail" and any(token in normalized_name for token in ("quantity", "qty", "units")) and _numeric_type(str(column.get("type", ""))):
-            plan.append({"rule": f"{name} is a negative quantity adjustment", "predicate": f"TRY_CAST({qi(name)} AS DOUBLE) < 0"})
+            plan.append({"rule": f"{name} is a negative quantity adjustment", "predicate": f"CAST({qi(name)} AS DOUBLE) < 0"})
     return plan
 
 
@@ -3178,14 +3683,16 @@ def _dataset_reconciliation(
     charge_rows = 0
     if metric and metric in normalized:
         metric_ref = qi(metric)
-        values = con.execute(f"SELECT SUM(TRY_CAST({metric_ref} AS DOUBLE)) FROM {qi(fact_table)}").fetchone()
+        metric_type = next((str(column.get("type", "")).upper() for column in columns if str(column.get("name")) == metric), "")
+        metric_value = f"CAST({metric_ref} AS DOUBLE)" if _numeric_type(metric_type) else f"TRY_CAST({metric_ref} AS DOUBLE)"
+        values = con.execute(f"SELECT SUM({metric_value}) FROM {qi(fact_table)}").fetchone()
         eligible_metric_total = json_safe(values[0] if values else None)
         revenue_class = next((name for name, tokens in normalized.items() if tokens == "agentrevenueclass"), None)
         if revenue_class:
             class_ref = qi(revenue_class)
             splits = con.execute(
-                f"SELECT SUM(TRY_CAST({metric_ref} AS DOUBLE)) FILTER (WHERE {class_ref} <> 'non_merchandise_charge'), "
-                f"SUM(TRY_CAST({metric_ref} AS DOUBLE)) FILTER (WHERE {class_ref} = 'non_merchandise_charge'), "
+                f"SELECT SUM({metric_value}) FILTER (WHERE {class_ref} <> 'non_merchandise_charge'), "
+                f"SUM({metric_value}) FILTER (WHERE {class_ref} = 'non_merchandise_charge'), "
                 f"COUNT(*) FILTER (WHERE {class_ref} = 'non_merchandise_charge') FROM {qi(fact_table)}"
             ).fetchone()
             merchandise_total, charge_total = json_safe(splits[0]), json_safe(splits[1])
@@ -3462,10 +3969,16 @@ def run_pipeline(
                     f"{name}: quarantined {quarantine_result['rows']} row(s) from analysis; {rules_text}. "
                     "See quarantined_rows.csv for the source row number, reason, and row snapshot."
                 )
+            _profile_rows, column_profile_stats = _batch_column_profile_stats(
+                con, clean_table, quality[name]["columns"]
+            )
             profiles[name] = {
                 "rows": quality[name]["cleaned_rows"],
                 "columns": [
-                    column_profile(con, clean_table, column)
+                    column_profile(
+                        con, clean_table, column,
+                        profile_stats=column_profile_stats[str(column["name"])],
+                    )
                     for column in quality[name]["columns"]
                 ],
             }
@@ -4141,10 +4654,6 @@ def run_pipeline(
         rfm_metric = dataset_reconciliation["metric_column"]
         if rfm_date and rfm_customer and rfm_metric:
             try:
-                from src.marts.rfm_analysis import RFMMart
-                selected_columns = list(dict.fromkeys([rfm_customer, rfm_date, rfm_metric, *([rfm_order] if rfm_order else [])]))
-                projection = ", ".join(qi(column) for column in selected_columns)
-                rfm_frame = con.execute(f"SELECT {projection} FROM {qi(clean_tables[fact_name])}").fetchdf()
                 rfm_profile = dict(semantic_profiles.get(fact_name) or {})
                 # The semantic profiler can label a single business date as
                 # ambiguous when its meaning is inferred from values alone.
@@ -4152,11 +4661,17 @@ def run_pipeline(
                 # ahead of metadata timestamps, so pass that verified choice
                 # through explicitly for downstream RFM.
                 rfm_profile["primary_event_timestamp"] = rfm_date
-                cohort_rfm_payload = RFMMart(output_dir=run_dir).build_customer_cohort_payload(
-                    rfm_frame,
-                    semantic_profile=rfm_profile,
-                    metric_verification=quality[fact_name].get("metric_verification"),
-                    metric_definition=quality[fact_name].get("metric_definition"),
+                cohort_rfm_payload = _cohort_rfm_from_duckdb(
+                    con,
+                    clean_tables[fact_name],
+                    rfm_columns,
+                    rfm_customer,
+                    rfm_date,
+                    rfm_metric,
+                    rfm_order,
+                    rfm_profile,
+                    quality[fact_name].get("metric_verification"),
+                    quality[fact_name].get("metric_definition"),
                 )
                 write_json(run_dir / "cohort_rfm.json", cohort_rfm_payload)
             except Exception as exc:
@@ -4746,17 +5261,51 @@ def run_pipeline(
         }
         write_json(run_dir / "analysis_summary.json", _sanitize_ingestion_paths(analysis_summary))
 
-        if on_core_ready is not None:
-            on_core_ready({
-                "output_dir": str(run_dir),
-                "files": sorted(path for path in run_dir.iterdir() if path.is_file()),
-                "quality": quality_report,
-                "kpis": kpis,
-                "domain_analysis": {
-                    "detected": domain_analysis.get("detected", False),
-                    "warnings": domain_analysis.get("warnings", []),
+        analyst_package_status: dict[str, Any] = {"status": "skipped", "warnings": []}
+        package_qa_context: dict[str, Any] = {}
+        try:
+            from .analyst_package import build_analyst_package
+            analyst_package_status = build_analyst_package(
+                run_dir,
+                run_id=run_name,
+                input_files=[Path(path).name for path in files],
+                quality=quality,
+                profiles=profiles,
+                fact_table=fact_name,
+                analysis_csv="master_analytics.csv",
+                applied_relationships=applied_relationships or model_relationships,
+                outlier_summary=outlier_summary,
+                date_validation=date_validation,
+                schema_validation=schema_validation,
+                drift=drift,
+                business_warnings=[*business_analysis.get("warnings", []), *domain_analysis.get("warnings", [])],
+                min_retention=min_retention,
+                gate_status=analysis_status,
+                quality_status=quality_check_status,
+                domain="Olist" if domain_analysis.get("detected") else "",
+                extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
+                strategic_insights=business_analysis.get("strategic_insights", []),
+                chart_titles=diagnostics_payload.get("chart_titles", {}) if 'diagnostics_payload' in locals() else {},
+                cohort_rfm=cohort_rfm_payload if 'cohort_rfm_payload' in locals() else {},
+                on_core_ready=on_core_ready,
+                core_result={
+                    "output_dir": str(run_dir),
+                    "quality": quality_report,
+                    "kpis": kpis,
+                    "domain_analysis": {
+                        "detected": domain_analysis.get("detected", False),
+                        "warnings": domain_analysis.get("warnings", []),
+                    },
                 },
-            })
+                defer_qa=True,
+                qa_context_holder=package_qa_context,
+            )
+        except Exception as exc:
+            analyst_package_status = {
+                "status": "failed",
+                "warnings": [f"Analyst package could not run: {type(exc).__name__}: {exc}"],
+            }
+            write_json(run_dir / "analyst_package_status.json", analyst_package_status)
 
         # These fact-table fields are used by the DAX measure generator below.
         fact_profile = profiles[fact_name]["columns"]
@@ -5386,40 +5935,6 @@ def run_pipeline(
 
         write_cleaning_script(run_dir / "generated_cleaning_steps.py")
 
-        # Complete the executive Excel/HTML analyst package for multi-table runs as well.
-        analyst_package_status: dict[str, Any] = {"status": "skipped", "warnings": []}
-        try:
-            from .analyst_package import build_analyst_package
-            analyst_package_status = build_analyst_package(
-                run_dir,
-                run_id=run_name,
-                input_files=[Path(path).name for path in files],
-                quality=quality,
-                profiles=profiles,
-                fact_table=fact_name,
-                analysis_csv="master_analytics.csv",
-                applied_relationships=applied_relationships or model_relationships,
-                outlier_summary=outlier_summary,
-                date_validation=date_validation,
-                schema_validation=schema_validation,
-                drift=drift,
-                business_warnings=[*business_analysis.get("warnings", []), *domain_analysis.get("warnings", [])],
-                min_retention=min_retention,
-                gate_status=analysis_status,
-                quality_status=quality_check_status,
-                domain="Olist" if domain_analysis.get("detected") else "",
-                extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
-                strategic_insights=business_analysis.get("strategic_insights", []),
-                chart_titles=diagnostics_payload.get("chart_titles", {}) if 'diagnostics_payload' in locals() else {},
-                cohort_rfm=cohort_rfm_payload if 'cohort_rfm_payload' in locals() else {},
-            )
-        except Exception as exc:
-            analyst_package_status = {
-                "status": "failed",
-                "warnings": [f"Analyst package could not run: {type(exc).__name__}: {exc}"],
-            }
-            write_json(run_dir / "analyst_package_status.json", analyst_package_status)
-
         metrics_registry: dict[str, Any] = {}
         registry_path = run_dir / "metrics_registry.json"
         try:
@@ -5485,7 +6000,7 @@ def run_pipeline(
 
             from .analyst_package.qa_gate import validate_executive_summary_registry
             summary_registry_issues = validate_executive_summary_registry(run_dir, metrics_registry)
-            if summary_registry_issues:
+            if summary_registry_issues and not package_qa_context:
                 qa_path = run_dir / "qa_audit_report.json"
                 try:
                     qa_result = json.loads(qa_path.read_text(encoding="utf-8"))
@@ -5509,6 +6024,66 @@ def run_pipeline(
                     "QA Gate FAILED for the final Executive Summary: " + "; ".join(summary_registry_issues)
                 )
                 write_json(run_dir / "analyst_package_status.json", analyst_package_status)
+
+        if package_qa_context:
+            try:
+                from types import SimpleNamespace
+                from .analyst_package.qa_gate import blocking_failures, run_qa_audit, validate_executive_summary_registry
+                qa_context = SimpleNamespace(
+                    audit=package_qa_context["audit"],
+                    metrics_registry=package_qa_context["metrics_registry"],
+                    analysis=SimpleNamespace(fields=package_qa_context["analysis_fields"]),
+                    reconciliation=package_qa_context["reconciliation"],
+                )
+                qa_result = run_qa_audit(run_dir, package_qa_context["frame"], qa_context)
+                summary_registry_issues = validate_executive_summary_registry(run_dir, metrics_registry)
+                if summary_registry_issues:
+                    for check_name in ("reconciliation", "canonical_revenue_consistency"):
+                        check = qa_result.setdefault("checks", {}).setdefault(check_name, {"status": "PASS", "details": []})
+                        check["status"] = "FAIL"
+                        check["details"] = list(dict.fromkeys([*(check.get("details") or []), *summary_registry_issues]))
+                    qa_result["overall"] = "FAIL"
+                    qa_result["summary"] = [
+                        f"{name}: {item.get('status', 'FAIL')}" for name, item in qa_result.get("checks", {}).items()
+                    ]
+                    write_json(run_dir / "qa_audit_report.json", qa_result)
+
+                from .governance import apply_qa_result
+                apply_qa_result(run_dir, qa_result)
+                analyst_package_status["qa_audit"] = qa_result
+                analyst_package_status["files"] = sorted(set(analyst_package_status.get("files", [])) | {"qa_audit_report.json"})
+                analyst_package_status["warnings"] = [
+                    warning for warning in analyst_package_status.get("warnings", [])
+                    if "QA is pending the pipeline executive summary" not in warning
+                ]
+                if qa_result.get("overall") == "FAIL":
+                    analyst_package_status["warnings"].append("QA Gate FAILED: " + "; ".join(qa_result.get("summary", [])))
+
+                qa_blocked = bool(blocking_failures(qa_result)) and os.getenv("DATAPILOT_QA_BLOCKING", "1").strip().lower() not in {"0", "false", "no"}
+                if qa_blocked:
+                    analyst_package_status["status"] = "partial"
+                    analyst_package_status["delivery_blocked"] = True
+                    analyst_package_status["warnings"].append(
+                        "Delivery blocked: integrity checks failed (" + ", ".join(blocking_failures(qa_result)) + "). Fix them and re-run."
+                    )
+                elif analyst_package_status.get("status") != "failed":
+                    analyst_package_status["status"] = "completed"
+                    analyst_package_status.pop("delivery_blocked", None)
+                    analyst_package_status["completion"] = "completed"
+            except Exception as exc:
+                qa_result = {
+                    "overall": "ERROR",
+                    "checks": {"reconciliation": {"status": "ERROR", "details": [f"Deferred QA failed: {type(exc).__name__}: {exc}"]}},
+                    "summary": ["reconciliation: ERROR"],
+                }
+                write_json(run_dir / "qa_audit_report.json", qa_result)
+                analyst_package_status["qa_audit"] = qa_result
+                analyst_package_status["status"] = "partial"
+                analyst_package_status["delivery_blocked"] = True
+                analyst_package_status.setdefault("files", []).append("qa_audit_report.json")
+                analyst_package_status.setdefault("warnings", []).append(
+                    f"QA Gate DID NOT RUN (deferred audit failed: {type(exc).__name__}: {exc})."
+                )
 
         # Record generated artifacts and execution details. No ZIP is made.
         elapsed = round(time.time() - started, 2)
@@ -5650,7 +6225,8 @@ def run_pipeline(
             name for name in analyst_package_status["files"]
             if (run_dir / name).is_file() and (run_dir / name).stat().st_size > 0 and not name.startswith(".")
         )
-        write_json(run_dir / "analyst_package_status.json", analyst_package_status)
+        from .analyst_package.status_schema import validate_and_write_status
+        analyst_package_status = validate_and_write_status(run_dir, analyst_package_status).model_dump()
         run_manifest_path = run_dir / "run_manifest.json"
         if run_manifest_path.is_file():
             run_manifest = json.loads(run_manifest_path.read_text(encoding="utf-8"))

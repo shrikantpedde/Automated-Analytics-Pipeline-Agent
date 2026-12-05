@@ -42,7 +42,7 @@ from .dashboard_html import build_dashboard_html
 from .dashboard_payload import build_dashboard_payload
 from .docs import (reconciliation_markdown, analysis_sql, build_assumptions, build_dictionary, deliverables_index, kpi_definitions, lineage_md, make_charts,
                    reconcile)
-from .engine import (Analysis, analyze, as_jsonable, compute_product_revenue, detect_fields, entity_label, impact_effort_lines, is_sensitive, label)
+from .engine import (Analysis, analyze, as_jsonable, detect_fields, entity_label, impact_effort_lines, is_sensitive, label)
 from .quality import audit_issues, cleaning_log, column_quality, issues_register, overall_score, table_scorecard
 from .excel_dashboard import build_excel_dashboard
 from .notebook import build_notebook
@@ -50,6 +50,7 @@ from .report import build_executive_report
 from .workbook import build_workbook
 from .status_schema import enforce_deterministic_sync, validate_and_write_status
 from agent.semantic_profile import profile_dataset
+from agent.sql_utils import ql
 from src.analytics_guardrails import classify_column_role, is_internal_column
 from agent.insights import build_insights as build_strategic_insights
 from agent.config import Settings
@@ -324,91 +325,219 @@ _ITEM_KEY_RE = re.compile(r"(stockcode|itemcode|sku|productcode|itemid|productid
 
 
 def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool]:
-    """Read a bounded, repeatable analysis sample through DuckDB.
+    """Load only a bounded DuckDB preview and count source rows without Pandas full reads.
 
-    Counting and sampling stay disk-backed, so a multi-gigabyte CSV never has to be
-    materialized as a pandas frame. Full-table pipeline metrics are computed upstream
-    in DuckDB; this in-memory frame is only for report visuals and detailed EDA.
-
-    When use_sample=False (default for KPI/product analysis), read from Parquet if available
-    which contains the full dataset.
+    ``use_sample`` remains accepted for internal compatibility; every call is bounded.
+    Full-population totals are queried from DuckDB and the pipeline audit artifacts.
     """
+    del use_sample
+    import duckdb
+
     run_dir = path.parent
     parquet_path = run_dir / (path.stem + ".parquet")
-
-    def _get_analysis_columns(header: pd.DataFrame, described=None) -> list[str]:
-        """Get column list for analysis."""
-        if described is not None:
-            column_names = [str(column[0]) for column in described]
-            has_stock_code = any(_ITEM_KEY_RE.search(re.sub(r"[^a-z0-9]", "", str(col[0]).casefold())) for col in described)
-            return [
-                str(column[0]) for column in described
-                if classify_column_role(str(column[0]), dtype=str(column[1])) != "free_text"
-                or (has_stock_code and "description" in str(column[0]).casefold())
-            ] or column_names
-        else:
-            column_names = [str(column) for column in header.columns]
-            has_stock_code = any(_ITEM_KEY_RE.search(re.sub(r"[^a-z0-9]", "", str(col).casefold())) for col in column_names)
-            return [
-                str(column) for column in header.columns
-                if classify_column_role(str(column)) != "free_text"
-                or (has_stock_code and "description" in str(column).casefold())
-            ] or column_names
-
-    # Path for reading from Parquet (full data for KPIs)
-    if not use_sample and parquet_path.exists():
-        import duckdb
-        conn = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
-        try:
-            conn.execute(f"INSTALL parquet; LOAD parquet;")
-            conn.execute(f"CREATE VIEW _analysis_source AS SELECT * FROM read_parquet('{parquet_path}')")
-            source_rows = int(conn.execute("SELECT COUNT(*) FROM _analysis_source").fetchone()[0])
-            described = conn.execute("DESCRIBE SELECT * FROM _analysis_source").fetchall()
-            analysis_columns = _get_analysis_columns(None, described)
-
-            # Read all rows when use_sample=False (full data needed for KPIs)
-            projection = ", ".join('"' + column.replace('"', '""') + '"' for column in analysis_columns)
-            query = f"SELECT {projection} FROM _analysis_source"
-            df = conn.execute(query).fetchdf()
-            conn.close()
-            sampled = False
-            df.attrs["source_row_count"] = source_rows
-            df.attrs["sampled"] = sampled
-            return df, sampled
-        except Exception:
-            # Fall back to pandas reading - read all rows since we need full data
-            header = pd.read_csv(path, nrows=0)
-            analysis_columns = _get_analysis_columns(header)
-            df = pd.read_csv(path, low_memory=False, usecols=analysis_columns)
-            source_rows = len(df)
-            sampled = False
-            df.attrs["source_row_count"] = source_rows
-            df.attrs["sampled"] = sampled
-            return df, sampled
-    elif use_sample:
-        # Sample path - read from CSV with sampling when use_sample=True
-        header = pd.read_csv(path, nrows=0)
-        analysis_columns = _get_analysis_columns(header)
+    source_sql = (
+        f"read_parquet({ql(str(parquet_path))})" if parquet_path.is_file()
+        else f"read_csv_auto({ql(str(path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
+    )
+    conn = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+    try:
+        conn.execute(f"CREATE VIEW _analysis_source AS SELECT * FROM {source_sql}")
+        source_rows = int(conn.execute("SELECT COUNT(*) FROM _analysis_source").fetchone()[0])
+        described = conn.execute("DESCRIBE SELECT * FROM _analysis_source").fetchall()
+        column_names = [str(column[0]) for column in described]
+        has_stock_code = any(_ITEM_KEY_RE.search(re.sub(r"[^a-z0-9]", "", name.casefold())) for name in column_names)
+        analysis_columns = [
+            name for name, metadata in zip(column_names, described)
+            if classify_column_role(name, dtype=str(metadata[1])) != "free_text"
+            or (has_stock_code and "description" in name.casefold())
+        ] or column_names
         row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
-        # First get the true source row count
-        source_rows = sum(1 for _ in open(path, encoding="utf-8", errors="replace")) - 1  # subtract header
-        df = pd.read_csv(path, low_memory=False, nrows=row_limit + 1, usecols=analysis_columns)
-        sampled = source_rows > row_limit
-        if sampled:
-            df = df.iloc[:row_limit].copy()
-        df.attrs["source_row_count"] = source_rows
-        df.attrs["sampled"] = sampled
-        return df, sampled
-    else:
-        # Full data path but no Parquet - read all rows from CSV
-        header = pd.read_csv(path, nrows=0)
-        analysis_columns = _get_analysis_columns(header)
-        df = pd.read_csv(path, low_memory=False, usecols=analysis_columns)
-        source_rows = len(df)
-        sampled = False
-        df.attrs["source_row_count"] = source_rows
-        df.attrs["sampled"] = sampled
-        return df, sampled
+        projection = ", ".join('"' + column.replace('"', '""') + '"' for column in analysis_columns)
+        df = conn.execute(f"SELECT {projection} FROM _analysis_source LIMIT {row_limit + 1}").fetchdf()
+    finally:
+        conn.close()
+    sampled = source_rows > row_limit
+    if sampled:
+        df = df.iloc[:row_limit].copy()
+    df.attrs["source_row_count"] = source_rows
+    df.attrs["sampled"] = sampled
+    return df, sampled
+
+
+def _product_revenue_from_duckdb(
+    source_path: Path,
+    frame: pd.DataFrame,
+    fields: Any,
+    *,
+    top_n: int = 20,
+) -> pd.DataFrame:
+    """Return bounded product totals from DuckDB instead of grouping the source in Pandas."""
+    from .engine import _semantic_name_tokens
+    import duckdb
+
+    columns = list(frame.columns)
+    item_terms = {"product", "item", "sku", "article", "service", "offering", "asset", "stock", "inventory", "catalog", "catalogue"}
+    name_terms = {"name", "label", "title", "description", "display"}
+    id_candidates = []
+    for column in columns:
+        tokens = _semantic_name_tokens(column)
+        role = classify_column_role(str(column), frame[column].dropna().head(50).tolist(), str(frame[column].dtype))
+        if role in {"identifier", "categorical"} and tokens.intersection(item_terms) and (role == "identifier" or tokens.intersection({"id", "key"})):
+            id_candidates.append(column)
+    stock_col = id_candidates[0] if id_candidates else None
+    description_candidates = []
+    for column in columns:
+        if column == stock_col:
+            continue
+        tokens = _semantic_name_tokens(column)
+        role = classify_column_role(str(column), frame[column].dropna().head(50).tolist(), str(frame[column].dtype))
+        if role in {"free_text", "categorical", "identifier", "business_lever"} and tokens.intersection(name_terms):
+            description_candidates.append(column)
+    description_col = description_candidates[0] if description_candidates else None
+    group_col = stock_col or description_col
+    output_columns = ["StockCode", "Description", "Total Revenue", "Units Sold", "Order Count", "Revenue Share %", "Cumulative Pareto %"]
+    if group_col is None:
+        return pd.DataFrame(columns=output_columns)
+
+    metric_col = getattr(fields, "metric", None)
+    if metric_col not in columns:
+        metric_col = next((column for column in columns if re.sub(r"[^a-z0-9]", "", str(column).casefold()) in {"revenue", "totalamount", "linetotal", "sales", "gmv", "price"}), None)
+    quantity_col = next((column for column in columns if any(token in re.sub(r"[^a-z0-9]", "", str(column).casefold()) for token in ("quantity", "qty", "units"))), None)
+    order_col = getattr(fields, "order", None)
+    if order_col not in columns:
+        order_col = next((column for column in columns if any(token in re.sub(r"[^a-z0-9]", "", str(column).casefold()) for token in ("invoice", "orderid", "ordernumber", "order"))), None)
+
+    parquet_path = source_path.parent / f"{source_path.stem}.parquet"
+    if source_path.suffix.casefold() == ".parquet":
+        parquet_path = source_path
+    source_sql = (
+        f"read_parquet({ql(str(parquet_path))})" if parquet_path.is_file()
+        else f"read_csv_auto({ql(str(source_path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
+    )
+    group_q = '"' + str(group_col).replace('"', '""') + '"'
+    metric_q = '"' + str(metric_col).replace('"', '""') + '"' if metric_col else None
+    desc_q = '"' + str(description_col).replace('"', '""') + '"' if description_col else None
+    stock_q = '"' + str(stock_col).replace('"', '""') + '"' if stock_col else None
+    quantity_q = '"' + str(quantity_col).replace('"', '""') + '"' if quantity_col else None
+    order_q = '"' + str(order_col).replace('"', '""') + '"' if order_col else None
+    metric_is_numeric = bool(metric_col and pd.api.types.is_numeric_dtype(frame[metric_col].dtype))
+    quantity_is_numeric = bool(quantity_col and pd.api.types.is_numeric_dtype(frame[quantity_col].dtype))
+    value_expr = (
+        f"COALESCE(CAST({metric_q} AS DOUBLE), 0.0)" if metric_q and metric_is_numeric
+        else f"COALESCE(TRY_CAST({metric_q} AS DOUBLE), 0.0)" if metric_q else "1.0"
+    )
+    quantity_expr = (
+        f"COALESCE(CAST({quantity_q} AS DOUBLE), 0.0)" if quantity_q and quantity_is_numeric
+        else f"COALESCE(TRY_CAST({quantity_q} AS DOUBLE), 0.0)" if quantity_q else "1.0"
+    )
+    revenue_class_q = '"__agent_revenue_class"' if "__agent_revenue_class" in columns else None
+    charge_terms = r"\b(?:postage|shipping|freight|fee|fees|charge|charges|commission|adjustment|adjustments|discount|manual|sample|samples|carriage)\b"
+    filters = []
+    if revenue_class_q:
+        filters.append(f"COALESCE(CAST({revenue_class_q} AS VARCHAR), '') <> 'non_merchandise_charge'")
+    if desc_q:
+        filters.append(f"NOT regexp_matches(COALESCE(CAST({desc_q} AS VARCHAR), ''), {ql(charge_terms)}, 'i')")
+    filter_sql = " AND ".join(filters) if filters else "TRUE"
+    order_select = f"CAST({order_q} AS VARCHAR) AS order_marker" if order_q else "NULL AS order_marker"
+    unit_expr = f"SUM({quantity_expr})" if quantity_q else "COUNT(*)"
+    desc_select = f", TRIM(CAST({desc_q} AS VARCHAR)) AS label_value" if desc_q else ""
+    label_cte = ""
+    label_join = ""
+    label_expression = "CAST(product_key AS VARCHAR)"
+    if stock_q and desc_q:
+        label_cte = f""",
+        label_counts AS (
+            SELECT product_key, label_value,
+                   COUNT(*) AS label_rows,
+                   ROW_NUMBER() OVER (PARTITION BY product_key ORDER BY COUNT(*) DESC, label_value) AS label_rank
+            FROM source WHERE label_value IS NOT NULL AND label_value <> '' GROUP BY product_key, label_value
+        )"""
+        label_join = " LEFT JOIN label_counts labels ON labels.product_key = top_products.product_key AND labels.label_rank = 1"
+        label_expression = "COALESCE(labels.label_value, CAST(top_products.product_key AS VARCHAR))"
+
+    connection = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+    try:
+        description_filter = " AND " + (f"{desc_q} IS NOT NULL" if desc_q else "TRUE")
+        excluded_filter = []
+        if revenue_class_q:
+            excluded_filter.append(f"CAST({revenue_class_q} AS VARCHAR) = 'non_merchandise_charge'")
+        if desc_q:
+            excluded_filter.append(f"regexp_matches(COALESCE(CAST({desc_q} AS VARCHAR), ''), {ql(charge_terms)}, 'i')")
+        excluded_sql = " OR ".join(excluded_filter) if excluded_filter else "FALSE"
+        exclusion_count, exclusion_total = connection.execute(
+            f"SELECT COUNT(*) FILTER (WHERE {excluded_sql}), SUM({value_expr}) FILTER (WHERE {excluded_sql}) FROM {source_sql}"
+        ).fetchone()
+        product_query = f"""
+            WITH source AS (
+                SELECT CAST({group_q} AS VARCHAR) AS product_key{desc_select},
+                       {value_expr} AS revenue_value, {quantity_expr} AS quantity_value,
+                       {order_select}
+                FROM {source_sql}
+                WHERE {filter_sql}
+            ), grouped AS (
+                SELECT product_key, ROUND(SUM(revenue_value), 2) AS total_revenue,
+                       AVG(revenue_value) AS measure_average, SUM(quantity_value) AS units_sold,
+                       {f'COUNT(DISTINCT order_marker)' if order_q else 'COUNT(*)'} AS order_count
+                FROM source GROUP BY product_key
+            ), ranked AS (
+                SELECT *, SUM(total_revenue) OVER () AS merchandise_total,
+                       SUM(total_revenue) OVER (ORDER BY total_revenue DESC, product_key ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cumulative_total,
+                       ROW_NUMBER() OVER (ORDER BY total_revenue DESC, product_key) AS revenue_rank,
+                       COUNT(*) OVER () AS total_skus
+                FROM grouped
+            ), top_products AS (
+                SELECT * FROM ranked WHERE revenue_rank <= {int(top_n)}
+            ){label_cte}
+            SELECT top_products.product_key, {label_expression} AS description,
+                   top_products.total_revenue, top_products.measure_average, top_products.units_sold,
+                   top_products.order_count,
+                   CASE WHEN top_products.merchandise_total > 0 THEN top_products.total_revenue / top_products.merchandise_total * 100 ELSE 0 END AS revenue_share_pct,
+                   CASE WHEN top_products.merchandise_total > 0 THEN top_products.cumulative_total / top_products.merchandise_total * 100 ELSE 0 END AS cumulative_pareto_pct,
+                   top_products.merchandise_total, top_products.total_skus
+            FROM top_products{label_join}
+            ORDER BY top_products.total_revenue DESC, top_products.product_key
+        """
+        product_rows = connection.execute(product_query).fetchdf()
+        full_stats = connection.execute(
+            f"WITH source AS (SELECT CAST({group_q} AS VARCHAR) product_key, {value_expr} revenue_value FROM {source_sql} WHERE {filter_sql}), "
+            "grouped AS (SELECT product_key, ROUND(SUM(revenue_value),2) total_revenue FROM source GROUP BY product_key), "
+            "ranked AS (SELECT total_revenue, SUM(total_revenue) OVER () merchandise_total, "
+            "SUM(total_revenue) OVER (ORDER BY total_revenue DESC, product_key ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) cumulative_total, "
+            "ROW_NUMBER() OVER (ORDER BY total_revenue DESC, product_key) row_number FROM grouped) "
+            "SELECT COUNT(*), COALESCE(SUM(total_revenue),0), MIN(row_number) FILTER "
+            "(WHERE merchandise_total > 0 AND cumulative_total / merchandise_total * 100 >= 80) FROM ranked"
+        ).fetchone()
+    finally:
+        connection.close()
+
+    if product_rows.empty:
+        return pd.DataFrame(columns=output_columns)
+    products = pd.DataFrame({
+        "StockCode": product_rows["product_key"].astype("string") if stock_col else product_rows["description"].astype("string"),
+        "Description": product_rows["description"].fillna(product_rows["product_key"]).astype(str),
+        "Total Revenue": pd.to_numeric(product_rows["total_revenue"], errors="coerce").fillna(0.0).round(2),
+        "Units Sold": pd.to_numeric(product_rows["units_sold"], errors="coerce").fillna(0.0),
+        "Order Count": pd.to_numeric(product_rows["order_count"], errors="coerce").fillna(0).astype("int64"),
+        "Revenue Share %": pd.to_numeric(product_rows["revenue_share_pct"], errors="coerce").fillna(0.0).round(2),
+        "Cumulative Pareto %": pd.to_numeric(product_rows["cumulative_pareto_pct"], errors="coerce").fillna(0.0).round(2),
+        "Measure Average": pd.to_numeric(product_rows["measure_average"], errors="coerce"),
+    })
+    products["measure_total"] = products["Total Revenue"]
+    products["measure_average"] = products["Measure Average"]
+    products["records"] = products["Order Count"]
+    products["segment"] = products["StockCode"]
+    products["dataset_dimension"] = "product"
+    products["metric"] = "Total Revenue"
+    products.attrs["non_merchandise_excluded_total"] = round(float(exclusion_total or 0.0), 2)
+    products.attrs["non_merchandise_excluded_count"] = int(exclusion_count or 0)
+    products.attrs["entity_label_lookups"] = (
+        {str(stock_col): {str(row["StockCode"]): str(row["Description"]) for row in products[["StockCode", "Description"]].to_dict("records")}}
+        if stock_col else {}
+    )
+    products.attrs["skus_for_80pct"] = int(full_stats[2] or full_stats[0] or 0)
+    products.attrs["total_skus"] = int(full_stats[0] or 0)
+    products.attrs["merchandise_revenue_total"] = round(float(full_stats[1] or 0.0), 2)
+    return products
 
 
 def _quality_recommendations(ctx: PackageContext) -> None:
@@ -774,6 +903,10 @@ def build_analyst_package(
     strategic_insights: list[dict[str, Any]] | None = None,
     chart_titles: dict[str, Any] | None = None,
     cohort_rfm: dict[str, Any] | None = None,
+    on_core_ready: Callable[[dict[str, Any]], None] | None = None,
+    core_result: dict[str, Any] | None = None,
+    defer_qa: bool = False,
+    qa_context_holder: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build every analyst deliverable into ``run_dir``. Never raises; returns a status dict."""
     run_dir = Path(run_dir)
@@ -790,11 +923,7 @@ def build_analyst_package(
         df, sampled = _load_frame(src)
         source_row_count = int(df.attrs.get("source_row_count", len(df)))
 
-        # Load full data from Parquet for product revenue and KPI reconciliation
         parquet_path = run_dir / (src.stem + ".parquet")
-        df_full = None
-        if parquet_path.exists():
-            df_full, _ = _load_frame(src, use_sample=False)
 
         semantic_profile, audit_context = _build_audit_context(run_dir, df, quality, fact_table)
         try:  # currency detected by the pipeline (relational_analysis.json); absent -> currency-neutral units
@@ -808,18 +937,12 @@ def build_analyst_package(
             # Preserve the legacy adaptive fallback only for that unverified compatibility path.
             semantic_for_engine["primary_metric"] = None
 
-        # Use full data for analysis when available (for correct product revenue/KPIs)
-        # When a full Parquet table is available, all delivered aggregates and dashboard
-        # rollups use it regardless of size. The CSV frame above is only the visual/EDA sample.
-        df_for_analysis = df_full if df_full is not None else df
-        # Sampled should reflect the actual data being analyzed, not the initially loaded df
-        sampled_for_analysis = df_for_analysis.attrs.get("sampled", False)
         analysis: Analysis = analyze(
-            df_for_analysis, hints, sampled=sampled_for_analysis, semantic_profile=semantic_for_engine,
+            df, hints, sampled=sampled, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
         )
         frame = detect_fields(
-            df_for_analysis, hints, semantic_profile=semantic_for_engine,
+            df, hints, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
         )[1]  # same parsed frame the analysis used
         if not audit_context.get("has_verified_metric") and analysis.fields.metric:
@@ -893,14 +1016,14 @@ def build_analyst_package(
         input_files=list(input_files or []),
         analysis=analysis, frame=frame, safe_columns=[c for c in frame.columns if not is_internal_column(str(c)) and not is_sensitive(c)], gate_status=gate_status or "n/a",
         quality_status=quality_status or "n/a", fact_table=fact_table, domain=domain or str(semantic_profile.get("domain") or ""), relationships=list(applied_relationships or []),
+        data_source_path=parquet_path if parquet_path.is_file() else src,
         source_row_count=source_row_count,
         table_rows={t: (int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)) for t, q in quality.items()},
         strategic_insights=list(strategic_insights or []),
         chart_titles=dict(chart_titles or {}),
         cohort_rfm=dict(cohort_payload or {}),
         audit=audit_context,
-        # Use full data for product revenue when available (df_full has correct totals)
-        product_revenue=compute_product_revenue(df_full if df_full is not None else frame, analysis.fields, top_n=20),
+        product_revenue=_product_revenue_from_duckdb(parquet_path if parquet_path.is_file() else src, frame, analysis.fields, top_n=20),
     )
     from .metrics_registry import build_metrics_registry
     ctx.metrics_registry = build_metrics_registry(ctx)
@@ -968,12 +1091,9 @@ def build_analyst_package(
     # Reconciliation assertion for product revenue totals
     def _verify_revenue_reconciliation() -> None:
         """Assert that report totals match full DuckDB/Parquet totals."""
-        if df_full is None:
-            return  # No full data available to reconcile against
         try:
-            # Get the total revenue from full data
             metric_col = analysis.fields.metric
-            if metric_col and metric_col in df_full.columns:
+            if metric_col and metric_col in frame.columns:
                 report_total = float(ctx.product_revenue["Total Revenue"].sum()) if not ctx.product_revenue.empty else 0.0
                 # The product breakdown is a Top-N by SKU, so its sum is only a share of the
                 # merchandise total. Compare against the fact-table merchandise total, which
@@ -1016,6 +1136,18 @@ def build_analyst_package(
                     log.exception("Could not persist analyst-package traceback for %s", name)
             return None
 
+    payload_path = guard(
+        "Structured dashboard payload",
+        lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx),
+    )
+    if payload_path is not None:
+        status["files"].append("dashboard_payload.json")
+        if on_core_ready is not None:
+            ready_result = dict(core_result or {})
+            ready_result.setdefault("output_dir", str(run_dir))
+            ready_result["files"] = sorted(path for path in run_dir.iterdir() if path.is_file())
+            on_core_ready(ready_result)
+
     def write_csv(name: str, data: pd.DataFrame) -> None:
         _csv_safe(data).to_csv(run_dir / name, index=False, encoding="utf-8")
         with status_lock:
@@ -1054,6 +1186,15 @@ def build_analyst_package(
     ctx.reconciliation = guard("Reconciliation", lambda: reconcile(ctx, fact_rows)) or []
     ctx.assumptions = build_assumptions(ctx)
     guard("Quality recommendations", lambda: _quality_recommendations(ctx))
+
+    if qa_context_holder is not None:
+        qa_context_holder.update({
+            "frame": frame,
+            "audit": ctx.audit,
+            "metrics_registry": ctx.metrics_registry,
+            "analysis_fields": ctx.analysis.fields,
+            "reconciliation": ctx.reconciliation,
+        })
 
     # Charts, grouped tables, and independent CSV exports use the same immutable
     # analysis context, so prepare them together before generating reports.
@@ -1195,23 +1336,39 @@ def build_analyst_package(
     (run_dir / "00_README_deliverables_index.md").write_text(deliverables_index(ctx, present), encoding="utf-8")
     status["files"].append("00_README_deliverables_index.md")
 
-    # Run QA gate before final validation
-    qa_result = guard("QA Audit", lambda: run_qa_audit(run_dir, frame, ctx))
-    if qa_result:
+    # The multi-table pipeline writes its executive summary after this phase. Defer
+    # the unchanged QA checks until that final report exists, while keeping delivery
+    # blocked during the interval after core-ready is emitted.
+    if defer_qa:
+        qa_result = {
+            "overall": "PENDING",
+            "checks": {},
+            "summary": ["QA deferred until the pipeline executive summary is complete"],
+        }
+        (run_dir / "qa_audit_report.json").write_text(json.dumps(qa_result, indent=2), encoding="utf-8")
         status["files"].append("qa_audit_report.json")
-        if qa_result.get("overall") == "FAIL":
-            status["warnings"].append("QA Gate FAILED: " + "; ".join(qa_result.get("summary", [])))
+        status["warnings"].append("Package QA is pending the pipeline executive summary.")
     else:
-        status["warnings"].append("QA Gate DID NOT RUN (the audit crashed); the package is unverified.")
+        qa_result = guard("QA Audit", lambda: run_qa_audit(run_dir, frame, ctx))
+        if qa_result:
+            status["files"].append("qa_audit_report.json")
+            if qa_result.get("overall") == "FAIL":
+                status["warnings"].append("QA Gate FAILED: " + "; ".join(qa_result.get("summary", [])))
+        else:
+            status["warnings"].append("QA Gate DID NOT RUN (the audit crashed); the package is unverified.")
     # A failed or crashed gate blocks delivery: the package is marked "partial", the ZIP download is refused and the
     # e-mail/Drive job is refused (see agent/api.py). Set DATAPILOT_QA_BLOCKING=0 only for local debugging.
     from .qa_gate import blocking_failures
-    qa_blocked = bool(blocking_failures(qa_result)) and os.getenv("DATAPILOT_QA_BLOCKING", "1").strip().lower() not in {"0", "false", "no"}
-    try:
-        from ..governance import apply_qa_result
-        apply_qa_result(run_dir, qa_result)
-    except Exception:  # pragma: no cover - governance sync must never hide the QA outcome itself
-        log.exception("could not propagate QA result into the sign-off / manifest")
+    qa_blocked = defer_qa or (
+        bool(blocking_failures(qa_result))
+        and os.getenv("DATAPILOT_QA_BLOCKING", "1").strip().lower() not in {"0", "false", "no"}
+    )
+    if not defer_qa:
+        try:
+            from ..governance import apply_qa_result
+            apply_qa_result(run_dir, qa_result)
+        except Exception:  # pragma: no cover - governance sync must never hide the QA outcome itself
+            log.exception("could not propagate QA result into the sign-off / manifest")
 
     # Build final status dict for strict validation
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1236,7 +1393,10 @@ def build_analyst_package(
     if qa_blocked:
         final_status["status"] = "partial"
         final_status["delivery_blocked"] = True
-        final_status["warnings"].append("Delivery blocked: integrity checks failed (" + ", ".join(blocking_failures(qa_result)) + "). Fix them and re-run.")
+        if defer_qa:
+            final_status["warnings"].append("Delivery blocked: package QA is pending the pipeline executive summary.")
+        else:
+            final_status["warnings"].append("Delivery blocked: integrity checks failed (" + ", ".join(blocking_failures(qa_result)) + "). Fix them and re-run.")
 
     # Run existing verification
     verification = _verify_package(run_dir)

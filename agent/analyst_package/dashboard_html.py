@@ -25,6 +25,189 @@ MAX_CUBE_ROWS = 30_000
 TOP_VALUES = 12
 
 
+def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) -> dict[str, Any] | None:
+    """Aggregate the full dashboard cube in DuckDB and return only bounded groups."""
+    source_path = getattr(ctx, "data_source_path", None)
+    if not source_path or not Path(source_path).is_file():
+        return None
+
+    import duckdb
+    from agent.sql_utils import qi, ql
+
+    path = Path(source_path)
+    source = (
+        f"read_parquet({ql(str(path))})" if path.suffix.casefold() == ".parquet"
+        else f"read_csv_auto({ql(str(path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
+    )
+    a, fields, df = ctx.analysis, ctx.analysis.fields, ctx.frame
+    ts = a.timeseries if isinstance(a.timeseries, dict) else {}
+    country = metrics_registry.get("country_shares") or {}
+    dims = [
+        dimension for dimension in fields.dims[:3]
+        if dimension in df.columns
+        and not is_internal_column(str(dimension))
+        and classify_column_role(dimension, df[dimension].dropna().head(100).tolist(), str(df[dimension].dtype))
+        not in {"identifier", "internal_metadata", "free_text", "lifecycle_status"}
+    ]
+    country_dimension = country.get("dimension")
+    if country_dimension in df.columns and country_dimension not in dims:
+        dims.insert(0, country_dimension)
+    dims = dims[:3]
+
+    connection = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+    try:
+        schema = connection.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
+        type_by_name = {str(row[0]): str(row[1]).upper() for row in schema}
+        metric = str(fields.metric) if fields.metric and fields.metric in type_by_name else None
+        date = str(fields.date) if fields.date and fields.date in type_by_name and ts.get("available") else None
+        metric_q = qi(metric) if metric else None
+        date_q = qi(date) if date else None
+        metric_type = type_by_name.get(metric, "") if metric else ""
+        date_type = type_by_name.get(date, "") if date else ""
+        metric_expr = (
+            metric_q if any(token in metric_type for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT"))
+            else f"TRY_CAST({metric_q} AS DOUBLE)" if metric_q else None
+        )
+        date_expr = (
+            f"CAST({date_q} AS TIMESTAMP)" if any(token in date_type for token in ("DATE", "TIME", "TIMESTAMP"))
+            else f"TRY_CAST({date_q} AS TIMESTAMP)" if date_q else None
+        )
+        grain = str(ts.get("grain") or "M")
+        unit = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year", "A": "year"}.get(grain.upper(), "month")
+        period_expr = f"DATE_TRUNC('{unit}', {date_expr})" if date_expr else "'All'"
+
+        dim_specs: list[tuple[str, list[str]]] = []
+        for dimension in dims:
+            dimension_expr = f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
+            if country.get("dimension") == dimension and country.get("values"):
+                keep = [str(item.get("label")) for item in country["values"][:TOP_VALUES]]
+            else:
+                weight = f"SUM(ABS(CASE WHEN {metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE)) THEN CAST({metric_expr} AS DOUBLE) ELSE 0 END))" if metric_expr else "COUNT(*)"
+                ranked_values = connection.execute(
+                    f"SELECT {dimension_expr} AS dimension_value, {weight} AS weight "
+                    f"FROM {source} GROUP BY 1 ORDER BY weight DESC, dimension_value LIMIT {TOP_VALUES}"
+                ).fetchall()
+                keep = [str(row[0]) for row in ranked_values]
+            dim_specs.append((dimension, keep))
+
+        def dimension_sql(spec: tuple[str, list[str]]) -> str:
+            dimension, keep = spec
+            value = f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
+            clauses = " ".join(f"WHEN {ql(item)} THEN {index}" for index, item in enumerate(keep))
+            return f"CASE {value} {clauses} ELSE {len(keep)} END"
+
+        def group_count(specs: list[tuple[str, list[str]]], dated: bool) -> int:
+            expressions = ([period_expr] if date_expr and dated else []) + [dimension_sql(item) for item in specs]
+            where = f"WHERE {date_expr} IS NOT NULL" if date_expr and dated else f"WHERE {date_expr} IS NULL" if date_expr else ""
+            group_by = ", ".join(str(index) for index in range(1, len(expressions) + 1))
+            if not expressions:
+                return int(connection.execute(f"SELECT COUNT(*) FROM {source}").fetchone()[0] or 0)
+            query = f"SELECT COUNT(*) FROM (SELECT {', '.join(expressions)} FROM {source} {where} GROUP BY {group_by}) grouped"
+            return int(connection.execute(query).fetchone()[0] or 0)
+
+        while len(dim_specs) > 0 and group_count(dim_specs, True) > MAX_CUBE_ROWS:
+            dim_specs.pop()
+
+        period_rows = (metrics_registry.get("periods") or {}).get("values") or []
+        labels_full = [str(item.get("period") or item.get("label") or "") for item in period_rows]
+        partial = [item.get("status") == "partial" for item in period_rows]
+        if not date_expr:
+            labels_full, partial = [], []
+        elif not labels_full:
+            raw_periods = connection.execute(
+                f"SELECT DISTINCT {period_expr} AS period_start FROM {source} WHERE {date_expr} IS NOT NULL ORDER BY 1"
+            ).fetchall()
+            labels_full = [str(pd.Period(pd.Timestamp(row[0]), freq=grain)) for row in raw_periods]
+            partial = [False] * len(labels_full)
+        period_index = {period: index for index, period in enumerate(labels_full)}
+
+        def aggregate_rows(specs: list[tuple[str, list[str]]], dated: bool) -> list[list[Any]]:
+            expressions = ([period_expr] if date_expr and dated else []) + [dimension_sql(item) for item in specs]
+            where = f"WHERE {date_expr} IS NOT NULL" if date_expr and dated else f"WHERE {date_expr} IS NULL" if date_expr else ""
+            if metric_expr:
+                finite_metric = f"{metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))"
+                value_expression = f"COALESCE(SUM(CASE WHEN {finite_metric} THEN CAST({metric_expr} AS DOUBLE) ELSE 0.0 END), 0.0)"
+                non_null_expression = f"COUNT(*) FILTER (WHERE {finite_metric})"
+            else:
+                value_expression = "COUNT(*)"
+                non_null_expression = "COUNT(*)"
+            group_by = ", ".join(str(index) for index in range(1, len(expressions) + 1))
+            select = ", ".join(expressions)
+            query = (
+                f"SELECT {select}{', ' if select else ''}{value_expression} AS val, COUNT(*) AS n, "
+                f"{non_null_expression} AS nn FROM {source} {where} "
+                + (f"GROUP BY {group_by} " if group_by else "")
+                + (f"ORDER BY {group_by}" if group_by else "")
+            )
+            rows = connection.execute(query).fetchall()
+            encoded: list[list[Any]] = []
+            for row in rows:
+                values = list(row)
+                if date_expr and dated:
+                    period = str(pd.Period(pd.Timestamp(values.pop(0)), freq=grain))
+                    index = period_index.get(period)
+                    if index is None:
+                        index = len(labels_full)
+                        labels_full.append(period)
+                        partial.append(False)
+                        period_index[period] = index
+                    values.insert(0, index)
+                encoded.append([int(value) for value in values[:-3]] + [_clean_num(values[-3]), int(values[-2]), int(values[-1])])
+            return encoded
+
+        rows = aggregate_rows(dim_specs, True) if date_expr else []
+        undated_rows = aggregate_rows(dim_specs, False)
+        dim_meta = [
+            {"key": dimension, "label": label(dimension), "values": [*keep, "Other"] if len(keep) >= TOP_VALUES else keep}
+            for dimension, keep in dim_specs
+        ]
+        # The SQL's ELSE bucket always has an index; expose it only when the source has values beyond the top set.
+        for index, (dimension, keep) in enumerate(dim_specs):
+            exclusion_values = ", ".join(ql(item) for item in keep) or "NULL"
+            has_other = connection.execute(
+                f"SELECT COUNT(*) FROM {source} WHERE COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)') NOT IN ({exclusion_values})"
+            ).fetchone()[0]
+            if not has_other:
+                dim_meta[index]["values"] = keep
+        metric_total = ((metrics_registry.get("canonical_revenue") or {}).get("value"))
+        if metric_total is None:
+            aggregation = str(getattr(fields, "metric_agg", "sum") or "sum").casefold()
+            if metric_expr and aggregation == "mean":
+                metric_total = connection.execute(f"SELECT AVG({metric_expr}) FILTER (WHERE {metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))) FROM {source}").fetchone()[0]
+            elif metric_expr:
+                metric_total = connection.execute(f"SELECT SUM({metric_expr}) FILTER (WHERE {metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))) FROM {source}").fetchone()[0]
+            else:
+                metric_total = connection.execute(f"SELECT COUNT(*) FROM {source}").fetchone()[0]
+        source_rows = int(connection.execute(f"SELECT COUNT(*) FROM {source}").fetchone()[0] or 0)
+        missing_date_rows = int(connection.execute(f"SELECT COUNT(*) FROM {source} WHERE {date_expr} IS NULL").fetchone()[0] or 0) if date_expr else 0
+        order_unique = False
+        if fields.order and fields.order in type_by_name:
+            order_q = qi(fields.order)
+            distinct_orders, order_rows = connection.execute(f"SELECT COUNT(DISTINCT {order_q}), COUNT(*) FROM {source}").fetchone()
+            order_unique = bool(order_rows and distinct_orders >= 0.999 * order_rows)
+        period_labels = [
+            str(item.get("label") or item.get("period") or labels_full[index])
+            for index, item in enumerate(period_rows)
+        ]
+        period_labels.extend(labels_full[len(period_labels):])
+        return {
+            "periods": labels_full,
+            "period_labels": period_labels,
+            "partial": partial,
+            "dims": dim_meta,
+            "rows": rows,
+            "undated_rows": undated_rows,
+            "missing_date_rows": missing_date_rows,
+            "all_time_value": _clean_num(float(metric_total)) if metric_total is not None else None,
+            "all_time_rows": source_rows,
+            "order_unique": order_unique,
+            "grain": ts.get("grain_name", "Period") if date_expr else "Period",
+            "has_time": bool(date_expr),
+        }
+    finally:
+        connection.close()
+
+
 def _safe_json(obj: Any) -> str:
     def default(o: Any) -> Any:
         if isinstance(o, (np.integer,)):
@@ -42,6 +225,9 @@ def _clean_num(x: float) -> float:
 def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
     from .metrics_registry import metrics_registry_for
     metrics_registry = metrics_registry_for(ctx)
+    full_cube = _build_cube_duckdb(ctx, metrics_registry)
+    if full_cube is not None:
+        return full_cube
     registry_periods = (metrics_registry.get("periods") or {}).get("values") or []
     a = ctx.analysis
     f = a.fields
