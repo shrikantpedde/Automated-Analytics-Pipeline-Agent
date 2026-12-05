@@ -1,21 +1,25 @@
+# Free Render services have 512 MB RAM, sleep after inactivity, and lose local
+# files on restart. This profile is for zero-dollar demos, not durable production.
 services:
   - type: web
     name: datapilot-ai
     runtime: docker
-    plan: starter
+    plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /api/health
-    disk:
-      name: datapilot-data
-      mountPath: /app/outputs
-      sizeGB: 10
     envVars:
       - key: PORT
-        value: "8000"
+        value: "7860"
       - key: PYTHONUNBUFFERED
         value: "1"
       - key: DATAPILOT_MAX_STORED_RUNS
-        value: "5"
+        value: "20"
       - key: DATAPILOT_EXCEL_CACHE_DIR
         value: /app/work/excel_cache
+      - key: DATAPILOT_EXCEL_CACHE_MAX_BYTES
+        value: "134217728"
+      - key: DUCKDB_MEMORY_LIMIT
+        value: 160MB
+      - key: DUCKDB_TEMP_DIRECTORY
+        value: /app/work/duckdb_tmp

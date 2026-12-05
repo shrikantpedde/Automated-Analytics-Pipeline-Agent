@@ -44,11 +44,11 @@ def available_memory_bytes() -> int | None:
 
 
 def default_duckdb_memory_limit() -> str:
-    """Use at most 60% of the effective host/container RAM for DuckDB."""
+    """Reserve most container RAM for Python, reports, and the web server."""
     total = available_memory_bytes()
     if total is None:
-        return "1GB"
-    mebibytes = max(1, int(total * 0.60 / (1024**2)))
+        return "512MB"
+    mebibytes = max(1, int(total * 0.35 / (1024**2)))
     return f"{mebibytes}MB"
 
 

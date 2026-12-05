@@ -970,6 +970,24 @@ def test_run_retention_keeps_latest_configured_count(tmp_path, monkeypatch):
     assert {path.name for path in tmp_path.iterdir()} == set(run_ids[-5:])
 
 
+@pytest.mark.parametrize("configured_limit", [None, "", "invalid", "0"])
+def test_run_retention_defaults_to_twenty_for_missing_or_invalid_limit(tmp_path, monkeypatch, configured_limit):
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "_jobs", {})
+    monkeypatch.setattr(api, "_active_job_id", None)
+    if configured_limit is None:
+        monkeypatch.delenv("DATAPILOT_MAX_STORED_RUNS", raising=False)
+    else:
+        monkeypatch.setenv("DATAPILOT_MAX_STORED_RUNS", configured_limit)
+
+    run_ids = [f"run_20261127_{hour:02d}0000" for hour in range(1, 22)]
+    for run_id in run_ids:
+        (tmp_path / run_id).mkdir()
+
+    assert api._cleanup_stored_runs() == 1
+    assert {path.name for path in tmp_path.iterdir()} == set(run_ids[-20:])
+
+
 def test_pipeline_prompt_includes_run_currency_and_preserves_verified_share_metrics(monkeypatch):
     monkeypatch.setenv("DATAPILOT_CURRENCY", "GBP")
     facts = {

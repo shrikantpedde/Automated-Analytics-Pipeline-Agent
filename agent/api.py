@@ -99,6 +99,10 @@ STAGED_UPLOAD_ROOT = UPLOAD_ROOT / "staged"
 
 STAGED_UPLOAD_TTL_SECONDS = 6 * 60 * 60
 
+ORPHANED_WORK_TTL_SECONDS = 24 * 60 * 60
+
+DEFAULT_MAX_STORED_RUNS = 20
+
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
 MAX_FILE_BYTES = 200 * 1024 * 1024
@@ -316,6 +320,7 @@ def _recover_persisted_jobs() -> None:
 @app.on_event("startup")
 def recover_jobs_after_restart() -> None:
     _recover_persisted_jobs()
+    _cleanup_generated_storage()
 
 class EmailRequest(BaseModel):
 
@@ -1211,25 +1216,21 @@ def _cleanup_stored_runs() -> int:
 
     raw_limit = os.environ.get("DATAPILOT_MAX_STORED_RUNS", "").strip()
 
-    if not raw_limit:
-
-        return 0
-
     try:
 
-        maximum = int(raw_limit)
+        maximum = int(raw_limit) if raw_limit else DEFAULT_MAX_STORED_RUNS
 
     except ValueError:
 
-        logger.warning("Ignoring invalid DATAPILOT_MAX_STORED_RUNS value.")
+        logger.warning("Using the default stored-run limit after an invalid DATAPILOT_MAX_STORED_RUNS value.")
 
-        return 0
+        maximum = DEFAULT_MAX_STORED_RUNS
 
     if maximum < 1:
 
-        logger.warning("Ignoring DATAPILOT_MAX_STORED_RUNS values below 1.")
+        logger.warning("Using the default stored-run limit for DATAPILOT_MAX_STORED_RUNS values below 1.")
 
-        return 0
+        maximum = DEFAULT_MAX_STORED_RUNS
 
     root = OUTPUT_ROOT.resolve()
 
@@ -1304,6 +1305,79 @@ def _cleanup_stored_runs() -> int:
                 logger.warning("Could not remove expired analysis run %s", path.name)
 
         return deleted
+
+
+def _cleanup_orphaned_work_dirs() -> int:
+    """Remove stale upload and DuckDB temp entries without touching job/cache state."""
+    work_root = (PROJECT_ROOT / "work").resolve()
+    upload_root = UPLOAD_ROOT
+    duckdb_temp_root = work_root / "duckdb_tmp"
+    cutoff = datetime.now().timestamp() - ORPHANED_WORK_TTL_SECONDS
+
+    with _jobs_lock:
+        protected_ids = {
+            job_id for job_id, job in _jobs.items()
+            if job.get("status") == "running"
+            or job.get("phase") == "core_ready"
+            or job.get("exports_status") in {"pending", "running", "building"}
+        }
+    if _active_job_id:
+        protected_ids.add(_active_job_id)
+    active_job_present = bool(protected_ids)
+
+    removed = 0
+    for root in (upload_root, duckdb_temp_root):
+        try:
+            if root.is_symlink() or not root.is_dir():
+                continue
+            resolved_root = root.resolve()
+            if resolved_root != work_root and work_root not in resolved_root.parents:
+                continue
+            if root == duckdb_temp_root and active_job_present:
+                continue
+            for path in root.iterdir():
+                try:
+                    if path.is_symlink() or path.name == "staged":
+                        continue
+                    if root == upload_root and path.name in protected_ids:
+                        continue
+                    if path.stat().st_mtime >= cutoff:
+                        continue
+                    resolved_path = path.resolve()
+                    if resolved_path.parent != resolved_root:
+                        continue
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    elif root == duckdb_temp_root and path.is_file():
+                        path.unlink()
+                    else:
+                        continue
+                    removed += 1
+                except OSError:
+                    logger.warning("Could not remove orphaned work entry %s", path)
+        except OSError:
+            logger.warning("Could not inspect work directory %s", root)
+    return removed
+
+
+def _cleanup_generated_storage() -> None:
+    """Apply bounded retention to generated artifacts and disposable working data."""
+    cleanup_steps = (
+        ("staged uploads", _cleanup_staged_uploads),
+        ("stored runs", _cleanup_stored_runs),
+        ("orphaned work directories", _cleanup_orphaned_work_dirs),
+    )
+    for label, cleanup in cleanup_steps:
+        try:
+            cleanup()
+        except Exception:
+            logger.exception("Cleanup of %s failed; retaining existing data.", label)
+    try:
+        from .excel_cache import prune_excel_cache
+
+        prune_excel_cache()
+    except Exception:
+        logger.exception("Excel cache cleanup failed; retaining existing cache entries.")
 
 def _run_directory(run_id: str) -> Path:
 
@@ -1632,19 +1706,13 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
         shutil.rmtree(input_dir, ignore_errors=True)
 
-        try:
-
-            _cleanup_stored_runs()
-
-        except Exception:
-
-            logger.exception("Run retention cleanup failed; retaining existing run directories.")
-
         with _jobs_lock:
 
             if _active_job_id == job_id:
 
                 _active_job_id = None
+
+        _cleanup_generated_storage()
 
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon():

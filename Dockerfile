@@ -8,12 +8,12 @@ ARG VITE_API_URL=
 ENV VITE_API_URL=${VITE_API_URL}
 RUN npm run build
 
-FROM python:3.11-slim-bookworm AS runtime
+FROM python:3.12-slim-bookworm AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PORT=8000 \
+    PORT=7860 \
     DUCKDB_TEMP_DIRECTORY=/app/work/duckdb_tmp
 
 RUN apt-get update \
@@ -34,5 +34,7 @@ RUN groupadd --system datapilot \
     && chown -R datapilot:datapilot /app
 
 USER datapilot
-EXPOSE 8000
-CMD ["sh", "-c", "exec uvicorn agent.api:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+EXPOSE 7860
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '7860') + '/api/health', timeout=4).read()" || exit 1
+CMD ["sh", "-c", "exec uvicorn agent.api:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]

@@ -3347,6 +3347,21 @@ def run_pipeline(
     run_name = datetime.now().strftime("run_%Y%m%d_%H%M%S")
     run_dir = output_dir / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
+    # A run directory must remain discoverable even when setup fails before the
+    # analyst-package phase. The completed package replaces this partial status.
+    write_json(run_dir / "analyst_package_status.json", {
+        "status": "partial",
+        "run_id": run_name,
+        "files": ["analyst_package_status.json"],
+        "warnings": ["Pipeline started; analyst-package verification is pending."],
+        "seconds": 0.0,
+        "verification": {
+            "missing": [],
+            "empty": [],
+            "invalid": {},
+            "file_sizes_bytes": {},
+        },
+    })
     # Preserve the original uploads in a read-only baseline before any transformation.
     try:
         from .governance import preserve_raw_baseline
