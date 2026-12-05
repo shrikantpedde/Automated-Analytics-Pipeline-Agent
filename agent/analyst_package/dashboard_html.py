@@ -40,6 +40,9 @@ def _clean_num(x: float) -> float:
 
 
 def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
+    from .metrics_registry import metrics_registry_for
+    metrics_registry = metrics_registry_for(ctx)
+    registry_periods = (metrics_registry.get("periods") or {}).get("values") or []
     a = ctx.analysis
     f = a.fields
     df = ctx.frame
@@ -51,6 +54,10 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
         and classify_column_role(d, df[d].dropna().head(100).tolist(), str(df[d].dtype))
         not in {"identifier", "internal_metadata", "free_text", "lifecycle_status"}
     ]
+    country_dimension = (metrics_registry.get("country_shares") or {}).get("dimension")
+    if country_dimension in df.columns and country_dimension not in dims:
+        dims.insert(0, country_dimension)
+    dims = dims[:3]
 
     # Keep rows without a usable timestamp in a separate aggregate. They belong in all-time
     # totals and all-time dimension charts, but must never be plotted as an invented period.
@@ -58,7 +65,11 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
         grain = ts["grain"]
         per = df[f.date].dt.to_period(grain)
         labels_full = [str(p) for p in ts["series"].index]
-        partial = [bool(x) for x in ts["series"]["excluded_from_growth"].tolist()]
+        if registry_periods and len(registry_periods) == len(labels_full):
+            labels_full = [str(item.get("period") or labels_full[i]) for i, item in enumerate(registry_periods)]
+            partial = [item.get("status") == "partial" for item in registry_periods]
+        else:
+            partial = [bool(x) for x in ts["series"]["excluded_from_growth"].tolist()]
         pidx = per.map({p: i for i, p in enumerate(ts["series"].index)})
         mask = pidx.notna()
     else:
@@ -72,7 +83,12 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
         values_by_row = df[d].astype("string").fillna("(missing)")
         weight = df[f.metric].abs().fillna(0) if f.metric else pd.Series(1.0, index=df.index)
         order = weight.groupby(values_by_row).sum().sort_values(ascending=False)
-        keep = list(order.index[:TOP_VALUES])
+        country_shares = metrics_registry.get("country_shares") or {}
+        if country_shares.get("dimension") == d and country_shares.get("values"):
+            registered_names = [str(item.get("label")) for item in country_shares["values"]]
+            keep = [name for name in registered_names if name in order.index][:TOP_VALUES]
+        else:
+            keep = list(order.index[:TOP_VALUES])
         values = keep + (["Other"] if len(order) > TOP_VALUES else [])
         lookup = {v: i for i, v in enumerate(keep)}
         other_i = len(keep)
@@ -134,6 +150,11 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
     rows = encode_rows(cube, date_columns, 1 + len(dims))
     undated_rows = encode_rows(undated_cube, undated_columns, len(dims))
 
+    period_labels = [
+        str(registry_periods[i].get("label") or labels_full[i])
+        if i < len(registry_periods) else labels_full[i]
+        for i in range(len(labels_full))
+    ]
     if f.metric:
         metric_values = pd.to_numeric(df[f.metric], errors="coerce").replace([np.inf, -np.inf], np.nan)
         if f.metric_agg == "sum":
@@ -143,10 +164,14 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
         all_time_value = _clean_num(float(all_time_value)) if pd.notna(all_time_value) else None
     else:
         all_time_value = len(df)
+    canonical_value = ((metrics_registry.get("canonical_revenue") or {}).get("value"))
+    if canonical_value is not None:
+        all_time_value = _clean_num(float(canonical_value))
 
     order_unique = bool(f.order and df[f.order].nunique() >= 0.999 * len(df))
     return {
         "periods": labels_full,
+        "period_labels": period_labels,
         "partial": partial,
         "dims": dim_meta,
         "rows": rows,
@@ -513,6 +538,7 @@ JS = r"""
 const D=JSON.parse(document.getElementById('dp-data').textContent);
 const M=D.meta, C=D.cube, S=D.static;
 const P=JSON.parse(document.getElementById('dashboard-payload').textContent);
+const R=P.metrics_registry||D.metrics_registry||{};
 const $=(s,r=document)=>r.querySelector(s);
 const el=(t,a={},txt)=>{const e=document.createElement(t);for(const k in a)e.setAttribute(k,a[k]);if(txt!==undefined)e.textContent=txt;return e;};
 function escapeHtml(value){return String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));}
@@ -531,10 +557,10 @@ function slice(ignore){return C.rows.filter(r=>r[0]>=st.from&&r[0]<=st.to&&match
 function undatedSlice(ignore){return st.range==='all'?C.undated_rows.filter(r=>matchesDims(r,0,ignore)):[];}
 const V=r=>r[1+ND],N=r=>r[2+ND],NN=r=>r[3+ND];
 const val=(sum,nn)=>M.agg==='sum'?sum:(nn?sum/nn:null);
-function series(rows){const n=C.periods.length;const s=new Array(n).fill(0),c=new Array(n).fill(0),k=new Array(n).fill(0);for(const r of rows){s[r[0]]+=V(r);c[r[0]]+=N(r);k[r[0]]+=NN(r);}const out=[];for(let i=st.from;i<=st.to;i++)out.push({i,label:C.periods[i],v:val(s[i],k[i]),n:c[i],partial:C.partial[i]});return out;}
+function series(rows){const n=C.periods.length;const s=new Array(n).fill(0),c=new Array(n).fill(0),k=new Array(n).fill(0);for(const r of rows){s[r[0]]+=V(r);c[r[0]]+=N(r);k[r[0]]+=NN(r);}const registered=R.periods?.values||[],useRegistry=st.range==='all'&&st.sel.every(i=>i<0)&&registered.length===n;const out=[];for(let i=st.from;i<=st.to;i++){const value=useRegistry?registered[i].value:val(s[i],k[i]);out.push({i,label:C.period_labels?.[i]||C.periods[i],v:value,n:c[i],partial:useRegistry?registered[i].status==='partial':C.partial[i]});}return out;}
 function byDim(d){const m=new Map();for(const r of slice(d)){const k=r[1+d],o=m.get(k)||[0,0,0];o[0]+=V(r);o[1]+=N(r);o[2]+=NN(r);m.set(k,o);}
 for(const r of undatedSlice(d)){const k=r[d],o=m.get(k)||[0,0,0];o[0]+=r[ND];o[1]+=r[ND+1];o[2]+=r[ND+2];m.set(k,o);}
-return [...m.entries()].map(([k,o])=>({k,name:C.dims[d].values[k],v:val(o[0],o[2]),n:o[1]})).sort((a,b)=>b.v-a.v);}
+const result=[...m.entries()].map(([k,o])=>({k,name:C.dims[d].values[k],v:val(o[0],o[2]),n:o[1]})).sort((a,b)=>b.v-a.v);if(st.range==='all'&&st.sel.every(i=>i<0)&&R.country_shares?.dimension===C.dims[d].key){return (R.country_shares.values||[]).map(item=>{const k=C.dims[d].values.indexOf(item.label),existing=result.find(row=>row.name===item.label);return {k,name:item.label,v:Number(item.value)||0,n:existing?.n||0,share_pct:item.share_pct};}).filter(item=>item.k>=0);}return result;}
 // ---------- charts ----------
 function niceMax(x){if(!(x>0))return 1;const e=Math.pow(10,Math.floor(Math.log10(x)));const f=x/e;return (f<=1?1:f<=2?2:f<=2.5?2.5:f<=5?5:10)*e;}
 function lineChart(host,pts){host.replaceChildren();const W=host.clientWidth||600,H=270,m={l:56,r:16,t:22,b:34};
@@ -561,7 +587,7 @@ hit.addEventListener('pointermove',e=>{const r=hit.getBoundingClientRect();const
 hit.addEventListener('pointerleave',()=>{cross.setAttribute('visibility','hidden');dot.setAttribute('visibility','hidden');hideTT();});
 let ki=pts.length-1;hit.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')ki=Math.max(0,ki-1);else if(e.key==='ArrowRight')ki=Math.min(pts.length-1,ki+1);else return;e.preventDefault();at(ki);});hit.addEventListener('blur',()=>{hideTT();});
 host.appendChild(svg);}
-function barChart(host,items,d){host.replaceChildren();const top=items.slice(0,10);if(!top.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));return;}
+function barChart(host,items,d){host.replaceChildren();const top=items.slice(0,10);if(!top.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));return;}const canonicalCountry=R.country_shares?.dimension===C.dims[d].key&&st.range==='all'&&st.sel.every(i=>i<0);
 const selectedTotal=items.reduce((sum,item)=>sum+(Number(item.v)||0),0),selectedAverage=items.length?selectedTotal/items.length:0;
 const W=host.clientWidth||420,rowH=28,m={l:Math.min(170,Math.max(88,Math.max(...top.map(t=>t.name.length))*6.4)),r:82,t:18,b:18},H=top.length*rowH+m.t+m.b;
 const hi=niceMax(Math.max(...top.map(t=>t.v),0)),svg=sv('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':`${M.metric} by ${C.dims[d].label}`});const x=v=>m.l+Math.max(0,v)/hi*(W-m.l-m.r);
@@ -573,7 +599,7 @@ g.appendChild(sv('rect',{x:0,y:y0,width:W,height:rowH,fill:'transparent'}));
 g.appendChild(sv('text',{x:m.l-8,y:y0+rowH/2+4,'text-anchor':'end',style:'fill:var(--text-2)'},t.name.length>22?t.name.slice(0,21)+'…':t.name));
 g.appendChild(sv('rect',{class:'m',x:m.l,y:y0+4,width:Math.max(2,x(t.v)-m.l),height:rowH-8,rx:3,fill:dimmed?'var(--dim)':'var(--series-1)'}));
 g.appendChild(sv('text',{x:x(t.v)+6,y:y0+rowH/2+4,style:'fill:var(--text)'},fmt(t.v)));
-const tip=e=>showTT(e||{clientX:g.getBoundingClientRect().left+60,clientY:g.getBoundingClientRect().top},t.name,[[M.metric,fmt(t.v)],[M.rows_label,t.n.toLocaleString()],['Share of selected total',pct(selectedTotal?t.v/selectedTotal:null)],['vs selected average',pct(selectedAverage?t.v/selectedAverage-1:null)]]);
+const tip=e=>showTT(e||{clientX:g.getBoundingClientRect().left+60,clientY:g.getBoundingClientRect().top},t.name,[[M.metric,fmt(t.v)],[M.rows_label,t.n.toLocaleString()],[canonicalCountry?'Share of canonical revenue':'Share of selected total',canonicalCountry&&t.share_pct!=null?Number(t.share_pct).toFixed(2)+'%':pct(selectedTotal?t.v/selectedTotal:null)],['vs selected average',pct(selectedAverage?t.v/selectedAverage-1:null)]]);
 g.addEventListener('pointermove',tip);g.addEventListener('pointerleave',hideTT);g.addEventListener('focus',()=>tip());g.addEventListener('blur',hideTT);
 const pick=()=>{st.sel[d]=(st.sel[d]===t.k)?-1:t.k;sync();render();};g.addEventListener('click',pick);g.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();pick();}});
 svg.appendChild(g);});host.appendChild(svg);}
@@ -596,7 +622,7 @@ const columns=Object.keys(rows[0]),pageCount=Math.max(1,Math.ceil(rows.length/25
 [['First',0],['Previous',Math.max(0,tablePage-1)],['Next',Math.min(pageCount-1,tablePage+1)],['Last',pageCount-1]].forEach(([name,page])=>{const button=el('button',{type:'button'},name);button.disabled=page===tablePage;button.addEventListener('click',()=>{tablePage=Number(page);renderRecordTable(filteredRecords());});pager.appendChild(button);});}
 function downloadCsv(){const rows=filteredRecords(),columns=Object.keys(P.records[0]||{});const quote=value=>{let text=String(value??'');if(/^[=+\-@\t\r]/.test(text))text="'"+text;return '"'+text.replaceAll('"','""')+'"';};const content='\uFEFF'+[columns.map(quote).join(','),...rows.map(row=>columns.map(column=>quote(row[column])).join(','))].join('\r\n');const link=el('a',{href:URL.createObjectURL(new Blob([content],{type:'text/csv;charset=utf-8'})),download:'filtered_dashboard.csv'});link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);}
 function exportPng(){const rows=filteredRecords(),canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');if(!ctx)return;canvas.width=1600;canvas.height=900;ctx.scale(2,2);ctx.fillStyle='#fff';ctx.fillRect(0,0,800,450);ctx.fillStyle='#172033';ctx.font='bold 22px Arial';ctx.fillText(M.title,28,38);ctx.font='14px Arial';ctx.fillText(`${rows.length.toLocaleString()} rows · ${P.metadata.generated_at}`,28,64);const values=rows.map(row=>Number(row[P.kpis[0]?.metric_key])).filter(Number.isFinite),total=values.reduce((sum,value)=>sum+value,0),average=values.length?total/values.length:0;ctx.font='bold 17px Arial';ctx.fillText(`${M.metric}: ${fmt(M.agg==='sum'?total:average)}    Rows: ${rows.length.toLocaleString()}`,28,105);const chart= C.dims.length?byDim(0).slice(0,10):[];const max=Math.max(1,...chart.map(item=>item.v));ctx.font='12px Arial';chart.forEach((item,index)=>{const y=145+index*27;ctx.fillStyle='#0072b2';ctx.fillRect(205,y,Math.max(1,450*item.v/max),16);ctx.fillStyle='#172033';ctx.fillText(item.name.slice(0,28),28,y+13);ctx.fillText(fmt(item.v),670,y+13);});canvas.toBlob(blob=>{if(!blob)return;const url=URL.createObjectURL(blob),link=el('a',{href:url,download:'dashboard_snapshot.png'});link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);},'image/png');}
-function tiles(rows,pts){const host=$('#tiles');host.replaceChildren();let sum=0,count=0,valid=0;rows.forEach(r=>{sum+=V(r);count+=N(r);valid+=NN(r);});if(st.range==='all'){undatedSlice(-1).forEach(r=>{sum+=r[ND];count+=r[ND+1];valid+=r[ND+2];});}
+function tiles(rows,pts){const host=$('#tiles');host.replaceChildren();let sum=0,count=0,valid=0;rows.forEach(r=>{sum+=V(r);count+=N(r);valid+=NN(r);});if(st.range==='all'){undatedSlice(-1).forEach(r=>{sum+=r[ND];count+=r[ND+1];valid+=r[ND+2];});}if(st.range==='all'&&st.sel.every(i=>i<0)&&R.canonical_revenue?.value!=null)sum=Number(R.canonical_revenue.value);
 const done=pts.filter(p=>!p.partial&&p.v!=null),current=done.length?done[done.length-1]:null,previous=done.length>1?done[done.length-2]:null;
 const periodLabel=C.grain==='Month'?'MoM':C.grain==='Quarter'?'QoQ':C.grain+' vs prior';
 function changeBadge(now,before){if(!C.has_time)return {text:'N/A — no date column',kind:'na'};if(now==null||before==null||!isFinite(now)||!isFinite(before)||before<=0)return {text:'N/A — no prior complete period',kind:'na'};const change=now/before-1;return {text:periodLabel+' '+pct(change,true),kind:change>=0?'up':'down'};}
@@ -612,14 +638,14 @@ if(M.agg==='sum'){const average=current&&current.n?current.v/current.n:(count?su
 function buildControls(){const f=$('#filters');
 if(C.has_time){const lab=el('label',{},'Period');const sel=el('select',{id:'preset','aria-label':'Date range'});[['all','All time'],['12','Last 12 '+C.grain.toLowerCase()+'s'],['6','Last 6 '+C.grain.toLowerCase()+'s'],['3','Last 3 '+C.grain.toLowerCase()+'s'],['custom','Custom range']].forEach(o=>sel.appendChild(el('option',{value:o[0]},o[1])));
 sel.addEventListener('change',()=>{const n=C.periods.length;if(sel.value!=='custom'){st.range=sel.value;st.from=sel.value==='all'?0:Math.max(0,n-parseInt(sel.value));st.to=n-1;tablePage=0;sync();render();}});lab.appendChild(sel);f.appendChild(lab);
-for(const [id,title,which] of [['period-from','From',0],['period-to','To',1]]){const rangeLabel=el('label',{},title);const rangeSelect=el('select',{id,'aria-label':title+' period'});C.periods.forEach((period,index)=>rangeSelect.appendChild(el('option',{value:index},period)));rangeSelect.value=String(which?st.to:st.from);rangeSelect.addEventListener('change',()=>{const index=parseInt(rangeSelect.value);if(which){st.to=Math.max(st.from,index);}else{st.from=Math.min(st.to,index);}st.range='custom';tablePage=0;sync();render();});rangeLabel.appendChild(rangeSelect);f.appendChild(rangeLabel);}}
+for(const [id,title,which] of [['period-from','From',0],['period-to','To',1]]){const rangeLabel=el('label',{},title);const rangeSelect=el('select',{id,'aria-label':title+' period'});C.periods.forEach((period,index)=>rangeSelect.appendChild(el('option',{value:index},C.period_labels?.[index]||period)));rangeSelect.value=String(which?st.to:st.from);rangeSelect.addEventListener('change',()=>{const index=parseInt(rangeSelect.value);if(which){st.to=Math.max(st.from,index);}else{st.from=Math.min(st.to,index);}st.range='custom';tablePage=0;sync();render();});rangeLabel.appendChild(rangeSelect);f.appendChild(rangeLabel);}}
 C.dims.forEach((d,i)=>{const lab=el('label',{},d.label);const sel=el('select',{'data-dim':i,'aria-label':d.label});sel.appendChild(el('option',{value:-1},'All'));d.values.forEach((v,j)=>sel.appendChild(el('option',{value:j},v)));sel.addEventListener('change',()=>{st.sel[i]=parseInt(sel.value);tablePage=0;render();});lab.appendChild(sel);f.appendChild(lab);});
 const rst=el('button',{type:'button'},'Reset All Filters');rst.addEventListener('click',()=>{st.range='all';st.from=0;st.to=C.periods.length-1;st.sel.fill(-1);tablePage=0;sync();render();});f.appendChild(rst);}
 function sync(){const p=$('#preset');if(p)p.value=st.range;const from=$('#period-from'),to=$('#period-to');if(from)from.value=String(st.from);if(to)to.value=String(st.to);document.querySelectorAll('select[data-dim]').forEach(s=>{s.value=st.sel[+s.dataset.dim];});}
 const tableToggles=new Map();
 function card(id,title,sub,tableFn){const c=$('#'+id);if(!c)return;const b=c.querySelector('button.tg');if(b&&!b.dataset.b){b.dataset.b=1;b.addEventListener('click',()=>{const t=c.querySelector('.tview');t.classList.toggle('hidden');c.querySelector('.cv').classList.toggle('hidden');b.textContent=t.classList.contains('hidden')?'Table view':'Chart view';});}}
 function render(){const rows=slice(-1);const pts=series(rows);tiles(rows,pts);renderRecordTable(filteredRecords());
-if(C.has_time){lineChart($('#c-trend .cv'),pts);dataTable($('#c-trend .tview'),[C.grain,M.metric,M.rows_label],pts.map(p=>[p.label+(p.partial?' (partial)':''),fmt(p.v),p.n.toLocaleString()]));}
+if(C.has_time){lineChart($('#c-trend .cv'),pts);dataTable($('#c-trend .tview'),[C.grain,M.metric,M.rows_label],pts.map(p=>[p.label,fmt(p.v),p.n.toLocaleString()]));}
 C.dims.forEach((d,i)=>{const items=byDim(i);barChart($(`#c-dim${i} .cv`),items,i);dataTable($(`#c-dim${i} .tview`),[d.label,M.metric,M.rows_label],items.map(t=>[t.name,fmt(t.v),t.n.toLocaleString()]));});drawStatic();}
 // ---------- init ----------
 document.title=M.title;
@@ -697,6 +723,12 @@ def _executive_decisions_html(ctx: PackageContext) -> str:
 
 
 def _dimension_title(ctx: PackageContext, dimension: str, metric: str) -> str:
+    from .metrics_registry import metrics_registry_for
+    country_shares = metrics_registry_for(ctx).get("country_shares") or {}
+    if country_shares.get("dimension") == dimension and country_shares.get("values"):
+        lead = country_shares["values"][0]
+        if lead.get("share_pct") is not None:
+            return f"Protect {metric}: {lead['label']} contributes {float(lead['share_pct']):.2f}% of canonical revenue."
     title = (ctx.chart_titles.get("dimensions") or {}).get(dimension)
     if title:
         return str(title)
@@ -712,16 +744,20 @@ def _dimension_title(ctx: PackageContext, dimension: str, metric: str) -> str:
 
 
 def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
+    from .metrics_registry import metrics_registry_for
+    metrics_registry = metrics_registry_for(ctx)
     a = ctx.analysis
     f = a.fields
     structured_payload = create_dashboard_payload(ctx)
     cube = build_cube(ctx)
     static = _static_sections(ctx)
     titles = ctx.chart_titles or {}
-    metric_label = label(f.metric) if f.metric else "Records"
+    metric_label = str((metrics_registry.get("canonical_revenue") or {}).get("label") or (label(f.metric) if f.metric else "Records"))
     order_label = label(f.order).replace(" Id", "") if f.order else "records"
     values = pd.to_numeric(ctx.frame[f.metric], errors="coerce").replace([np.inf, -np.inf], np.nan) if f.metric else None
-    all_time_value = (values.sum(min_count=1) if f.metric and f.metric_agg == "sum" else values.mean() if f.metric else len(ctx.frame))
+    all_time_value = (metrics_registry.get("canonical_revenue") or {}).get("value")
+    if all_time_value is None:
+        all_time_value = (values.sum(min_count=1) if f.metric and f.metric_agg == "sum" else values.mean() if f.metric else len(ctx.frame))
     meta = {
         "title": f"{metric_label} Dashboard - {ctx.run_id}", "metric": metric_label, "agg": f.metric_agg if f.metric else "sum",
         "all_time_value": _clean_num(float(all_time_value)) if all_time_value is not None and np.isfinite(all_time_value) else 0.0,
@@ -730,7 +766,7 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         "distinct_orders": int(ctx.frame[f.order].nunique()) if f.order else None, "order_label": order_label,
         "source_rows": int(ctx.source_row_count or len(ctx.frame)),
     }
-    payload = {"meta": meta, "cube": cube, "static": {"hist": static.get("hist")}}
+    payload = {"meta": meta, "cube": cube, "static": {"hist": static.get("hist")}, "metrics_registry": metrics_registry}
     o = ctx.overall_dq
     date_exclusions = int(cube["missing_date_rows"])
     date_exclusion_text = (f"{date_exclusions:,} rows excluded from time-series due to missing/invalid dates; included in the all-time total"

@@ -3,13 +3,14 @@ from __future__ import annotations
 import codecs
 import csv
 import gc
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from .config import Settings
+from .config import Settings, default_duckdb_memory_limit, duckdb_memory_limit_is_explicit
 from .excel_cache import EXCEL_CACHE_LOCK, pandas_sheet_cache_path, publish_cached_file, temporary_parquet_path
 from .excel_warnings import suppress_openpyxl_extension_warnings
 from .semantic_profile import profile_dataset
@@ -23,28 +24,20 @@ PANDAS_ENCODINGS = {
 }
 
 # Default DuckDB SET settings for memory management and performance
-# memory_limit: 4GB or 60% of system RAM via psutil
+# memory_limit: at most 60% of effective container/system RAM unless overridden
 # threads: 2 (limit parallelism to prevent OOM)
-# preserve_insertion_order: false (disable for performance)
+# preserve_insertion_order: true (source ordering is part of the output contract)
 # temp_directory: per-run temp directory for spill-to-disk
-def _configure_duckdb_pragmas(conn: Any, temp_dir: Path, memory_limit: str) -> None:
-    """Configure DuckDB connection with SET settings for memory management."""
-    try:
-        import psutil
-        # Calculate 60% of available RAM
-        total_ram_gb = psutil.virtual_memory().total / (1024 ** 3)
-        dynamic_limit = f"{int(total_ram_gb * 0.6)}GB"
-        # Use the smaller of configured limit and 60% RAM
-        configured_gb = int(memory_limit.rstrip('GB').rstrip('gb').rstrip('G').rstrip('g'))
-        effective_limit = min(configured_gb, int(total_ram_gb * 0.6))
-        memory_limit = f"{effective_limit}GB"
-    except Exception:
-        # Fall back to configured memory_limit if psutil unavailable
-        pass
+def _configure_duckdb_pragmas(conn: Any, temp_dir: Path, memory_limit: str | None = None) -> None:
+    """Configure memory, ordering, and disk spill for a DuckDB connection."""
+    if memory_limit is None:
+        memory_limit = os.getenv("DUCKDB_MEMORY_LIMIT") or default_duckdb_memory_limit()
+    elif not duckdb_memory_limit_is_explicit(memory_limit):
+        raise ValueError("DuckDB memory limit must be a size such as 512MB or 4GB")
 
     conn.execute(f"SET memory_limit='{memory_limit}'")
     conn.execute("SET threads=2")
-    conn.execute("SET preserve_insertion_order=false")
+    conn.execute("SET preserve_insertion_order=true")
     conn.execute(f"SET temp_directory='{temp_dir}'")
 
 

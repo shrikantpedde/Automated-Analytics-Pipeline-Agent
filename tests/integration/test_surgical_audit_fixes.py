@@ -47,12 +47,12 @@ def test_temporal_sheets_union_and_global_dedup_keeps_source_sheet(tmp_path: Pat
         assert con.execute(f'SELECT COUNT(DISTINCT "_source_sheet") FROM "{raw_table}"').fetchone()[0] == 2
 
         result = make_clean_table(con, raw_table, "clean_retail")
-        assert result["duplicate_rows_removed"] == 4
-        assert result["cross_sheet_duplicate_rows_removed"] == 1
-        assert result["within_sheet_duplicate_rows_removed"] == 3
-        assert result["cleaned_rows"] == 200
-        assert con.execute('SELECT COUNT(*) FROM clean_retail WHERE "_source_sheet" IS NOT NULL').fetchone()[0] == 200
-        assert con.execute('SELECT COUNT(*) FROM clean_retail WHERE "Invoice Date" IS NOT NULL').fetchone()[0] == 200
+        assert result["duplicate_rows_removed"] == 2
+        assert result["cross_sheet_duplicate_rows_removed"] == 2
+        assert result["within_sheet_duplicate_rows_removed"] == 0
+        assert result["cleaned_rows"] == 202
+        assert con.execute('SELECT COUNT(*) FROM clean_retail WHERE "_source_sheet" IS NOT NULL').fetchone()[0] == 202
+        assert con.execute('SELECT COUNT(*) FROM clean_retail WHERE "Invoice Date" IS NOT NULL').fetchone()[0] == 202
     finally:
         con.close()
 

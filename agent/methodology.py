@@ -165,14 +165,14 @@ def formula_methodology_lines(
         lines.append("")
 
         # Cleaning rules applied
-        lines.append("**Cleaning rules (deterministic, no imputation):**")
+        lines.append("**Cleaning rules (deterministic, no canonical-table imputation):**")
         lines.append("- Trim whitespace from text columns and convert empty strings to NULL")
         lines.append("- Remove completely empty rows (all columns NULL)")
-        lines.append("- Remove exact duplicate rows (all column values identical)")
+        lines.append("- Remove duplicate rows only when an explicit row-level key repeats or exact records overlap across source sheets; retain repeated rows within a source when no key establishes duplication")
         lines.append("- Text standardization: collapse internal whitespace, consistent casing where applicable")
         lines.append("- Numeric parsing: remove currency symbols, commas; convert when ≥95% parseable")
         lines.append("- Date parsing: try multiple formats; convert when ≥80% parseable")
-        lines.append("- Numeric missing measures may use mean/median imputation selected by observed skewness; compact categorical dimensions may use mode. Free-text comments, identifiers, dates, coordinates, and sensitive fields are not imputed. The exact imputation count and value are recorded in the cleaning log.")
+        lines.append("- Missing values remain NULL in the canonical analysis table; aggregates report their observed non-null population rather than substituting mean, median, or mode values.")
         lines.append("")
 
     # 2. Schema Validation & Relationship Detection

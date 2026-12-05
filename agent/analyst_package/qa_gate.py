@@ -49,13 +49,16 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
 
     # 2. Full-Data Reconciliation
     try:
-        recon_issues = _check_reconciliation(run_dir, fact_table, context)
+        recon_issues = list(dict.fromkeys([
+            *_check_reconciliation(run_dir, fact_table, context),
+            *_check_canonical_revenue_consistency(run_dir, context),
+        ]))
         if recon_issues:
             audit["checks"]["reconciliation"]["status"] = "FAIL"
             audit["checks"]["reconciliation"]["details"] = recon_issues
             all_pass = False
         else:
-            audit["checks"]["reconciliation"]["details"] = ["All KPIs reconcile with full-table totals"]
+            audit["checks"]["reconciliation"]["details"] = ["All deliverables reconcile with the canonical metrics registry"]
     except Exception as e:
         audit["checks"]["reconciliation"]["status"] = "ERROR"
         audit["checks"]["reconciliation"]["details"] = [f"Reconciliation check failed: {e}"]
@@ -98,7 +101,7 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
             all_pass = False
         else:
             audit["checks"]["canonical_revenue_consistency"]["details"] = [
-                "Canonical primary metric label and value match across generated deliverables"
+                "Canonical registry metrics match across generated deliverables"
             ]
     except Exception as e:
         audit["checks"]["canonical_revenue_consistency"]["status"] = "ERROR"
@@ -121,11 +124,21 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
 
 
 def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[str]:
-    """Require one verified primary metric label/value across all executive exports."""
+    """Require every structured and narrative artifact to agree with the run registry."""
     reconciliation = (getattr(context, "audit", {}) or {}).get("dataset_reconciliation") or {}
     totals = reconciliation.get("metric_totals") or {}
-    expected_label = totals.get("primary_revenue_label")
-    expected_value = totals.get("primary_revenue_value")
+    registry = getattr(context, "metrics_registry", None)
+    if not isinstance(registry, dict) or not registry:
+        registry_path = run_dir / "metrics_registry.json"
+        try:
+            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            registry = {}
+    canonical = registry.get("canonical_revenue") if isinstance(registry, dict) else None
+    expected_label = (canonical or {}).get("label") or totals.get("primary_revenue_label")
+    expected_value = (canonical or {}).get("value")
+    if expected_value is None:
+        expected_value = totals.get("primary_revenue_value")
     if not totals or (expected_value is None and not reconciliation.get("metric_column")):
         # The dataset has no monetary primary metric (e.g. an HR, ops or survey table): there is no canonical figure
         # to cross-check, so this check is not applicable. It is a hard FAIL only when a metric exists but its
@@ -147,6 +160,15 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                 f"{name}: expected {expected_label}={expected_value:.2f}; "
                 f"found {label_value}={actual:.2f}."
             )
+
+    registry_path = run_dir / "metrics_registry.json"
+    try:
+        persisted_registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        persisted_primary = persisted_registry.get("canonical_revenue") or {}
+        check_value(registry_path.name, persisted_primary.get("label"), persisted_primary.get("value"))
+        _compare_registry_sections("metrics_registry.json", registry, persisted_registry, issues)
+    except (OSError, ValueError, TypeError) as exc:
+        issues.append(f"{registry_path.name}: canonical metrics registry is missing or unreadable ({exc}).")
 
     # Structured sources are compared exactly (to cents), rather than by text search.
     signoff = run_dir / "metric_reconciliation_signoff.csv"
@@ -170,6 +192,14 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                 item = payload.get("metadata") or {}
                 label_value, metric_value = item.get("primary_revenue_label"), item.get("primary_revenue_value")
             check_value(filename, label_value, metric_value)
+            if not isinstance(payload.get("metrics_registry"), dict):
+                issues.append(f"{filename}: embedded metrics_registry is missing.")
+            else:
+                _compare_registry_sections(filename, registry, payload["metrics_registry"], issues)
+            if filename == "dashboard_payload.json":
+                primary_kpi = next((item for item in payload.get("kpis", []) if item.get("key") == "primary_metric"), {})
+                check_value("dashboard_payload.json primary KPI", primary_kpi.get("label"), primary_kpi.get("value"))
+                _check_dashboard_registry_artifacts(payload, registry, issues)
         except (OSError, ValueError, TypeError) as exc:
             issues.append(f"{filename}: required canonical metric unavailable ({exc}).")
 
@@ -180,6 +210,13 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
         text_sources[md.name] = md.read_text(encoding="utf-8")
     except OSError as exc:
         issues.append(f"{md.name}: required report missing or unreadable ({exc}).")
+    executive_md = run_dir / "executive_summary.md"
+    try:
+        content = executive_md.read_text(encoding="utf-8")
+        if "## Canonical metrics registry" in content:
+            text_sources[executive_md.name] = content
+    except OSError as exc:
+        issues.append(f"{executive_md.name}: required report missing or unreadable ({exc}).")
     docx = run_dir / "business_report.docx"
     try:
         from docx import Document
@@ -195,10 +232,13 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
         presentation = Presentation(pptx)
         text_sources[pptx.name] = "\n".join(
             shape.text for slide in presentation.slides for shape in slide.shapes if getattr(shape, "has_text_frame", False)
+        ) + "\n" + "\n".join(
+            slide.notes_slide.notes_text_frame.text for slide in presentation.slides
+            if getattr(slide, "has_notes_slide", False)
         )
     except Exception as exc:
         issues.append(f"{pptx.name}: required presentation missing or unreadable ({type(exc).__name__}).")
-    for filename in ("executive_insight_report.pdf", "business_report.pdf"):
+    for filename in ("executive_insight_report.pdf", "business_report.pdf", "executive_summary.pdf"):
         path = run_dir / filename
         try:
             try:
@@ -206,23 +246,24 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
             except ImportError:
                 from PyPDF2 import PdfReader
             reader = PdfReader(str(path))
-            text_sources[filename] = "\n".join(page.extract_text() or "" for page in reader.pages)
+            content = "\n".join(page.extract_text() or "" for page in reader.pages)
+            if filename != "executive_summary.pdf" or "Canonical metrics registry" in content:
+                text_sources[filename] = content
         except Exception as exc:
             issues.append(f"{filename}: required PDF missing or unreadable ({type(exc).__name__}).")
-    # The shorter summary PDF is created by the pipeline before package QA.
-    # Validate its bridge when present without making the package-only builder
-    # depend on that upstream artifact.
-    summary_pdf = run_dir / "executive_summary.pdf"
-    if summary_pdf.is_file():
-        try:
-            try:
-                from pypdf import PdfReader
-            except ImportError:
-                from PyPDF2 import PdfReader
-            reader = PdfReader(str(summary_pdf))
-            text_sources[summary_pdf.name] = "\n".join(page.extract_text() or "" for page in reader.pages)
-        except Exception as exc:
-            issues.append(f"{summary_pdf.name}: could not validate canonical bridge ({type(exc).__name__}).")
+    html_path = run_dir / "interactive_dashboard.html"
+    try:
+        html = html_path.read_text(encoding="utf-8")
+        match = re.search(r"<script[^>]*id=['\"]dashboard-payload['\"][^>]*>(.*?)</script>", html, re.S | re.I)
+        embedded = json.loads(match.group(1)) if match else None
+        if not isinstance(embedded, dict) or not isinstance(embedded.get("metrics_registry"), dict):
+            issues.append(f"{html_path.name}: embedded metrics_registry is missing.")
+        else:
+            _compare_registry_sections(html_path.name, registry, embedded["metrics_registry"], issues)
+            embedded_meta = embedded.get("metadata") or {}
+            check_value(html_path.name, embedded_meta.get("primary_revenue_label"), embedded_meta.get("primary_revenue_value"))
+    except (OSError, ValueError, TypeError) as exc:
+        issues.append(f"{html_path.name}: metrics registry is missing or unreadable ({exc}).")
 
     numeric_pattern = re.compile(r"(?<![A-Za-z0-9])[-+]?\s*(?:[$£€₹¥]\s*)?\d[\d,]*(?:\.\d+)?")
     for filename, content in text_sources.items():
@@ -241,6 +282,7 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                 break
         if not matched:
             issues.append(f"{filename}: canonical label/value {expected_label}={expected_value:.2f} not found together.")
+        _check_text_registry_facts(filename, content, registry, issues)
 
     workbook = run_dir / "analysis_workbook.xlsx"
     try:
@@ -264,12 +306,262 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                     break
             if found:
                 break
-        wb.close()
         if not found:
             issues.append(f"{workbook.name}: canonical label/value {expected_label}={expected_value:.2f} not found together.")
+        if "Metrics_Registry" not in wb.sheetnames:
+            issues.append(f"{workbook.name}: Metrics_Registry sheet is missing.")
+        else:
+            sheet = wb["Metrics_Registry"]
+            rows = list(sheet.iter_rows(values_only=True))
+            header = next((tuple(str(v) for v in row) for row in rows if row and row[0] == "Metric"), ())
+            try:
+                value_index = header.index("Value")
+                metric_index = header.index("Metric")
+                label_index = header.index("Label / period")
+                row = next(row for row in rows if row and row[metric_index] == "Canonical revenue")
+                check_value("analysis_workbook.xlsx Metrics_Registry", row[label_index], row[value_index])
+            except (ValueError, StopIteration, IndexError):
+                issues.append(f"{workbook.name}: canonical value is missing from Metrics_Registry.")
+            _check_workbook_registry(rows, registry, issues)
+        wb.close()
     except Exception as exc:
         issues.append(f"{workbook.name}: required workbook missing or unreadable ({type(exc).__name__}).")
     return issues
+
+
+def _same_number(left: Any, right: Any, tolerance: float = 0.005) -> bool:
+    try:
+        return abs(float(left) - float(right)) < tolerance
+    except (TypeError, ValueError, OverflowError):
+        return left is None and right is None
+
+
+def _text_has_number_near(content: str, label: str, expected: Any) -> bool:
+    try:
+        value = float(expected)
+    except (TypeError, ValueError):
+        return False
+    for match in re.finditer(re.escape(str(label)), content, re.IGNORECASE):
+        nearby = content[match.start():match.end() + 180]
+        for token in re.findall(r"[-+]?\s*\d[\d,]*(?:\.\d+)?", nearby):
+            try:
+                if abs(float(token.replace(",", "").replace(" ", "")) - value) < 0.005:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def _check_text_registry_facts(name: str, content: str, registry: dict[str, Any], issues: list[str]) -> None:
+    country = registry.get("country_shares") or {}
+    countries = country.get("values") or []
+    if countries:
+        top = countries[0]
+        expected_pct = top.get("share_pct")
+        if expected_pct is not None and not _text_has_number_near(
+            content, f"Canonical country share: {top.get('label')}", expected_pct
+        ):
+            issues.append(f"{name}: canonical country share for {top.get('label')} is missing or disagrees with metrics_registry.json.")
+    latest = (registry.get("periods") or {}).get("latest_period") or {}
+    if latest:
+        period_label = str(latest.get("label") or latest.get("period") or "")
+        if period_label and period_label.casefold() not in content.casefold():
+            issues.append(f"{name}: canonical latest period {period_label} is missing.")
+        if latest.get("value") is not None and not _text_has_number_near(content, period_label, latest["value"]):
+            issues.append(f"{name}: canonical latest-period value disagrees with metrics_registry.json.")
+    bridge = (registry.get("revenue_bridge") or {}).get("steps") or []
+    for step in bridge:
+        if step.get("amount") is not None and not _text_has_number_near(
+            content, f"Canonical bridge step: {step.get('label')}", step["amount"]
+        ):
+            issues.append(f"{name}: bridge amount for {step.get('label')} is missing or disagrees with metrics_registry.json.")
+            break
+
+
+def validate_executive_summary_registry(run_dir: Path, registry: dict[str, Any]) -> list[str]:
+    """Validate the pipeline-owned Executive Summary after the canonical section is appended."""
+    issues: list[str] = []
+    canonical = registry.get("canonical_revenue") or {}
+    for filename in ("executive_summary.md", "executive_summary.pdf"):
+        path = Path(run_dir) / filename
+        try:
+            if filename.endswith(".md"):
+                content = path.read_text(encoding="utf-8")
+            else:
+                try:
+                    from pypdf import PdfReader
+                except ImportError:
+                    from PyPDF2 import PdfReader
+                content = "\n".join(page.extract_text() or "" for page in PdfReader(str(path)).pages)
+            if "Canonical metrics registry" not in content:
+                issues.append(f"{filename}: canonical metrics registry section is missing.")
+                continue
+            if canonical.get("label") and canonical.get("value") is not None and not _text_has_number_near(
+                content, str(canonical["label"]), canonical["value"]
+            ):
+                issues.append(f"{filename}: canonical label/value {canonical['label']}={float(canonical['value']):.2f} is missing or disagrees.")
+            _check_text_registry_facts(filename, content, registry, issues)
+        except Exception as exc:
+            issues.append(f"{filename}: final canonical summary is missing or unreadable ({type(exc).__name__}).")
+    return issues
+
+
+def _check_workbook_registry(rows: list[tuple[Any, ...]], registry: dict[str, Any], issues: list[str]) -> None:
+    header_index = next((i for i, row in enumerate(rows) if row and row[0] == "Metric"), None)
+    if header_index is None:
+        issues.append("analysis_workbook.xlsx: Metrics_Registry headers are missing.")
+        return
+    headers = list(rows[header_index])
+    metric_i, label_i = headers.index("Metric"), headers.index("Label / period")
+    value_i, share_i, status_i, running_i = (headers.index(key) for key in ("Value", "Share %", "Status", "Running total"))
+    data = [row for row in rows[header_index + 1:] if row]
+    canonical = registry.get("canonical_revenue") or {}
+    if not any(row[metric_i] == "Canonical revenue" and row[label_i] == canonical.get("label")
+               and _same_number(row[value_i], canonical.get("value")) for row in data):
+        issues.append("analysis_workbook.xlsx: canonical revenue disagrees with metrics_registry.json.")
+    country = registry.get("country_shares") or {}
+    for item in (country.get("values") or [])[:10]:
+        if not any(str(row[metric_i]).startswith("Country share") and row[label_i] == item.get("label")
+                   and _same_number(row[value_i], item.get("value")) and _same_number(row[share_i], item.get("share_pct")) for row in data):
+            issues.append(f"analysis_workbook.xlsx: country share for {item.get('label')} disagrees with metrics_registry.json.")
+            break
+    for item in country.get("reconciliation_adjustments") or []:
+        if not any(row[metric_i] == "Country share reconciliation adjustment" and row[label_i] == item.get("label")
+                   and _same_number(row[value_i], item.get("value")) for row in data):
+            issues.append(f"analysis_workbook.xlsx: country share adjustment for {item.get('label')} disagrees with metrics_registry.json.")
+            break
+    for item in (registry.get("periods") or {}).get("values") or []:
+        if not any(row[metric_i] == "Reporting period" and row[label_i] == item.get("label")
+                   and row[status_i] == item.get("status") and _same_number(row[value_i], item.get("value")) for row in data):
+            issues.append(f"analysis_workbook.xlsx: period {item.get('label')} disagrees with metrics_registry.json.")
+            break
+    for item in (registry.get("revenue_bridge") or {}).get("steps") or []:
+        if not any(row[metric_i] == "Revenue bridge" and row[label_i] == item.get("label")
+                   and _same_number(row[value_i], item.get("amount")) and _same_number(row[running_i], item.get("running_total")) for row in data):
+            issues.append(f"analysis_workbook.xlsx: bridge step {item.get('label')} disagrees with metrics_registry.json.")
+            break
+
+
+def _compare_registry_sections(name: str, expected: dict[str, Any], actual: dict[str, Any], issues: list[str]) -> None:
+    expected_primary = expected.get("canonical_revenue") or {}
+    actual_primary = actual.get("canonical_revenue") or {}
+    if (expected_primary.get("label") != actual_primary.get("label")
+            or not _same_number(expected_primary.get("value"), actual_primary.get("value"))):
+        issues.append(f"{name}: canonical revenue disagrees with metrics_registry.json.")
+
+    expected_country = expected.get("country_shares") or {}
+    actual_country = actual.get("country_shares") or {}
+    if expected_country.get("dimension") != actual_country.get("dimension"):
+        issues.append(f"{name}: country share dimension disagrees with metrics_registry.json.")
+    if not _same_number(expected_country.get("denominator"), actual_country.get("denominator")):
+        issues.append(f"{name}: country share denominator disagrees with metrics_registry.json.")
+    if (not _same_number(expected_country.get("grouped_total"), actual_country.get("grouped_total"))
+            or not _same_number(expected_country.get("reconciled_total"), actual_country.get("reconciled_total"))):
+        issues.append(f"{name}: country share totals disagree with metrics_registry.json.")
+    if expected_country.get("reconciles") != actual_country.get("reconciles"):
+        issues.append(f"{name}: country share reconciliation status disagrees with metrics_registry.json.")
+    if expected_country.get("reconciles") is False:
+        issues.append(f"{name}: country shares do not reconcile to canonical revenue.")
+    expected_values = {str(item.get("label")): item for item in expected_country.get("values", [])}
+    actual_values = {str(item.get("label")): item for item in actual_country.get("values", [])}
+    for label, expected_item in expected_values.items():
+        actual_item = actual_values.get(label)
+        if actual_item is None or not _same_number(expected_item.get("value"), actual_item.get("value")) \
+                or not _same_number(expected_item.get("share_pct"), actual_item.get("share_pct")):
+            issues.append(f"{name}: country share for {label} disagrees with metrics_registry.json.")
+            break
+    if set(expected_values) != set(actual_values):
+        issues.append(f"{name}: country share membership disagrees with metrics_registry.json.")
+    expected_adjustments = expected_country.get("reconciliation_adjustments") or []
+    actual_adjustments = actual_country.get("reconciliation_adjustments") or []
+    if len(expected_adjustments) != len(actual_adjustments) or any(
+        expected_item.get("label") != actual_item.get("label")
+        or not _same_number(expected_item.get("value"), actual_item.get("value"))
+        for expected_item, actual_item in zip(expected_adjustments, actual_adjustments)
+    ):
+        issues.append(f"{name}: country share reconciliation adjustment disagrees with metrics_registry.json.")
+
+    expected_periods = (expected.get("periods") or {}).get("values") or []
+    actual_periods = (actual.get("periods") or {}).get("values") or []
+    if len(expected_periods) != len(actual_periods):
+        issues.append(f"{name}: period count disagrees with metrics_registry.json.")
+    else:
+        for expected_item, actual_item in zip(expected_periods, actual_periods):
+            if (expected_item.get("period") != actual_item.get("period")
+                    or expected_item.get("status") != actual_item.get("status")
+                    or expected_item.get("label") != actual_item.get("label")
+                    or not _same_number(expected_item.get("value"), actual_item.get("value"))):
+                issues.append(f"{name}: period label, status, or value disagrees with metrics_registry.json.")
+                break
+    expected_latest = (expected.get("periods") or {}).get("latest_period") or {}
+    actual_latest = (actual.get("periods") or {}).get("latest_period") or {}
+    if (expected_latest.get("period") != actual_latest.get("period")
+            or expected_latest.get("status") != actual_latest.get("status")
+            or expected_latest.get("label") != actual_latest.get("label")
+            or not _same_number(expected_latest.get("value"), actual_latest.get("value"))):
+        issues.append(f"{name}: canonical latest period disagrees with metrics_registry.json.")
+
+    expected_bridge = (expected.get("revenue_bridge") or {}).get("steps") or []
+    actual_bridge = (actual.get("revenue_bridge") or {}).get("steps") or []
+    if (expected.get("revenue_bridge") or {}).get("foots") != (actual.get("revenue_bridge") or {}).get("foots"):
+        issues.append(f"{name}: revenue bridge foot status disagrees with metrics_registry.json.")
+    if expected_bridge and (expected.get("revenue_bridge") or {}).get("foots") is False:
+        issues.append(f"{name}: canonical revenue bridge does not foot to the penny.")
+    if len(expected_bridge) != len(actual_bridge):
+        issues.append(f"{name}: revenue bridge step count disagrees with metrics_registry.json.")
+    else:
+        prior_running: float | None = None
+        for expected_step, actual_step in zip(expected_bridge, actual_bridge):
+            if (expected_step.get("key") != actual_step.get("key")
+                    or expected_step.get("label") != actual_step.get("label")
+                    or not _same_number(expected_step.get("amount"), actual_step.get("amount"))
+                    or not _same_number(expected_step.get("running_total"), actual_step.get("running_total"))):
+                issues.append(f"{name}: signed revenue bridge disagrees with metrics_registry.json.")
+                break
+            amount = expected_step.get("amount")
+            if amount is not None:
+                expected_running = float(amount) if expected_step.get("kind") == "total" or prior_running is None else prior_running + float(amount)
+                if not _same_number(expected_step.get("running_total"), expected_running):
+                    issues.append(f"{name}: revenue bridge running total is not footed after {expected_step.get('label')}.")
+                    break
+                prior_running = expected_running
+        canonical_value = (expected.get("canonical_revenue") or {}).get("value")
+        if expected_bridge and canonical_value is not None and not _same_number(expected_bridge[-1].get("amount"), canonical_value):
+            issues.append(f"{name}: final revenue bridge amount differs from canonical revenue.")
+
+
+def _check_dashboard_registry_artifacts(payload: dict[str, Any], registry: dict[str, Any], issues: list[str]) -> None:
+    country = registry.get("country_shares") or {}
+    dimension = re.sub(r"[^a-zA-Z0-9]+", "_", str(country.get("dimension") or "")).strip("_").lower()
+    if dimension:
+        chart = next((item for item in payload.get("charts", []) if item.get("dimension") == dimension), None)
+        if country.get("values") and chart is None:
+            issues.append(f"dashboard_payload.json: canonical {country.get('dimension')} chart is missing.")
+        elif chart is not None:
+            values = dict(zip(chart.get("labels") or [], chart.get("values") or []))
+            for item in (country.get("values") or [])[:10]:
+                if item.get("label") not in values or not _same_number(values[item["label"]], item.get("value")):
+                    issues.append(f"dashboard_payload.json: country chart disagrees for {item.get('label')}.")
+                    break
+            primary = registry.get("canonical_revenue") or {}
+            if not _same_number(chart.get("total_value"), primary.get("value")):
+                issues.append("dashboard_payload.json: country chart denominator differs from canonical revenue.")
+
+    expected_periods = (registry.get("periods") or {}).get("values") or []
+    trend = next((item for item in payload.get("charts", []) if item.get("key") == "metric_trend"), None)
+    if expected_periods and trend is None:
+        issues.append("dashboard_payload.json: canonical period trend is missing.")
+    elif trend is not None:
+        expected_labels = [item.get("label") for item in expected_periods]
+        expected_values = [item.get("value") for item in expected_periods]
+        if trend.get("labels") != expected_labels or len(trend.get("values") or []) != len(expected_values) \
+                or any(not _same_number(actual, expected) for actual, expected in zip(trend.get("values") or [], expected_values)):
+            issues.append("dashboard_payload.json: period labels or values disagree with metrics_registry.json.")
+    rollup = payload.get("rollup") or {}
+    if expected_periods:
+        if rollup.get("period_labels") != [item.get("label") for item in expected_periods] \
+                or rollup.get("partial") != [item.get("status") == "partial" for item in expected_periods]:
+            issues.append("dashboard_payload.json: rollup period status disagrees with metrics_registry.json.")
 
 
 def _check_formula_integrity(run_dir: Path) -> list[str]:

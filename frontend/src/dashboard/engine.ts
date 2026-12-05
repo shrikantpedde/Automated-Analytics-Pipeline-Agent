@@ -134,6 +134,15 @@ export function aggregateCube(m: DashboardModel, f: Filters, opt: AggOptions = {
       acc.val += row[nd]; acc.n += row[nd + 1]; acc.nn += row[nd + 2];
     }
   }
+  const hasSelectedDimension = Object.values(f.dims).some((values) => values.length > 0);
+  const fullRange = cube.has_time
+    ? lo === 0 && hi === cube.periods.length - 1 && !isDateFiltered(m, f)
+    : true;
+  const canonicalRevenue = m.metrics_registry?.canonical_revenue.value;
+  if (m.meta.agg === "sum" && canonicalRevenue !== null && canonicalRevenue !== undefined
+    && !hasSelectedDimension && fullRange && skip === -1 && !opt.completeOnly && opt.includeUndated !== false) {
+    acc.val = canonicalRevenue;
+  }
   return acc;
 }
 
@@ -154,8 +163,15 @@ export function periodSeries(m: DashboardModel, f: Filters): PeriodPoint[] {
     if (!a) continue;
     a.val += row[1 + nd]; a.n += row[2 + nd]; a.nn += row[3 + nd];
   }
+  const registryPeriods = m.metrics_registry?.periods.values ?? [];
+  const useRegistry = !Object.values(f.dims).some((values) => values.length > 0)
+    && registryPeriods.length === cube.periods.length;
   const pts: PeriodPoint[] = cube.periods.map((label, idx) => ({
-    idx, label, value: metricOf(m.meta.agg, acc[idx]), n: acc[idx].n, partial: !!cube.partial[idx],
+    idx,
+    label: useRegistry ? registryPeriods[idx].label : (cube.period_labels[idx] ?? label),
+    value: useRegistry ? registryPeriods[idx].value : metricOf(m.meta.agg, acc[idx]),
+    n: acc[idx].n,
+    partial: useRegistry ? registryPeriods[idx].status === "partial" : !!cube.partial[idx],
     inRange: idx >= f.from && idx <= f.to, changePct: null,
   }));
   let prev: PeriodPoint | null = null;
@@ -196,6 +212,22 @@ export function breakdown(m: DashboardModel, f: Filters, dim: number): Breakdown
   // When the dimension itself is filtered, keep only selected members and
   // calculate their shares against the same active slice used by the KPIs.
   const rows = selected.length ? allRows.filter((row) => selected.includes(row.idx)) : allRows;
+  const countryShares = m.metrics_registry?.country_shares;
+  const noOtherFilters = !isDateFiltered(m, f)
+    && !Object.entries(f.dims).some(([key, values]) => Number(key) !== dim && values.length > 0);
+  if (!selected.length && noOtherFilters && countryShares?.dimension === def.key) {
+    return countryShares.values
+      .map((item): BreakdownRow | null => {
+        const idx = def.values.indexOf(item.label);
+        if (idx < 0) return null;
+        return {
+          idx, label: item.label, value: item.value ?? 0,
+          n: allRows.find((row) => row.idx === idx)?.n ?? 0,
+          share: item.share_pct, selected: false,
+        };
+      })
+      .filter((row): row is BreakdownRow => row !== null);
+  }
   const positive = rows.reduce((s, r) => s + Math.max(0, r.value), 0);
   const additive = m.meta.agg !== "mean";
   return rows
@@ -295,7 +327,11 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
       }));
     } else {
       cards.push(mk({ key: "latest_period", label: `Latest complete ${cube.grain.toLowerCase()}`, value: null, baselineLabel: "No complete period in selection",
-        baselineDisplay: null, variancePct: null, note: "", targetable: false, definition: "Latest complete period in the selected range." }));
+        baselineDisplay: null, variancePct: null,
+        note: m.metrics_registry?.periods.latest_period?.status === "partial"
+          ? "Latest observed period " + m.metrics_registry.periods.latest_period.label + " is partial."
+          : "",
+        targetable: false, definition: "Latest complete period in the selected range." }));
     }
   }
 
@@ -322,10 +358,11 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
     const rows = breakdown(m, f, 0).filter((r) => r.label !== OTHER_LABEL);
     const top = rows[0];
     if (top && top.share !== null) {
+      const shareDigits = m.metrics_registry?.country_shares.dimension === cube.dims[0].key ? 2 : 1;
       cards.push(mk({
         key: "top_segment", label: `Top ${cube.dims[0].label}: ${top.label}`, value: top.share, fmt: "pct",
         baselineLabel: "Share of selected total", baselineDisplay: null, variancePct: null,
-        note: `Top 3 = ${fmtPct(rows.slice(0, 3).reduce((s, r) => s + (r.share ?? 0), 0))} of the total`,
+        note: `Top 3 = ${fmtPct(rows.slice(0, 3).reduce((s, r) => s + (r.share ?? 0), 0), shareDigits)} of the total`,
         definition: `Share of ${meta.metric} from the leading ${cube.dims[0].label} within the selection.`, targetable: false,
       }));
     }
@@ -351,7 +388,8 @@ export function bottomLine(m: DashboardModel, f: Filters, cur: string | null, cu
   if (last && last.changePct !== null) s += ` Latest complete ${cube.grain.toLowerCase()} (${last.label}) is ${fmtPct(last.changePct, 1, true)} versus the prior ${cube.grain.toLowerCase()}.`;
   if (cube.dims.length && meta.agg !== "mean") {
     const top = breakdown(m, f, 0).find((r) => r.label !== OTHER_LABEL);
-    if (top && top.share !== null) s += ` ${top.label} contributes ${fmtPct(top.share)} of ${meta.metric}.`;
+    const shareDigits = m.metrics_registry?.country_shares.dimension === cube.dims[0].key ? 2 : 1;
+    if (top && top.share !== null) s += ` ${top.label} contributes ${fmtPct(top.share, shareDigits)} of ${meta.metric}.`;
   }
   return s;
 }
@@ -373,7 +411,8 @@ export function breakdownTitle(m: DashboardModel, dim: number, rows: BreakdownRo
   const top = named[0] ?? rows[0];
   if (m.meta.agg === "mean") return `${top.label} has the highest average ${m.meta.metric} by ${label} (${fmtCompact(top.value, cur, currencySymbol)})`;
   const top3 = named.slice(0, 3).reduce((s, r) => s + (r.share ?? 0), 0);
-  return `${top.label} contributes ${fmtPct(top.share)} of ${m.meta.metric} by ${label}; top ${Math.min(3, named.length)} = ${fmtPct(top3)}`;
+  const shareDigits = m.metrics_registry?.country_shares.dimension === m.cube.dims[dim]?.key ? 2 : 1;
+  return `${top.label} contributes ${fmtPct(top.share, shareDigits)} of ${m.meta.metric} by ${label}; top ${Math.min(3, named.length)} = ${fmtPct(top3, shareDigits)}`;
 }
 
 /* ------------------------------------------------------------------ records (drill-down) */

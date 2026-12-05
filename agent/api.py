@@ -8,6 +8,10 @@ import copy
 
 import hashlib
 
+import hmac
+
+import ipaddress
+
 import json
 
 import logging
@@ -26,8 +30,6 @@ import tempfile
 import threading
 
 import time
-
-import traceback
 
 import uuid
 
@@ -76,6 +78,7 @@ from agent.chat_context import (
     context_with_question_evidence,
     execute_read_only_analytical_query,
     filter_internal_agent_columns,
+    missing_schema_capability,
     validate_read_only_analytical_sql,
 )
 from agent.llm_router import CHAT_RESPONSE_CACHE, ChatProviderError, generate_readonly_sql, route_dataset_chat
@@ -87,6 +90,8 @@ from agent.relational_analytics import build_question_evidence
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 OUTPUT_ROOT = PROJECT_ROOT / "outputs"
+
+JOB_STATE_ROOT = PROJECT_ROOT / "work" / "jobs"
 
 UPLOAD_ROOT = PROJECT_ROOT / "work" / "web_uploads"
 
@@ -186,7 +191,7 @@ app.add_middleware(
 
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Token"],
 
 )
 
@@ -195,13 +200,49 @@ app.add_middleware(
 async def json_unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
     """Keep unexpected API failures machine-readable instead of returning HTML."""
     logger.exception("Unhandled request error for %s %s", request.method, request.url.path)
-    details = traceback.format_exc()
-    if details.strip() == "NoneType: None":
-        details = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     return JSONResponse(
         status_code=500,
-        content={"error": str(exc) or type(exc).__name__, "detail": details},
+        content={"error": "internal_server_error", "detail": "An unexpected server error occurred."},
     )
+
+
+def _is_loopback_bind(request: Request) -> bool:
+    server = request.scope.get("server")
+    host = str(server[0]).strip("[]").casefold() if server else ""
+    if host in {"localhost", "testserver"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def require_api_token_on_public_bind(request: Request, call_next):
+    """Require an API token for API traffic when the server is publicly bound."""
+    path = request.url.path
+    if request.method == "OPTIONS" or not path.startswith("/api/") or path == "/api/health":
+        return await call_next(request)
+    expected = os.getenv("DATAPILOT_API_TOKEN", "").strip()
+    if not expected and _is_loopback_bind(request):
+        return await call_next(request)
+    if not expected:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "api_auth_not_configured", "detail": "Set DATAPILOT_API_TOKEN before exposing the API on a non-local interface."},
+        )
+    supplied = request.headers.get("authorization", "")
+    if supplied.casefold().startswith("bearer "):
+        supplied = supplied[7:].strip()
+    else:
+        supplied = request.headers.get("x-api-token", "")
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        return JSONResponse(
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+            content={"error": "unauthorized", "detail": "A valid API bearer token is required."},
+        )
+    return await call_next(request)
 
 _jobs: dict[str, dict[str, Any]] = {}
 
@@ -216,6 +257,65 @@ _active_job_id: str | None = None
 _email_jobs: dict[str, dict[str, Any]] = {}
 
 _email_jobs_lock = threading.RLock()
+
+
+def _job_state_path(job_id: str) -> Path | None:
+    if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", job_id, re.IGNORECASE):
+        return None
+    return JOB_STATE_ROOT / f"{job_id}.json"
+
+
+def _persist_job_locked(job_id: str) -> None:
+    job = _jobs.get(job_id)
+    path = _job_state_path(job_id)
+    if job is None or path is None:
+        return
+    JOB_STATE_ROOT.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(job, ensure_ascii=False, default=str), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _recover_persisted_jobs() -> None:
+    """Load job records and mark jobs interrupted by a server restart as failed."""
+    if not JOB_STATE_ROOT.is_dir():
+        return
+    restart_message = (
+        "The server restarted while this job was queued or running. The analysis may have been "
+        "interrupted by an out-of-memory kill; start a new run."
+    )
+    for path in JOB_STATE_ROOT.glob("*.json"):
+        if path.is_symlink() or not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json", path.name, re.IGNORECASE):
+            continue
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.warning("Ignoring unreadable job state file %s", path.name)
+            continue
+        if not isinstance(job, dict) or job.get("job_id") != path.stem:
+            logger.warning("Ignoring invalid job state file %s", path.name)
+            continue
+        if job.get("status") in {"queued", "running"}:
+            job.update(
+                status="failed",
+                phase="failed",
+                message=restart_message,
+                finished_at=datetime.now(timezone.utc).isoformat(),
+            )
+            with _jobs_lock:
+                _jobs[path.stem] = job
+                _persist_job_locked(path.stem)
+        else:
+            with _jobs_lock:
+                _jobs.setdefault(path.stem, job)
+
+
+@app.on_event("startup")
+def recover_jobs_after_restart() -> None:
+    _recover_persisted_jobs()
 
 class EmailRequest(BaseModel):
 
@@ -717,6 +817,9 @@ def _ask_schema_columns(compact_context: dict[str, Any]) -> list[dict[str, str]]
 
 def _ask_missing_metric(question: str, columns: list[dict[str, str]]) -> str | None:
     """Refuse the common derived business metrics when their source fields are absent."""
+    missing = missing_schema_capability(question, columns)
+    if missing:
+        return missing
     folded = question.casefold()
     names = [re.sub(r"[^a-z0-9]+", " ", column["name"].casefold()).strip() for column in columns]
     if re.search(r"\bprofit\s+margin\b", folded):
@@ -744,7 +847,7 @@ def _ask_out_of_schema_answer(metric: str, columns: list[dict[str, str]]) -> str
     if not available:
         available = "no user-visible columns"
     return (
-        f"I cannot calculate {metric} from this run because the dataset has no columns for the required inputs. "
+        f"The active dataset is missing {metric}, so I cannot calculate this request. "
         f"Available columns include {available}."
     )
 
@@ -962,10 +1065,21 @@ def _ask_live_query(
         categorical_samples=categorical_samples,
         evidence=evidence,
     )
+    if planned and planned.get("intent") == "schema_refusal":
+        return {"status": "schema_refusal", "message": planned.get("refusal", "The active dataset does not support this request.")}
+    deterministic_intents = {"row_lookup", "top_n", "bottom_n", "time_trend"}
+    force_deterministic_plan = bool(
+        planned
+        and planned.get("sql")
+        and (
+            planned.get("intent") in deterministic_intents
+            or (planned.get("intent") == "kpi_summary" and re.search(r"\b(?:19|20)\d{2}\b", question))
+        )
+    )
     if not requires_sql and not planned:
         return None
     # Preserve static summary behavior when Groq is configured and executive intent lacks analytical detail
-    if not requires_sql and settings.groq_api_key.strip():
+    if not requires_sql and settings.groq_api_key.strip() and not force_deterministic_plan:
         return None
 
     query_context = _ask_query_context(run_id, question, compact_context, evidence)
@@ -975,10 +1089,13 @@ def _ask_live_query(
 
     try:
         variation_sql = build_variation_summary_sql(question, visible_columns)
-        if variation_sql:
+        if force_deterministic_plan and planned:
+            sql = str(planned["sql"])
+            active_plan = planned
+        elif variation_sql:
             sql = variation_sql
             active_plan = None
-        elif planned and planned.get("intent") in {"top_n", "bottom_n"}:
+        elif planned and planned.get("intent") in {"top_n", "bottom_n", "row_lookup"}:
             # Ranking queries use the deterministic semantic plan so NULL labels
             # cannot displace a requested entity from the returned top N.
             sql = str(planned["sql"])
@@ -1009,10 +1126,11 @@ def _ask_live_query(
         try:
             result = _run_validated(sql)
             return {"status": "ok", "plan": active_plan, "rate_limited": rate_limited, **result}
-        except ValueError:
-            logger.warning("Rejected unsafe SQL for run %s; trying deterministic planner", run_id)
         except Exception as first_error:
-            if not variation_sql and settings.groq_api_key.strip() and not rate_limited and _ask_repairable_duckdb_error(first_error):
+            repairable = _ask_repairable_duckdb_error(first_error)
+            if isinstance(first_error, ValueError) and not repairable:
+                logger.warning("Rejected unsafe SQL for run %s; trying deterministic planner", run_id)
+            elif not variation_sql and settings.groq_api_key.strip() and not rate_limited and repairable:
                 try:
                     repaired = asyncio.run(generate_readonly_sql(
                         question,
@@ -1029,6 +1147,8 @@ def _ask_live_query(
                     rate_limited = rate_limited or ("429" in str(exc) or "rate" in str(exc).casefold())
                 except Exception as repair_error:
                     logger.warning("DuckDB SQL repair failed for run %s: %s", run_id, str(repair_error)[:500])
+            else:
+                logger.warning("DuckDB SQL query failed for run %s: %s", run_id, str(first_error)[:500])
 
     # Final safety fallback: execute deterministic semantic SQL plan if Groq SQL failed/invalid/rejected
     if planned and planned.get("sql") and planned.get("sql") != sql:
@@ -1368,9 +1488,21 @@ def _job_result(run_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
 
     return item
 
+
+def _pickle_loading_enabled() -> bool:
+    return os.getenv("DATAPILOT_ALLOW_PICKLE", "").strip().casefold() in {"1", "true", "yes"}
+
+
+async def _reject_client_pickle_override(request: Request) -> None:
+    if "allow_pickle" in await request.form():
+        raise HTTPException(
+            status_code=422,
+            detail="Pickle loading is controlled only by the server's DATAPILOT_ALLOW_PICKLE setting.",
+        )
+
 def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai: bool,
 
-                      allow_pickle: bool, memory_limit: str) -> None:
+                      memory_limit: str | None) -> None:
 
     global _active_job_id
 
@@ -1390,6 +1522,8 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
         )
 
+        _persist_job_locked(job_id)
+
     try:
 
         def publish_core_ready(core_result: dict[str, Any]) -> None:
@@ -1408,6 +1542,8 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
                         result=payload,
                     )
 
+                    _persist_job_locked(job_id)
+
         result = run_pipeline(
 
             input_dir=input_dir,
@@ -1418,7 +1554,7 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
             use_ai=use_ai,
 
-            allow_pickle=allow_pickle,
+            allow_pickle=_pickle_loading_enabled(),
 
             memory_limit=memory_limit,
 
@@ -1448,6 +1584,8 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
             )
 
+            _persist_job_locked(job_id)
+
     except Exception as exc:
 
         logger.exception("Analytics job %s failed", job_id)
@@ -1472,6 +1610,8 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
                 )
 
+                _persist_job_locked(job_id)
+
             else:
 
                 current.update(
@@ -1485,6 +1625,8 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
                     finished_at=datetime.now(timezone.utc).isoformat(),
 
                 )
+
+                _persist_job_locked(job_id)
 
     finally:
 
@@ -1535,13 +1677,15 @@ def health() -> dict[str, Any]:
 
 async def stage_upload(
 
-    files: list[UploadFile] = File(...),
+    request: Request,
 
-    allow_pickle: bool = Form(False),
+    files: list[UploadFile] = File(...),
 
 ) -> dict[str, Any]:
 
     """Save selected files locally so users can upload first, then start analysis."""
+
+    await _reject_client_pickle_override(request)
 
     if not files:
 
@@ -1579,9 +1723,9 @@ async def stage_upload(
 
                 continue
 
-            if suffix in {".pkl", ".pickle"} and not allow_pickle:
+            if suffix in {".pkl", ".pickle"} and not _pickle_loading_enabled():
 
-                raise HTTPException(status_code=400, detail="Pickle files can execute embedded code. Enable the trusted pickle option only for files you trust.")
+                raise HTTPException(status_code=400, detail="Pickle files are disabled. Set DATAPILOT_ALLOW_PICKLE=true on the server only for trusted inputs.")
 
             key = relative.as_posix().casefold()
 
@@ -1645,6 +1789,8 @@ async def stage_upload(
 
 async def start_run(
 
+    request: Request,
+
     files: list[UploadFile] | None = File(default=None),
 
     upload_id: str = Form(""),
@@ -1653,19 +1799,19 @@ async def start_run(
 
     use_ai: bool = Form(True),
 
-    allow_pickle: bool = Form(False),
-
-    memory_limit: str = Form("2GB"),
+    memory_limit: str | None = Form(None),
 
 ) -> dict[str, str]:
 
     global _active_job_id
 
+    await _reject_client_pickle_override(request)
+
     if not 0.50 <= min_retention <= 1.0:
 
         raise HTTPException(status_code=422, detail="Minimum row retention must be between 0.50 and 1.00.")
 
-    if memory_limit not in {"1GB", "2GB", "4GB", "8GB"}:
+    if memory_limit not in {None, "1GB", "2GB", "4GB", "8GB"}:
 
         raise HTTPException(status_code=422, detail="Choose a supported memory limit: 1GB, 2GB, 4GB, or 8GB.")
 
@@ -1865,9 +2011,9 @@ async def start_run(
 
                                 continue
 
-                            if member_suffix in {".pkl", ".pickle"} and not allow_pickle:
+                            if member_suffix in {".pkl", ".pickle"} and not _pickle_loading_enabled():
 
-                                raise HTTPException(status_code=400, detail="The ZIP contains a pickle file. Enable the trusted pickle option only if you trust every file in the archive.")
+                                raise HTTPException(status_code=400, detail="The ZIP contains a pickle file. Set DATAPILOT_ALLOW_PICKLE=true on the server only for trusted inputs.")
 
                             if member.file_size > MAX_FILE_BYTES:
 
@@ -1927,9 +2073,9 @@ async def start_run(
 
                 continue
 
-            if suffix in {".pkl", ".pickle"} and not allow_pickle:
+            if suffix in {".pkl", ".pickle"} and not _pickle_loading_enabled():
 
-                raise HTTPException(status_code=400, detail="Pickle files can execute embedded code. Enable the trusted pickle option only for files you trust.")
+                raise HTTPException(status_code=400, detail="Pickle files are disabled. Set DATAPILOT_ALLOW_PICKLE=true on the server only for trusted inputs.")
 
             destination = destination_for(relative)
 
@@ -1967,11 +2113,13 @@ async def start_run(
 
             }
 
+            _persist_job_locked(job_id)
+
         worker = threading.Thread(
 
             target=_run_pipeline_job,
 
-            args=(job_id, input_dir, min_retention, use_ai, allow_pickle, memory_limit),
+            args=(job_id, input_dir, min_retention, use_ai, memory_limit),
 
             name=f"datapilot-{job_id[:8]}",
 
@@ -2029,33 +2177,18 @@ def get_job(job_id: str) -> dict[str, Any]:
 
             return dict(job)
 
-    # Fallback: if the server restarted (e.g. uvicorn --reload) and lost
-    # the in-memory job dict, recover the latest completed run from disk.
+    state_path = _job_state_path(job_id)
+    if state_path and state_path.is_file() and not state_path.is_symlink():
+        try:
+            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            persisted = None
+        if isinstance(persisted, dict) and persisted.get("job_id") == job_id:
+            with _jobs_lock:
+                _jobs.setdefault(job_id, persisted)
+                return dict(_jobs[job_id])
 
-    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
-
-    candidates = sorted(
-        (p for p in OUTPUT_ROOT.glob("run_*") if p.is_dir() and re.fullmatch(r"run_\d{8}_\d{6}", p.name)),
-        key=lambda p: p.name,
-        reverse=True,
-    )
-
-    if candidates:
-
-        latest = candidates[0]
-
-        summary = _summary(latest)
-
-        return {
-            "job_id": job_id,
-            "status": "completed",
-            "phase": "complete",
-            "message": "Analysis complete. Outputs are ready.",
-            "result": summary,
-            "exports_status": summary.get("exports_status", "completed"),
-        }
-
-    raise HTTPException(status_code=404, detail="No analysis runs found. Start a new analysis.")
+    raise HTTPException(status_code=404, detail="The analysis job was not found. Start a new analysis.")
 
 @app.get("/api/runs")
 
@@ -2404,6 +2537,19 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         except Exception:
             logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)
             live_query = {"status": "failed"}
+        if live_query and live_query.get("status") == "schema_refusal":
+            return {
+                "answer": str(live_query.get("message") or "The active dataset does not support this request."),
+                "provider": "schema-validation",
+                "model": None,
+                "citations": [],
+                "run_id": run_dir.name,
+                "session_id": run_dir.name,
+                "evidence": evidence.get("evidence", []),
+                "charts": [],
+                "insights": [],
+                "error": None,
+            }
         if live_query and live_query.get("status") == "ok":
             live_query = _enrich_entity_labels(run_dir, live_query)
             live_query = _prepare_top_n_query_result(question, live_query)
@@ -2734,7 +2880,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
             query_required = _ask_requires_dynamic_sql(question, columns, categorical_samples, evidence)
             unsupported_metric = _ask_missing_metric(question, columns)
-            if unsupported_metric and not query_required:
+            if unsupported_metric:
                 answer = _ask_out_of_schema_answer(unsupported_metric, columns)
                 return {
                     "answer": answer,
@@ -3723,11 +3869,13 @@ def _run_email_job(email_job_id: str, run_id: str, run_dir: Path,
 
         if drive.get("bundled"):
 
+            access = "viewable by anyone with its link" if drive.get("sharing") == "anyone_with_link_reader" else "shared with the listed recipients"
+
             message = (
 
                 f"Email submitted. {drive['file_count']} output files are in "
 
-                f"{drive['archive_name']} in a Drive folder viewable by anyone with its link."
+                f"{drive['archive_name']} in a Drive folder {access}."
 
             )
 
@@ -3796,6 +3944,9 @@ def email_run(run_id: str, request: EmailRequest) -> dict[str, str]:
     except ValueError as exc:
 
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if len(recipients) > 50:
+        raise HTTPException(status_code=422, detail="Send to at most 50 recipients per delivery.")
 
     if not os.getenv("SMTP_USER", "").strip() or not os.getenv("SMTP_PASS", "").strip():
         raise HTTPException(

@@ -242,8 +242,8 @@ def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, 
         after_empty = max(0, raw - e)
         after_sparse = max(0, after_empty - s_)
         after_dedup = max(0, after_sparse - d)
-        add("Remove rows", t, "(row)", "Remove exact duplicate rows across all columns",
-            "Exact duplicate rows across all business columns; no line-item sequence key was excluded from the duplicate signature (keeps the first).",
+        add("Remove rows", t, "(row)", "Remove exact duplicates only with explicit-key / cross-sheet evidence",
+            "no line-item sequence key is available, so unkeyed same-source repeats are retained; only repeated explicit row keys or exact row occurrences overlapping across source sheets are removed.",
             d, after_sparse, after_dedup, "", "Yes" if d else "No")
         removed_after_dedup = max(0, after_dedup - clean)
         netting = q.get("returns_netting") if isinstance(q.get("returns_netting"), dict) else {}
@@ -318,8 +318,8 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
                 "Rows removed per documented rules.", "Results may not represent the source population.", "Review removed rows in cleaning_log.csv with the data owner.", "Data owner", "Open")
         d = int(q.get("duplicate_rows_removed", 0) or 0)
         if d:
-            add(_sev_by_pct(d / raw, 0.05, 0.01), "Uniqueness", t, "(row)", f"{d:,} exact duplicate rows found in the source.", d, d / raw,
-                "Duplicates removed (first kept).", "Duplicates suggest a double-load or missing de-dup upstream; totals from the raw source would be overstated.",
+            add(_sev_by_pct(d / raw, 0.05, 0.01), "Uniqueness", t, "(row)", f"{d:,} explicit-key duplicate or cross-sheet overlap rows removed.", d, d / raw,
+                "Explicit-key duplicates and exact cross-sheet overlaps removed; unkeyed within-source repeats retained.", "A repeated primary key or cross-sheet overlap can signal a double-load; totals from the raw source may be overstated.",
                 "Add a unique constraint / idempotent load at the source.", "Data engineering", "Mitigated in cleaned copy; source fix open")
         s_ = int(q.get("sparse_rows_removed", 0) or 0)
         if s_:

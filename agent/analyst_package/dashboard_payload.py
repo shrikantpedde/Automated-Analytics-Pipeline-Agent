@@ -21,7 +21,7 @@ from src.analytics_guardrails import classify_column_role, is_internal_column
 PAYLOAD_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
-    "required": ["metadata", "filters", "kpis", "charts", "records"],
+    "required": ["metadata", "filters", "kpis", "charts", "records", "metrics_registry"],
     "additionalProperties": False,
     "properties": {
         "metadata": {
@@ -63,6 +63,7 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
             },
         },
         "rollup": {"$ref": "#/$defs/dashboard_cube"},
+        "metrics_registry": {"type": "object"},
     },
     "$defs": {
         "kpi_definition": {
@@ -114,10 +115,11 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
         },
         "dashboard_cube": {
             "type": "object",
-            "required": ["periods", "partial", "dims", "rows", "undated_rows", "missing_date_rows", "all_time_value", "all_time_rows", "order_unique", "grain", "has_time"],
+            "required": ["periods", "period_labels", "partial", "dims", "rows", "undated_rows", "missing_date_rows", "all_time_value", "all_time_rows", "order_unique", "grain", "has_time"],
             "additionalProperties": False,
             "properties": {
                 "periods": {"type": "array", "items": {"type": "string"}},
+                "period_labels": {"type": "array", "items": {"type": "string"}},
                 "partial": {"type": "array", "items": {"type": "boolean"}},
                 "dims": {"type": "array", "items": {"type": "object", "required": ["key", "label", "values"], "additionalProperties": False,
                     "properties": {"key": {"type": "string"}, "label": {"type": "string"}, "values": {"type": "array", "items": {"type": "string"}}}}},
@@ -187,6 +189,11 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     from .dashboard_html import build_cube
     full_rollup = build_cube(ctx)
     fields = ctx.analysis.fields
+    from .metrics_registry import metrics_registry_for
+    metrics_registry = metrics_registry_for(ctx)
+    canonical_revenue = metrics_registry.get("canonical_revenue") or {}
+    country_shares = metrics_registry.get("country_shares") or {}
+    registered_periods = (metrics_registry.get("periods") or {}).get("values") or []
     source_columns = [
         column for column in ctx.safe_columns
         if column in frame.columns and not is_internal_column(str(column))
@@ -230,13 +237,20 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         current = _number(value)
     else:
         current = _number(metric_values.mean())
+    if canonical_revenue.get("value") is not None:
+        current = _number(canonical_revenue.get("value"))
 
     baseline: float | None = None
     latest_value: float | None = None
     latest_baseline: float | None = None
     date_key = key_map.get(fields.date) if fields.date else None
     latest_period: str | None = None
-    if fields.date and fields.date in frame and frame[fields.date].notna().any():
+    if registered_periods:
+        latest = registered_periods[-1]
+        latest_period = str(latest.get("label") or latest.get("period") or "")
+        latest_value = _number(latest.get("value"))
+        latest_baseline = _number(registered_periods[-2].get("value")) if len(registered_periods) > 1 else None
+    elif fields.date and fields.date in frame and frame[fields.date].notna().any():
         dates = parse_dates(frame[fields.date], utc=True)
         dated = pd.DataFrame({"date": dates, "value": metric_values})
         dated = dated.dropna(subset=["date"])
@@ -248,8 +262,8 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                 latest_period = str(grouped.index[-1])
                 latest_value = _number(grouped.iloc[-1])
                 latest_baseline = _number(grouped.iloc[-2])
-    metric_label = label(fields.metric) if fields.metric else "Records"
-    definition_text = f"{agg.title()} of {fields.metric}" if fields.metric else "Count of cleaned records"
+    metric_label = str(canonical_revenue.get("label") or (label(fields.metric) if fields.metric else "Records"))
+    definition_text = f"Canonical full-population value from metrics_registry.json; source column: {fields.metric}." if fields.metric else "Count of cleaned records"
     definitions = [{"key": "primary_metric", "label": metric_label, "definition": definition_text}]
     kpis = [{
         "key": "primary_metric",
@@ -278,7 +292,9 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         })
 
     filter_dims: list[dict[str, Any]] = []
-    candidate_dims: list[str] = list(fields.dims[:6])
+    country_dimension = country_shares.get("dimension")
+    candidate_dims: list[str] = ([country_dimension] if country_dimension in frame.columns else [])
+    candidate_dims.extend(dimension for dimension in fields.dims[:6] if dimension not in candidate_dims)
     # Fallback search if primary dims were filtered out, selecting clean 2..50 cardinality business dimensions
     if len(candidate_dims) < 2:
         for col in source_columns:
@@ -323,10 +339,19 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         display_groups = groups.head(10)
         labels = [str(value) for value in display_groups.index]
         values = [_number(value) or 0.0 for value in display_groups.to_list()]
+        if country_shares.get("dimension") == source and country_shares.get("values"):
+            registered = country_shares["values"][:10]
+            labels = [str(item["label"]) for item in registered]
+            values = [_number(item.get("value")) or 0.0 for item in registered]
+            total_value = _number(country_shares.get("denominator")) or total_value
         if len(labels) < 2 or (all(abs(v) < 1e-12 for v in values)):
             continue
-        lead_share = values[0] / total_value * 100 if values and total_value > 0 and agg == "sum" else None
-        title = (f"{labels[0]} contributes {lead_share:.1f}% of {metric_label}"
+        lead_share = (
+            _number(country_shares["values"][0].get("share_pct"))
+            if country_shares.get("dimension") == source and country_shares.get("values")
+            else values[0] / total_value * 100 if values and total_value > 0 and agg == "sum" else None
+        )
+        title = (f"{labels[0]} contributes {lead_share:.2f}% of {metric_label}"
                  if labels and lead_share is not None else f"Review {metric_label} by {dimension['label']}")
         charts.append({
             "key": f"{dimension['key']}_breakdown",
@@ -364,7 +389,16 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     if date_key and metric_values is not None:
         dates = parse_dates(frame[fields.date])
         timeline = pd.DataFrame({"date": dates, "value": metric_values}).dropna(subset=["date", "value"])
-        if not timeline.empty:
+        if registered_periods:
+            charts.append({
+                "key": "metric_trend",
+                "title": f"Track {metric_label} over time",
+                "dimension": date_key,
+                "labels": [str(item.get("label") or item.get("period")) for item in registered_periods],
+                "values": [_number(item.get("value")) or 0.0 for item in registered_periods],
+                "total_value": _number(canonical_revenue.get("value")) or 0.0,
+            })
+        elif not timeline.empty:
             timeline["period"] = timeline["date"].dt.to_period(ctx.analysis.timeseries.get("grain", "M")).astype(str)
             grouped = timeline.groupby("period")["value"].agg(agg).dropna()
             if not grouped.empty:
@@ -377,7 +411,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                     "total_value": _number(grouped.sum()) or 0.0,
                 })
 
-    caveats = list(dict.fromkeys([*ctx.audit_lines(), *ctx.assumptions]))
+    caveats = [*ctx.audit_lines(), *ctx.assumptions]
     ts_series = (ctx.analysis.timeseries or {}).get("series") if isinstance(ctx.analysis.timeseries, dict) else None
     if isinstance(ts_series, pd.DataFrame) and not ts_series.empty and "partial" in ts_series.columns and fields.date in frame.columns:
         partial_periods = [str(period) for period, is_partial in ts_series["partial"].items() if bool(is_partial)]
@@ -397,12 +431,16 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     if records_sampled:
         caveats.append(f"The drill-down table shows an evenly spaced sample of {len(records):,} of {len(frame):,} cleaned rows; "
                        "KPIs and charts are computed from all cleaned rows.")
+    for adjustment in country_shares.get("reconciliation_adjustments") or []:
+        caveats.append(
+            f"Country-share attribution: {adjustment.get('label')} = "
+            f"{_number(adjustment.get('value')) or 0.0:.2f}; the source does not support assigning this bridge adjustment to a country."
+        )
+    caveats = list(dict.fromkeys(" ".join(str(item).split()) for item in caveats if str(item).strip()))
     source_name = ", ".join(Path(name).name for name in ctx.input_files) or "Uploaded dataset"
     metric_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
-    primary_revenue_label = str(metric_totals.get("primary_revenue_label") or (f"Primary Metric: {fields.metric}" if fields.metric else "Primary Metric"))
-    primary_revenue_value = _number(metric_totals.get("primary_revenue_value"))
-    if primary_revenue_value is None:
-        primary_revenue_value = current
+    primary_revenue_label = str(canonical_revenue.get("label") or metric_totals.get("primary_revenue_label") or (f"Primary Metric: {fields.metric}" if fields.metric else "Primary Metric"))
+    primary_revenue_value = _number(canonical_revenue.get("value"))
     payload = {
         "metadata": {
             "generated_at": _utc_timestamp(ctx.generated_at),
@@ -418,6 +456,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "kpi_definitions": definitions,
             "caveats": caveats,
         },
+        "metrics_registry": metrics_registry,
         "filters": {"date_field": date_key, "dimensions": filter_dims},
         "kpis": kpis,
         "charts": charts,

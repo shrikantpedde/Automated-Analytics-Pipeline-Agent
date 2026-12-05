@@ -216,7 +216,7 @@ def test_credential_discovery_ignores_unexpanded_placeholders_and_deduplicates()
 
 
 @pytest.mark.parametrize("status_code", [404, 410])
-def test_missing_or_retired_model_gets_24_hour_cooldown(status_code):
+def test_missing_or_retired_model_gets_configurable_short_cooldown(status_code):
     candidate = ProviderModelCandidate(
         provider="nvidia", api_key="nvidia-test-key", model="model-that-is-gone",
     )
@@ -227,7 +227,7 @@ def test_missing_or_retired_model_gets_24_hour_cooldown(status_code):
         environ={},
     )
 
-    assert cooldown_seconds == 86400
+    assert cooldown_seconds == 300
     assert provider_model_cooling(candidate)
 
 

@@ -288,23 +288,24 @@ def provider_model_cooling(candidate: ProviderModelCandidate) -> bool:
         return True
 
 
-def _provider_cooldown_policy(error: Exception) -> tuple[float, bool]:
+def _provider_cooldown_policy(error: Exception, settings: Settings) -> tuple[float, bool]:
     status = _provider_status(error)
     message = str(error).casefold()
     if status == 429:
         quota = any(term in message for term in ("tokens per day", "tpd", "daily", "quota", "resource exhausted"))
-        return (900.0 if quota else 60.0), quota
+        seconds = settings.llm_cooldown_quota_seconds if quota else settings.llm_cooldown_rate_limit_seconds
+        return float(seconds), quota
     if status in {401, 403}:
-        return 3600.0, True
+        return float(settings.llm_cooldown_auth_seconds), True
     if status in {404, 410}:
-        return 86400.0, False
+        return float(settings.llm_cooldown_missing_model_seconds), False
     if (
         status in {503, 504}
         or isinstance(error, (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError))
         or "timeout" in type(error).__name__.casefold()
         or "timed out" in message
     ):
-        return 60.0, False
+        return float(settings.llm_cooldown_transient_seconds), False
     return 0.0, False
 
 
@@ -315,7 +316,7 @@ def cool_provider_candidate(
     environ: Mapping[str, str] | None = None,
 ) -> float:
     """Mark a failed model, or all models for a key on key-wide quota/auth errors."""
-    seconds, key_wide = _provider_cooldown_policy(error)
+    seconds, key_wide = _provider_cooldown_policy(error, settings)
     if seconds <= 0:
         return 0.0
     until = time.monotonic() + seconds

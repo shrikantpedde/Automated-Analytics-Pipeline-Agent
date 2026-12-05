@@ -274,7 +274,7 @@ def test_enterprise_dashboard_payload_excel_and_html_contracts(built):
 
     run_dir, _, _ = built
     payload = json.loads((run_dir / "dashboard_payload.json").read_text(encoding="utf-8"))
-    assert set(payload) == {"metadata", "filters", "kpis", "charts", "records", "rollup"}
+    assert set(payload) == {"metadata", "metrics_registry", "filters", "kpis", "charts", "records", "rollup"}
     Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(payload)
     assert payload["metadata"]["row_count_clean"] == len(pd.read_csv(run_dir / "master_analytics.csv"))
     assert payload["metadata"]["generated_at"].endswith("Z")

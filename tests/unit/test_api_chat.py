@@ -221,8 +221,9 @@ def test_global_exception_handler_returns_json():
 
     assert response.status_code == 500
     assert response.headers["content-type"].startswith("application/json")
-    assert response.json()["error"] == "unexpected test failure"
-    assert "RuntimeError" in response.json()["detail"]
+    assert response.json()["error"] == "internal_server_error"
+    assert response.json()["detail"] == "An unexpected server error occurred."
+    assert "RuntimeError" not in response.text
 
 
 def test_top_n_result_excludes_unnamed_bucket_and_reports_exact_count_and_share():

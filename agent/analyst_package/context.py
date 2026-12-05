@@ -44,6 +44,7 @@ class PackageContext:
     domain: str = ""
     business_context: str = ""               # Optional free-text business context for LLM synthesis
     audit: dict[str, Any] = field(default_factory=dict)
+    metrics_registry: dict[str, Any] = field(default_factory=dict)
     dashboard_cube: dict[str, Any] | None = field(default=None, repr=False)
     dashboard_cube_lock: Lock = field(default_factory=Lock, repr=False)
 
@@ -57,6 +58,8 @@ class PackageContext:
     def audit_lines(self) -> list[str]:
         """Human-readable formula, eligibility, and verification audit for every renderer."""
         audit = self.audit or {}
+        metrics_registry = self.metrics_registry or {}
+        canonical = metrics_registry.get("canonical_revenue") or {}
         lines: list[str] = []
         metric = audit.get("metric_name") or self.analysis.fields.metric
         definition = audit.get("metric_definition") or {}
@@ -88,7 +91,7 @@ class PackageContext:
                     duplicate_detail.append(f"{int(row_counts['cross_sheet_duplicate_rows_removed']):,} cross-sheet")
                 if row_counts.get("within_sheet_duplicate_rows_removed"):
                     duplicate_detail.append(f"{int(row_counts['within_sheet_duplicate_rows_removed']):,} within-sheet")
-                duplicate_text = f"{duplicate_count:,} exact duplicates removed" + (f" ({' + '.join(duplicate_detail)})" if duplicate_detail else "")
+                duplicate_text = f"{duplicate_count:,} explicit-key / cross-sheet overlap rows removed" + (f" ({' + '.join(duplicate_detail)})" if duplicate_detail else "")
                 lines.append(
                     "Reconciliation: "
                     f"{int(row_counts.get('raw_ingested_rows', 0)):,} raw rows; {duplicate_text}; "
@@ -98,7 +101,26 @@ class PackageContext:
             metric_totals = reconciliation.get("metric_totals") or {}
             from ..currency import money_text, unit_statement
             cur = self.currency
-            if metric_totals.get("returns_netted") and metric_totals.get("gross_sales_value") is not None:
+            registry_bridge = metrics_registry.get("revenue_bridge") or {}
+            registry_steps = {item.get("key"): item for item in registry_bridge.get("steps", []) if isinstance(item, dict)}
+            if registry_steps.get("gross") and registry_steps.get("net"):
+                gross_step = registry_steps["gross"]
+                matched_step = registry_steps.get("matched") or {}
+                unmatched_step = registry_steps.get("unmatched") or {}
+                net_step = registry_steps["net"]
+                lines.append(
+                    f"Revenue bridge: {gross_step.get('label', 'Gross merchandise sales')} {money_text(float(gross_step.get('amount') or 0), cur)} + "
+                    f"{matched_step.get('label', 'Returns')}: {money_text(float(matched_step.get('amount') or 0), cur)} + "
+                    f"{unmatched_step.get('label', 'Unmatched credits')}: {money_text(float(unmatched_step.get('amount') or 0), cur)} = "
+                    f"{net_step.get('label', 'Canonical revenue')} {money_text(float(net_step.get('amount') or 0), cur)}."
+                )
+                for step in registry_bridge.get("steps", []):
+                    lines.append(
+                        f"Canonical bridge step: {step.get('label')} = "
+                        f"{money_text(float(step.get('amount') or 0), cur, decimals=2)}; running total "
+                        f"{money_text(float(step.get('running_total') or 0), cur, decimals=2)}."
+                    )
+            elif metric_totals.get("returns_netted") and metric_totals.get("gross_sales_value") is not None:
                 gross_v, matched_v = float(metric_totals["gross_sales_value"]), float(metric_totals.get("matched_returns_value") or 0)
                 net_v = float(metric_totals.get("net_revenue_value") or 0)
                 pre_credit = float(metric_totals.get("net_before_unmatched_credits_value") or net_v)
@@ -122,10 +144,33 @@ class PackageContext:
                 lines.append(f"Returns not netted: {metric_totals['returns_note']} Revenue shown is gross of returns.")
             if metric_totals.get("all_eligible_revenue") is not None:
                 lines.append(f"All-eligible revenue: {money_text(float(metric_totals['all_eligible_revenue']), cur)}.")
-            if metric_totals.get("primary_revenue_value") is not None:
+            if canonical.get("value") is not None:
+                lines.append(
+                    f"Canonical headline revenue: {canonical.get('label') or 'Primary Metric'} = "
+                    f"{money_text(float(canonical['value']), cur)}."
+                )
+            elif metric_totals.get("primary_revenue_value") is not None:
                 lines.append(
                     f"Canonical primary revenue: {metric_totals.get('primary_revenue_label') or 'Primary Metric'} = "
                     f"{money_text(float(metric_totals['primary_revenue_value']), cur)}."
+                )
+            country_shares = metrics_registry.get("country_shares") or {}
+            for country in (country_shares.get("values") or [])[:10]:
+                if country.get("share_pct") is not None:
+                    lines.append(
+                        f"Canonical country share: {country.get('label')} = {float(country['share_pct']):.2f}% "
+                        f"of {canonical.get('label') or 'canonical revenue'}."
+                    )
+            for adjustment in country_shares.get("reconciliation_adjustments") or []:
+                lines.append(
+                    f"Country share reconciliation adjustment: {adjustment.get('label')} = "
+                    f"{money_text(float(adjustment.get('value') or 0), cur, decimals=2)}."
+                )
+            latest_period = (metrics_registry.get("periods") or {}).get("latest_period")
+            if latest_period:
+                lines.append(
+                    f"Latest reported period: {latest_period.get('label')} = "
+                    f"{money_text(float(latest_period.get('value') or 0), cur)}."
                 )
             if metric_totals.get("net_merchandise_revenue") is not None:
                 lines.append(
@@ -160,6 +205,16 @@ class PackageContext:
                     if int(count or 0):
                         lines.append(f"Domain quarantine — {reason}: {int(count):,} rows.")
 
+        from ..currency import money_text
+        registry_bridge = metrics_registry.get("revenue_bridge") or {}
+        for step in registry_bridge.get("steps") or []:
+            if isinstance(step, dict):
+                lines.append(
+                    f"Canonical bridge step: {step.get('label')} = "
+                    f"{money_text(float(step.get('amount') or 0), self.currency, decimals=2)}; running total "
+                    f"{money_text(float(step.get('running_total') or 0), self.currency, decimals=2)}."
+                )
+
         for block in audit.get("hard_blocks", []) or []:
             message = block.get("message") if isinstance(block, dict) else str(block)
             if message:
@@ -189,7 +244,14 @@ class PackageContext:
             lines.append(f"{cohort_tag} caveat — {caveat}")
         if verification.get("status") == "blocked" and not audit.get("hard_blocks"):
             lines.append("HARD BLOCK — The verified metric is not reportable; dependent metric analyses were suppressed.")
-        return list(dict.fromkeys(lines))
+        deduplicated: list[str] = []
+        seen: set[str] = set()
+        for line in lines:
+            key = " ".join(str(line).split()).casefold()
+            if key and key not in seen:
+                seen.add(key)
+                deduplicated.append(line)
+        return deduplicated
 
     @property
     def insights(self) -> list[dict[str, Any]]:

@@ -10,6 +10,8 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import itertools
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -58,31 +60,146 @@ def _staging_token(path: Path) -> str:
     identity = path.resolve().as_posix().casefold().encode("utf-8")
     return hashlib.sha1(identity).hexdigest()[:10]
 
+
+def _cell_text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _excel_header(rows: list[tuple[Any, ...]], max_columns: int) -> tuple[int, list[str], int]:
+    """Find a likely header row and combine a preceding multi-row banner when clear."""
+    if not rows:
+        return 0, [], max_columns
+
+    def filled(row: tuple[Any, ...]) -> list[str]:
+        return [_cell_text(value) for value in row]
+
+    candidates: list[tuple[float, int, int]] = []
+    for index, row in enumerate(rows[:50]):
+        cells = filled(row)
+        nonempty = [value for value in cells if value]
+        if len(nonempty) < 2:
+            continue
+        alpha = sum(any(char.isalpha() for char in value) for value in nonempty) / len(nonempty)
+        uniqueness = len({re.sub(r"\W+", "", value.casefold()) for value in nonempty}) / len(nonempty)
+        following = [
+            sum(bool(_cell_text(value)) for value in following_row)
+            for following_row in rows[index + 1 : index + 7]
+        ]
+        shape = sum(count >= max(2, int(len(nonempty) * 0.5)) for count in following) / max(len(following), 1)
+        banner_penalty = 0.2 if len(nonempty) <= 2 and any(
+            re.search(r"\b(report|summary|export|prepared|generated|as of)\b", value, re.I)
+            for value in nonempty
+        ) else 0.0
+        coverage = len(nonempty) / max(1, max_columns)
+        score = 0.35 * alpha + 0.20 * uniqueness + 0.25 * shape + 0.20 * coverage - banner_penalty
+        candidates.append((score, index, len(nonempty)))
+    if not candidates:
+        header_index = next((i for i, row in enumerate(rows) if any(_cell_text(v) for v in row)), 0)
+    else:
+        # Prefer the earliest row among near-ties so a data row is not mistaken for a later header.
+        best_score = max(item[0] for item in candidates)
+        header_index = min(index for score, index, _count in candidates if score >= best_score - 0.08)
+
+    header = list(rows[header_index])
+    parent_index = header_index - 1
+    if parent_index >= 0:
+        parent = list(rows[parent_index])
+        parent_values = [_cell_text(value) for value in parent]
+        header_values = [_cell_text(value) for value in header]
+        nonempty_parent = sum(bool(value) for value in parent_values)
+        nonempty_header = sum(bool(value) for value in header_values)
+        if 2 <= nonempty_parent < nonempty_header and len(parent_values) >= len(header_values):
+            active_parent = ""
+            combined: list[Any] = []
+            for parent_value, child_value in zip(parent_values, header_values):
+                if parent_value:
+                    active_parent = parent_value
+                if child_value and active_parent and child_value.casefold() != active_parent.casefold():
+                    combined.append(f"{active_parent} / {child_value}")
+                else:
+                    combined.append(child_value or active_parent)
+            header = combined
+
+    observed_width = max(
+        [max_columns, len(header), *(len(row) for row in rows[: min(len(rows), 50)])],
+        default=len(header),
+    )
+    padded = list(header[:observed_width]) + [None] * max(0, observed_width - len(header))
+    return header_index, unique_headers(padded), observed_width
+
+
+_EXCEL_FOOTER = re.compile(r"^(?:grand\s+)?(?:sub\s*total|total|note\s*:|source\s*:|footnote\s*:|disclaimer\s*:|prepared\b|generated\b)", re.I)
+
+
+def _is_excel_footer(row: Iterable[Any]) -> bool:
+    first = next((_cell_text(value) for value in row if _cell_text(value)), "")
+    return bool(_EXCEL_FOOTER.search(first))
+
 def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = False) -> list[tuple[Any, ...]]:
     from openpyxl import load_workbook
 
     with suppress_openpyxl_extension_warnings():
         workbook = load_workbook(path, read_only=True, data_only=True)
+        formula_workbook = load_workbook(path, read_only=True, data_only=False)
     results: list[tuple[str, Path]] = []
     try:
         for index, sheet in enumerate(workbook.worksheets, start=1):
+            formula_sheet = formula_workbook[sheet.title]
+            for worksheet in (sheet, formula_sheet):
+                try:
+                    worksheet.reset_dimensions()
+                    worksheet.calculate_dimension(force=True)
+                except (AttributeError, ValueError):
+                    pass
             rows = sheet.iter_rows(values_only=True)
-            first = next(rows, None)
-            if first is None:
+            preview = list(itertools.islice(rows, 50))
+            if not preview:
                 continue
-            headers = unique_headers(first)
+            observed_preview_width = max((len(row) for row in preview), default=0)
+            header_width = max(int(sheet.max_column or 0), observed_preview_width)
+            header_index, headers, width = _excel_header(preview, header_width)
+            if not headers or not any(str(value).strip() for value in headers):
+                continue
             target = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_{index}.csv"
+            header_signature = tuple(re.sub(r"\W+", "", str(value).casefold()) for value in headers)
+            formula_rows = formula_sheet.iter_rows()
+            for _ in range(header_index + 1):
+                next(formula_rows, None)
+            body_rows = itertools.chain(preview[header_index + 1 :], rows)
+            uncached_formula_cells = 0
+            footers_skipped = 0
             with target.open("w", encoding="utf-8-sig", newline="") as stream:
                 writer = csv.writer(stream)
                 writer.writerow(headers)
-                for row in rows:
-                    values = list(row[: len(headers)])
-                    values.extend([None] * (len(headers) - len(values)))
+                for row in body_rows:
+                    values = list(row[:width]) + [None] * max(0, width - len(row))
+                    formula_row = next(formula_rows, ())
+                    if not any(_cell_text(value) for value in values):
+                        continue
+                    if _is_excel_footer(values):
+                        footers_skipped += 1
+                        continue
+                    row_signature = tuple(re.sub(r"\W+", "", _cell_text(value).casefold()) for value in values)
+                    if row_signature == header_signature:
+                        continue
+                    cached_row = values
+                    uncached_formula_cells += sum(
+                        1 for cell, cached in zip(formula_row, cached_row)
+                        if getattr(cell, "data_type", None) == "f" and cached is None
+                    )
                     writer.writerow(values)
             record = (safe_name(f"{path.stem}_{sheet.title}"), target)
-            results.append((*record, {"source_file": str(path), "sheet_name": sheet.title, "source_kind": "excel"}) if include_metadata else record)
+            metadata = {"source_file": str(path), "sheet_name": sheet.title, "source_kind": "excel"}
+            warnings = []
+            if uncached_formula_cells:
+                warnings.append(f"{uncached_formula_cells} formula cell(s) have no cached result and were imported as blank.")
+            if footers_skipped:
+                warnings.append(f"{footers_skipped} trailing summary or footnote row(s) were skipped.")
+            metadata.update({"uncached_formula_cells": uncached_formula_cells, "footer_rows_skipped": footers_skipped, "warnings": warnings})
+            results.append((*record, metadata) if include_metadata else record)
     finally:
         workbook.close()
+        formula_workbook.close()
     return results
 
 
@@ -95,14 +212,17 @@ def _excel_xls_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fal
         for index, sheet in enumerate(workbook.sheets(), start=1):
             if sheet.nrows == 0:
                 continue
-            headers = unique_headers(sheet.row_values(0))
+            preview = [tuple(sheet.row_values(row_index)) for row_index in range(min(sheet.nrows, 50))]
+            header_index, headers, width = _excel_header(preview, sheet.ncols)
             target = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_{index}.csv"
+            header_signature = tuple(re.sub(r"\W+", "", str(value).casefold()) for value in headers)
+            footer_rows_skipped = 0
             with target.open("w", encoding="utf-8-sig", newline="") as stream:
                 writer = csv.writer(stream)
                 writer.writerow(headers)
-                for row_index in range(1, sheet.nrows):
+                for row_index in range(header_index + 1, sheet.nrows):
                     row = []
-                    for cell in sheet.row(row_index)[: len(headers)]:
+                    for cell in sheet.row(row_index)[:width]:
                         value = cell.value
                         if cell.ctype == xlrd.XL_CELL_DATE:
                             try:
@@ -112,10 +232,19 @@ def _excel_xls_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fal
                             except (ValueError, OverflowError):
                                 value = str(value)
                         row.append(value)
-                    row.extend([None] * (len(headers) - len(row)))
+                    row.extend([None] * (width - len(row)))
+                    if not any(_cell_text(value) for value in row):
+                        continue
+                    if _is_excel_footer(row):
+                        footer_rows_skipped += 1
+                        continue
+                    if tuple(re.sub(r"\W+", "", _cell_text(value).casefold()) for value in row) == header_signature:
+                        continue
                     writer.writerow(row)
             record = (safe_name(f"{path.stem}_{sheet.name}"), target)
-            results.append((*record, {"source_file": str(path), "sheet_name": sheet.name, "source_kind": "excel"}) if include_metadata else record)
+            metadata = {"source_file": str(path), "sheet_name": sheet.name, "source_kind": "excel",
+                        "footer_rows_skipped": footer_rows_skipped, "warnings": ([f"{footer_rows_skipped} trailing summary or footnote row(s) were skipped."] if footer_rows_skipped else [])}
+            results.append((*record, metadata) if include_metadata else record)
     finally:
         workbook.release_resources()
     return results
@@ -480,11 +609,12 @@ def expand_sources(
 
     for path in files:
         suffix = path.suffix.lower()
-        if suffix in PICKLE_FORMATS and not allow_pickle:
+        pickle_enabled = os.getenv("DATAPILOT_ALLOW_PICKLE", "").strip().casefold() in {"1", "true", "yes"}
+        if suffix in PICKLE_FORMATS and not pickle_enabled:
             raise ValueError(
                 f"{path.name} is a pickle file. Pickle can execute code while "
-                "loading. Only continue if you trust this file; enable the "
-                "pickle trust option in the UI or use --allow-pickle in CLI."
+                "loading. Set DATAPILOT_ALLOW_PICKLE=true on the server only "
+                "when every input pickle is trusted."
             )
 
         if suffix in {".xlsx", ".xlsm"}:

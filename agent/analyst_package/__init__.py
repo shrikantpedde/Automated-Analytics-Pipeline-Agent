@@ -70,6 +70,7 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
     "analysis_queries.sql",
     "analysis_notebook.ipynb",
     "analysis_summary.json",
+    "metrics_registry.json",
     "business_report.docx",
     "business_report.pdf",
     "executive_insight_report.md",
@@ -901,6 +902,14 @@ def build_analyst_package(
         # Use full data for product revenue when available (df_full has correct totals)
         product_revenue=compute_product_revenue(df_full if df_full is not None else frame, analysis.fields, top_n=20),
     )
+    from .metrics_registry import build_metrics_registry
+    ctx.metrics_registry = build_metrics_registry(ctx)
+    from .metrics_registry import apply_country_shares_to_segments
+    apply_country_shares_to_segments(ctx.analysis, ctx.metrics_registry)
+    (run_dir / "metrics_registry.json").write_text(
+        json.dumps(as_jsonable(ctx.metrics_registry), indent=2, default=str), encoding="utf-8"
+    )
+    status["files"].append("metrics_registry.json")
     ctx.entity_label_lookups = dict(
         (getattr(ctx.product_revenue, "attrs", {}) or {}).get("entity_label_lookups") or {}
     )
@@ -1161,10 +1170,8 @@ def build_analyst_package(
     summary = {
         "run_id": run_id, "generated_at": ctx.generated_at, "rows_analysed": analysis.n_rows,
         "cleaned_column_count": len(ctx.frame.columns),
-        "primary_revenue": {
-            "label": ((ctx.audit.get("dataset_reconciliation") or {}).get("metric_totals") or {}).get("primary_revenue_label"),
-            "value": ((ctx.audit.get("dataset_reconciliation") or {}).get("metric_totals") or {}).get("primary_revenue_value"),
-        },
+        "primary_revenue": ctx.metrics_registry.get("canonical_revenue", {}),
+        "metrics_registry": ctx.metrics_registry,
         "source_rows": source_row_count, "sampled": sampled,
         "fields": {"metric": analysis.fields.metric, "aggregation": analysis.fields.metric_agg, "date": analysis.fields.date, "dimensions": analysis.fields.dims[:3],
                    "entity": analysis.fields.entity, "order": analysis.fields.order},

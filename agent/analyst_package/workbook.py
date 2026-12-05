@@ -345,6 +345,18 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
         r += 1
     # KPI tiles
     tiles = [k for k in a.kpis if k["key"] in ("records", "metric_total", "avg_per_record", "mom", "yoy", "t12m", "margin", "repeat_rate", "customers")][:8]
+    from .metrics_registry import metrics_registry_for
+    canonical = metrics_registry_for(ctx).get("canonical_revenue") or {}
+    if canonical.get("value") is not None:
+        from ..currency import money_text
+        tiles = [item for item in tiles if item.get("key") not in {"metric_total", "total_gmv"}]
+        tiles.insert(0, {
+            "key": "metric_total", "name": str(canonical.get("label") or "Primary Metric"),
+            "value": float(canonical["value"]),
+            "display": money_text(float(canonical["value"]), ctx.currency, decimals=2),
+            "unit": "amount", "definition": "Canonical full-population value from the metrics registry.",
+        })
+        tiles = tiles[:8]
     for i, k in enumerate(tiles):
         col = 1 + (i % 4) * 2
         row = r + (i // 4) * 3
@@ -418,8 +430,12 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
     live_values: dict[str, tuple[Any, str]] = {}
     numeric_values: dict[str, tuple[float, str]] = {}      # KPI -> (true numeric value, Excel number format)
     seen = set()
+    from .metrics_registry import metrics_registry_for
+    canonical = metrics_registry_for(ctx).get("canonical_revenue") or {}
     for k in ctx.analysis.kpis:
         if not include_headline_kpi(k):
+            continue
+        if k.get("key") in {"metric_total", "total_gmv"} and canonical.get("value") is not None:
             continue
         name = k["name"]
         # The KPI generator can emit the same headline metric under several keys
@@ -443,20 +459,20 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
     reconciliation = ctx.audit.get("dataset_reconciliation") or {}
     totals = reconciliation.get("metric_totals") or {}
     counts = reconciliation.get("row_counts") or {}
-    if totals.get("primary_revenue_value") is not None:
+    if canonical.get("value") is not None:
         rows.append({
-            "KPI": str(totals.get("primary_revenue_label") or "Primary Metric"),
-            "Value": f"{float(totals['primary_revenue_value']):,.2f}",
+            "KPI": str(canonical.get("label") or "Primary Metric"),
+            "Value": f"{float(canonical['value']):,.2f}",
             "Definition": "Canonical primary metric used across the dashboard, signoff, reports, presentation, and workbook.",
             "Formula": "Verified value from dataset reconciliation; no narrative estimate.",
             "Source columns": reconciliation.get("metric_column") or "Primary verified metric",
             "Grain": "Full eligible dataset",
         })
-        live_values[str(totals.get("primary_revenue_label") or "Primary Metric")] = (float(totals["primary_revenue_value"]), "SUM")
-        numeric_values[str(totals.get("primary_revenue_label") or "Primary Metric")] = (float(totals["primary_revenue_value"]), _currency_number_format(ctx))
+        live_values[str(canonical.get("label") or "Primary Metric")] = (float(canonical["value"]), "SUM")
+        numeric_values[str(canonical.get("label") or "Primary Metric")] = (float(canonical["value"]), _currency_number_format(ctx))
     if counts:
         rows.append({"KPI": "Raw ingested rows", "Value": f"{int(counts.get('raw_ingested_rows', 0)):,}", "Definition": "Rows read from all classified input sheets before deduplication and eligibility quarantine.", "Formula": "COUNT(*) at ingestion", "Source columns": "All source rows", "Grain": "Source row"})
-        rows.append({"KPI": "Exact duplicate rows removed", "Value": f"{int(counts.get('duplicate_rows_removed', 0)):,}", "Definition": "Cross-sheet plus within-sheet exact duplicate excess rows removed.", "Formula": f"{int(counts.get('cross_sheet_duplicate_rows_removed', 0)):,} cross-sheet + {int(counts.get('within_sheet_duplicate_rows_removed', 0)):,} within-sheet", "Source columns": "All business columns", "Grain": "Exact row"})
+        rows.append({"KPI": "Duplicate / overlap rows removed", "Value": f"{int(counts.get('duplicate_rows_removed', 0)):,}", "Definition": "Explicit primary-key duplicates plus exact cross-sheet overlap rows; unkeyed within-source repeated events are retained.", "Formula": f"{int(counts.get('cross_sheet_duplicate_rows_removed', 0)):,} cross-sheet + {int(counts.get('within_sheet_duplicate_rows_removed', 0)):,} explicit-key", "Source columns": "Explicit row key or all business columns across source sheets", "Grain": "Row"})
         rows.append({"KPI": "Business-rule quarantines", "Value": f"{int(counts.get('business_rule_quarantined_rows', 0)):,}", "Definition": "Unique rows excluded for configured cancellation, adjustment, or invalid-value rules.", "Formula": "COUNT(*) in quarantine audit", "Source columns": "Eligibility audit", "Grain": "Source row"})
         rows.append({"KPI": "Eligible rows analyzed", "Value": f"{int(counts.get('eligible_rows', 0)):,}", "Definition": "Full fact-table rows after deduplication and business-rule quarantine.", "Formula": "raw - duplicates - blank/sparse - quarantines", "Source columns": "Fact table", "Grain": "Fact row"})
     for key, label, definition, formula in (
@@ -518,6 +534,16 @@ def _trend(wb: Workbook, ctx: PackageContext) -> None:
     r = _title(ws, f"{label(f.metric)} Trend by {ts['grain_name']}",
                "Partial periods are shown but excluded from growth, trend and seasonality calculations (marked in the Partial column).")
     s = ts["series"].copy()
+    from .metrics_registry import metrics_registry_for
+    registered_periods = (metrics_registry_for(ctx).get("periods") or {}).get("values") or []
+    registered_by_period = {str(item.get("period")): item for item in registered_periods}
+    if registered_by_period and "value" in s.columns:
+        for period in s.index:
+            item = registered_by_period.get(str(period))
+            if item is not None:
+                s.loc[period, "value"] = item.get("value")
+                if "partial" in s.columns:
+                    s.loc[period, "partial"] = item.get("status") == "partial"
     s.index = [str(p) for p in s.index]
     s.index.name = "period"
     s = s.rename(columns={"value": f"{label(f.metric)}", "records": "records", "avg_per_record": "avg_per_record", "mom_pct": "change_vs_prior", "yoy_pct": "change_vs_year_ago", "ma3": "moving_avg_3"})
@@ -567,6 +593,22 @@ def _segments(wb: Workbook, ctx: PackageContext, used: set[str]) -> list[str]:
     names = []
     f = ctx.analysis.fields
     for s in ctx.analysis.segments:
+        from .metrics_registry import metrics_registry_for
+        country_shares = metrics_registry_for(ctx).get("country_shares") or {}
+        is_country_registry = country_shares.get("dimension") == s.get("dim") and bool(country_shares.get("values"))
+        if is_country_registry:
+            current = s["table"].copy()
+            registered = [item for item in country_shares["values"] if item.get("label") in current.index][:20]
+            if registered:
+                current = current.loc[[item["label"] for item in registered]].copy()
+                current["value"] = [float(item.get("value") or 0) for item in registered]
+                current["share"] = [float(item.get("share_pct") or 0) / 100 for item in registered]
+                current["cum_share"] = current["share"].cumsum()
+                s = {
+                    **s, "table": current,
+                    "top1_share": float(registered[0].get("share_pct") or 0) / 100,
+                    "top3_share": sum(float(item.get("share_pct") or 0) for item in registered[:3]) / 100,
+                }
         name = _safe_sheet(f"Seg_{label(s['dim'])}", used)
         names.append(name)
         ws = wb.create_sheet(name)
@@ -577,6 +619,10 @@ def _segments(wb: Workbook, ctx: PackageContext, used: set[str]) -> list[str]:
         t = t[["value", "records", "share", "cum_share", "avg_per_record", "index_vs_avg"]]
         t.columns = [f"{label(f.metric)} ({agg})", "records", "share", "cumulative_share", "avg_per_record", "index_vs_avg"]
         first, last = _write_df(ws, t, r, index=True, pct_cols={"share", "cumulative_share"}, int_cols={"records"})
+        if is_country_registry:
+            for row_index in range(first, last + 1):
+                ws.cell(row=row_index, column=4).number_format = "0.00%"
+                ws.cell(row=row_index, column=5).number_format = "0.00%"
         ws.conditional_formatting.add(f"D{first}:D{last}", DataBarRule(start_type="num", start_value=0, end_type="num", end_value=1, color=BLUE))
         ws.conditional_formatting.add(f"G{first}:G{last}", ColorScaleRule(start_type="num", start_value=0.5, start_color="FED7D7", mid_type="num", mid_value=1, mid_color="FFFFFF", end_type="num", end_value=1.5, end_color="C6F6D5"))
         rows_plot = last - (1 if str(t.index[-1]).startswith("Other") else 0)
@@ -596,7 +642,8 @@ def _segments(wb: Workbook, ctx: PackageContext, used: set[str]) -> list[str]:
         rr = last + 2
         facts = []
         if s.get("top1_share") is not None:
-            facts.append(f"Concentration: top segment {fmt_pct(s['top1_share'], 0)}, top 3 {fmt_pct(s['top3_share'], 0)}, HHI {s['hhi']:.3f}, {s['n_for_80pct']} segment(s) reach 80%.")
+            share_digits = 2 if is_country_registry else 0
+            facts.append(f"Concentration: top segment {fmt_pct(s['top1_share'], share_digits)}, top 3 {fmt_pct(s['top3_share'], share_digits)}, HHI {s['hhi']:.3f}, {s['n_for_80pct']} segment(s) reach 80%.")
         te = s.get("test")
         if te:
             facts.append(f"{te['name']}: H={te['statistic']:.1f}, p={te['p_value']:.3g}, ε²={te['effect_size_epsilon2']:.3f} -> {te['effect']} effect across {te['groups']} groups (n={te['n']:,}).")
@@ -1316,15 +1363,73 @@ def _sample(wb: Workbook, ctx: PackageContext) -> None:
     _print_setup(ws)
 
 
+def _metrics_registry_sheet(wb: Workbook, ctx: PackageContext) -> None:
+    from .metrics_registry import metrics_registry_for
+    registry = metrics_registry_for(ctx)
+    ws = wb.create_sheet("Metrics_Registry")
+    _tab(ws, NAVY)
+    r = _title(ws, "Canonical Metrics Registry", "Full-population values shared by the dashboard, reports, presentation, and QA gate.")
+    rows: list[dict[str, Any]] = []
+    canonical = registry.get("canonical_revenue") or {}
+    rows.append({
+        "Metric": "Canonical revenue",
+        "Label / period": canonical.get("label"),
+        "Value": canonical.get("value"),
+        "Share %": None,
+        "Status": "Canonical",
+        "Running total": None,
+        "Note": f"Source column: {canonical.get('source_column') or 'n/a'}; aggregation: {canonical.get('aggregation') or 'n/a'}.",
+    })
+    country = registry.get("country_shares") or {}
+    for item in country.get("values") or []:
+        rows.append({
+            "Metric": f"Country share ({country.get('dimension') or 'country'})",
+            "Label / period": item.get("label"), "Value": item.get("value"),
+            "Share %": item.get("share_pct"), "Status": "Full-population denominator",
+            "Running total": None, "Note": f"Denominator: {country.get('denominator')}.",
+        })
+    for item in country.get("reconciliation_adjustments") or []:
+        rows.append({
+            "Metric": "Country share reconciliation adjustment",
+            "Label / period": item.get("label"), "Value": item.get("value"),
+            "Share %": None, "Status": "Unattributed bridge adjustment",
+            "Running total": country.get("reconciled_total"), "Note": item.get("reason"),
+        })
+    periods = registry.get("periods") or {}
+    for item in periods.get("values") or []:
+        rows.append({
+            "Metric": "Reporting period", "Label / period": item.get("label"),
+            "Value": item.get("value"), "Share %": None, "Status": item.get("status"),
+            "Running total": None, "Note": "Period status comes from the canonical time-series registry.",
+        })
+    bridge = registry.get("revenue_bridge") or {}
+    for item in bridge.get("steps") or []:
+        rows.append({
+            "Metric": "Revenue bridge", "Label / period": item.get("label"),
+            "Value": item.get("amount"), "Share %": None, "Status": item.get("kind"),
+            "Running total": item.get("running_total"), "Note": item.get("note"),
+        })
+    frame = pd.DataFrame(rows, columns=["Metric", "Label / period", "Value", "Share %", "Status", "Running total", "Note"])
+    first, last = _write_df(ws, frame, r, pct_cols={"Share %"}, wrap_cols={"Note", "Label / period"}, max_width=55)
+    for index in range(len(frame)):
+        for column in (3, 6):
+            ws.cell(row=first + index, column=column).number_format = "#,##0.00"
+        ws.cell(row=first + index, column=4).number_format = '0.00"%"'
+        ws.row_dimensions[first + index].height = 30
+    _freeze(ws, f"A{r + 1}", f"A{r}:{get_column_letter(frame.shape[1])}{last}")
+    _print_setup(ws)
+
+
 def build_workbook(path: Path, ctx: PackageContext) -> Path:
     wb = Workbook()
     wb.remove(wb.active)
-    used: set[str] = {"Cover", "Executive_Summary", "KPI_Summary", "Trend", "Crosstab", "Correlation", "Distribution", "Customers", "Insights",
+    used: set[str] = {"Cover", "Executive_Summary", "KPI_Summary", "Metrics_Registry", "Trend", "Crosstab", "Correlation", "Distribution", "Customers", "Insights",
                       "Recommendations", "DQ_Scorecard", "Column_Quality", "Cleaning_Log", "Issues_Register", "Data_Dictionary",
                       "Reconciliation", "Assumptions", "Clean_Data_Sample", "Whale_vs_Core_Split", "Cohort_Retention", "Basket_Analysis", "Recurring_Revenue_Bridge",
                       "Target_Event_Rates", "Cramers_V_Associations", "Risk_Decile_Lift"}
     _exec_summary(wb, ctx)
     _kpis(wb, ctx)
+    _metrics_registry_sheet(wb, ctx)
     _trend(wb, ctx)
     seg_names = _segments(wb, ctx, used)
     prod_sheet = _top_products(wb, ctx)
@@ -1342,6 +1447,7 @@ def build_workbook(path: Path, ctx: PackageContext) -> Path:
     desc = {
         "Executive_Summary": "One-page summary: headline KPIs, key findings, data-quality status and prioritised actions.",
         "KPI_Summary": "Every KPI with definition, formula and source column.",
+        "Metrics_Registry": "Canonical headline revenue, country shares, period status, and signed revenue bridge.",
         "Trend": "Time series with growth rates, moving average, anomalies and seasonality.",
         "Crosstab": "Two-way heat-map of the primary measure across the top two dimensions.",
         "Correlation": "Pearson/Spearman correlation matrix and strongest pairs.",

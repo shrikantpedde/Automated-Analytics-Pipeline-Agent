@@ -1,11 +1,60 @@
 from __future__ import annotations
 
 import os
+import re
+import logging
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+logger = logging.getLogger(__name__)
+
+
+def available_memory_bytes() -> int | None:
+    """Return the effective container memory limit, falling back to system RAM."""
+    for limit_path in (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        try:
+            raw = limit_path.read_text(encoding="ascii").strip()
+            if raw.casefold() == "max":
+                continue
+            value = int(raw)
+            # cgroup v1 reports a very large sentinel for an unlimited limit.
+            if 0 < value < (1 << 60):
+                return value
+        except (OSError, ValueError):
+            continue
+    try:
+        import psutil
+
+        value = int(psutil.virtual_memory().total)
+        if value > 0:
+            return value
+    except (ImportError, OSError, AttributeError):
+        pass
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def default_duckdb_memory_limit() -> str:
+    """Use at most 60% of the effective host/container RAM for DuckDB."""
+    total = available_memory_bytes()
+    if total is None:
+        return "1GB"
+    mebibytes = max(1, int(total * 0.60 / (1024**2)))
+    return f"{mebibytes}MB"
+
+
+def duckdb_memory_limit_is_explicit(value: str | None) -> bool:
+    """Validate a DuckDB memory quantity before passing it to SQL."""
+    return bool(value and re.fullmatch(r"\s*\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)\s*", value, re.I))
 
 
 class Settings(BaseSettings):
@@ -36,6 +85,11 @@ class Settings(BaseSettings):
     llm_model: str = Field(default="", validate_default=True)
     llm_timeout_seconds: int = Field(default=30, ge=1)
     llm_max_retries: int = Field(default=2, ge=0)
+    llm_cooldown_rate_limit_seconds: int = Field(default=60, ge=0, le=3600)
+    llm_cooldown_quota_seconds: int = Field(default=900, ge=0, le=86400)
+    llm_cooldown_auth_seconds: int = Field(default=300, ge=0, le=3600)
+    llm_cooldown_missing_model_seconds: int = Field(default=300, ge=0, le=3600)
+    llm_cooldown_transient_seconds: int = Field(default=30, ge=0, le=1800)
     llm_base_url: str = "http://localhost:11434/v1"
     llm_api_key: str = "local"
 
@@ -70,7 +124,7 @@ class Settings(BaseSettings):
     large_file_threshold_mb: int = Field(default=64, ge=1)
 
     # DuckDB Configuration
-    duckdb_memory_limit: str = "4GB"
+    duckdb_memory_limit: str = Field(default_factory=default_duckdb_memory_limit)
     duckdb_temp_directory: str = "work/duckdb_tmp"
 
     # Email Configuration
@@ -91,7 +145,9 @@ class Settings(BaseSettings):
         if info.data.get("llm_provider") == "gemini" and model in {
             "", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.0-flash",
         }:
-            return "gemini-3.8-flash"
+            normalized = "gemini-3.8-flash"
+            logger.info("Normalized Gemini model ID %r to %r", model or "(default)", normalized)
+            return normalized
         return model
 
     @field_validator("groq_model", mode="before")
@@ -99,7 +155,9 @@ class Settings(BaseSettings):
     def normalize_groq_model(cls, value: str | None) -> str:
         model = str(value or "").strip()
         if model in {"", "llama-3.3-70b-versatile"}:
-            return "openai/gpt-oss-20b"
+            normalized = "openai/gpt-oss-20b"
+            logger.info("Normalized Groq model ID %r to %r", model or "(default)", normalized)
+            return normalized
         return model
 
     @field_validator("llm_provider")
@@ -127,9 +185,10 @@ class Settings(BaseSettings):
     @field_validator("duckdb_memory_limit")
     @classmethod
     def validate_memory_limit(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("DUCKDB_MEMORY_LIMIT cannot be empty")
-        return v.strip()
+        value = v.strip()
+        if not duckdb_memory_limit_is_explicit(value):
+            raise ValueError("DUCKDB_MEMORY_LIMIT must be a size such as 512MB or 4GB")
+        return value
 
     @field_validator("duckdb_temp_directory")
     @classmethod

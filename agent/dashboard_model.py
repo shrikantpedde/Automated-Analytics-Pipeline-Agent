@@ -32,6 +32,7 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
     "required": [
         "available", "run_id", "reason", "meta", "cube", "period_bounds", "dim_keys",
         "date_key", "currency", "currency_code", "currency_symbol", "kpi_definitions", "records", "governance",
+        "metrics_registry",
     ],
     "additionalProperties": False,
     "properties": {
@@ -60,12 +61,13 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
         "cube": {
             "type": "object",
             "required": [
-                "periods", "partial", "dims", "rows", "undated_rows", "missing_date_rows",
+                "periods", "period_labels", "partial", "dims", "rows", "undated_rows", "missing_date_rows",
                 "all_time_value", "all_time_rows", "order_unique", "grain", "has_time",
             ],
             "additionalProperties": False,
             "properties": {
                 "periods": {"type": "array", "items": {"type": "string"}},
+                "period_labels": {"type": "array", "items": {"type": "string"}},
                 "partial": {"type": "array", "items": {"type": "boolean"}},
                 "dims": {
                     "type": "array",
@@ -99,6 +101,7 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
         },
         "dim_keys": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
         "date_key": {"type": ["string", "null"]},
+        "metrics_registry": {"type": ["object", "null"]},
         "currency_code": {"type": "string", "pattern": "^[A-Z]{3}$"},
         "currency_symbol": {"type": "string"},
         "currency": {
@@ -179,7 +182,7 @@ def validate_dashboard_model(model: dict[str, Any]) -> dict[str, Any]:
 
     cube = model["cube"]
     dims = len(cube["dims"])
-    if len(cube["periods"]) != len(cube["partial"]) or len(cube["periods"]) != len(model["period_bounds"]):
+    if len(cube["periods"]) != len(cube["period_labels"]) or len(cube["periods"]) != len(cube["partial"]) or len(cube["periods"]) != len(model["period_bounds"]):
         raise ValueError("dashboard-model period arrays have inconsistent lengths")
     if any(len(row) != dims + 4 for row in cube["rows"]):
         raise ValueError("dashboard-model dated cube row width does not match its dimensions")
@@ -199,13 +202,14 @@ def _unavailable_model(run_id: str, reason: str) -> dict[str, Any]:
         "reason": reason,
         "meta": {"metric": "Records", "agg": "count"},
         "cube": {
-            "periods": [], "partial": [], "dims": [], "rows": [], "undated_rows": [],
+            "periods": [], "period_labels": [], "partial": [], "dims": [], "rows": [], "undated_rows": [],
             "missing_date_rows": 0, "all_time_value": None, "all_time_rows": 0,
             "order_unique": False, "grain": "Period", "has_time": False,
         },
         "period_bounds": [],
         "dim_keys": {},
         "date_key": None,
+        "metrics_registry": None,
         "currency": None,
         "currency_code": "USD",
         "currency_symbol": "$",
@@ -301,16 +305,21 @@ def _records(payload: dict[str, Any], limit: int) -> dict[str, Any]:
 def _cube_from_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """Rebuild a bounded cube from the portable dashboard payload when HTML is missing."""
     rollup = payload.get("rollup")
+    metrics_registry = payload.get("metrics_registry") if isinstance(payload.get("metrics_registry"), dict) else {}
     if isinstance(rollup, dict) and isinstance(rollup.get("rows"), list) and isinstance(rollup.get("undated_rows"), list):
+        cube = dict(rollup)
+        cube.setdefault("period_labels", list(cube.get("periods") or []))
+        cube.setdefault("partial", [False] * len(cube.get("periods") or []))
         metadata = payload.get("metadata") or {}
         primary = next((item for item in (payload.get("kpis") or [])
                         if isinstance(item, dict) and item.get("key") == "primary_metric"), {})
         total_rows = int(rollup.get("all_time_rows") or metadata.get("row_count_clean") or 0)
-        metric_value = rollup.get("all_time_value")
+        canonical = metrics_registry.get("canonical_revenue") or {}
+        metric_value = canonical.get("value", rollup.get("all_time_value"))
         if metric_value is None:
             metric_value = primary.get("value")
         agg = primary.get("aggregation") if primary.get("aggregation") in {"sum", "mean", "count"} else "count"
-        metric_label = str(primary.get("label") or ("Records" if agg == "count" else "Measure"))
+        metric_label = str(canonical.get("label") or primary.get("label") or ("Records" if agg == "count" else "Measure"))
         meta = {
             "metric": metric_label,
             "agg": agg,
@@ -322,7 +331,7 @@ def _cube_from_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[st
             "row_unit": "row",
             "source_rows": int(metadata.get("row_count_raw") or total_rows),
         }
-        return {"cube": rollup, "meta": meta}
+        return {"cube": cube, "meta": meta}
 
     records = payload.get("records")
     filters = payload.get("filters")
@@ -345,6 +354,11 @@ def _cube_from_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[st
     agg = primary.get("aggregation") if primary.get("aggregation") in {"sum", "mean", "count"} else "count"
     metric_label = str(primary.get("label") or ("Records" if agg == "count" else metric_key))
     kpi_value = primary.get("value")
+    canonical = metrics_registry.get("canonical_revenue") or {}
+    if canonical.get("value") is not None:
+        kpi_value = canonical.get("value")
+    if canonical.get("label"):
+        metric_label = str(canonical.get("label"))
 
     dim_values: list[list[str]] = []
     for dim in dimensions:
@@ -352,13 +366,22 @@ def _cube_from_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[st
         dim_values.append([str(value) for value in values])
 
     periods: list[str] = []
+    period_labels: list[str] = []
+    registry_periods = (metrics_registry.get("periods") or {}).get("values") or []
     period_by_record: list[str | None] = []
     if date_key:
+        grain = str((metrics_registry.get("periods") or {}).get("grain") or "Month").casefold()
+        period_frequency = next((freq for name, freq in (
+            ("day", "D"), ("week", "W"), ("month", "M"), ("quarter", "Q"), ("year", "Y")
+        ) if name in grain), "M")
         for record in records:
             raw = record.get(date_key) if isinstance(record, dict) else None
             stamp = pd.to_datetime(raw, errors="coerce", utc=True)
-            period_by_record.append(None if pd.isna(stamp) else str(stamp.tz_convert(None).to_period("M")))
-        periods = sorted({value for value in period_by_record if value is not None})
+            period_by_record.append(None if pd.isna(stamp) else str(stamp.tz_convert(None).to_period(period_frequency)))
+        periods = [str(item.get("period")) for item in registry_periods if item.get("period")] or sorted({value for value in period_by_record if value is not None})
+        period_labels = [str(item.get("label") or item.get("period")) for item in registry_periods if item.get("period")]
+        if len(period_labels) != len(periods):
+            period_labels = periods[:]
     else:
         period_by_record = [None] * len(records)
     period_index = {value: index for index, value in enumerate(periods)}
@@ -393,7 +416,7 @@ def _cube_from_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[st
                 dim_values[dim_index].append(value_text)
             bucket.append(dim_indices[dim_index][value_text])
         period = period_by_record[index] if index < len(period_by_record) else None
-        if period is None:
+        if period is None or period not in period_index:
             missing_date += 1
             add(undated, tuple(bucket), record)
         else:
@@ -401,7 +424,8 @@ def _cube_from_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[st
 
     cube = {
         "periods": periods,
-        "partial": [False] * len(periods),
+        "period_labels": period_labels or periods[:],
+        "partial": [item.get("status") == "partial" for item in registry_periods] if len(registry_periods) == len(periods) else [False] * len(periods),
         "dims": [
             {"key": str(dim["key"]), "label": str(dim.get("label") or dim["key"]), "values": values}
             for dim, values in zip(dimensions, dim_values)
@@ -518,6 +542,7 @@ def load_dashboard_model(
         "period_bounds": _period_bounds([str(p) for p in cube.get("periods") or []]),
         "dim_keys": dim_keys,
         "date_key": filters.get("date_field"),
+        "metrics_registry": payload.get("metrics_registry") if isinstance(payload.get("metrics_registry"), dict) else None,
         "currency": currency,
         "currency_code": currency["code"],
         "currency_symbol": currency["symbol"],

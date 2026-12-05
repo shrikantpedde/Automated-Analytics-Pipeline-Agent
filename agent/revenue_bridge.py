@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-TOL = 0.05
+TOL = 0.005
 
 
 def _f(value: Any) -> float | None:
@@ -43,7 +43,8 @@ def build_revenue_bridge(totals: dict[str, Any]) -> dict[str, Any]:
     complete = None not in (raw, dedup, quarantined, nm_gross)
     if complete:
         add("raw", "Raw source total", raw, "total", "Quantity x price over every ingested row")
-        add("duplicates", "Exact duplicate rows removed", dedup - raw, "delta", "Rows identical on every column")
+        add("duplicates", "Explicit-key / cross-sheet overlap rows removed", dedup - raw, "delta",
+            "Only explicit row-key duplicates and exact cross-sheet overlaps are removed; repeated rows within one source are retained")
         add("ineligible", "Ineligible rows removed", -quarantined, "delta",
             "Cancellations/credits, zero or negative price, non-product lines (their signed value is taken out)")
         add("charges", "Non-merchandise lines (reported separately)", -nm_gross, "delta",
@@ -51,7 +52,7 @@ def build_revenue_bridge(totals: dict[str, Any]) -> dict[str, Any]:
         gross_step_total = running
     else:
         gross_step_total = gross
-    add("gross", "Gross merchandise sales", gross, "total", "Sale lines that passed eligibility")
+        add("gross", "Gross Merchandise Sales", gross, "total", "Sale lines that passed eligibility")
     add("matched", "Matched returns / cancellations", -matched, "delta", "Reversals traced to an earlier sale")
     add("unmatched", "Unmatched merchandise credits", -unmatched, "delta", "Merchandise reversals with no sale in the data")
     add("net", label, net, "total", "Canonical revenue used in every deliverable")

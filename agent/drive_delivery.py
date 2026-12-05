@@ -304,27 +304,40 @@ def upload_and_share_run(
             drive_folder_url=folder_url,
         )
 
-    # The user explicitly chose link-based access so recipients without Google
-    # accounts can open the large-run bundle. Do not create per-user invites or
-    # attempt to delete inherited permissions on failure.
+    public_link = os.getenv("DATAPILOT_DRIVE_PUBLIC_LINK", "").strip().casefold() in {"1", "true", "yes"}
     try:
-        notify("drive_share", 0, 1, "Enabling viewer access for anyone with the link…")
-        service.permissions().create(
-            fileId=folder_id,
-            body={
-                "type": "anyone",
-                "role": "reader",
-                "allowFileDiscovery": False,
-            },
-            fields="id",
-        ).execute(num_retries=3)
-        notify("drive_share", 1, 1, "Anyone with the link can view the Drive folder")
+        if public_link:
+            notify("drive_share", 0, 1, "Enabling public viewer access by server configuration…")
+            service.permissions().create(
+                fileId=folder_id,
+                body={
+                    "type": "anyone",
+                    "role": "reader",
+                    "allowFileDiscovery": False,
+                },
+                fields="id",
+            ).execute(num_retries=3)
+            notify("drive_share", 1, 1, "The Drive folder is viewable by anyone with its link")
+        else:
+            for index, address in enumerate(recipients, start=1):
+                service.permissions().create(
+                    fileId=folder_id,
+                    body={
+                        "type": "user",
+                        "role": "reader",
+                        "emailAddress": address,
+                    },
+                    sendNotificationEmail=False,
+                    fields="id",
+                ).execute(num_retries=3)
+                notify("drive_share", index, len(recipients), f"Granted folder access to {index}/{len(recipients)} recipients")
     except Exception as exc:
         folder_url = folder.get("webViewLink") or f"https://drive.google.com/drive/folders/{folder_id}"
+        action = "public link access" if public_link else "recipient-only access"
         raise DriveDeliveryError(
-            f"All {len(paths)} output files were uploaded, but Google Drive could not enable "
-            f"'Anyone with the link' viewer access. Check your Drive sharing policy. "
-            f"The uploaded folder is at {folder_url}. Details: {type(exc).__name__}: {exc}",
+            f"All {len(paths)} output files were uploaded, but Google Drive could not configure {action}. "
+            f"Check your Drive sharing policy. The uploaded folder is at {folder_url}. "
+            f"Details: {type(exc).__name__}: {exc}",
             drive_folder_url=folder_url,
         ) from exc
 
@@ -344,8 +357,8 @@ def upload_and_share_run(
         "files": uploaded,
         "file_count": len(uploaded),
         "total_bytes": sum(record[2] for record in uploaded_records),
-        "shared_with": "anyone with the link",
+        "shared_with": "anyone with the link" if public_link else "listed recipients",
         "shared_with_recipients": recipients,
-        "sharing": "anyone_with_link_reader",
+        "sharing": "anyone_with_link_reader" if public_link else "restricted_recipient_readers",
         "upload_workers": workers,
     }

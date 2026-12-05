@@ -11,6 +11,7 @@ import {
 } from "recharts";
 import ReactMarkdown from "react-markdown";
 import ExecutiveDashboard from "./dashboard/ExecutiveDashboard";
+import type { MetricsRegistry } from "./dashboard/types";
 import remarkGfm from "remark-gfm";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { Badge, Button, Card, ProgressBar } from "./components/ui";
@@ -210,6 +211,7 @@ type DashboardData = {
 type DashboardPayloadRecord = Record<string, string | number | boolean | null>;
 type DashboardRollup = {
   periods: string[];
+  period_labels: string[];
   partial: boolean[];
   dims: Array<{ key: string; label: string; values: string[] }>;
   rows: number[][];
@@ -227,6 +229,7 @@ type DashboardPayload = {
     dataset_version: string;
     row_count_raw: number;
     row_count_clean: number;
+    cleaned_column_count: number;
     data_source: string;
     currency_code: string;
     currency_symbol: string;
@@ -265,6 +268,7 @@ type DashboardPayload = {
     matrix_pairs?: Array<{ x: string; y: string; value: number }>;
   }>;
   records: DashboardPayloadRecord[];
+  metrics_registry: MetricsRegistry;
   rollup?: DashboardRollup;
 };
 
@@ -272,7 +276,7 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const payload = value as Record<string, unknown>;
   const keys = Object.keys(payload).sort();
-  if (!["charts,filters,kpis,metadata,records", "charts,filters,kpis,metadata,records,rollup"].includes(keys.join(","))) return false;
+  if (!["charts,filters,kpis,metadata,metrics_registry,records", "charts,filters,kpis,metadata,metrics_registry,records,rollup"].includes(keys.join(","))) return false;
   const metadata = payload.metadata as Record<string, unknown> | null;
   const filters = payload.filters as Record<string, unknown> | null;
   const keyPattern = /^[a-z][a-z0-9_]*$/;
@@ -283,11 +287,12 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
     Object.keys(item).sort().join(",") === expected.slice().sort().join(",");
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)
     || !filters || typeof filters !== "object" || Array.isArray(filters)) return false;
-  if (!exactKeys(metadata, ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "data_source", "currency_code", "currency_symbol", "primary_revenue_label", "primary_revenue_value", "kpi_definitions", "caveats"])
+  if (!exactKeys(metadata, ["generated_at", "dataset_version", "row_count_raw", "row_count_clean", "cleaned_column_count", "data_source", "currency_code", "currency_symbol", "primary_revenue_label", "primary_revenue_value", "kpi_definitions", "caveats"])
     || typeof metadata.generated_at !== "string" || !Number.isFinite(Date.parse(metadata.generated_at))
     || typeof metadata.dataset_version !== "string"
     || !Number.isInteger(metadata.row_count_raw) || Number(metadata.row_count_raw) < 0
     || !Number.isInteger(metadata.row_count_clean) || Number(metadata.row_count_clean) < 0
+    || !Number.isInteger(metadata.cleaned_column_count) || Number(metadata.cleaned_column_count) < 0
     || typeof metadata.data_source !== "string"
     || typeof metadata.currency_code !== "string" || !/^[A-Z]{3}$/.test(metadata.currency_code)
     || typeof metadata.currency_symbol !== "string"
@@ -337,8 +342,9 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
   if (payload.rollup !== undefined) {
     if (!payload.rollup || typeof payload.rollup !== "object" || Array.isArray(payload.rollup)) return false;
     const rollup = payload.rollup as Record<string, unknown>;
-    const rollupKeys = ["periods", "partial", "dims", "rows", "undated_rows", "missing_date_rows", "all_time_value", "all_time_rows", "order_unique", "grain", "has_time"];
-    if (!exactKeys(rollup, rollupKeys) || !stringArray(rollup.periods)
+    const rollupKeys = ["periods", "period_labels", "partial", "dims", "rows", "undated_rows", "missing_date_rows", "all_time_value", "all_time_rows", "order_unique", "grain", "has_time"];
+    if (!exactKeys(rollup, rollupKeys) || !stringArray(rollup.periods) || !stringArray(rollup.period_labels)
+      || rollup.period_labels.length !== rollup.periods.length
       || !Array.isArray(rollup.partial) || !rollup.partial.every((item) => typeof item === "boolean")
       || !Array.isArray(rollup.dims) || !Array.isArray(rollup.rows) || !Array.isArray(rollup.undated_rows)
       || !rollup.rows.every(numberArray) || !rollup.undated_rows.every(numberArray)
@@ -352,6 +358,17 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
         && typeof dim.key === "string" && typeof dim.label === "string" && stringArray(dim.values);
     })) return false;
   }
+  const registry = payload.metrics_registry as Record<string, unknown> | null;
+  const canonical = registry && typeof registry === "object" && !Array.isArray(registry)
+    ? registry.canonical_revenue as Record<string, unknown> | null
+    : null;
+  if (!registry || typeof registry !== "object" || Array.isArray(registry)
+    || !canonical || typeof canonical !== "object" || Array.isArray(canonical)
+    || typeof canonical.label !== "string" || !numberOrNull(canonical.value)) return false;
+  if (metadata.primary_revenue_label !== canonical.label
+    || !numberOrNull(metadata.primary_revenue_value)
+    || (metadata.primary_revenue_value !== null && canonical.value !== null
+      && Math.round(Number(metadata.primary_revenue_value) * 100) !== Math.round(Number(canonical.value) * 100))) return false;
   if (!Array.isArray(payload.records)) return false;
   return payload.records.every((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
@@ -523,6 +540,8 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const jobPollTimersRef = useRef<Set<number>>(new Set());
+  const jobPollControllersRef = useRef<Set<AbortController>>(new Set());
+  const analysisXhrRef = useRef<XMLHttpRequest | null>(null);
   const scheduleJobPoll = useCallback((callback: () => void) => {
     const timer = window.setTimeout(() => {
       jobPollTimersRef.current.delete(timer);
@@ -533,6 +552,10 @@ export default function App() {
   const clearJobPolls = useCallback(() => {
     jobPollTimersRef.current.forEach((timer) => window.clearTimeout(timer));
     jobPollTimersRef.current.clear();
+    jobPollControllersRef.current.forEach((controller) => controller.abort());
+    jobPollControllersRef.current.clear();
+    analysisXhrRef.current?.abort();
+    analysisXhrRef.current = null;
   }, []);
 
   useEffect(() => () => clearJobPolls(), [clearJobPolls]);
@@ -629,10 +652,6 @@ export default function App() {
       setError("An upload or analysis is already running. Wait for it to finish before adding more files.");
       return;
     }
-    if (incoming.some((file) => [".pkl", ".pickle"].includes(ext(file.name)))) {
-      setError("Pickle files are disabled for safety. Convert them to CSV or Parquet before uploading.");
-      return;
-    }
     const accepted = incoming.filter((file) => supported.split(",").some((suffix) => localPath(file as LocalFile).toLowerCase().endsWith(suffix)));
     if (incoming.length && accepted.length === 0) {
       setError("No supported data files found. Choose a folder with supported tables or upload a .zip archive.");
@@ -717,27 +736,31 @@ export default function App() {
     files.forEach((file) => form.append("files", file, localPath(file)));
     form.append("memory_limit", "2GB");
     form.append("use_ai", "true");
-    form.append("allow_pickle", "false");
 
     const refreshCompletedRun = async (jobId: string, runId: string) => {
+      const controller = new AbortController();
+      jobPollControllersRef.current.add(controller);
       try {
-        const status = await api<{ exports_status?: string }>("/api/jobs/" + jobId);
+        const status = await api<{ exports_status?: string }>("/api/jobs/" + jobId, { signal: controller.signal }, 10000);
         const exportState = status.exports_status === "ready" ? "completed" : status.exports_status;
         if (exportState === "completed" || exportState === "failed") {
-          clearJobPolls();
-          const refreshed = await api<Run>("/api/runs/" + encodeURIComponent(runId));
+          const refreshed = await api<Run>("/api/runs/" + encodeURIComponent(runId), { signal: controller.signal }, 10000);
           setRun((current) => current?.run_id === runId ? { ...refreshed, exports_status: exportState } : current);
         } else if (exportState === "pending" || exportState === "running" || exportState === "building") {
           scheduleJobPoll(() => void refreshCompletedRun(jobId, runId));
         }
       } catch {
         // Core analysis remains available; artifact refresh is best-effort after server restarts.
+      } finally {
+        jobPollControllersRef.current.delete(controller);
       }
     };
 
     const poll = async (jobId: string) => {
+      const controller = new AbortController();
+      jobPollControllersRef.current.add(controller);
       try {
-        const job = await api<{ status: string; phase?: string; message: string; result?: Run; exports_status?: string }>("/api/jobs/" + jobId);
+        const job = await api<{ status: string; phase?: string; message: string; result?: Run; exports_status?: string }>("/api/jobs/" + jobId, { signal: controller.signal }, 10000);
         setRunMessage(job.message);
         if (job.status === "completed" && job.result) {
           clearJobPolls();
@@ -764,44 +787,37 @@ export default function App() {
         }
         scheduleJobPoll(() => void poll(jobId));
       } catch (failure) {
-        // Server may have restarted (uvicorn --reload). Try loading the latest run from /api/runs.
-        try {
-          const data = await api<{ runs: Array<{ run_id: string; created_at: string }> }>("/api/runs");
-          if (data.runs && data.runs.length > 0) {
-            const latest = data.runs[0];
-            const recovered = await api<Run>("/api/runs/" + encodeURIComponent(latest.run_id));
-            setRun(recovered);
-            setPreview(null);
-            setPreviewFile("");
-            setPreviewPage(1);
-            setFiles([]);
-            setActiveFileIndex(0);
-            setShowUpload(false);
-            setView("overview");
-            setBusy(false);
-            return;
-          }
-        } catch {
-          // Both paths failed — show the original error
-        }
         setError(failure instanceof Error ? failure.message : "Could not read the run status.");
         clearJobPolls();
         setBusy(false);
+      } finally {
+        jobPollControllersRef.current.delete(controller);
       }
     };
 
     const xhr = new XMLHttpRequest();
+    analysisXhrRef.current = xhr;
     xhr.open("POST", apiUrl("/api/runs"));
+    xhr.timeout = 120000;
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) setUploadPct(Math.round(event.loaded / event.total * 100));
     };
     xhr.onerror = () => {
+      analysisXhrRef.current = null;
       setError("Could not reach the analysis API. Verify VITE_API_URL and confirm the backend is available.");
       setBusy(false);
       setUploading(false);
       setUploadPct(null);
     };
+    xhr.ontimeout = () => {
+      setError("The upload request timed out. Check the backend and retry the analysis.");
+      setBusy(false);
+      setUploading(false);
+      setUploadPct(null);
+      analysisXhrRef.current = null;
+    };
     xhr.onload = () => {
+      analysisXhrRef.current = null;
       let response: { job_id?: string; detail?: string };
       try { response = JSON.parse(xhr.responseText || "{}") as { job_id?: string; detail?: string }; }
       catch { response = {}; }
@@ -845,6 +861,8 @@ export default function App() {
       });
 
       const poll = async () => {
+        const controller = new AbortController();
+        jobPollControllersRef.current.add(controller);
         try {
           const job = await api<{
             status: string;
@@ -852,7 +870,7 @@ export default function App() {
             progress?: number;
             drive_folder_url?: string;
             result?: { drive_delivery?: { folder_url?: string } };
-          }>("/api/email-jobs/" + encodeURIComponent(started.job_id));
+          }>("/api/email-jobs/" + encodeURIComponent(started.job_id), { signal: controller.signal }, 10000);
 
           if (job.status === "completed") {
             setEmail({
@@ -867,9 +885,13 @@ export default function App() {
             return;
           }
           setEmail({ state: "sending", message: job.message, progress: job.progress ?? 40 });
-          window.setTimeout(poll, 1000);
+          scheduleJobPoll(() => void poll());
         } catch (failure) {
-          setEmail({ state: "error", message: failure instanceof Error ? failure.message : "Could not poll email delivery status." });
+          if (!controller.signal.aborted) {
+            setEmail({ state: "error", message: failure instanceof Error ? failure.message : "Could not poll email delivery status." });
+          }
+        } finally {
+          jobPollControllersRef.current.delete(controller);
         }
       };
       void poll();
@@ -3568,7 +3590,7 @@ function Deliverables({
           placeholder="user@example.com, user@example.com"
         />
         <small className="email-help">
-          <ShieldCheck size={13} /> Addresses are sent as BCC. Large runs use a Drive link that anyone holding it can open.
+          <ShieldCheck size={13} /> Addresses are sent as BCC. Large run files are shared with the listed recipients.
         </small>
 
         <Button
@@ -3802,7 +3824,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
       ) : isBinaryOffice ? (
         <p className="loading" role="status">PowerPoint files cannot be previewed in the browser. Use the download button to open the deck.</p>
       ) : isPdf ? (
-        <iframe className="pdf-preview" src={fileUrl(run.run_id, file.name) + "?inline=true"} title={"PDF preview: " + file.name} />
+        <iframe className="pdf-preview" sandbox="" src={fileUrl(run.run_id, file.name) + "?inline=true"} title={"PDF preview: " + file.name} />
       ) : isImage ? (
         <div className="image-preview">
           <img src={imageUrl(run.run_id, file.name)} alt={file.name} />

@@ -32,6 +32,9 @@ def _headline(ctx: PackageContext) -> str:
     """Generate dynamic executive narrative based on computed KPIs and insights."""
     a = ctx.analysis
     f = a.fields
+    from .metrics_registry import metrics_registry_for
+    metrics_registry = metrics_registry_for(ctx)
+    canonical_revenue = metrics_registry.get("canonical_revenue") or {}
 
     # Get authoritative totals from the full-table reconciliation context when available
     dataset_recon = (ctx.audit or {}).get("dataset_reconciliation") or {}
@@ -39,9 +42,9 @@ def _headline(ctx: PackageContext) -> str:
     row_counts = dataset_recon.get("row_counts") or {}
     entity_coverage = dataset_recon.get("entity_coverage") or {}
 
-    primary_revenue = metric_totals.get("primary_revenue_value")
+    primary_revenue = canonical_revenue.get("value", metric_totals.get("primary_revenue_value"))
     full_revenue = primary_revenue if primary_revenue is not None else metric_totals.get("all_eligible_revenue")
-    primary_label = str(metric_totals.get("primary_revenue_label") or (f"Primary Metric: {f.metric}" if f.metric else "Primary Metric"))
+    primary_label = str(canonical_revenue.get("label") or metric_totals.get("primary_revenue_label") or (f"Primary Metric: {f.metric}" if f.metric else "Primary Metric"))
     full_orders = entity_coverage.get("eligible_orders")
     full_customers = entity_coverage.get("distinct_identified_entities")
     full_rows = row_counts.get("eligible_rows", ctx.source_row_count)
@@ -300,6 +303,8 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         segment = segments[0]
         top_segments = segment["table"].head(10)
         if not top_segments.empty:
+            registry_country = (ctx.metrics_registry.get("country_shares") or {}).get("dimension") == segment.get("dim")
+            share_digits = 2 if registry_country else 1
             dim_title = label(segment["dim"])
             metric_col_title = label(a.fields.metric) if a.fields.metric else "Records"
             story.append(Paragraph(f"Top segments by {esc(dim_title)}", H2))
@@ -310,8 +315,8 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
             for value, row in top_segments.iterrows():
                 prows.append([
                     str(value), fmt_num(row.get("value")),
-                    f"{float(row.get('share', 0) or 0) * 100:.1f}%",
-                    f"{float(row.get('cum_share', 0) or 0) * 100:.1f}%",
+                    f"{float(row.get('share', 0) or 0) * 100:.{share_digits}f}%",
+                    f"{float(row.get('cum_share', 0) or 0) * 100:.{share_digits}f}%",
                 ])
             story.append(table(prows, [W * 0.43, W * 0.22, W * 0.16, W * 0.19]))
             story.append(Spacer(1, 6))
@@ -404,6 +409,8 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     if segments:
         segment = segments[0]
         dim_title = label(segment["dim"])
+        registry_country = (ctx.metrics_registry.get("country_shares") or {}).get("dimension") == segment.get("dim")
+        share_digits = 2 if registry_country else 1
         metric_col_title = label(a.fields.metric) if a.fields.metric else "Records"
         lines.extend([
             f"## Top segments by {dim_title}",
@@ -413,8 +420,8 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         for value, row in segment["table"].head(15).iterrows():
             lines.append(
                 f"| {value} | {fmt_num(row.get('value'))} | "
-                f"{float(row.get('share', 0) or 0) * 100:.1f}% | "
-                f"{float(row.get('cum_share', 0) or 0) * 100:.1f}% |"
+                f"{float(row.get('share', 0) or 0) * 100:.{share_digits}f}% | "
+                f"{float(row.get('cum_share', 0) or 0) * 100:.{share_digits}f}% |"
             )
         lines.append("")
 

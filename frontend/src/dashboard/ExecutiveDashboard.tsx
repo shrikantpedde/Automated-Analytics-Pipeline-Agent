@@ -193,11 +193,11 @@ function BreakdownBars({ model, rows, money, currencySymbol, colorIdx, onToggle 
             <button
               type="button" className={`xd-bar-row${r.selected ? " is-selected" : ""}${anySelected && !r.selected ? " is-dim" : ""}`}
               aria-pressed={r.selected} onClick={() => onToggle(r.idx)}
-              aria-label={`${r.label}: ${fmtExact(r.value, money, currencySymbol)}${r.share !== null ? `, ${fmtPct(r.share)} share` : ""}. ${r.selected ? "Selected; activate to remove filter." : "Activate to filter."}`}
+              aria-label={`${r.label}: ${fmtExact(r.value, money, currencySymbol)}${r.share !== null ? `, ${fmtPct(r.share, 2)} share` : ""}. ${r.selected ? "Selected; activate to remove filter." : "Activate to filter."}`}
             >
               <span className="xd-bar-label">{r.selected ? "✓ " : ""}{r.label === OTHER_LABEL ? "Other (grouped)" : r.label}</span>
               <span className="xd-bar-track"><span className="xd-bar-fill" style={{ width: `${width}%`, background: r.label === OTHER_LABEL ? "#999999" : color }} /></span>
-              <span className="xd-bar-value">{fmtCompact(r.value, money, currencySymbol)}{r.share !== null && <em>{fmtPct(r.share)}</em>}</span>
+              <span className="xd-bar-value">{fmtCompact(r.value, money, currencySymbol)}{r.share !== null && <em>{fmtPct(r.share, 2)}</em>}</span>
               <span className="xd-tip" role="tooltip">
                 <strong>{r.label}</strong>
                 <span>{model.meta.metric}: {fmtExact(r.value, money, currencySymbol)}</span>

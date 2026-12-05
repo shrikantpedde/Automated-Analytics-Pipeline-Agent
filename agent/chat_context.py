@@ -62,11 +62,6 @@ _SQL_TOKEN = re.compile(
     r"""(?P<word>[A-Za-z_][A-Za-z0-9_$]*)|(?P<punct>[(),.;])|(?P<other>\S)""",
     re.DOTALL,
 )
-_BLOCKED_SQL_WORDS = {
-    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "COPY", "ATTACH", "DETACH",
-    "PRAGMA", "CREATE", "CALL", "EXPORT", "IMPORT", "INSTALL", "LOAD", "SET",
-    "RESET", "USE", "VACUUM", "CHECKPOINT", "BEGIN", "COMMIT", "ROLLBACK",
-}
 _BLOCKED_SQL_FUNCTIONS = {
     "READ_CSV", "READ_CSV_AUTO", "READ_PARQUET", "PARQUET_SCAN", "READ_JSON",
     "READ_JSON_AUTO", "READ_BLOB", "READ_TEXT", "GLOB", "QUERY", "QUERY_TABLE",
@@ -85,7 +80,7 @@ def validate_read_only_analytical_sql(sql: str, table_name: str = "active_datase
     )
     tokens = [
         match for match in _SQL_TOKEN.finditer(sql)
-        if match.lastgroup not in {"line_comment", "block_comment", "string"}
+        if match.lastgroup not in {"line_comment", "block_comment"}
     ]
     if not tokens or any(match.group(0) == ";" for match in tokens):
         raise ValueError("Only one read-only SQL statement is allowed.")
@@ -97,8 +92,12 @@ def validate_read_only_analytical_sql(sql: str, table_name: str = "active_datase
     ]
     if not words or words[0] not in {"SELECT", "WITH"}:
         raise ValueError("Only SELECT or WITH ... SELECT statements are allowed.")
-    if _BLOCKED_SQL_WORDS.intersection(words):
-        raise ValueError("The analytical query contains a blocked write or administrative statement.")
+    try:
+        parsed_statements = duckdb.extract_statements(sql)
+    except duckdb.Error as exc:
+        raise ValueError(f"The analytical query has a parser error: {exc}") from exc
+    if len(parsed_statements) != 1 or parsed_statements[0].type != duckdb.StatementType.SELECT:
+        raise ValueError("Only one read-only SELECT statement is allowed.")
 
     for index, match in enumerate(tokens[:-1]):
         if match.lastgroup != "word":
@@ -107,15 +106,13 @@ def validate_read_only_analytical_sql(sql: str, table_name: str = "active_datase
         if (
             (
                 word in _BLOCKED_SQL_FUNCTIONS
+                or word.startswith(("READ_CSV", "READ_PARQUET", "READ_JSON", "HTTP"))
                 or word.startswith(("READ_", "WRITE_", "HTTP_", "FTP_", "S3_", "AZURE_", "GCS_"))
                 or word.endswith("_SCAN")
             )
             and tokens[index + 1].group(0) == "("
         ):
             raise ValueError("External file and database-reading functions are not allowed.")
-        if word in {"INFORMATION_SCHEMA", "PG_CATALOG"} or word.startswith("DUCKDB_"):
-            raise ValueError("System catalog relations are not allowed.")
-
     cte_names: set[str] = set()
     cte_pattern = re.compile(
         r"""(?:\bWITH\b|,)\s*(?:RECURSIVE\s+)?(?:"((?:""|[^"])*)"|([A-Za-z_][A-Za-z0-9_$]*))"""
@@ -143,6 +140,8 @@ def validate_read_only_analytical_sql(sql: str, table_name: str = "active_datase
             raise ValueError("The analytical query references an unsupported relation.")
         if relation.casefold() not in allowed_relations:
             raise ValueError("The analytical query may read only the active run's dataset table.")
+        if relation.upper() in {"INFORMATION_SCHEMA", "PG_CATALOG"} or relation.upper().startswith("DUCKDB_"):
+            raise ValueError("System catalog relations are not allowed.")
         if relation.casefold() == table_name.casefold():
             active_table_seen = True
         if index + 2 < len(tokens) and tokens[index + 2].group(0) == ".":
@@ -210,6 +209,17 @@ def execute_read_only_analytical_query(
         connection.execute(
             f"CREATE VIEW active_dataset AS SELECT {projection} FROM {reader}"
         )
+        connection.execute("SET memory_limit='512MB'")
+        connection.execute(
+            "CREATE TEMP TABLE _ask_dataset_snapshot AS SELECT * FROM active_dataset"
+        )
+        connection.execute("DROP VIEW active_dataset")
+        connection.execute(
+            "CREATE VIEW active_dataset AS SELECT * FROM _ask_dataset_snapshot"
+        )
+        connection.execute("SET enable_external_access=false")
+        connection.execute("SET memory_limit='512MB'")
+        connection.execute("SET lock_configuration=true")
         timer.start()
         cursor = connection.execute(
             f"SELECT * FROM ({statement}) AS _ask_result LIMIT {max(1, min(int(row_limit), 50))}"
@@ -331,6 +341,81 @@ def _extract_year_filters(q_lower: str) -> list[int]:
         if yr not in years:
             years.append(yr)
     return years
+
+
+def missing_schema_capability(question: str, columns: list[dict[str, Any]]) -> str | None:
+    """Return the semantic input missing for a requested analysis, if any."""
+    folded = str(question or "").casefold()
+    visible_columns = [column for column in columns if isinstance(column, dict)]
+    names = [
+        re.sub(r"[^a-z0-9]+", " ", str(column.get("name") or "").casefold()).strip()
+        for column in visible_columns
+    ]
+    if re.search(r"\b(churn|churned|attrition)\b", folded) and not any(
+        re.search(r"\b(churn|churned|attrition|exited|left)\b", name) for name in names
+    ):
+        return "a churn or attrition outcome column"
+    if re.search(r"\bprofit\s+margin\b", folded):
+        direct = any("profit margin" in name for name in names)
+        profit = any(re.search(r"\bprofit\b", name) for name in names)
+        revenue = any(re.search(r"\b(revenue|sales|gmv|turnover)\b", name) for name in names)
+        if not direct and not (profit and revenue):
+            return "a profit-margin column, or both profit and revenue columns"
+    if re.search(r"\bmarketing\s+(?:spend|cost|expense|budget)\b", folded) and not any(
+        re.search(r"\b(marketing|advertising|ads?)\b", name)
+        and re.search(r"\b(spend|cost|expense|budget|investment)\b", name)
+        for name in names
+    ):
+        return "a marketing spend, cost, or budget column"
+    if re.search(r"\b(revenue|sales|gmv|turnover|mrr|arr|bookings)\b", folded):
+        explicit = any(re.search(r"\b(revenue|sales|gmv|turnover|mrr|arr|bookings|amount|total price|line total|payment value)\b", name) for name in names)
+        quantity = any(re.fullmatch(r"(quantity|qty|units|unit qty|units sold)", name) for name in names)
+        unit_price = any(re.fullmatch(r"(price|unit price|unitprice|item price|unit rate)", name) for name in names)
+        if not explicit and not (quantity and unit_price):
+            return "a revenue or sales column, or both quantity and unit-price columns"
+    if re.search(r"\b(return|refund|cancel|cancellation|reversal)\w*\b", folded) and not any(
+        re.search(r"\b(return|refund|cancel|cancellation|reversal)\w*\b", name) for name in names
+    ):
+        return "a return, refund, cancellation, or reversal outcome column"
+    rfm_prompt = bool(re.search(r"\b(rfm|cohort|at[- ]?risk|customer\s+(?:segment|segments|tier|tiers|value|distribution))\b", folded))
+    if rfm_prompt:
+        has_entity = any(
+            re.search(r"\b(customer|client|account|user|patient|member)\b", name)
+            or re.search(r"(?:customer|client|account|user|patient|member)(?:id|key|number)$", re.sub(r"[^a-z0-9]", "", name))
+            for name in names
+        )
+        if not has_entity:
+            return "a customer, client, account, or user identifier column"
+        has_quantity = any(re.fullmatch(r"(quantity|qty|units|unit qty|units sold)", name) for name in names)
+        has_unit_price = any(re.fullmatch(r"(price|unit price|unitprice|item price|unit rate)", name) for name in names)
+        has_money = any(re.search(r"\b(revenue|sales|gmv|turnover|amount|total price|line total|payment value|monetary value|spend)\b", name) for name in names)
+        has_other_numeric = any(
+            re.search(r"\b(?:int|decimal|numeric|float|double|real|bigint|smallint)\b", str(column.get("type") or ""), re.I)
+            and not re.fullmatch(r"(quantity|qty|units|unit qty|units sold|price|unit price|unitprice|item price|unit rate)", name)
+            for column, name in zip(visible_columns, names)
+        )
+        if not has_money and not has_other_numeric and not (has_quantity and has_unit_price):
+            return "a monetary value column, or both quantity and unit-price columns for customer value"
+    if _extract_year_filters(folded) and not any(
+        re.search(r"\b(date|time|timestamp|month|year)\b", name)
+        or re.search(r"\b(date|time|timestamp)\b", str(column.get("type") or ""), re.I)
+        for column, name in zip(visible_columns, names)
+    ):
+        return "a date or time column for the requested year filter"
+    dimension_requirements = (
+        (r"\b(countr(?:y|ies)|nation|nationality)\b", "a country or nation column", r"\b(country|nation|nationality)\b"),
+        (r"\b(region|territory|state|province|area|zone)\b", "a region, state, or territory column", r"\b(region|territory|state|province|area|zone)\b"),
+        (r"\b(cit(?:y|ies)|town|branch|location|store)\b", "a city, branch, location, or store column", r"\b(city|town|branch|location|store)\b"),
+        (r"\b(category|categories|department|division|channel|campaign|platform|device)\b", "the requested category or channel column", r"\b(category|department|division|channel|campaign|platform|device)\b"),
+        (r"\b(product|products|sku|stock\s*code|item|items|merchandise)\b", "a product, item, or SKU column", r"\b(product|item|sku|stock\s*code|description|merchandise)\b"),
+        (r"\b(plan|contract|tier|subscription|package|payment)\b", "a plan, contract, or payment column", r"\b(plan|contract|tier|subscription|package|payment|method)\b"),
+    )
+    for mention_pattern, missing_label, column_pattern in dimension_requirements:
+        if re.search(mention_pattern, folded) and not any(re.search(column_pattern, name) for name in names):
+            if missing_label.startswith("a product") and re.search(r"\bproduct\s+categor", folded):
+                continue
+            return missing_label
+    return None
 
 
 def _col_match_score(q_lower: str, q_tokens: set[str], col_name: str, synonym_groups: list[tuple[re.Pattern[str], tuple[str, ...]]]) -> float:
@@ -583,7 +668,7 @@ def _pick_metric_spec(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) 
     # columns (e.g. Online Retail II), compute Quantity * Price automatically when revenue/sales/gmv
     # or general KPI/breakdown analysis is requested (and user didn't explicitly ask for raw price/qty).
     has_explicit_revenue = any(
-        re.search(r"(revenue|sales|gmv|turnover|mrr|arr|bookings|amount|total_value|payment_value)", m["snake"])
+        re.search(r"(revenue|sales|gmv|turnover|mrr|arr|bookings|amount|total_value|total_price|line_total|payment_value)", m["snake"])
         for m in measures
     )
     if not has_explicit_revenue:
@@ -602,6 +687,8 @@ def _pick_metric_spec(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) 
         if qty_col and price_col and not explicitly_asks_qty_or_price and (asks_revenue_or_exec or best_raw_score < 40.0):
             expr = f"(TRY_CAST({_q_ident(qty_col)} AS DOUBLE) * TRY_CAST({_q_ident(price_col)} AS DOUBLE))"
             return "revenue", expr, "Revenue"
+        if re.search(r"\b(revenue|sales|gmv|turnover|mrr|arr|bookings)\b", q_lower):
+            return None, None, "Revenue"
 
     return best_col, _q_ident(best_col), _mlabel(best_col)
 
@@ -671,6 +758,14 @@ def plan_deterministic_analytical_sql(
     if not schema["all_visible"]:
         return None
 
+    missing = missing_schema_capability(q_clean, columns)
+    if missing:
+        return {
+            "intent": "schema_refusal",
+            "refusal": f"The active dataset is missing {missing}, so I cannot compute this request.",
+            "missing": missing,
+        }
+
     metric, qm, metric_label = _pick_metric_spec(q_lower, q_tokens, schema)
     timestamps = schema.get("timestamps") or []
     time_col = timestamps[0]["name"] if timestamps else None
@@ -687,19 +782,26 @@ def plan_deterministic_analytical_sql(
     # 0. Exact row / line-item lookup: "which single row has the highest revenue, and what are its invoice, code ...?"
     row_noun = r"(?:rows?|line\s*items?|lines|transactions?|records?|entries|order\s+lines?)"
     row_noun_singular = r"(?:row|line\s*item|line|transaction|record|entry|order\s+line)"
-    extreme = r"(?:highest|largest|biggest|top|maximum|max|lowest|smallest|minimum|min)"
+    extreme = r"(?:highest|largest|biggest|top|maximum|max|lowest|smallest|least|minimum|min)"
     is_row_lookup = bool(
         re.search(rf"\b(?:single|individual|one)\s+{row_noun}\b", q_lower)
         or re.search(rf"\b{extreme}\s+(?:\d+\s+)?(?:single\s+)?{row_noun}\b", q_lower)
+        or re.search(rf"\b(?:single|individual|one)\s+{extreme}\b.{{0,50}}\b{row_noun}\b", q_lower)
+        or re.search(rf"\b{extreme}\b.{{0,50}}\b(?:revenue|sales|gmv|turnover)\s+{row_noun}\b", q_lower)
         or re.search(rf"\bwhich\s+(?:single\s+)?{row_noun_singular}[^?]*\b{extreme}\b", q_lower)
     )
-    if is_row_lookup and qm and not re.search(r"\b(group|grouped|by\s+(?:country|month|category|segment))\b", q_lower):
+    if is_row_lookup and qm and not re.search(r"\b(group|grouped|by\s+(?:country|month|category|segment|sku|product|item))\b", q_lower):
         n_rows = re.search(r"\b(?:top|highest|largest|biggest|lowest|smallest)\s+(\d+)\b", q_lower)
         limit = max(1, min(10, int(n_rows.group(1)))) if n_rows else 1
-        ascending = bool(re.search(r"\b(lowest|smallest|minimum|min)\b", q_lower))
+        ascending = bool(re.search(r"\b(lowest|least|smallest|minimum|min)\b", q_lower))
         visible = [c["name"] for c in schema["all_visible"] if not _planner_is_internal(c["name"])][:12]
         select_list = ", ".join(_q_ident(name) for name in visible)
-        sql = (f"SELECT {select_list} FROM active_dataset WHERE {qm} IS NOT NULL "
+        year_filters = _extract_year_filters(q_lower)
+        year_clause = ""
+        if year_filters and time_col:
+            years = ", ".join(str(year) for year in year_filters)
+            year_clause = f" AND EXTRACT(YEAR FROM TRY_CAST({_q_ident(time_col)} AS TIMESTAMP)) IN ({years})"
+        sql = (f"SELECT {select_list} FROM active_dataset WHERE {qm} IS NOT NULL{year_clause} "
                f"ORDER BY {qm} {'ASC' if ascending else 'DESC'} NULLS LAST LIMIT {limit}")
         return {
             "intent": "row_lookup",
@@ -907,7 +1009,7 @@ def plan_deterministic_analytical_sql(
             }
 
     # 4. Risk Summary Intent
-    if re.search(r"\b(risk|risks|vulnerab|exposure|warning|warnings|alert|alerts|caveat|issue|issues|weakness)\b", q_lower):
+    if re.search(r"(?<![-\w])(?:risk|risks|vulnerab|exposure|warning|warnings|alert|alerts|caveat|issue|issues|weakness)\b", q_lower):
         dim = _pick_dimension_for_question(q_lower, q_tokens, schema, allow_high_card_explicit=False)
         ctes: list[str] = []
         selects: list[str] = []
@@ -970,7 +1072,7 @@ def plan_deterministic_analytical_sql(
 
     # 5. Customer / RFM / Entity Segments Intent
     if qm and entity_col and (
-        re.search(r"\b(rfm|cohort|loyal|loyalty|champion|hibernat|repeat|retention)\b", q_lower)
+        re.search(r"\b(rfm|cohort|loyal|loyalty|champion|hibernat|repeat|retention|at[- ]?risk)\b", q_lower)
         or (re.search(r"\b(customer|client|account|user|patient|member)s?\s+(segment|segments|tier|tiers|value|distribution)\b", q_lower))
     ):
         qe = _q_ident(entity_col)
@@ -1040,6 +1142,29 @@ def plan_deterministic_analytical_sql(
     is_bottom = bool(re.search(r"\b(bottom|lowest|worst|smallest|least|weakest)\b", q_lower))
     is_top_n = bool(n_match or is_bottom or re.search(r"\b(top|bottom|highest|lowest|best|worst|largest|smallest|leading|most)\b", q_lower))
     is_breakdown = bool(re.search(r"\b(by|breakdown|break down|per|across|split|compare|comparison|segment|category|mix|distribution|driver|drivers|vary|varies|variation)\b", q_lower))
+    is_time_series_question = bool(re.search(r"\b(month|monthly|week|weekly|quarter|quarterly|yearly|annual|daily|trend|trends|over time|time series|growth|mom|yoy|season|seasonal)\b", q_lower))
+    asks_year_filtered_metric = bool(re.search(r"\b(revenue|sales|gmv|turnover|mrr|arr|bookings|amount|profit|price|value)\b", q_lower))
+    if year_filters and time_col and qm and asks_year_filtered_metric and not is_top_n and not is_breakdown and not is_time_series_question:
+        qt = _q_ident(time_col)
+        years = ", ".join(str(year) for year in year_filters)
+        where = f"EXTRACT(YEAR FROM TRY_CAST({qt} AS TIMESTAMP)) IN ({years})"
+        sql = (
+            f"SELECT 'Total {metric_label}' AS \"Metric\", CAST(ROUND(COALESCE(SUM({qm}), 0), 2) AS VARCHAR) AS \"Value\", "
+            f"'Filtered to {', '.join(str(year) for year in year_filters)}' AS \"Context\" FROM active_dataset WHERE {where} "
+            f"UNION ALL SELECT 'Average {metric_label}', CAST(ROUND(COALESCE(AVG({qm}), 0), 2) AS VARCHAR), 'Per matching record' FROM active_dataset WHERE {where} "
+            f"UNION ALL SELECT 'Records', CAST(COUNT(*) AS VARCHAR), 'Matching records' FROM active_dataset WHERE {where}"
+        )
+        return {
+            "intent": "kpi_summary",
+            "sql": sql,
+            "title": f"{', '.join(str(year) for year in year_filters)} {metric_label} Summary",
+            "metric": metric,
+            "dimension": None,
+            "time_col": time_col,
+            "grain": None,
+            "top_n": 1,
+            "unit_hint": unit_hint,
+        }
     # Do not let "in the year 2011" trigger Time Trend when the user asks for top/least/breakdown by a business dimension
     explicit_non_time_cue = bool(year_filters and (is_top_n or is_breakdown) and not re.search(r"\b(month|monthly|week|weekly|quarter|quarterly|daily|trend|trends|over time|time series|growth|mom|yoy)\b", q_lower))
 
@@ -1448,9 +1573,14 @@ def format_deterministic_analyst_response(
                 f"**{val_col.replace('Total ', '')} peaked in {peak_r[0]} at {_fmt_cell(peak_r[col_idx[val_col]], val_col, unit_hint)}; "
                 f"latest period {latest_r[0]} recorded {_fmt_cell(latest_r[col_idx[val_col]], val_col, unit_hint)}{chg_txt}.**{cite}"
             )
-            takeaways.append(
-                f"Peak-to-trough spread across {len(scored_rows)} periods runs from **{_fmt_cell(trough_r[col_idx[val_col]], val_col, unit_hint)}** ({trough_r[0]}) to **{_fmt_cell(peak_r[col_idx[val_col]], val_col, unit_hint)}** ({peak_r[0]}){cite}."
-            )
+            if len(scored_rows) >= 2:
+                takeaways.append(
+                    f"Peak-to-trough spread across {len(scored_rows)} periods runs from **{_fmt_cell(trough_r[col_idx[val_col]], val_col, unit_hint)}** ({trough_r[0]}) to **{_fmt_cell(peak_r[col_idx[val_col]], val_col, unit_hint)}** ({peak_r[0]}){cite}."
+                )
+            else:
+                takeaways.append(
+                    f"Only one period is available, so a peak-to-trough comparison cannot be calculated; the observed value is **{_fmt_cell(peak_r[col_idx[val_col]], val_col, unit_hint)}** ({peak_r[0]}){cite}."
+                )
             if len(scored_rows) >= 2 and float(scored_rows[0][col_idx[val_col]]) > 0:
                 net_chg = 100.0 * (float(latest_r[col_idx[val_col]]) - float(scored_rows[0][col_idx[val_col]])) / abs(float(scored_rows[0][col_idx[val_col]]))
                 takeaways.append(f"End-to-end change from {scored_rows[0][0]} to {latest_r[0]} is **{net_chg:+.1f}%**{cite}.")

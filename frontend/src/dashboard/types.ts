@@ -15,6 +15,7 @@ export interface CubeDim {
  */
 export interface Cube {
   periods: string[];
+  period_labels: string[];
   partial: boolean[];
   dims: CubeDim[];
   rows: number[][];
@@ -92,6 +93,36 @@ export interface CurrencyInfo {
   confidence?: "high" | "low";
 }
 
+export interface MetricsRegistry {
+  version: number;
+  canonical_revenue: {
+    label: string;
+    value: number | null;
+    source_column?: string | null;
+    aggregation?: Agg;
+    currency_code?: string | null;
+    currency_symbol?: string | null;
+  };
+  country_shares: {
+    dimension: string | null;
+    denominator: number | null;
+    grouped_total?: number | null;
+    reconciles?: boolean | null;
+    values: Array<{ label: string; value: number | null; share_pct: number | null }>;
+  };
+  periods: {
+    grain: string;
+    values: Array<{ period: string; value: number | null; status: "complete" | "partial"; label: string }>;
+    latest_period?: { period: string; value: number | null; status: "complete" | "partial"; label: string } | null;
+    latest_period_label?: string | null;
+  };
+  revenue_bridge: {
+    steps: Array<{ key: string; label: string; amount: number | null; running_total: number | null; kind?: string; note?: string }>;
+    foots: boolean;
+    difference: number | null;
+  };
+}
+
 export interface DashboardModel {
   available: boolean;
   run_id: string;
@@ -107,6 +138,7 @@ export interface DashboardModel {
   kpi_definitions: KpiDefinition[];
   records: RecordsBlock;
   governance: Governance;
+  metrics_registry: MetricsRegistry | null;
 }
 
 export interface Filters {
@@ -210,6 +242,82 @@ function normalizeCellRows(value: unknown, width: number): Cell[][] {
   });
 }
 
+function normalizeMetricsRegistry(value: unknown): MetricsRegistry | null {
+  if (value === undefined || value === null) return null;
+  const registry = asRecord(value);
+  const canonical = asRecord(registry?.canonical_revenue);
+  const country = asRecord(registry?.country_shares);
+  const periods = asRecord(registry?.periods);
+  const bridge = asRecord(registry?.revenue_bridge);
+  const numberOrNull = (item: unknown) => item === null || finiteNumber(item) !== null;
+  if (!registry || typeof registry.version !== "number" || !canonical || !country || !periods || !bridge
+    || typeof canonical.label !== "string" || !numberOrNull(canonical.value)
+    || !numberOrNull(country.denominator) || !Array.isArray(country.values)
+    || typeof periods.grain !== "string" || !Array.isArray(periods.values)
+    || !Array.isArray(bridge.steps) || typeof bridge.foots !== "boolean" || !numberOrNull(bridge.difference)) {
+    throw new Error("Dashboard model contains an invalid metrics registry.");
+  }
+  const countryValues = country.values.map((item) => {
+    const row = asRecord(item);
+    if (!row || typeof row.label !== "string" || !numberOrNull(row.value) || !numberOrNull(row.share_pct)) {
+      throw new Error("Dashboard model contains an invalid canonical country share.");
+    }
+    return { label: row.label, value: row.value as number | null, share_pct: row.share_pct as number | null };
+  });
+  const periodValues = periods.values.map((item) => {
+    const row = asRecord(item);
+    if (!row || typeof row.period !== "string" || typeof row.label !== "string"
+      || (row.status !== "complete" && row.status !== "partial") || !numberOrNull(row.value)) {
+      throw new Error("Dashboard model contains an invalid canonical period.");
+    }
+    return {
+      period: row.period,
+      value: row.value as number | null,
+      status: row.status as "complete" | "partial",
+      label: row.label,
+    };
+  });
+  const steps = bridge.steps.map((item) => {
+    const row = asRecord(item);
+    if (!row || typeof row.key !== "string" || typeof row.label !== "string"
+      || !numberOrNull(row.amount) || !numberOrNull(row.running_total)) {
+      throw new Error("Dashboard model contains an invalid revenue bridge step.");
+    }
+    return {
+      key: row.key, label: row.label, amount: row.amount as number | null,
+      running_total: row.running_total as number | null,
+      ...(typeof row.kind === "string" ? { kind: row.kind } : {}),
+      ...(typeof row.note === "string" ? { note: row.note } : {}),
+    };
+  });
+  const latest = periodValues.length ? periodValues[periodValues.length - 1] : null;
+  return {
+    version: registry.version,
+    canonical_revenue: {
+      label: canonical.label,
+      value: canonical.value as number | null,
+      ...(typeof canonical.source_column === "string" || canonical.source_column === null ? { source_column: canonical.source_column as string | null } : {}),
+      ...(canonical.aggregation === "sum" || canonical.aggregation === "mean" || canonical.aggregation === "count" ? { aggregation: canonical.aggregation } : {}),
+      ...(typeof canonical.currency_code === "string" || canonical.currency_code === null ? { currency_code: canonical.currency_code as string | null } : {}),
+      ...(typeof canonical.currency_symbol === "string" || canonical.currency_symbol === null ? { currency_symbol: canonical.currency_symbol as string | null } : {}),
+    },
+    country_shares: {
+      dimension: typeof country.dimension === "string" ? country.dimension : null,
+      denominator: country.denominator as number | null,
+      ...(numberOrNull(country.grouped_total) ? { grouped_total: country.grouped_total as number | null } : {}),
+      ...(typeof country.reconciles === "boolean" || country.reconciles === null ? { reconciles: country.reconciles as boolean | null } : {}),
+      values: countryValues,
+    },
+    periods: {
+      grain: periods.grain,
+      values: periodValues,
+      latest_period: latest,
+      latest_period_label: typeof periods.latest_period_label === "string" ? periods.latest_period_label : latest?.label ?? null,
+    },
+    revenue_bridge: { steps, foots: bridge.foots, difference: bridge.difference as number | null },
+  };
+}
+
 /**
  * Validate and normalize current and earlier API response shapes before rendering.
  * The old unavailable-only response is upgraded to the current empty-model shape.
@@ -227,6 +335,9 @@ export function normalizeDashboardModel(value: unknown): DashboardModel {
     : available ? (() => { throw new Error("Dashboard model contains an invalid aggregation."); })() : "count";
 
   const periods = normalizeTextArray(cubeSource.periods, "periods");
+  const periodLabelsSource = normalizeTextArray(cubeSource.period_labels, "period labels");
+  const periodLabels = periodLabelsSource.length === 0 && periods.length > 0 ? periods : periodLabelsSource;
+  if (periodLabels.length !== periods.length) throw new Error("Dashboard model contains invalid period labels.");
   const dimsSource = cubeSource.dims;
   if (dimsSource !== undefined && !Array.isArray(dimsSource)) {
     throw new Error("Dashboard model contains invalid dimensions.");
@@ -345,7 +456,7 @@ export function normalizeDashboardModel(value: unknown): DashboardModel {
     reason: typeof source.reason === "string" ? source.reason : null,
     meta,
     cube: {
-      periods, partial, dims, rows, undated_rows: undatedRows,
+      periods, period_labels: periodLabels, partial, dims, rows, undated_rows: undatedRows,
       missing_date_rows: typeof cubeSource.missing_date_rows === "number" ? cubeSource.missing_date_rows : 0,
       all_time_value: finiteNumber(cubeSource.all_time_value),
       all_time_rows: typeof cubeSource.all_time_rows === "number" ? cubeSource.all_time_rows : 0,
@@ -367,6 +478,7 @@ export function normalizeDashboardModel(value: unknown): DashboardModel {
       unavailable_reason: typeof recordsSource.unavailable_reason === "string" ? recordsSource.unavailable_reason : null,
     },
     governance,
+    metrics_registry: normalizeMetricsRegistry(source.metrics_registry),
   };
   if (available && (!normalized.meta.metric || !["sum", "mean", "count"].includes(normalized.meta.agg))) {
     throw new Error("The executive dashboard response is missing its metric definition.");

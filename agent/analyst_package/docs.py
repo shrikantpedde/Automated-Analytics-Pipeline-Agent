@@ -121,12 +121,12 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         after_dedup = int(row_counts.get("rows_after_deduplication", 0) or 0)
         quarantined = int(row_counts.get("business_rule_quarantined_rows", 0) or 0)
         eligible_rows = int(row_counts.get("eligible_rows", 0) or 0)
-        add("Exact duplicate rows removed", float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0) + float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0), float(duplicates),
-            "Cross-sheet and within-sheet exact duplicates are counted separately in the run metadata.", tol=0.0, info=True)
+        add("Explicit-key / cross-sheet overlap rows removed", float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0) + float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0), float(duplicates),
+            "Only explicit row-key duplicates and exact cross-sheet overlaps are removed; unkeyed repeated rows within a source are preserved.", tol=0.0, info=True)
         add("Cross-sheet duplicate rows removed", float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0), float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0),
-            "Exact row signatures shared by additional workbook sheets; one excess copy per additional sheet is removed.", tol=0.0, info=True)
-        add("Within-sheet duplicate rows removed", float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0), float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0),
-            "Exact repeated row copies removed within their originating sheet(s).", tol=0.0, info=True)
+            "Exact row signatures shared by additional workbook sheets; only excess occurrences from another sheet are removed.", tol=0.0, info=True)
+        add("Within-source explicit-key duplicate rows removed", float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0), float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0),
+            "Repeated non-null primary-key rows removed within their source; unkeyed event repeats remain.", tol=0.0, info=True)
         add("Post-dedup row reconciliation", float(raw_rows - duplicates - int(row_counts.get("blank_rows_removed", 0) or 0) - int(row_counts.get("sparse_rows_removed", 0) or 0)), float(after_dedup),
             "Raw ingested rows less exact duplicate, blank, and sparse rows.", tol=0.0)
         add("Eligible row reconciliation", float(after_dedup - quarantined), float(eligible_rows),
@@ -337,7 +337,7 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
         "Segment tests use Kruskal-Wallis (rank based, robust to skew) with epsilon-squared effect size. With very large samples tiny differences are 'significant' - the effect size is the practical measure.",
         "Correlations are descriptive. They do not establish causation, and |r|>0.98 normally means one column is derived from the other.",
         "Outliers are flagged using 1.5xIQR and retained in every total. They are not removed or capped.",
-        "Missing numeric values in the cleaned tables may have been imputed (median for skewed, mean otherwise; mode for categories). Imputed cells are listed in cleaning_log.csv and column_quality.csv; treat results on heavily imputed columns as estimates.",
+        "Missing values remain NULL in the canonical analysis table. Aggregates use the observed non-null population; no mean, median, or mode values are written into primary data.",
         "Sign-error correction applies only to physical measures that cannot be negative (weight, length, height, width, depth, age, distance, area, volume, duration, stock quantity) and only when negatives are rare (<=2%). Sales quantities, prices and amounts are never sign-flipped: negative sales quantities are treated as returns/cancellations and matched to the original sale.",
         "Currency: " + unit_statement(ctx.currency),
         "Data-quality score weights (35/25/20/20) are a convention. BEFORE cleaning, validity is measured on the raw rows: failed type casts, business-rule violations (negative quantities, zero/negative prices, non-product rows) and rows missing the entity key (e.g. customer id). AFTER cleaning, completeness is measured directly, validity still counts columns left as text, future-dated values and rows that remain without an entity key, uniqueness counts near-unique keys that still contain duplicates, and consistency is enforced by the standardisation rules (not independently re-measured). Completeness is averaged across columns, so a single heavily-missing key column is better judged from the entity-key figures above than from completeness alone.",
@@ -705,12 +705,14 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ][::-1]
             vals_rev = t["value"].to_numpy()[::-1]
             shares_rev = t["share"].to_numpy()[::-1]
+            registry_country = (ctx.metrics_registry.get("country_shares") or {}).get("dimension") == seg.get("dim")
+            share_digits = 2 if registry_country else 1
             ax.barh(short_labels, vals_rev, color=BLUE, height=0.62)
             for yv, v, sh in zip(range(len(t)), vals_rev, shares_rev):
                 pad_offset = max(abs(max_abs) * 0.012, 0.0)
                 x_pos = v + pad_offset if v >= 0 else v - pad_offset
                 ha = "left" if v >= 0 else "right"
-                ax.text(x_pos, yv, f"{fmt_num(v)}" + (f" ({sh * 100:.1f}%)" if f.metric_agg == "sum" and pd.notna(sh) else ""), va="center", ha=ha, fontsize=8.5, color=INK)
+                ax.text(x_pos, yv, f"{fmt_num(v)}" + (f" ({sh * 100:.{share_digits}f}%)" if f.metric_agg == "sum" and pd.notna(sh) else ""), va="center", ha=ha, fontsize=8.5, color=INK)
             ax.xaxis.set_major_formatter(fm)
             ax.grid(axis="y", visible=False)
             ax.tick_params(axis="y", labelsize=8.5)

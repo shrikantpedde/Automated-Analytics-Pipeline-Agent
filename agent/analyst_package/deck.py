@@ -72,6 +72,15 @@ def _write_speaker_notes(prs, ctx) -> None:
         say = [line[:150] + ("…" if len(line) > 150 else "") for line in lines[:4]]
         question = next((q for key, q in _NOTE_QUESTIONS if key in title.casefold()), "What would change this conclusion? Point to the caveat that bounds the figure and to the reconciliation file that proves it.")
         parts = [f"Slide {number} — {title}.", "Say: " + (" • ".join(say) if say else "Introduce the topic and the question the data was asked."),]
+        if number == 1:
+            registry_lines = [
+                line for line in ctx.audit_lines()
+                if line.startswith(("Canonical headline revenue:", "Canonical country share:",
+                                    "Country share reconciliation adjustment:", "Latest reported period:",
+                                    "Canonical bridge step:"))
+            ]
+            if registry_lines:
+                parts.append("Canonical metrics registry: " + " ".join(registry_lines))
         if numbers:
             parts.append("Numbers to quote: " + ", ".join(numbers) + ".")
         parts.append("If asked: " + question)
@@ -94,7 +103,10 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     blank = prs.slide_layouts[6]
     a, f = ctx.analysis, ctx.analysis.fields
-    ml = label(f.metric) if f.metric else "Records"
+    from .metrics_registry import metrics_registry_for
+    metrics_registry = metrics_registry_for(ctx)
+    canonical_revenue = metrics_registry.get("canonical_revenue") or {}
+    ml = str(canonical_revenue.get("label") or (label(f.metric) if f.metric else "Records"))
     monetary_metric = any(k.get("key") == "metric_total" and k.get("unit") == "amount" for k in a.kpis)
 
     def tb(slide, x, y, w, h, text, size=14, bold=False, color=INK, align=None, anchor=None, wrap=True):
@@ -176,14 +188,15 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     s = slide("Headline numbers", "Definitions are in kpi_definitions.csv")
     tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "repeat_rate", "customers", "top_share")][:8]
     canonical_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
-    if canonical_totals.get("primary_revenue_value") is not None:
+    if canonical_revenue.get("value") is not None:
         from ..currency import money_text
-        canonical_label = str(canonical_totals.get("primary_revenue_label") or "Primary Metric")
-        tiles = [item for item in tiles if str(item.get("name", "")).casefold() != canonical_label.casefold()]
+        canonical_label = str(canonical_revenue.get("label") or "Primary Metric")
+        tiles = [item for item in tiles if item.get("key") not in {"metric_total", "total_gmv"}
+                 and str(item.get("name", "")).casefold() != canonical_label.casefold()]
         tiles.insert(0, {
             "key": "metric_total", "name": canonical_label,
-            "value": float(canonical_totals["primary_revenue_value"]),
-            "display": money_text(float(canonical_totals["primary_revenue_value"]), ctx.currency, decimals=2),
+            "value": float(canonical_revenue["value"]),
+            "display": money_text(float(canonical_revenue["value"]), ctx.currency, decimals=2),
             "definition": "Canonical full-dataset reconciliation control total.", "unit": "amount",
         })
         tiles = tiles[:8]
@@ -202,10 +215,10 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     _mt = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
     if _mt.get("returns_netted") and _mt.get("gross_sales_value") is not None:
         from ..currency import money_text, unit_statement
-        _steps = list(_mt.get("revenue_bridge") or [])
+        _steps = list((metrics_registry.get("revenue_bridge") or {}).get("steps") or [])
         s = slide("Canonical revenue bridge", "Raw total → duplicates → ineligible rows → non-merchandise lines → gross → returns → net" if _steps else "Gross → matched returns → unmatched credits → net revenue")
         quarantine_value = _mt.get("quarantined_metric_value")
-        primary_value = _mt.get("primary_revenue_value", _mt.get("net_after_all_credits_value", _mt.get("net_revenue_value")))
+        primary_value = canonical_revenue.get("value", _mt.get("primary_revenue_value", _mt.get("net_after_all_credits_value", _mt.get("net_revenue_value"))))
         if _steps:
             # Footed bridge built once in revenue_bridge.py; every step is signed and carries a running total.
             bridge = [(str(step["label"]), step["amount"]) for step in _steps]
@@ -230,7 +243,8 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             tb(s, x + 0.08, 2.9, width - 0.28, 0.8, amount_text, size=amount_size, bold=True, color=NAVY)
         note = [f"\u2022 {unit_statement(ctx.currency)}"]
         if _steps:
-            note.append("\u2022 Bridge foots to the cent." if _mt.get("revenue_bridge_foots") else f"\u2022 WARNING: bridge does not foot (difference {_mt.get('revenue_bridge_difference')}).")
+            registry_bridge = metrics_registry.get("revenue_bridge") or {}
+            note.append("\u2022 Bridge foots to the cent." if registry_bridge.get("foots") else f"\u2022 WARNING: bridge does not foot (difference {registry_bridge.get('difference')}).")
         fees = _mt.get("shipping_fees_manual_adjustments")
         if fees is not None:
             note.append(f"\u2022 Non-merchandise fees / adjustments (separate): {money_text(float(fees), ctx.currency, decimals=2)}")
@@ -290,7 +304,9 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         sg = a.segments[0]
         t = sg["table"].iloc[:8]
         lead = str(t.index[0])
-        s = slide(f"{lead} leads {label(sg['dim'])}" + (f" with {fmt_pct(sg['top1_share'], 0)} of {title_case_metric(ml).lower()}" if sg.get("top1_share") is not None else ""),
+        canonical_country = (metrics_registry.get("country_shares") or {}).get("dimension") == sg.get("dim")
+        share_digits = 2 if canonical_country else 0
+        s = slide(f"{lead} leads {label(sg['dim'])}" + (f" with {fmt_pct(sg['top1_share'], share_digits)} of {title_case_metric(ml).lower()}" if sg.get("top1_share") is not None else ""),
                   f"{title_case_metric(ml)} by {label(sg['dim'])}, top {len(t)} of {sg['n_segments']}")
         cd = CategoryChartData()
         cd.categories = [str(i) for i in t.index][::-1]
@@ -311,7 +327,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         ch.value_axis.visible = False
         bullets = []
         if sg.get("top3_share") is not None and sg["n_segments"] > 3:
-            bullets.append(f"Top 3 = {fmt_pct(sg['top3_share'], 0)} of {ml.lower()}; {sg['n_for_80pct']} segment(s) reach 80%")
+            bullets.append(f"Top 3 = {fmt_pct(sg['top3_share'], share_digits)} of {ml.lower()}; {sg['n_for_80pct']} segment(s) reach 80%")
         te = sg.get("test")
         if te:
             bullets.append(f"Differences between segments: {te['effect']} effect (ε²={te['effect_size_epsilon2']:.2f}), p {'<0.0001' if te['p_value'] < 1e-4 else '= ' + format(te['p_value'], '.3f')}")

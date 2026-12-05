@@ -179,7 +179,12 @@ def _prepare_dashboard_data(
 
 
 def _build_html_template(dashboard_data: dict[str, Any]) -> str:
-    data_json = json.dumps(dashboard_data, default=str)
+    data_json = (
+        json.dumps(dashboard_data, default=str)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
     html_template = """<!DOCTYPE html>
 <html lang="en">
@@ -333,6 +338,18 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
         const DASHBOARD_DATA = __DATA_JSON__;
         let activeFilters = {};
 
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, character => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            })[character]);
+        }
+
+        function csvCell(value) {
+            let text = String(value ?? '');
+            if (typeof value === 'string' && /^\\s*[=+@-]/.test(text)) text = "'" + text;
+            return `"${text.replace(/"/g, '""')}"`;
+        }
+
         document.addEventListener('DOMContentLoaded', function() {
             initializeDashboard();
         });
@@ -402,7 +419,7 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
                 if (item.f === 'curr') v = '$' + Number(v).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
                 else if (item.f === 'num') v = Number(v).toLocaleString();
                 else if (item.f === 'pct') v = (Number(v) * 100).toFixed(1) + '%';
-                return `<div class="kpi-card"><div class="kpi-label">${item.l}</div><div class="kpi-value">${v}</div></div>`;
+                return `<div class="kpi-card"><div class="kpi-label">${item.l}</div><div class="kpi-value">${escapeHtml(v)}</div></div>`;
             }).join('');
         }
 
@@ -479,9 +496,9 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
             if (!data.length) return;
             const table = document.getElementById('dataTable');
             const cols = Object.keys(data[0]);
-            table.querySelector('thead tr').innerHTML = cols.map(c => `<th>${c}</th>`).join('');
+            table.querySelector('thead tr').innerHTML = cols.map(c => `<th>${escapeHtml(c)}</th>`).join('');
             table.querySelector('tbody').innerHTML = data.map(row =>
-                '<tr>' + cols.map(c => `<td>${row[c]}</td>`).join('') + '</tr>'
+                '<tr>' + cols.map(c => `<td>${escapeHtml(row[c])}</td>`).join('') + '</tr>'
             ).join('');
         }
 
@@ -494,7 +511,7 @@ def _build_html_template(dashboard_data: dict[str, Any]) -> str:
 
         function downloadData() {
             let csv = 'Category,Revenue\\n';
-            DASHBOARD_DATA.top_categories.forEach(d => csv += `"${d.category}",${d.value}\\n`);
+            DASHBOARD_DATA.top_categories.forEach(d => csv += `${csvCell(d.category)},${csvCell(d.value)}\\n`);
             const blob = new Blob([csv], {type: 'text/csv'});
             const a = document.createElement('a');
             a.href = URL.createObjectURL(blob);
