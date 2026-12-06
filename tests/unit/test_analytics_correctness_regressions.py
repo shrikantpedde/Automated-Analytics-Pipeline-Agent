@@ -243,7 +243,7 @@ def test_canonical_revenue_matches_dashboard_and_workbook_registry(tmp_path: Pat
     assert country_chart["values"][0] == 90.10
     trend = next(item for item in payload["charts"] if item["key"] == "metric_trend")
     assert trend["labels"] == [item["label"] for item in registry["periods"]["values"]]
-    assert "(partial)" in trend["labels"][-1]
+    assert "(incomplete)" in trend["labels"][-1]
 
     path = build_workbook(tmp_path / "analysis_workbook.xlsx", ctx)
     workbook = load_workbook(path, data_only=True, read_only=True)

@@ -110,7 +110,7 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
 
         period_rows = (metrics_registry.get("periods") or {}).get("values") or []
         labels_full = [str(item.get("period") or item.get("label") or "") for item in period_rows]
-        partial = [item.get("status") == "partial" for item in period_rows]
+        partial = [item.get("status") in {"partial", "incomplete"} for item in period_rows]
         if not date_expr:
             labels_full, partial = [], []
         elif not labels_full:
@@ -737,7 +737,7 @@ function slice(ignore){return C.rows.filter(r=>r[0]>=st.from&&r[0]<=st.to&&match
 function undatedSlice(ignore){return st.range==='all'?C.undated_rows.filter(r=>matchesDims(r,0,ignore)):[];}
 const V=r=>r[1+ND],N=r=>r[2+ND],NN=r=>r[3+ND];
 const val=(sum,nn)=>M.agg==='sum'?sum:(nn?sum/nn:null);
-function series(rows){const n=C.periods.length;const s=new Array(n).fill(0),c=new Array(n).fill(0),k=new Array(n).fill(0);for(const r of rows){s[r[0]]+=V(r);c[r[0]]+=N(r);k[r[0]]+=NN(r);}const registered=R.periods?.values||[],useRegistry=st.range==='all'&&st.sel.every(i=>i<0)&&registered.length===n;const out=[];for(let i=st.from;i<=st.to;i++){const value=useRegistry?registered[i].value:val(s[i],k[i]);out.push({i,label:C.period_labels?.[i]||C.periods[i],v:value,n:c[i],partial:useRegistry?registered[i].status==='partial':C.partial[i]});}return out;}
+function series(rows){const n=C.periods.length;const s=new Array(n).fill(0),c=new Array(n).fill(0),k=new Array(n).fill(0);for(const r of rows){s[r[0]]+=V(r);c[r[0]]+=N(r);k[r[0]]+=NN(r);}const registered=R.periods?.values||[],useRegistry=st.range==='all'&&st.sel.every(i=>i<0)&&registered.length===n;const out=[];for(let i=st.from;i<=st.to;i++){const value=useRegistry?registered[i].value:val(s[i],k[i]);const status=registered[i]?.status;out.push({i,label:C.period_labels?.[i]||C.periods[i],v:value,n:c[i],partial:useRegistry?status==='partial'||status==='incomplete':C.partial[i]});}return out;}
 function byDim(d){const m=new Map();for(const r of slice(d)){const k=r[1+d],o=m.get(k)||[0,0,0];o[0]+=V(r);o[1]+=N(r);o[2]+=NN(r);m.set(k,o);}
 for(const r of undatedSlice(d)){const k=r[d],o=m.get(k)||[0,0,0];o[0]+=r[ND];o[1]+=r[ND+1];o[2]+=r[ND+2];m.set(k,o);}
 const result=[...m.entries()].map(([k,o])=>({k,name:C.dims[d].values[k],v:val(o[0],o[2]),n:o[1]})).sort((a,b)=>b.v-a.v);if(st.range==='all'&&st.sel.every(i=>i<0)&&R.country_shares?.dimension===C.dims[d].key){return (R.country_shares.values||[]).map(item=>{const k=C.dims[d].values.indexOf(item.label),existing=result.find(row=>row.name===item.label);return {k,name:item.label,v:Number(item.value)||0,n:existing?.n||0,share_pct:item.share_pct};}).filter(item=>item.k>=0);}return result;}

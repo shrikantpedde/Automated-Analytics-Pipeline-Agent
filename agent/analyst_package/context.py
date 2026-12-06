@@ -167,11 +167,18 @@ class PackageContext:
                     f"Country share reconciliation adjustment: {adjustment.get('label')} = "
                     f"{money_text(float(adjustment.get('value') or 0), cur, decimals=2)}."
                 )
-            latest_period = (metrics_registry.get("periods") or {}).get("latest_period")
-            if latest_period:
+            registered_periods = metrics_registry.get("periods") or {}
+            latest_period = registered_periods.get("latest_period")
+            if latest_period and latest_period.get("value") is not None:
                 lines.append(
-                    f"Latest reported period: {latest_period.get('label')} = "
-                    f"{money_text(float(latest_period.get('value') or 0), cur)}."
+                    f"Latest complete period: {latest_period.get('label') or latest_period.get('period')} = "
+                    f"{money_text(float(latest_period['value']), cur)}."
+                )
+            incomplete = registered_periods.get("incomplete_trailing_periods") or []
+            if incomplete:
+                lines.append(
+                    "Incomplete trailing periods excluded from latest-complete and MoM headlines: "
+                    + ", ".join(map(str, incomplete)) + "."
                 )
             if metric_totals.get("net_merchandise_revenue") is not None:
                 lines.append(

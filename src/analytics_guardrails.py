@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import statistics
 from typing import Any, Iterable
 
 
@@ -187,7 +188,15 @@ def is_derived_pair(left: str, right: str, correlation: float | None = None) -> 
     return False, None
 
 
-def detect_boundary_cutoffs(periods: Iterable[Any], volumes: Iterable[Any], *, threshold: float = 0.20, baseline_periods: int = 3) -> tuple[list[bool], list[str]]:
+def detect_boundary_cutoffs(
+    periods: Iterable[Any],
+    volumes: Iterable[Any],
+    *,
+    threshold: float = 0.20,
+    baseline_periods: int = 3,
+    baseline_median: bool = False,
+    trailing_only: bool = False,
+) -> tuple[list[bool], list[str]]:
     """Mark low-volume leading/trailing periods against adjacent three-period baselines.
 
     If a cutoff starts several periods before the final partial period, walk inward from
@@ -209,13 +218,19 @@ def detect_boundary_cutoffs(periods: Iterable[Any], volumes: Iterable[Any], *, t
             base_ids = list(baseline_indices(index))
             if len(base_ids) != baseline_periods:
                 break
-            baseline = sum(counts[j] for j in base_ids) / baseline_periods
+            baseline_values = [counts[j] for j in base_ids]
+            baseline = (
+                float(statistics.median(baseline_values)) if baseline_median
+                else sum(baseline_values) / baseline_periods
+            )
             if baseline <= 0 or counts[index] >= threshold * baseline:
                 break
             flags[index] = True
-            reasons[index] = f"Volume {counts[index]:.0f} is below {threshold:.0%} of adjacent {baseline_periods}-period average ({baseline:.1f})."
+            baseline_label = "median" if baseline_median else "average"
+            reasons[index] = f"Volume {counts[index]:.0f} is below {threshold:.0%} of adjacent {baseline_periods}-period {baseline_label} ({baseline:.1f})."
 
-    walk(range(n), lambda i: range(i + 1, i + 1 + baseline_periods))
+    if not trailing_only:
+        walk(range(n), lambda i: range(i + 1, i + 1 + baseline_periods))
     walk(range(n - 1, -1, -1), lambda i: range(i - baseline_periods, i))
     return flags, reasons
 

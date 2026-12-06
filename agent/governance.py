@@ -115,7 +115,7 @@ _PII_STRONG_NAME = re.compile(
     r"ip_address|street|surname|forename|given_name|family_name|dob|date_of_birth|birth_?date|"
     r"contact_(?:no|number|num)|pan_(?:no|number|card)|pan)(?:_|$)"
     r"|(?:^|_)(?:first|middle|last|full|customer|cust|client|person|employee|patient|student|contact|user|member|guest|passenger)_?name(?:_|$)"
-    r"|(?:^|_)address(?:_line_?\d?|_1|_2)?$|^address(?:_|$)"
+    r"|(?:^|_)address(?:_line_?\d?|_1|_2)?$|^address(?:_|$)|(?:^|_)city(?:_|$)"
 )
 # Descriptors of a PII-ish word are not PII themselves (address_type, email_domain, phone_flag ...).
 _PII_NAME_EXEMPT = re.compile(r"(?:_type|_flag|_count|_status|_category|_domain|_valid|_verified|_present|_length|_hash|_masked|_kind)$")
@@ -410,8 +410,11 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
         "run_id": run_id, "utc_timestamp": utc_timestamp, "raw_rows": None, "duplicate_rows": None,
         "blank_or_sparse_rows": None, "quarantined_rows": None, "eligible_rows": None,
         "master_export_rows": master_rows, "metric_raw_total": mt.get("raw_normalized_total"),
-        "metric_after_dedup": mt.get("after_deduplication_total"), "metric_eligible_total": mt.get("all_eligible_revenue"),
+        "metric_after_dedup": mt.get("after_deduplication_total"), "metric_eligible_total": (
+            mt.get("net_revenue_value") if rc.get("grain_counts") else mt.get("all_eligible_revenue")
+        ),
         "gross_sales": mt.get("gross_sales_value"), "matched_returns": mt.get("matched_returns_value"),
+        "excluded_cancelled_sales": mt.get("excluded_cancelled_sales_value"),
         "net_revenue": mt.get("net_revenue_value"), "unmatched_returns": mt.get("unmatched_returns_value"),
         "net_after_all_credits": mt.get("net_after_all_credits_value"),
         "gross_eligible_sales": mt.get("gross_sales_value"),
@@ -421,6 +424,10 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
         "primary_revenue_label": mt.get("primary_revenue_label"),
         "primary_revenue_value": mt.get("primary_revenue_value"),
         "non_merchandise_shipping_fees": mt.get("shipping_fees_manual_adjustments"),
+        "total_source_orders": ((rc.get("grain_counts") or {}).get("total_source_orders")),
+        "eligible_orders": ((rc.get("grain_counts") or {}).get("eligible_orders")),
+        "eligible_item_rows": ((rc.get("grain_counts") or {}).get("eligible_item_rows")),
+        "eligible_source_items": ((rc.get("grain_counts") or {}).get("eligible_source_items")),
         "reconciliation_adjustment_rows": rc.get("reconciliation_adjustment_rows", 0),
         "eligible_minus_raw_net": None, "returns_netted": "UNKNOWN", "reconciliation_status": "NOT_VERIFIED",
         "status_reason": "Row/metric reconciliation was not supplied to the governance step.",
@@ -436,14 +443,55 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
         row.update({"raw_rows": raw, "duplicate_rows": dup, "blank_or_sparse_rows": blank,
                     "quarantined_rows": quar, "eligible_rows": elig})
         problems = []
-        if raw - dup - blank - quar + adjustments != elig:
+        grain_counts = rc.get("grain_counts") or {}
+        if not grain_counts and raw - dup - blank - quar + adjustments != elig:
             problems.append(
                 f"raw-duplicates-blank-quarantined+reconciliation-adjustments="
                 f"{raw - dup - blank - quar + adjustments:,} != eligible={elig:,}"
             )
-        if master_rows is not None and master_rows != elig:
+        if grain_counts:
+            total_source_orders = grain_counts.get("total_source_orders")
+            eligible_orders = grain_counts.get("eligible_orders")
+            order_mart_rows = grain_counts.get("order_mart_rows")
+            eligible_item_rows = grain_counts.get("eligible_item_rows")
+            eligible_source_items = grain_counts.get("eligible_source_items")
+            required_grain_counts = {
+                "total_source_orders": total_source_orders,
+                "eligible_orders": eligible_orders,
+                "order_mart_rows": order_mart_rows,
+                "eligible_item_rows": eligible_item_rows,
+                "eligible_source_items": eligible_source_items,
+            }
+            missing_grain_counts = [name for name, value in required_grain_counts.items() if value is None]
+            if missing_grain_counts:
+                problems.append("Missing required grain-aware row counts: " + ", ".join(missing_grain_counts))
+            if str(grain_counts.get("grain_counts_status") or "").upper() != "PASS":
+                problems.append(
+                    "Grain-aware source reconciliation status is "
+                    + str(grain_counts.get("grain_counts_status") or "missing")
+                )
+            if master_rows is None:
+                problems.append("Order-grain master export row count is missing.")
+            elif total_source_orders is not None and master_rows != int(total_source_orders):
+                problems.append(f"order-grain master rows {master_rows:,} != source orders {int(total_source_orders):,}")
+            if total_source_orders is not None and order_mart_rows is not None and int(order_mart_rows) != int(total_source_orders):
+                problems.append(
+                    f"order-grain mart rows {int(order_mart_rows):,} != source orders {int(total_source_orders):,}"
+                )
+            if eligible_orders is not None and rc.get("eligible_rows") is not None and int(eligible_orders) != int(rc["eligible_rows"]):
+                problems.append(
+                    f"eligible source orders {int(eligible_orders):,} != eligible row count {int(rc['eligible_rows']):,}"
+                )
+            if eligible_item_rows is None or eligible_source_items is None or int(eligible_item_rows) != int(eligible_source_items):
+                problems.append(
+                    f"eligible item rows {eligible_item_rows if eligible_item_rows is not None else 'missing'} != "
+                    f"eligible source items {eligible_source_items if eligible_source_items is not None else 'missing'}"
+                )
+        elif master_rows is not None and master_rows != elig:
             problems.append(f"master export rows {master_rows:,} != eligible rows {elig:,}")
-        after, eligible_total = mt.get("after_deduplication_total"), mt.get("all_eligible_revenue")
+        after, eligible_total = mt.get("after_deduplication_total"), (
+            mt.get("net_revenue_value") if grain_counts else mt.get("all_eligible_revenue")
+        )
         if after is not None and eligible_total is not None:
             delta = float(eligible_total) - float(after)
             row["eligible_minus_raw_net"] = round(delta, 2)
@@ -463,6 +511,27 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
             row["returns_netted"] = "NO"
         elif mt.get("returns_netted") is None and not mt.get("returns_note") and abs(float(row["eligible_minus_raw_net"] or 0)) <= 0.01:
             row["returns_netted"] = "NOT_APPLICABLE"
+        if grain_counts:
+            required_financials = {
+                "gross_sales": mt.get("gross_sales_value"),
+                "matched_returns": mt.get("matched_returns_value"),
+                "excluded_cancelled_sales": mt.get("excluded_cancelled_sales_value"),
+                "net_revenue": mt.get("net_revenue_value"),
+                "primary_revenue_value": mt.get("primary_revenue_value"),
+                "non_merchandise_shipping_fees": mt.get("shipping_fees_manual_adjustments"),
+            }
+            missing_financials = [name for name, value in required_financials.items() if value is None]
+            if missing_financials:
+                problems.append("Missing required grain-aware financial values: " + ", ".join(missing_financials))
+            elif abs(
+                float(mt["gross_sales_value"]) - float(mt["excluded_cancelled_sales_value"])
+                - float(mt["net_revenue_value"])
+            ) > 0.01:
+                problems.append("gross_sales - excluded_cancelled_sales != eligible net_revenue")
+            if mt.get("primary_revenue_value") is not None and mt.get("net_revenue_value") is not None and abs(
+                float(mt["primary_revenue_value"]) - float(mt["net_revenue_value"])
+            ) > 0.01:
+                problems.append("primary_revenue_value != grain-aware net_revenue")
         for difference_key, bridge_name in (
             ("net_reconciliation_difference", "gross merchandise - matched returns - unmatched credits = net merchandise"),
             ("revenue_reconciliation_difference", "net merchandise + non-merchandise charges = net reconciled revenue"),
@@ -516,6 +585,12 @@ def apply_qa_result(run_dir: Path, qa_result: dict | None) -> dict[str, object]:
     if signoff_path.is_file():
         frame = pd.read_csv(signoff_path)
         if not frame.empty:
+            if str(frame.loc[0].get("reconciliation_status", "")).upper() == "FAIL":
+                reconciliation_failed = True
+                qa_status = "FAIL"
+                failed = list(dict.fromkeys([*failed, "metric_reconciliation_signoff"]))
+                outcome["qa_status"] = qa_status
+                outcome["qa_failed_checks"] = "; ".join(failed)
             frame["qa_status"], frame["qa_failed_checks"] = qa_status, outcome["qa_failed_checks"]
             if reconciliation_failed:
                 frame.loc[0, "reconciliation_status"] = "FAIL"
@@ -529,7 +604,32 @@ def apply_qa_result(run_dir: Path, qa_result: dict | None) -> dict[str, object]:
         manifest["qa_status"], manifest["qa_failed_checks"] = qa_status, failed
         if reconciliation_failed:
             manifest["reconciliation_status"] = "FAIL"
+            manifest["qa_status"] = "FAIL"
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    if reconciliation_failed:
+        report_path = run_dir / "reconciliation_report.md"
+        if report_path.is_file():
+            report = report_path.read_text(encoding="utf-8")
+            report = re.sub(
+                r"(?m)^\*\*Status:\*\* .*?$",
+                "**Status:** FAIL — the metric reconciliation signoff or canonical revenue check failed.",
+                report,
+                count=1,
+            )
+            note = "Metric reconciliation signoff status: FAIL; QA cannot report PASS."
+            if note not in report:
+                report = re.sub(r"(?m)^\*\*Status:.*?$", lambda match: match.group(0) + "\n\n" + note, report, count=1)
+            report_path.write_text(report, encoding="utf-8")
+        index_path = run_dir / "00_README_deliverables_index.md"
+        if index_path.is_file():
+            index = index_path.read_text(encoding="utf-8")
+            index = re.sub(
+                r"(?m)^- \*\*Reconciliation:\*\* ALL CHECKS PASS.*$",
+                "- **Reconciliation:** CHECKS FAIL — see reconciliation_report.md and metric_reconciliation_signoff.csv.",
+                index,
+                count=1,
+            )
+            index_path.write_text(index, encoding="utf-8")
     return outcome
 
 

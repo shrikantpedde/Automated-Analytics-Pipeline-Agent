@@ -546,11 +546,11 @@ def _trend(wb: Workbook, ctx: PackageContext) -> None:
             if item is not None:
                 s.loc[period, "value"] = item.get("value")
                 if "partial" in s.columns:
-                    s.loc[period, "partial"] = item.get("status") == "partial"
+                    s.loc[period, "partial"] = item.get("status") in {"partial", "incomplete"}
     s.index = [str(p) for p in s.index]
     s.index.name = "period"
     s = s.rename(columns={"value": f"{label(f.metric)}", "records": "records", "avg_per_record": "avg_per_record", "mom_pct": "change_vs_prior", "yoy_pct": "change_vs_year_ago", "ma3": "moving_avg_3"})
-    s["partial"] = s["partial"].map({True: "Partial", False: ""})
+    s["partial"] = s["partial"].map({True: "Incomplete", False: ""})
     first, last = _write_df(ws, s, r, index=True, pct_cols={"change_vs_prior", "change_vs_year_ago"})
     n = last - first + 1
     ch = LineChart()
@@ -1372,7 +1372,7 @@ def _sample(wb: Workbook, ctx: PackageContext) -> None:
     df = ctx.frame[safe_columns]
     total = len(df)
     shown = df.sample(n=min(MAX_SAMPLE_ROWS, total), random_state=42).sort_index() if total else df.copy()
-    _title(ws, "Cleaned analysis table (sample)", f"Deterministic random sample ({len(shown):,} of {total:,} rows; random_state=42); sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
+    _title(ws, "Cleaned analysis table (Preview Sample)", f"Preview Sample: deterministic random sample ({len(shown):,} of {total:,} analyzed rows; random_state=42); sensitive columns removed. The full cleaned data is in master_analytics.csv / .parquet.")
     first, last = _write_df(ws, shown, 4, 1, max_width=32, zebra=False, plain=True)
     _freeze(ws, "A5", f"A4:{get_column_letter(shown.shape[1])}{last}")
     _print_setup(ws)

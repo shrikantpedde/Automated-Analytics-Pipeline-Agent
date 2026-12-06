@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import csv
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,15 @@ def _json_safe(value):
 
 def norm(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+
+def _humanize_category_slug(value: Any) -> Any:
+    if value is None:
+        return value
+    text = str(value)
+    if "_" not in text:
+        return text
+    return " ".join(part[:1].upper() + part[1:].lower() for part in text.replace("_", " ").split())
 
 
 def find_table(clean_tables, profiles, required, terms=()):
@@ -101,7 +112,7 @@ def _category_gmv_share_for(pareto: Any, flag_column: str) -> float | None:
 def _domain_kpi_cards(kpis: dict[str, Any], currency_sym: str = "") -> list[dict[str, str]]:
     """Build display-ready business KPIs from whichever Olist measures were computed."""
     specs = [
-        ("olist_total_orders", "Total orders", "Eligible order-level records in the final dataset."),
+        ("olist_eligible_orders", "Eligible orders", "Distinct non-cancelled, non-unavailable orders in the final dataset."),
         ("olist_gross_merchandise_value", "Gross merchandise value", "Eligible item price; freight is reported separately."),
         ("olist_average_order_value", "Average order value", "GMV divided by orders with positive GMV."),
         ("olist_average_delivery_days", "Average delivery time", "Average purchase-to-customer delivery time."),
@@ -475,7 +486,10 @@ class OlistPlugin:
                 ).fetchone()
                 partial = pd.Series(False, index=monthly.index)
                 reasons = pd.Series("", index=monthly.index, dtype="object")
-                flags, cutoff_reasons = detect_boundary_cutoffs(monthly["revenue_month"], monthly["orders"])
+                flags, cutoff_reasons = detect_boundary_cutoffs(
+                    monthly["revenue_month"], monthly["orders"], threshold=0.15,
+                    baseline_periods=6, baseline_median=True, trailing_only=True,
+                )
                 for position, (flagged, reason) in enumerate(zip(flags, cutoff_reasons)):
                     if flagged:
                         partial.iloc[position] = True
@@ -541,6 +555,7 @@ class OlistPlugin:
             status_where = f"LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR),'')) NOT IN ('canceled','cancelled','unavailable')" if status else "TRUE"
             freight_sum = f"SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE))" if freight else "NULL::DOUBLE"
             frames["category"] = con.execute(f"SELECT COALESCE(NULLIF({cat},''),'Uncategorized') category,COUNT(*) order_items,COUNT(DISTINCT i.{qi(iorder)}) orders,SUM({item_price_expr}) gmv,{freight_sum} freight_value FROM {qi(items[1])} i {' '.join(joins)} WHERE {status_where} GROUP BY 1 ORDER BY gmv DESC").fetchdf()
+            frames["category"]["category"] = frames["category"]["category"].map(_humanize_category_slug)
             frames["category"].to_csv(run_dir / "category_revenue.csv", index=False, encoding="utf-8-sig")
 
             # Category performance with review scores
@@ -564,6 +579,7 @@ class OlistPlugin:
                 f"AVG(average_review_score) average_review_score FROM item_category GROUP BY 1"
             )
             frames["category_performance"] = con.execute(category_item_sql).fetchdf()
+            frames["category_performance"]["category"] = frames["category_performance"]["category"].map(_humanize_category_slug)
             for measure in ("gmv", "order_volume", "average_review_score"):
                 values = pd.to_numeric(frames["category_performance"][measure], errors="coerce")
                 frames["category_performance"][f"top10_{measure}"] = values.rank(method="first", ascending=False).le(10)
@@ -735,8 +751,26 @@ class OlistPlugin:
 
         if frames.get("review") is not None and not frames["review"].empty:
             review_kpi = frames["review"].copy()
-            review_kpi["late_rate_pct"] = pd.to_numeric(review_kpi["late_rate"], errors="coerce") * 100
-            review_kpi["average_review_score"] = review_kpi["review_score"]
+            score = pd.to_numeric(review_kpi["review_score"], errors="coerce")
+            bins = [0.99, 1.99, 2.99, 3.99, 4.99, 5.01]
+            labels = ["1.0–1.9", "2.0–2.9", "3.0–3.9", "4.0–4.9", "5.0"]
+            review_kpi["review_score_bucket"] = pd.cut(score, bins=bins, labels=labels, include_lowest=True)
+            review_kpi["orders"] = pd.to_numeric(review_kpi["orders"], errors="coerce").fillna(0)
+            grouped_review = []
+            for bucket, group in review_kpi.dropna(subset=["review_score_bucket"]).groupby("review_score_bucket", observed=True, sort=True):
+                weights = pd.to_numeric(group["orders"], errors="coerce").fillna(0)
+                total_orders = float(weights.sum())
+                bucket_row = {"review_score": str(bucket), "review_score_bucket": str(bucket), "orders": int(total_orders)}
+                for column in ("avg_delivery_delay_days", "late_rate", "average_delivery_days", "review_score"):
+                    values = pd.to_numeric(group[column], errors="coerce")
+                    valid = values.notna() & weights.gt(0)
+                    denominator = float(weights[valid].sum())
+                    bucket_row[column if column != "review_score" else "average_review_score"] = (
+                        float((values[valid] * weights[valid]).sum() / denominator) if denominator else None
+                    )
+                bucket_row["late_rate_pct"] = bucket_row["late_rate"] * 100 if bucket_row.get("late_rate") is not None else None
+                grouped_review.append(bucket_row)
+            review_kpi = pd.DataFrame(grouped_review)
             review_kpi.to_csv(run_dir / "review_score_delay_buckets.csv", index=False, encoding="utf-8-sig")
         if frames.get("delivery_review") is not None and not frames["delivery_review"].empty:
             frames["delivery_review"].to_csv(run_dir / "late_delivery_vs_review.csv", index=False, encoding="utf-8-sig")
@@ -767,6 +801,37 @@ class OlistPlugin:
             ).fetchall()
             add_dq(rule, "_olist_order_analytics", column, count, total, action,
                    json.dumps([str(row[0]) for row in examples]))
+
+        lifecycle_pairs = (
+            ("order_purchase_timestamp", "order_approved_at"),
+            ("order_approved_at", "order_delivered_carrier_date"),
+            ("order_delivered_carrier_date", "order_delivered_customer_date"),
+        )
+        lifecycle_flags = []
+        for earlier, later in lifecycle_pairs:
+            violations = con.execute(
+                f"SELECT order_id, CAST({qi(earlier)} AS VARCHAR), CAST({qi(later)} AS VARCHAR) "
+                f"FROM _olist_order_analytics WHERE {qi(earlier)} IS NOT NULL AND {qi(later)} IS NOT NULL "
+                f"AND {qi(later)} < {qi(earlier)} ORDER BY order_id"
+            ).fetchall()
+            lifecycle_flags.extend(
+                ("_olist_order_analytics", str(order_id), f"{earlier} <= {later}",
+                 json.dumps({earlier: earlier_value, later: later_value}, ensure_ascii=False))
+                for order_id, earlier_value, later_value in violations
+            )
+            add_dq(f"lifecycle_order_{earlier}_before_{later}", "_olist_order_analytics", f"{earlier}/{later}",
+                   len(violations), int(kpis.get("olist_total_orders") or 0), "Flagged for lifecycle timestamp chronology review; retained.")
+        if lifecycle_flags:
+            flags_path = Path(run_dir) / "invalid_timestamp_flags.csv"
+            from agent.governance import finalize_sidecar, protected_output_path
+
+            unmasked_flags_path = protected_output_path(flags_path)
+            if flags_path.is_file() and not unmasked_flags_path.exists():
+                shutil.copyfile(flags_path, unmasked_flags_path)
+            with unmasked_flags_path.open("a", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerows(lifecycle_flags)
+            finalize_sidecar(unmasked_flags_path, flags_path, Path(run_dir).name)
 
         mart_rule("delivery_before_purchase", "order_delivered_customer_date",
                   "order_delivered_customer_date IS NOT NULL AND order_purchase_timestamp IS NOT NULL AND order_delivered_customer_date < order_purchase_timestamp",
@@ -1012,7 +1077,7 @@ class OlistPlugin:
             "analysis_warnings": driver_analysis.get("warnings", []),
             "joined_dataset": {
                 "file": str(master.name),
-                "row_count": int(kpis.get("olist_total_orders") or 0),
+                "row_count": int(kpis.get("olist_eligible_orders") or 0),
                 "grain": "One row per order",
                 "kpi_cards": _domain_kpi_cards(kpis, currency_sym) + ([{"key": "metric_block", "label": "GMV blocked", "display": "Not reported", "note": price_block_reason}] if price_block_reason else []),
             },

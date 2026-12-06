@@ -45,9 +45,11 @@ def _headline(ctx: PackageContext) -> str:
     primary_revenue = canonical_revenue.get("value", metric_totals.get("primary_revenue_value"))
     full_revenue = primary_revenue if primary_revenue is not None else metric_totals.get("all_eligible_revenue")
     primary_label = str(canonical_revenue.get("label") or metric_totals.get("primary_revenue_label") or (f"Primary Metric: {f.metric}" if f.metric else "Primary Metric"))
-    full_orders = entity_coverage.get("eligible_orders")
-    full_customers = entity_coverage.get("distinct_identified_entities")
-    full_rows = row_counts.get("eligible_rows", ctx.source_row_count)
+    canonical_orders = metrics_registry.get("canonical_orders") or {}
+    canonical_customers = metrics_registry.get("canonical_customers") or {}
+    full_orders = canonical_orders.get("value", entity_coverage.get("eligible_orders"))
+    full_customers = canonical_customers.get("value", entity_coverage.get("distinct_identified_entities"))
+    full_rows = canonical_orders.get("value", row_counts.get("eligible_rows", ctx.source_row_count))
 
     # Fallback to in-memory KPIs if full-table audit is missing
     if full_revenue is None:
@@ -70,8 +72,10 @@ def _headline(ctx: PackageContext) -> str:
     metric_name_lower = str(metric_col or "").lower()
     is_commerce_metric = not metric_col or any(tok in metric_name_lower for tok in ("revenue", "sales", "gmv", "turnover"))
     metric_phrase = primary_label if primary_revenue is not None else ("revenue" if is_commerce_metric else label(metric_col).lower())
-    order_phrase = entity_label(order_col).lower() if order_col else "orders"
-    entity_phrase = entity_label(entity_col).lower() if entity_col else "customers"
+    order_phrase = str(canonical_orders.get("label") or (entity_label(order_col) if order_col else "orders")).lower()
+    entity_phrase = "customers" if "customer" in str(canonical_customers.get("source_column") or "").casefold() else (
+        entity_label(entity_col).lower() if entity_col else "entities"
+    )
     parts = []
     if full_revenue is not None:
         val = full_revenue
@@ -92,7 +96,7 @@ def _headline(ctx: PackageContext) -> str:
     if full_orders is not None:
         parts.append(f"across {int(full_orders):,} {order_phrase}")
 
-    if full_customers is not None:
+    if full_customers is not None and int(full_customers) > 0:
         parts.append(f"from {int(full_customers):,} unique {entity_phrase}")
 
     # Data Quality Context

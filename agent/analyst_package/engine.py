@@ -287,8 +287,21 @@ def detect_fields(
             f.id_cols.append(col)
 
     profile_entities = [c for c in semantic_profile.get("entity_ids", []) if c in df.columns]
+    normalized_entities = {
+        re.sub(r"[^a-z0-9]", "", snake(column)): column for column in df.columns
+    }
+    explicit_entity = next((
+        normalized_entities[name]
+        for name in (
+            "customeruniqueid", "hashedcustomeruniqueid", "customeruniqueidhash",
+            "customerid", "hashedcustomerid", "customeridhash", "userid", "hasheduserid",
+            "accountid", "hashedaccountid", "accountidhash", "clientid", "hashedclientid",
+            "clientidhash",
+        )
+        if name in normalized_entities
+    ), None)
     semantic_entity = next((c for c in profile_entities if re.search(r"customer|client|account|member|patient|subscriber|user|employee|vendor", snake(c))), None)
-    f.entity = semantic_entity or next((c for c in df.columns if _ENTITY_RE.search(snake(c))), None)
+    f.entity = explicit_entity or semantic_entity or next((c for c in df.columns if _ENTITY_RE.search(snake(c))), None)
     if f.entity:  # prefer the de-duplicated customer key when both exist
         unique_pref = next((c for c in df.columns if "unique" in snake(c) and _ENTITY_RE.search(snake(c))), None)
         f.entity = unique_pref or f.entity
@@ -442,7 +455,10 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
         if (hi - ts.index[-1].start_time).days < 5:
             ts.loc[ts.index[-1], "partial"] = True
             ts.loc[ts.index[-1], "cutoff_reason"] = "Last observed week is incomplete."
-    volume_flags, volume_reasons = detect_boundary_cutoffs(ts.index.astype(str), ts["records"].tolist())
+    volume_flags, volume_reasons = detect_boundary_cutoffs(
+        ts.index.astype(str), ts["records"].tolist(), threshold=0.15,
+        baseline_periods=6, baseline_median=True, trailing_only=True,
+    )
     for period, flagged, reason in zip(ts.index, volume_flags, volume_reasons):
         if flagged:
             ts.loc[period, "partial"] = True
@@ -2308,8 +2324,8 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
                 f"Closing the gap to average would add about {fmt_num(gap)} of {ml.lower()}.", _bucket(gap / a.totals["metric_total"] if a.totals.get("metric_total") else None), "Low", "Segment owners", f"{ml} per record by {dim}", "Segments")
         tail = full[full["share"] < 0.01]
         if len(tail) >= 10 and tail["share"].sum() < 0.10 and f.metric_agg == "sum":
-            add(f"Rationalise the long tail of {dim}", f"{len(tail)} {dim} values each contribute under 1% (together {fmt_pct(tail['share'].sum(), 1)}). Review whether to consolidate, automate or exit the lowest performers.",
-                "Long-tail complexity costs more than it earns.", "Medium", "Medium", "Category / portfolio management", "Number of active segments", "Segments")
+            add(f"Review the long tail of {dim}", f"{len(tail)} {dim} values each contribute under 1% (together {fmt_pct(tail['share'].sum(), 1)}). Review support costs, service levels and consolidation options before changing coverage.",
+                "Low revenue share alone does not establish negative margin or poor service outcomes.", "Medium", "Medium", "Category / portfolio management", "Number of active segments", "Segments")
 
     d = a.dist
     if d and d.get("top1pct_share_of_total") is not None and d["top1pct_share_of_total"] >= 0.2:

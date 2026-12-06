@@ -117,6 +117,12 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             "Rows quarantined by eligibility rules are excluded from the eligible analysis frame and itemized in the audit section.", tol=0.0, info=True)
     dataset_reconciliation = ctx.audit.get("dataset_reconciliation") or {}
     row_counts = dataset_reconciliation.get("row_counts") or {}
+    grain_counts = row_counts.get("grain_counts") or {}
+    if grain_counts:
+        add("Order-grain master rows = source orders", grain_counts.get("total_source_orders"), grain_counts.get("order_mart_rows"),
+            "The exported Olist master is one row per source order; item-grain counts are reconciled separately.", tol=0.0)
+        add("Eligible item-grain rows = eligible source items", grain_counts.get("eligible_source_items"), grain_counts.get("eligible_item_rows"),
+            "Both sides count order-item rows after applying the same eligible-order status rule.", tol=0.0)
     if row_counts:
         raw_rows = int(row_counts.get("raw_ingested_rows", 0) or 0)
         duplicates = int(row_counts.get("duplicate_rows_removed", 0) or 0)
@@ -153,6 +159,11 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             float(metric_totals["net_merchandise_revenue"]) + float(metric_totals.get("shipping_fees_manual_adjustments") or 0)
             + float(metric_totals.get("unmatched_returns_value") or 0),
             "Net merchandise revenue, unmatched merchandise credits (deducted in the bridge, never inserted as a row) and separately classified fees tie to the eligible total.", tol=0.01)
+    if metric_totals.get("excluded_cancelled_sales_value") is not None:
+        add("Gross item sales - excluded canceled/unavailable sales = eligible item revenue",
+            float(metric_totals.get("gross_sales_value") or 0) - float(metric_totals["excluded_cancelled_sales_value"]),
+            float(metric_totals.get("net_revenue_value") or 0),
+            "Cancellation value is excluded from eligible-order merchandise revenue; no customer returns are inferred without source evidence.", tol=0.01)
     _full_segs = (((ctx.cohort_rfm or {}).get("rfm") or {}).get("segments")) or []
     _risk_full = next((s for s in _full_segs if str(s.get("segment")) == "At Risk"), None)
     _seg_tbl = (ctx.analysis.customers or {}).get("segments") if isinstance(ctx.analysis.customers, dict) else None
@@ -257,6 +268,14 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
                 f"Visual analysis uses a deterministic bounded sample ({n:,} of {fact_clean_rows:,} cleaned source rows); upstream pipeline totals and cohort metrics use the full cleaned dataset.",
                 tol=0.0,
                 info=True,
+            )
+        elif grain_counts and grain_counts.get("order_mart_rows") == fact_clean_rows:
+            add(
+                "Eligible order rows in analysis = eligible source orders",
+                grain_counts.get("eligible_orders"),
+                n,
+                "The Olist analysis frame includes only eligible order-grain records; raw master order rows and item-grain rows are reconciled separately.",
+                tol=0.0,
             )
         else:
             # The analysis table may be at a different grain than the fact table (e.g. an
@@ -894,6 +913,28 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
                           "No eligible categorical dimension was detected for category concentration analysis.")
 
     products = getattr(ctx, "product_revenue", pd.DataFrame())
+    if products.empty:
+        pareto_path = Path(ctx.run_dir) / "pareto_analysis.csv"
+        if pareto_path.is_file():
+            try:
+                pareto = pd.read_csv(pareto_path)
+                product_rows = pareto.loc[
+                    pareto.get("dimension", pd.Series(dtype="string")).astype("string").str.casefold().eq("product")
+                ].copy()
+                if not product_rows.empty and {"entity", "gmv"}.issubset(product_rows.columns):
+                    product_rows["gmv"] = pd.to_numeric(product_rows["gmv"], errors="coerce")
+                    product_rows = product_rows.dropna(subset=["gmv"]).sort_values("gmv", ascending=False).head(20)
+                    products = pd.DataFrame({
+                        "StockCode": product_rows["entity"].astype("string"),
+                        "Description": product_rows["entity"].astype("string"),
+                        "Total Revenue": product_rows["gmv"],
+                        "Cumulative Pareto %": pd.to_numeric(
+                            product_rows.get("cumulative_revenue_share_pct"), errors="coerce"
+                        ),
+                    })
+                    products.attrs["merchandise_revenue_total"] = float(product_rows["gmv"].sum())
+            except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+                products = pd.DataFrame()
     if "product_pareto.png" not in present:
         if not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
             table = products.head(20).copy()
@@ -1028,10 +1069,23 @@ def reconciliation_markdown(ctx: PackageContext) -> str:
     cur = ctx.currency
     rows = list(ctx.reconciliation or [])
     fails = [r for r in rows if r.get("status") == "FAIL"]
+    signoff_path = Path(ctx.run_dir) / "metric_reconciliation_signoff.csv"
+    signoff_status = None
+    if signoff_path.is_file():
+        try:
+            signoff_frame = pd.read_csv(signoff_path)
+            if not signoff_frame.empty:
+                signoff_status = str(signoff_frame.iloc[0].get("reconciliation_status") or "").upper()
+        except (OSError, UnicodeError, pd.errors.ParserError):
+            signoff_status = "UNREADABLE"
+    if signoff_status != "PASS":
+        fails.append({"check": "metric_reconciliation_signoff", "status": "FAIL"})
     totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
     lines = ["# Reconciliation report", "",
              f"**Status:** {'ALL CHECKS PASS' if not fails else str(len(fails)) + ' CHECK(S) FAIL'} "
              f"({sum(1 for r in rows if r.get('status') == 'PASS')} pass, {sum(1 for r in rows if r.get('status') == 'INFO')} informational).", ""]
+    if signoff_status != "PASS":
+        lines.append(f"Metric reconciliation signoff status: {signoff_status or 'MISSING'}; QA cannot report PASS.")
     if totals.get("returns_netted") and totals.get("gross_sales_value") is not None:
         g, m, n = (float(totals.get(k) or 0) for k in ("gross_sales_value", "matched_returns_value", "net_revenue_value"))
         u, na = float(totals.get("unmatched_returns_value") or 0), float(totals.get("net_after_all_credits_value") or 0)

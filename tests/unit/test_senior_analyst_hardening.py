@@ -235,7 +235,8 @@ def test_filtered_dashboard_summary_and_volume_share_one_cube_slice():
     assert "buildKpis(model, filters, targets, money, currencySymbol)" in component
     assert "bottomLine(model, filters, money, currencySymbol)" in component
     assert "}, 1500);" in app
-    assert "job.status === \"completed\" && job.result" in app
+    assert 'job.status === "completed" || job.status === "core_ready" || job.phase === "core_ready"' in app
+    assert "if (!job.result)" in app
     assert "jobPollTimersRef.current.forEach((timer) => window.clearTimeout(timer))" in app
     assert 'run.files.some((file) => file.name === "dashboard_payload.json")' in app
     assert 'status === "pending" || status === "running" || status === "building"' in app

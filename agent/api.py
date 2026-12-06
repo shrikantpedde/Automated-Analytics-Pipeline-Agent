@@ -416,6 +416,35 @@ def recover_jobs_after_restart() -> None:
     _recover_persisted_jobs()
     _cleanup_generated_storage()
 
+
+@app.on_event("startup")
+async def register_windows_connection_reset_handler() -> None:
+    """Ignore only the benign Windows Proactor pipe-reset emitted on client disconnect."""
+    if os.name != "nt":
+        return
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+
+    def handle_loop_exception(active_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exception = context.get("exception")
+        handle = context.get("handle")
+        callback = getattr(handle, "_callback", None)
+        callback_owner = getattr(callback, "__self__", None)
+        is_pipe_disconnect = (
+            isinstance(exception, ConnectionResetError)
+            and getattr(exception, "winerror", None) == 10054
+            and type(callback_owner).__name__ == "_ProactorBasePipeTransport"
+            and getattr(callback, "__name__", "") == "_call_connection_lost"
+        )
+        if is_pipe_disconnect:
+            return
+        if previous_handler is not None:
+            previous_handler(active_loop, context)
+        else:
+            active_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handle_loop_exception)
+
 class EmailRequest(BaseModel):
 
     recipients: str = Field(min_length=3, max_length=2000)
@@ -1070,6 +1099,8 @@ def _ask_query_context(
             for column in columns if isinstance(column, dict)
         ],
         "tables": tables,
+        "registered_duckdb_view_names": [table["name"] for table in tables if table.get("name")],
+        "registered_columns_by_view": {table["name"]: [column["name"] for column in table["columns"]] for table in tables if table.get("name")},
         "verified_join_keys": verified_joins,
         "categorical_samples": query_schema.get("categorical_samples", {}),
         "verified_run_summary": context_data.get("summary", {}),
@@ -1533,7 +1564,7 @@ def _ask_live_query(
                 return {"status": "resource_limited", "message": str(first_error), "rate_limited": rate_limited}
             repairable = _ask_repairable_duckdb_error(first_error)
             if isinstance(first_error, ValueError) and not repairable:
-                logger.warning("Rejected unsafe SQL for run %s; trying deterministic planner", run_id)
+                logger.warning("Rejected unsafe SQL for run %s (%s); trying deterministic planner", run_id, str(first_error)[:500])
             elif llm_sql_configured and not rate_limited and repairable:
                 try:
                     if query_context is None:
@@ -4541,7 +4572,7 @@ def view_run_image(run_id: str, filename: str) -> FileResponse:
 
     media_type = "image/png" if suffix == ".png" else "image/jpeg"
 
-    return FileResponse(target, media_type=media_type)
+    return FileResponse(target, media_type=media_type, headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 @app.get("/api/runs/{run_id}/model-diagram")
 

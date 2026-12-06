@@ -76,7 +76,7 @@ def _write_speaker_notes(prs, ctx) -> None:
             registry_lines = [
                 line for line in ctx.audit_lines()
                 if line.startswith(("Canonical headline revenue:", "Canonical country share:",
-                                    "Country share reconciliation adjustment:", "Latest reported period:",
+                                    "Country share reconciliation adjustment:", "Latest complete period:",
                                     "Canonical bridge step:"))
             ]
             if registry_lines:
@@ -155,7 +155,18 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     tb(s, 0.9, 2.3, 11.5, 1.4, f"{ml} analysis", size=44, bold=True, color=(255, 255, 255))
     ts = a.timeseries
     span = f"{ts['first']:%b %Y} – {ts['last']:%b %Y} · " if ts.get("available") else ""
-    tb(s, 0.9, 3.8, 11.5, 1.0, f"{span}{a.n_rows:,} records · prepared {ctx.generated_at}", size=18, color=(200, 214, 235))
+    canonical_orders = metrics_registry.get("canonical_orders") or {}
+    order_count = canonical_orders.get("value")
+    population = f"{int(order_count):,} eligible orders" if order_count is not None else f"{a.n_rows:,} records"
+    tb(s, 0.9, 3.8, 11.5, 1.0, f"{span}{population} · prepared {ctx.generated_at}", size=18, color=(200, 214, 235))
+    latest_complete = (metrics_registry.get("periods") or {}).get("latest_period") or {}
+    if latest_complete.get("label") and latest_complete.get("value") is not None:
+        from ..currency import money_text
+        latest_text = (
+            f"Latest complete period: {latest_complete['label']} = "
+            f"{money_text(float(latest_complete['value']), ctx.currency, decimals=2)}"
+        )
+        tb(s, 0.9, 4.75, 11.5, 0.65, latest_text, size=16, color=(255, 255, 255))
     tb(s, 0.9, 6.6, 11.5, 0.5, f"Run {ctx.run_id}", size=12, color=(160, 180, 210))
 
     # 2 executive summary

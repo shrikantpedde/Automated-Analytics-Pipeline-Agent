@@ -269,11 +269,15 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     latest_baseline: float | None = None
     date_key = key_map.get(fields.date) if fields.date else None
     latest_period: str | None = None
-    if registered_periods:
-        latest = registered_periods[-1]
-        latest_period = str(latest.get("label") or latest.get("period") or "")
+    complete_periods = [
+        period for period in registered_periods
+        if str(period.get("status") or "complete").casefold() not in {"partial", "incomplete"}
+    ]
+    if complete_periods:
+        latest = complete_periods[-1]
+        latest_period = str(latest.get("period") or latest.get("label") or "")
         latest_value = _number(latest.get("value"))
-        latest_baseline = _number(registered_periods[-2].get("value")) if len(registered_periods) > 1 else None
+        latest_baseline = _number(complete_periods[-2].get("value")) if len(complete_periods) > 1 else None
     elif fields.date and fields.date in frame and frame[fields.date].notna().any():
         dates = parse_dates(frame[fields.date], utc=True)
         dated = pd.DataFrame({"date": dates, "value": metric_values})
@@ -302,17 +306,52 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         latest_variance = ((latest_value / latest_baseline) - 1) if latest_value is not None and latest_baseline not in (None, 0) else None
         definitions.append({
             "key": "latest_period",
-            "label": f"Latest period {metric_label}",
-            "definition": f"{agg.title()} of {fields.metric} in {latest_period}, compared with the immediately preceding period.",
+            "label": f"Latest complete period {metric_label}",
+            "definition": f"{agg.title()} of {fields.metric} in {latest_period}, compared with the previous complete period.",
         })
         kpis.append({
             "key": "latest_period",
-            "label": f"Latest period {metric_label}",
+            "label": f"Latest complete period {metric_label}",
             "metric_key": metric_key,
             "aggregation": agg,
             "value": latest_value,
             "baseline": latest_baseline,
             "variance_pct": latest_variance,
+        })
+
+    canonical_orders = metrics_registry.get("canonical_orders") or {}
+    if canonical_orders.get("value") is not None:
+        definitions.append({
+            "key": "canonical_orders",
+            "label": str(canonical_orders.get("label") or "Eligible Orders"),
+            "definition": "Distinct eligible order keys from the full source population.",
+        })
+        kpis.append({
+            "key": "canonical_orders",
+            "label": str(canonical_orders.get("label") or "Eligible Orders"),
+            "metric_key": None,
+            "aggregation": "count",
+            "value": int(canonical_orders["value"]),
+            "baseline": None,
+            "variance_pct": None,
+        })
+
+    eligible_row_count = int(canonical_orders.get("value") if canonical_orders.get("value") is not None else len(frame))
+    canonical_customers = metrics_registry.get("canonical_customers") or {}
+    if canonical_customers.get("value"):
+        definitions.append({
+            "key": "canonical_customers",
+            "label": str(canonical_customers.get("label") or "Unique Customers"),
+            "definition": "Distinct identified customer/entity keys from the full source population.",
+        })
+        kpis.append({
+            "key": "canonical_customers",
+            "label": str(canonical_customers.get("label") or "Unique Customers"),
+            "metric_key": None,
+            "aggregation": "count",
+            "value": int(canonical_customers["value"]),
+            "baseline": None,
+            "variance_pct": None,
         })
 
     filter_dims: list[dict[str, Any]] = []
@@ -453,7 +492,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                         "do not compare its raw total with a complete month without adjustment."
                     )
     if ctx.analysis.sampled:
-        caveats.append("Exploratory findings use a bounded analysis sample; canonical metrics and dashboard rollups use full-population DuckDB aggregates.")
+        caveats.append("Preview Sample: exploratory findings use a bounded analysis sample; canonical metrics and dashboard rollups use full-population DuckDB aggregates.")
     if records_sampled:
         caveats.append(f"The drill-down table shows {len(records):,} bounded preview rows from {int(ctx.source_row_count or len(frame)):,} cleaned rows; "
                        "canonical metrics and dashboard rollups use the full cleaned table.")
@@ -472,7 +511,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "generated_at": _utc_timestamp(ctx.generated_at),
             "dataset_version": str(ctx.run_id),
             "row_count_raw": int(ctx.source_row_count or len(frame)),
-            "row_count_clean": int(ctx.source_row_count or len(frame)),
+            "row_count_clean": eligible_row_count,
             "cleaned_column_count": int(len(frame.columns)),
             "data_source": source_name,
             "currency_code": str((ctx.currency or {}).get("code") or ""),

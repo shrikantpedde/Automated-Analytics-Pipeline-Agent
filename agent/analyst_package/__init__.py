@@ -97,8 +97,8 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
     "analysis_workbook.xlsx",
 )
 
-MAX_ANALYSIS_ROWS = 100_000
-MAX_ANALYSIS_CELLS = 750_000
+MAX_ANALYSIS_ROWS = 500_000
+MAX_ANALYSIS_CELLS = 12_000_000
 
 _INTERNAL_FIELD_RE = re.compile(r"(?<![A-Za-z0-9])_[A-Za-z0-9][A-Za-z0-9_]*", re.I)
 
@@ -287,7 +287,9 @@ def _build_audit_context(
     if not total_ingested:
         total_ingested = int(len(frame))
     row_reconciliation = dataset_reconciliation.get("row_counts") or {}
-    full_eligible_rows = int(row_reconciliation.get("eligible_rows", getattr(frame, "attrs", {}).get("source_row_count", len(frame))) or 0)
+    full_eligible_rows = int(getattr(frame, "attrs", {}).get(
+        "eligible_row_count", row_reconciliation.get("eligible_rows", getattr(frame, "attrs", {}).get("source_row_count", len(frame)))
+    ) or 0)
     eligibility = {
         "total_ingested_rows": total_ingested,
         "eligible_rows_analyzed": full_eligible_rows,
@@ -334,10 +336,10 @@ _ITEM_KEY_RE = re.compile(r"(stockcode|itemcode|sku|productcode|itemid|productid
 
 
 def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool]:
-    """Load only a bounded DuckDB preview and count source rows without Pandas full reads.
+    """Load the full analysis population through 500,000 rows, then a bounded preview.
 
-    ``use_sample`` remains accepted for internal compatibility; every call is bounded.
-    Full-population totals are queried from DuckDB and the pipeline audit artifacts.
+    Browser drill-downs and workbook detail sheets keep their own smaller caps; this
+    frame feeds repeat/cohort analysis and must not silently downsample eligible data.
     """
     del use_sample
     import duckdb
@@ -360,7 +362,7 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
             if classify_column_role(name, dtype=str(metadata[1])) != "free_text"
             or (has_stock_code and "description" in name.casefold())
         ] or column_names
-        row_limit = min(MAX_ANALYSIS_ROWS, max(30, MAX_ANALYSIS_CELLS // max(len(analysis_columns), 1)))
+        row_limit = min(source_rows, MAX_ANALYSIS_ROWS)
         projection = ", ".join('"' + column.replace('"', '""') + '"' for column in analysis_columns)
         df = conn.execute(f"SELECT {projection} FROM _analysis_source LIMIT {row_limit + 1}").fetchdf()
     finally:
@@ -390,8 +392,13 @@ def _product_revenue_from_duckdb(
     id_candidates = []
     for column in columns:
         tokens = _semantic_name_tokens(column)
+        normalized = re.sub(r"[^a-z0-9]", "", str(column).casefold())
         role = classify_column_role(str(column), frame[column].dropna().head(50).tolist(), str(frame[column].dtype))
-        if role in {"identifier", "categorical"} and tokens.intersection(item_terms) and (role == "identifier" or tokens.intersection({"id", "key"})):
+        explicit_product_key = normalized in {"productid", "sku", "itemid", "stockcode", "itemcode", "productcode"}
+        likely_product_id = bool(tokens.intersection(item_terms)) and (
+            role == "identifier" or bool(tokens.intersection({"id", "key"}))
+        )
+        if role in {"identifier", "categorical"} and (explicit_product_key or likely_product_id):
             id_candidates.append(column)
     stock_col = id_candidates[0] if id_candidates else None
     description_candidates = []
@@ -931,6 +938,18 @@ def build_analyst_package(
         # Load sampled data for visualizations
         df, sampled = _load_frame(src)
         source_row_count = int(df.attrs.get("source_row_count", len(df)))
+        order_status_column = next((
+            str(column) for column in df.columns
+            if re.sub(r"[^a-z0-9]", "", str(column).casefold()) == "orderstatus"
+        ), None)
+        if order_status_column:
+            eligible_status = ~df[order_status_column].astype("string").str.strip().str.casefold().isin(
+                {"canceled", "cancelled", "unavailable"}
+            )
+            df = df.loc[eligible_status].copy()
+        df.attrs["source_row_count"] = source_row_count
+        df.attrs["eligible_row_count"] = int(len(df))
+        df.attrs["sampled"] = sampled
 
         parquet_path = run_dir / (src.stem + ".parquet")
 

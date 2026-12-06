@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import asyncio
 import logging
 import math
 import ntpath
@@ -55,6 +56,7 @@ from .revenue_bridge import build_revenue_bridge
 
 LLM_CALLS = 0
 SUPPORTED = SUPPORTED_FORMATS
+log = logging.getLogger(__name__)
 
 
 def json_safe(value: Any) -> Any:
@@ -823,7 +825,7 @@ def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
     # Fallback for legacy olist_analysis format
     kpis = domain_analysis.get("kpis", {})
     specs = [
-        ("olist_total_orders", "Total orders", "count", "Order-level rows in the final joined dataset"),
+        ("olist_eligible_orders", "Eligible orders", "count", "Distinct orders excluding canceled/unavailable status"),
         ("olist_gross_merchandise_value", "Gross merchandise value", "brl", "Eligible item price; freight is reported separately"),
         ("olist_average_order_value", "Average order value", "brl", "GMV divided by orders with item value"),
         ("olist_average_delivery_days", "Average delivery time", "days", "Purchase to customer delivery"),
@@ -847,7 +849,7 @@ def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
         cards.append({"key": key, "label": label, "display": display, "note": note})
     return {
         "file": str(domain_analysis.get("master_file") or "final_analytics_dataset.csv"),
-        "row_count": int(kpis.get("olist_total_orders") or 0),
+        "row_count": int(kpis.get("olist_eligible_orders") or 0),
         "grain": "One row per order",
         "kpi_cards": cards,
     }
@@ -889,6 +891,7 @@ def register_sources(
     workbook_groups: dict[str, list[dict[str, Any]]] = {}
     workbook_cache_keys: dict[str, str] = {}
     workbook_cache_sheets: dict[str, list[dict[str, str]]] = {}
+    partition_name = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_–/](?:19|20)\d{2}(?!\d)")
 
     def is_column_count_error(exc: Exception) -> bool:
         message = str(exc).casefold()
@@ -1008,6 +1011,57 @@ def register_sources(
     if not registry:
         raise ValueError("No readable tabular data was found in the input files.")
 
+    temporal_csv_groups: dict[str, list[dict[str, Any]]] = {}
+    for name, raw_table in registry.items():
+        metadata = source_metadata.get(name) or {}
+        if str(metadata.get("source_kind", "")).casefold() not in {"csv", "tsv", "txt", "parquet"}:
+            continue
+        source_stem = Path(str(metadata.get("source_file") or name)).stem
+        match = partition_name.search(source_stem)
+        if not match:
+            continue
+        base_name = partition_name.sub("", source_stem, count=1)
+        base_name = re.sub(r"[^a-z0-9]+", "", base_name.casefold())
+        if not base_name:
+            continue
+        temporal_csv_groups.setdefault(base_name, []).append({
+            "name": name,
+            "raw_table": raw_table,
+            "metadata": {**metadata, "sheet_name": source_stem},
+        })
+
+    partition_decisions: list[dict[str, Any]] = []
+    for base_name, partitions in temporal_csv_groups.items():
+        if len(partitions) < 2:
+            continue
+        decision = classify_excel_sheets(con, partitions)
+        partition_decisions.append(decision)
+        if decision["action"] != "union":
+            continue
+        proposed_name = safe_name(f"{base_name}_combined")
+        combined_name = proposed_name
+        suffix = 2
+        while combined_name.casefold() in used_names:
+            combined_name = f"{proposed_name}_{suffix}"
+            suffix += 1
+        used_names.add(combined_name.casefold())
+        raw_table = f"raw_{combined_name}"
+        union_queries = [
+            f"SELECT {qi('__agent_source_row__')} + {offset} AS {qi('__agent_source_row__')}, "
+            f"* EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(item['raw_table'])}"
+            for item, offset in ((item, index * 10**12) for index, item in enumerate(partitions))
+        ]
+        con.execute(f"CREATE TABLE {qi(raw_table)} AS " + " UNION ALL BY NAME ".join(union_queries))
+        for item in partitions:
+            registry.pop(item["name"], None)
+            source_metadata.pop(item["name"], None)
+        registry[combined_name] = raw_table
+        source_metadata[combined_name] = {
+            "source_kind": "temporal_partition_union",
+            "source_files": [Path(str(item["metadata"].get("source_file") or item["name"])).name for item in partitions],
+            "classification": decision,
+        }
+
     for workbook_path, cache_key in workbook_cache_keys.items():
         sheets = workbook_cache_sheets.get(workbook_path, [])
         if sheets and len(sheets) == len(workbook_groups.get(workbook_path, [])):
@@ -1071,10 +1125,10 @@ def _header_key_candidates(columns: list[dict[str, Any]]) -> list[str]:
 
 
 def classify_excel_sheets(con: Any, sheets: list[dict[str, Any]]) -> dict[str, Any]:
-    """Union sheets only when names and schemas support one partitioned entity."""
+    """Union source partitions only when names, schema, and dates support one entity."""
     inspected: list[dict[str, Any]] = []
     blocked_signals = re.compile(r"(^|[^a-z])(actuals?|budget|returns?|refunds?|summary|totals?|pivot|dashboard|forecast)([^a-z]|$)", re.I)
-    temporal_name = re.compile(r"(?:19|20)\d{2}\s*[-–/]\s*(?:19|20)\d{2}")
+    temporal_name = re.compile(r"(?:19|20)\d{2}\s*[-_–/]\s*(?:19|20)\d{2}")
     region_name = re.compile(r"(?:^|[^a-z])(region|territory|area|zone|division)(?:[^a-z]|$)", re.I)
 
     for item in sheets:
@@ -1151,7 +1205,7 @@ def classify_excel_sheets(con: Any, sheets: list[dict[str, Any]]) -> dict[str, A
     if not (temporal or regional):
         return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "Sheet names do not establish temporal or regional partitions.", "schema_match": schema_overlap, "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
     if temporal:
-        periods = [tuple(map(int, match.groups())) for item in inspected if (match := re.search(r"((?:19|20)\d{2})\s*[-–/]\s*((?:19|20)\d{2})", item["sheet_name"]))]
+        periods = [tuple(map(int, match.groups())) for item in inspected if (match := re.search(r"((?:19|20)\d{2})\s*[-_–/]\s*((?:19|20)\d{2})", item["sheet_name"]))]
         if len(periods) != len(inspected) or len({item["date_column"].casefold() for item in inspected}) != 1:
             return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "separate", "reason": "Temporal partition names or event date columns are inconsistent.", "schema_match": schema_overlap, "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
         ordered_periods = sorted(periods)
@@ -2675,6 +2729,10 @@ def detect_joins(
                     "dimension_columns": [dim_column["name"]], "pk_unique_non_null": dim_unique,
                     "fact_key_unique_non_null": fact_unique, "cardinality": cardinality,
                     "join_allowed": allowed,
+                    "preaggregation_mode": None if dim_unique else (
+                        "aggregate" if table_model_role(dim_name, dim_columns, fact_name) == "child_line_item" else "deduplicate"
+                    ),
+                    "dimension_role": table_model_role(dim_name, dim_columns, fact_name) if dim_unique else "lookup_many_to_many",
                     "block_reason": None if allowed else (
                         "N:M cardinality may multiply both sides and is blocked."
                         if cardinality == "N:M"
@@ -2740,9 +2798,9 @@ def select_fact_table(quality: dict[str, Any], profiles: dict[str, Any]) -> str:
         "translation", "calendar", "date_dim",
     )
     transaction_tokens = (
-        "order_items", "orderitems", "line_items", "lineitems", "transactions",
-        "transaction", "sales", "fact_",
+        "transactions", "transaction", "sales", "fact_", "orders",
     )
+    child_tokens = ("order_items", "orderitems", "line_items", "lineitems", "payment", "review", "event_detail")
 
     def score(name: str) -> float:
         normalized_name = name.lower()
@@ -2750,6 +2808,8 @@ def select_fact_table(quality: dict[str, Any], profiles: dict[str, Any]) -> str:
         score_value = 0.0
         if any(token in normalized_name for token in transaction_tokens):
             score_value += 100.0
+        if any(token in normalized_name for token in child_tokens):
+            score_value -= 115.0
         if normalized_name.endswith("orders") or "_orders_" in normalized_name:
             score_value += 18.0
         if any(token in normalized_name for token in dimension_tokens):
@@ -2768,6 +2828,15 @@ def select_fact_table(quality: dict[str, Any], profiles: dict[str, Any]) -> str:
         score_value += min(foreign_key_count, 6) * 3.0
         rows = max(0, int(quality[name].get("cleaned_rows", 0)))
         score_value += min(rows / 1_000_000, 8.0)
+        if rows:
+            unique_key = any(
+                key_like(str(column.get("name", "")))
+                and int(column.get("distinct_count", 0) or 0) == rows
+                and int(column.get("null_count", 0) or 0) == 0
+                for column in columns
+            )
+            if unique_key:
+                score_value += 125.0
         return score_value
 
     ranked = sorted(quality, key=score, reverse=True)
@@ -2786,7 +2855,9 @@ def infer_model_relationships(
     relationships: list[dict[str, Any]] = []
     seen: set[tuple[str, tuple[str, ...], str, tuple[str, ...]]] = set()
     for source_name in clean_tables:
-        for candidate in detect_joins(con, source_name, clean_tables, profiles):
+        for candidate in detect_joins(con, source_name, clean_tables, profiles, include_blocked=True):
+            if not candidate.get("join_allowed") and not candidate.get("preaggregation_mode"):
+                continue
             fact_columns = tuple(candidate.get("fact_columns") or [candidate["fact_column"]])
             dimension_columns = tuple(candidate.get("dimension_columns") or [candidate["dimension_column"]])
             identity = (
@@ -2807,6 +2878,7 @@ def infer_model_relationships(
                 "observed_cardinality": candidate.get("cardinality"),
                 "crossFilterDirection": "single",
                 "fkValueCoverage": candidate["fk_value_coverage"],
+                "preaggregationMode": candidate.get("preaggregation_mode"),
                 "usedInMasterTable": candidate["fact_table"] == master_fact,
             })
     return relationships
@@ -2816,8 +2888,10 @@ def table_model_role(name: str, columns: list[dict[str, Any]], fact_name: str) -
     if name == fact_name:
         return "fact"
     normalized = name.lower()
-    if any(token in normalized for token in ("payment", "review", "transaction", "event", "order_item", "orderitem")):
-        return "fact"
+    if "geolocation" in normalized or "geo_location" in normalized:
+        return "lookup_many_to_many"
+    if any(token in normalized for token in ("payment", "review", "order_item", "orderitem", "line_item", "lineitem", "event_detail")):
+        return "child_line_item"
     metric_tokens = ("revenue", "sales", "amount", "payment_value", "price", "freight_value")
     has_measure = any(
         any(token in col["name"].lower() for token in metric_tokens)
@@ -2826,22 +2900,19 @@ def table_model_role(name: str, columns: list[dict[str, Any]], fact_name: str) -
     )
     has_foreign_key = any(col["name"].lower().endswith("_id") for col in columns)
     if has_measure and has_foreign_key:
-        return "fact"
+        return "child_line_item"
     return "dimension"
 
 
 def llm_choose(
     candidates: list[dict[str, Any]],
     profiles: dict[str, Any] | None = None,
+    planner_context: dict[str, Any] | None = None,
 ) -> list[str]:
-    """LLM may choose candidate IDs only; never executes generated code or SQL."""
+    """Route a validated semantic-join ranking request through the configured LLM failover router."""
     global LLM_CALLS
-
-    provider = os.getenv("LLM_PROVIDER", "disabled").strip().lower()
-    model = os.getenv("LLM_MODEL", "").strip()
-    if provider == "disabled" or not model or not candidates:
+    if not candidates:
         return []
-
     safe_candidates = [
         {
             "id": item["id"],
@@ -2852,117 +2923,162 @@ def llm_choose(
             "dimension_column": item["dimension_column"],
             "dimension_columns": item.get("dimension_columns") or [item["dimension_column"]],
             "coverage": item["fk_value_coverage"],
+            "observed_cardinality": item.get("cardinality"),
+            "dimension_role": item.get("dimension_role"),
+            "preaggregation_mode": item.get("preaggregation_mode"),
         }
-        for item in candidates[:50]
-    ]
-    # Send schema-only metadata, never source rows or cell values. Actual FK
-    # coverage and dimension-key uniqueness are computed locally in DuckDB.
-    schema_columns: dict[str, set[str]] = {}
-    for candidate in safe_candidates:
-        schema_columns.setdefault(candidate["fact_table"], set()).update(candidate["fact_columns"])
-        schema_columns.setdefault(candidate["dimension_table"], set()).update(candidate["dimension_columns"])
-    safe_schema = [
-        {
-            "table": table_name,
-            "columns": [
-                {
-                    "name": str(column.get("name", "")),
-                    "type": str(column.get("type", "")),
-                    "null_count": int(column.get("null_count", 0) or 0),
-                    "distinct_count": int(column.get("distinct_count", 0) or 0),
-                }
-                for column in info.get("columns", [])
-                if column.get("name") in schema_columns.get(table_name, set())
-            ],
-        }
-        for table_name, info in (profiles or {}).items()
-        if table_name in schema_columns
+        for item in candidates[:100]
     ]
     allowed = {item["id"] for item in safe_candidates}
+    if not safe_candidates:
+        return []
+    graph = planner_context or {}
+    graph["validated_candidates"] = safe_candidates
+    question = (
+        'Choose a useful subset of the locally validated joins. Return JSON only as '
+        '{"joins":["J0001"]}. Never invent a join or return SQL. Prefer the declared fact grain; '
+        "use child aggregates/deduplicated lookups when indicated, and leave unrelated tables isolated."
+    )
+    try:
+        from .config import Settings
+        from .llm_router import route_dataset_chat
 
-    # One optional structured call is enough; deterministic validation remains authoritative.
-    for attempt in range(1):
-        prompt = (
-            "Review the table/column schema metadata and choose useful valid many-to-one joins from the candidate list. "
-            "Use the column names, types, null counts, distinct counts, and FK coverage to rank candidates. "
-            "Do not invent a join that is not in the candidate list. Source rows and cell values are not provided. "
-            'Return JSON only: {"joins":["J0001"]}. '
-            "Never write SQL or Python. "
-            f"Schema metadata: {json.dumps(safe_schema, ensure_ascii=False)}. "
-            f"Candidates: {json.dumps(safe_candidates)}"
-        )
         try:
-            if provider in {"openai", "openai-compatible", "ollama", "lmstudio"}:
-                from openai import OpenAI
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            return []
 
-                kwargs: dict[str, Any] = {}
-                if provider == "openai":
-                    kwargs["api_key"] = os.getenv("OPENAI_API_KEY", "")
-                else:
-                    urls = {
-                        "ollama": "http://localhost:11434/v1",
-                        "lmstudio": "http://localhost:1234/v1",
-                        "openai-compatible": "",
-                    }
-                    url = os.getenv("LLM_BASE_URL", urls[provider])
-                    if url:
-                        kwargs["base_url"] = url
-                    kwargs["api_key"] = os.getenv("LLM_API_KEY", "local")
-
-                client = OpenAI(**kwargs)
-                LLM_CALLS += 1
-                answer = client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0,
-                ).choices[0].message.content or ""
-
-            elif provider == "anthropic":
-                import anthropic
-
-                client = anthropic.Anthropic(
-                    api_key=os.getenv("ANTHROPIC_API_KEY", "")
-                )
-                LLM_CALLS += 1
-                response = client.messages.create(
-                    model=model,
-                    max_tokens=300,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                answer = "".join(
-                    block.text for block in response.content
-                    if getattr(block, "type", "") == "text"
-                )
-
-            elif provider == "gemini":
-                from google import genai
-
-                client = genai.Client(
-                    api_key=os.getenv("GEMINI_API_KEY", "")
-                )
-                LLM_CALLS += 1
-                answer = (
-                    client.models.generate_content(
-                        model=model, contents=prompt
-                    ).text or ""
-                )
-            else:
-                return []
-
-            match = re.search(r"\{.*\}", answer, flags=re.DOTALL)
-            if not match:
-                continue
+        response = asyncio.run(route_dataset_chat(
+            question,
+            json.dumps(graph, ensure_ascii=False, separators=(",", ":")),
+            Settings(),
+            allow_ollama=False,
+        ))
+        LLM_CALLS += int(bool((response.get("routing_diagnostics") or {}).get("provider")))
+        match = re.search(r"\{.*\}", str(response.get("answer") or ""), flags=re.DOTALL)
+        if match:
             selected = json.loads(match.group(0)).get("joins", [])
-            if (
-                isinstance(selected, list)
-                and all(item in allowed for item in selected)
-            ):
+            if isinstance(selected, list) and all(isinstance(item, str) and item in allowed for item in selected):
                 return list(dict.fromkeys(selected))
-        except Exception:
-            # Invalid/unavailable LLM falls back to deterministic selection.
-            continue
-
+    except (RuntimeError, ValueError, TypeError, json.JSONDecodeError, ImportError) as exc:
+        log.info("AI join planner unavailable; using deterministic candidate order (%s).", type(exc).__name__)
     return []
+
+
+def _join_planner_context(
+    con: Any,
+    clean_tables: dict[str, str],
+    profiles: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    fact_name: str,
+) -> dict[str, Any]:
+    """Build bounded row counts, candidate-key uniqueness, overlap, roles, and safe examples."""
+    candidate_tables = set(clean_tables)
+    for candidate in candidates:
+        candidate_tables.add(str(candidate["fact_table"]))
+        candidate_tables.add(str(candidate["dimension_table"]))
+    overlap_by_table: dict[str, list[dict[str, Any]]] = {name: [] for name in candidate_tables}
+    for candidate in candidates:
+        overlap = {
+            "other_table": candidate["dimension_table"],
+            "fact_columns": candidate.get("fact_columns") or [candidate["fact_column"]],
+            "other_columns": candidate.get("dimension_columns") or [candidate["dimension_column"]],
+            "match_rate": candidate.get("fk_value_coverage"),
+            "cardinality": candidate.get("cardinality"),
+            "preaggregation_mode": candidate.get("preaggregation_mode"),
+        }
+        overlap_by_table.setdefault(str(candidate["fact_table"]), []).append(overlap)
+
+    tables = []
+    for table_name in sorted(candidate_tables):
+        columns = list((profiles.get(table_name) or {}).get("columns", []))
+        rows = int((profiles.get(table_name) or {}).get("rows", 0) or 0)
+        primary_keys = [
+            str(column.get("name")) for column in columns
+            if key_like(str(column.get("name", "")))
+            and int(column.get("distinct_count", 0) or 0) == rows - int(column.get("null_count", 0) or 0)
+            and int(column.get("null_count", 0) or 0) == 0
+            and rows > 0
+        ]
+        safe_columns = [
+            str(column.get("name")) for column in columns
+            if not is_internal_column(str(column.get("name", "")))
+            and not is_pii_column_name(column.get("name", ""))
+            and not re.search(r"(?:^|_)(?:id|key|token|password|address|city|email|phone)(?:_|$)", str(column.get("name", "")).casefold())
+            and str(column.get("semantic_role") or "").casefold() not in {"identifier", "free_text", "pii", "sensitive"}
+        ][:8]
+        examples = []
+        if safe_columns:
+            projection = ", ".join(qi(column) for column in safe_columns)
+            examples = [
+                {str(key): json_safe(value) for key, value in row.items()}
+                for row in con.execute(f"SELECT {projection} FROM {qi(clean_tables[table_name])} LIMIT 3").fetchdf().to_dict(orient="records")
+            ]
+        role = "fact" if table_name == fact_name else table_model_role(table_name, columns, fact_name)
+        if role == "dimension" and not overlap_by_table.get(table_name):
+            role = "standalone"
+        tables.append({
+            "table": table_name,
+            "row_count": rows,
+            "role": role,
+            "candidate_primary_keys": primary_keys[:8],
+            "columns": [
+                {"name": str(item.get("name", "")), "type": str(item.get("type", "")),
+                 "distinct_count": int(item.get("distinct_count", 0) or 0),
+                 "null_count": int(item.get("null_count", 0) or 0)}
+                for item in columns if not is_internal_column(str(item.get("name", "")))
+            ],
+            "overlaps": overlap_by_table.get(table_name, []),
+            "sample_rows": examples,
+        })
+    return {"primary_fact_table": fact_name, "schema_graph": tables}
+
+
+def _materialize_grain_safe_join_source(
+    con: Any,
+    source_table: str,
+    output_table: str,
+    columns: list[dict[str, Any]],
+    key_columns: list[str],
+    normalized_key_expressions: list[str],
+) -> str:
+    """Aggregate child facts or deterministically collapse lookup duplicates to one row per join key."""
+    key_set = set(key_columns)
+    projections = [
+        f"{expression} AS {qi(column)}"
+        for column, expression in zip(key_columns, normalized_key_expressions)
+    ]
+    for column in columns:
+        name = str(column.get("name", ""))
+        if name in key_set or is_internal_column(name) or is_pii_column_name(name):
+            continue
+        dtype = str(column.get("type", "")).upper()
+        compact_name = re.sub(r"[^a-z0-9]", "", name.casefold())
+        raw = f"d.{qi(name)}"
+        score_or_rate = any(token in compact_name for token in ("score", "rate", "ratio", "percent", "pct", "delay", "days", "latitude", "longitude"))
+        additive = any(token in compact_name for token in ("revenue", "sales", "amount", "price", "value", "quantity", "qty", "units", "cost", "freight", "payment", "count"))
+        if _numeric_type(dtype):
+            if additive and not score_or_rate:
+                expression = f"SUM(TRY_CAST({raw} AS DOUBLE))"
+            elif score_or_rate:
+                expression = f"AVG(TRY_CAST({raw} AS DOUBLE))"
+            else:
+                expression = f"MAX(TRY_CAST({raw} AS DOUBLE))"
+        elif any(token in dtype for token in ("VARCHAR", "CHAR", "STRING", "TEXT")):
+            expression = f"MODE(CAST({raw} AS VARCHAR))"
+        else:
+            expression = f"MODE(CAST({raw} AS VARCHAR))"
+        projections.append(f"{expression} AS {qi(name)}")
+    child_count_name = "__joined_child_row_count"
+    projections.append(f"COUNT(*) AS {qi(child_count_name)}")
+    group_by = ", ".join(normalized_key_expressions)
+    con.execute(
+        f"CREATE OR REPLACE TEMP TABLE {qi(output_table)} AS "
+        f"SELECT {', '.join(projections)} FROM {qi(source_table)} d GROUP BY {group_by}"
+    )
+    return output_table
 
 
 def pdf_report(path: Path, title: str, lines: list[str], images: list[str] | None = None) -> None:
@@ -3917,6 +4033,129 @@ def _dataset_reconciliation(
     return result
 
 
+def _olist_grain_reconciliation(
+    con: Any,
+    clean_tables: dict[str, str],
+    profiles: dict[str, Any],
+    analysis_table: str,
+) -> dict[str, Any]:
+    """Reconcile an Olist order mart against source orders and eligible item rows."""
+    normalized_profiles = {
+        table_name: {
+            re.sub(r"[^a-z0-9]", "", str(column.get("name", "")).casefold()): str(column.get("name", ""))
+            for column in (profiles.get(table_name) or {}).get("columns", [])
+        }
+        for table_name in clean_tables
+    }
+    orders_name = next((
+        name for name, columns in normalized_profiles.items()
+        if {"orderid", "orderstatus"}.issubset(columns)
+    ), None)
+    items_name = next((
+        name for name, columns in normalized_profiles.items()
+        if "orderid" in columns and any(key in columns for key in ("price", "linetotal", "salesamount", "amount"))
+    ), None)
+    counts = {
+        "total_source_orders": None,
+        "eligible_orders": None,
+        "eligible_item_rows": None,
+        "eligible_source_items": None,
+        "grain_counts_status": "FAIL",
+    }
+    totals: dict[str, Any] = {
+        "gross_sales_value": None,
+        "matched_returns_value": None,
+        "excluded_cancelled_sales_value": None,
+        "net_revenue_value": None,
+        "primary_revenue_value": None,
+        "shipping_fees_manual_adjustments": None,
+        "returns_netted": False,
+        "returns_note": "No source return or credit table was available; order cancellations were excluded from eligible merchandise sales.",
+    }
+    if not orders_name or not items_name:
+        counts["grain_counts_status"] = "MISSING_SOURCE_TABLES"
+        return {"row_counts": {"grain_counts": counts}, "metric_totals": totals, "entity_coverage": {}}
+
+    order_columns, item_columns = normalized_profiles[orders_name], normalized_profiles[items_name]
+    order_key, order_status = order_columns["orderid"], order_columns["orderstatus"]
+    item_key = item_columns["orderid"]
+    metric = next((item_columns[key] for key in ("price", "linetotal", "salesamount", "amount") if key in item_columns), None)
+    freight = next((item_columns[key] for key in ("freightvalue", "shippingfee", "shippingamount") if key in item_columns), None)
+    eligible_status = f"UPPER(TRIM(COALESCE(CAST(o.{qi(order_status)} AS VARCHAR), ''))) NOT IN ('CANCELED','CANCELLED','UNAVAILABLE')"
+    order_match = (
+        f"EXISTS (SELECT 1 FROM {qi(clean_tables[orders_name])} o WHERE "
+        f"CAST(o.{qi(order_key)} AS VARCHAR) = CAST(i.{qi(item_key)} AS VARCHAR) AND {eligible_status})"
+    )
+    total_orders = con.execute(
+        f"SELECT COUNT(DISTINCT NULLIF(TRIM(CAST({qi(order_key)} AS VARCHAR)), '')) FROM {qi(clean_tables[orders_name])}"
+    ).fetchone()[0]
+    eligible_orders = con.execute(
+        f"SELECT COUNT(DISTINCT NULLIF(TRIM(CAST({qi(order_key)} AS VARCHAR)), '')) FROM {qi(clean_tables[orders_name])} o WHERE {eligible_status}"
+    ).fetchone()[0]
+    analysis_columns = {
+        re.sub(r"[^a-z0-9]", "", str(column.get("name", "")).casefold()): str(column.get("name", ""))
+        for column in columns_for(con, analysis_table)
+    }
+    customer_aliases = (
+        "customeruniqueid", "hashedcustomeruniqueid", "customeruniqueidhash",
+        "customerid", "hashedcustomerid", "customeridhash", "userid", "hasheduserid",
+        "useridhash", "accountid", "hashedaccountid", "accountidhash", "clientid",
+        "hashedclientid", "clientidhash",
+    )
+    customer_column = next((analysis_columns[name] for name in customer_aliases if name in analysis_columns), None)
+    customer_expr = (
+        f"COUNT(DISTINCT NULLIF(TRIM(CAST({qi(customer_column)} AS VARCHAR)), ''))"
+        if customer_column else "0"
+    )
+    mart_rows, customer_count = con.execute(
+        f"SELECT COUNT(*), {customer_expr} FROM {qi(analysis_table)}"
+    ).fetchone()
+    eligible_item_rows = con.execute(
+        f"SELECT COUNT(*) FROM {qi(clean_tables[items_name])} i WHERE {order_match}"
+    ).fetchone()[0]
+    eligible_source_items = int(eligible_item_rows or 0)
+    counts.update({
+        "total_source_orders": int(total_orders or 0),
+        "eligible_orders": int(eligible_orders or 0),
+        "eligible_item_rows": eligible_source_items,
+        "eligible_source_items": eligible_source_items,
+        "order_mart_rows": int(mart_rows or 0),
+        "distinct_customers": int(customer_count or 0),
+        "grain_counts_status": "PASS",
+    })
+    price_ref = f"TRY_CAST(i.{qi(metric)} AS DOUBLE)" if metric else "NULL::DOUBLE"
+    price_totals = con.execute(
+        f"SELECT SUM({price_ref}), SUM({price_ref}) FILTER (WHERE {order_match}) "
+        f"FROM {qi(clean_tables[items_name])} i"
+    ).fetchone()
+    freight_value = con.execute(
+        f"SELECT SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE)) FROM {qi(clean_tables[items_name])} i WHERE {order_match}"
+    ).fetchone()[0] if freight else 0.0
+    gross = json_safe(price_totals[0])
+    eligible_sales = json_safe(price_totals[1])
+    totals.update({
+        "gross_sales_value": gross,
+        "matched_returns_value": 0.0,
+        "excluded_cancelled_sales_value": json_safe(float(gross or 0.0) - float(eligible_sales or 0.0)),
+        "net_revenue_value": eligible_sales,
+        "all_eligible_revenue": json_safe(float(eligible_sales or 0.0) + float(freight_value or 0.0)),
+        "net_reconciled_revenue_value": json_safe(float(eligible_sales or 0.0) + float(freight_value or 0.0)),
+        "net_merchandise_revenue": eligible_sales,
+        "primary_revenue_label": "Net Merchandise Revenue",
+        "primary_revenue_value": eligible_sales,
+        "shipping_fees_manual_adjustments": json_safe(freight_value or 0.0),
+    })
+    return {
+        "row_counts": {
+            "eligible_rows": int(eligible_orders or 0),
+            "business_rule_quarantined_rows": max(0, int(total_orders or 0) - int(eligible_orders or 0)),
+            "grain_counts": counts,
+        },
+        "metric_totals": totals,
+        "entity_coverage": {"distinct_identified_entities": int(customer_count or 0), "eligible_orders": int(eligible_orders or 0)},
+    }
+
+
 def run_pipeline(
     input_dir: str | Path,
     output_dir: str | Path,
@@ -4406,13 +4645,17 @@ def run_pipeline(
             # Determine partition columns from date fields in the fact table
             fact_name = select_fact_table(quality, profiles)
             all_join_candidates = detect_joins(con, fact_name, clean_tables, profiles, include_blocked=True)
-            candidates = [item for item in all_join_candidates if item["join_allowed"]]
+            candidates = [
+                item for item in all_join_candidates
+                if item.get("join_allowed") or item.get("preaggregation_mode")
+            ]
             model_relationships = infer_model_relationships(
                 con, clean_tables, profiles, fact_name
             )
 
             if use_ai:
-                selected_ids = llm_choose(candidates, profiles)
+                planner_context = _join_planner_context(con, clean_tables, profiles, candidates, fact_name)
+                selected_ids = llm_choose(candidates, profiles, planner_context)
             else:
                 selected_ids = []
 
@@ -4433,7 +4676,7 @@ def run_pipeline(
                 candidate_map[item]
                 for item in ordered_ids
                 if item in candidate_map
-                and candidate_map[item].get("join_allowed", True)
+                and (candidate_map[item].get("join_allowed", True) or candidate_map[item].get("preaggregation_mode"))
             ]
 
             fact_table = clean_tables[fact_name]
@@ -4478,30 +4721,48 @@ def run_pipeline(
                     + normalized_join_value(alias, pk, dim_types.get(pk, ""), fact_types.get(fk, ""))
                     for fk, pk in zip(fact_keys, dim_keys)
                 ]
+                normalized_dimension_keys = [
+                    normalized_join_value("d", pk, dim_types.get(pk, ""), fact_types.get(fk, ""))
+                    for fk, pk in zip(fact_keys, dim_keys)
+                ]
+                join_source = dim_table
+                if candidate.get("preaggregation_mode"):
+                    join_source = _materialize_grain_safe_join_source(
+                        con, dim_table, f"_join_prepared_{index}", profiles[dim_name]["columns"],
+                        dim_keys, normalized_dimension_keys,
+                    )
                 sensitive_tokens = ("email", "phone", "address", "password", "token", "ssn", "passport")
                 dim_cols = [
                     column["name"]
                     for column in profiles[dim_name]["columns"]
                     if column["name"] not in dim_keys
                     and not is_internal_column(str(column["name"]))
+                    and not is_pii_column_name(str(column["name"]))
                     and not any(token in column["name"].casefold() for token in sensitive_tokens)
                 ][:12]
+                if candidate.get("preaggregation_mode"):
+                    dim_cols.append("__joined_child_row_count")
                 if not dim_cols:
                     continue
 
-                proposed_join = (
-                    f"LEFT JOIN {qi(dim_table)} {alias} "
-                    f"ON {' AND '.join(join_conditions)}"
-                )
                 proposed_select = master_select + [
                     f"{alias}.{qi(col)} AS {qi(dim_name + '__' + col)}"
                     for col in dim_cols
                 ]
-                proposed_sql = (
-                    f"SELECT {', '.join(proposed_select)} "
-                    f"FROM {qi(fact_table)} f "
-                    + " ".join(join_sql + [proposed_join])
-                )
+
+                def proposed_join_sql(source_table: str) -> tuple[str, str]:
+                    proposed_join = (
+                        f"LEFT JOIN {qi(source_table)} {alias} "
+                        f"ON {' AND '.join(join_conditions)}"
+                    )
+                    proposed_sql = (
+                        f"SELECT {', '.join(proposed_select)} "
+                        f"FROM {qi(fact_table)} f "
+                        + " ".join(join_sql + [proposed_join])
+                    )
+                    return proposed_join, proposed_sql
+
+                proposed_join, proposed_sql = proposed_join_sql(join_source)
 
                 try:
                     result_rows = int(
@@ -4509,10 +4770,34 @@ def run_pipeline(
                             f"SELECT COUNT(*) FROM ({proposed_sql}) joined"
                         ).fetchone()[0]
                     )
-                except Exception:
+                except duckdb.Error as exc:
+                    candidate["join_allowed"] = False
+                    candidate["block_reason"] = f"DuckDB rejected the validated join expression: {str(exc)[:300]}"
+                    log.info("Skipped join %s after DuckDB rejected the candidate SQL: %s", candidate.get("id"), str(exc)[:300])
                     continue
 
                 fact_rows = quality[fact_name]["cleaned_rows"]
+                if result_rows > fact_rows * 1.01:
+                    log.warning(
+                        "Fan-out assertion failed for %s.%s -> %s.%s (%s > 1.01 x %s); retrying normalized-key aggregation.",
+                        fact_name, fact_keys, dim_name, dim_keys, result_rows, fact_rows,
+                    )
+                    join_source = _materialize_grain_safe_join_source(
+                        con, dim_table, f"_join_recovered_{index}", profiles[dim_name]["columns"],
+                        dim_keys, normalized_dimension_keys,
+                    )
+                    proposed_join, proposed_sql = proposed_join_sql(join_source)
+                    try:
+                        result_rows = int(con.execute(f"SELECT COUNT(*) FROM ({proposed_sql}) joined").fetchone()[0])
+                    except duckdb.Error as exc:
+                        candidate["join_allowed"] = False
+                        candidate["block_reason"] = f"Normalized-key fan-out recovery failed: {str(exc)[:300]}"
+                        continue
+                if result_rows > fact_rows * 1.01:
+                    candidate["join_allowed"] = False
+                    candidate["block_reason"] = f"Fan-out assertion failed after recovery: {result_rows:,} > 1.01 × {fact_rows:,}."
+                    log.warning("Blocked join %s after normalized-key recovery retained fan-out.", candidate.get("id"))
+                    continue
                 metric_columns = [
                     str(column["name"]) for column in profiles[fact_name]["columns"]
                     if _numeric_type(str(column.get("type", "")))
@@ -4555,6 +4840,7 @@ def run_pipeline(
                         "observed_cardinality": candidate.get("cardinality"),
                         "crossFilterDirection": "single",
                         "fkValueCoverage": candidate["fk_value_coverage"],
+                        "preaggregationMode": candidate.get("preaggregation_mode"),
                     }
                 )
 
@@ -4743,6 +5029,11 @@ def run_pipeline(
         dataset_reconciliation = _dataset_reconciliation(
             con, fact_name, clean_tables[fact_name], quality[fact_name], semantic_profiles.get(fact_name, {})
         )
+        if domain_plugin and domain_plugin.domain_id == "olist" and domain_analysis.get("detected"):
+            olist_reconciliation = _olist_grain_reconciliation(con, clean_tables, profiles, analysis_table)
+            dataset_reconciliation.setdefault("row_counts", {}).update(olist_reconciliation.get("row_counts") or {})
+            dataset_reconciliation.setdefault("metric_totals", {}).update(olist_reconciliation.get("metric_totals") or {})
+            dataset_reconciliation.setdefault("entity_coverage", {}).update(olist_reconciliation.get("entity_coverage") or {})
         row_reconciliation = dataset_reconciliation.get("row_counts") or {}
         metric_totals = dataset_reconciliation["metric_totals"]
         if metric_totals.get("all_eligible_revenue") is not None:
@@ -5897,7 +6188,9 @@ def run_pipeline(
 
         summary_sections = [
             "## 1. Executive Summary & Key Findings",
-            f"Business overview covering {quality[fact_name]['cleaned_rows']:,} verified records" + (f" ({len(profiles)} integrated tables)." if len(profiles) > 1 else "."),
+            f"Business overview covering {int(((total_reconciliation.get('row_counts') or {}).get('grain_counts') or {}).get('eligible_orders') or quality[fact_name]['cleaned_rows']):,} "
+            + ("eligible orders" if ((total_reconciliation.get("row_counts") or {}).get("grain_counts") or {}).get("eligible_orders") is not None else "verified records")
+            + (f" ({len(profiles)} integrated tables)." if len(profiles) > 1 else "."),
             "### Executive Takeaways",
             *( [f"- {item}" for item in _exec_story_insights[:5]] if _exec_story_insights else executive_takeaways ),
             "### Key Performance Metrics",
@@ -6075,9 +6368,20 @@ def run_pipeline(
             latest = (metrics_registry.get("periods") or {}).get("latest_period") or {}
             if latest:
                 registry_lines.append(
-                    f"Latest reported period: {latest.get('label')} = "
+                    f"Latest complete period: {latest.get('label')} = "
                     f"{money_text(float(latest.get('value') or 0), relational_analysis.get('currency'), decimals=2)}."
                 )
+            canonical_orders = metrics_registry.get("canonical_orders") or {}
+            canonical_customers = metrics_registry.get("canonical_customers") or {}
+            if canonical.get("value") is not None:
+                headline = f"{money_text(float(canonical['value']), relational_analysis.get('currency'), decimals=2)} {canonical.get('label') or 'Primary Metric'}"
+                if canonical_orders.get("value") is not None:
+                    headline += f", across {int(canonical_orders['value']):,} eligible orders"
+                if canonical_customers.get("value") is not None and int(canonical_customers["value"]) > 0:
+                    entity_name = "customers" if "customer" in str(canonical_customers.get("source_column") or "").casefold() else "entities"
+                    headline += f", from {int(canonical_customers['value']):,} unique {entity_name}"
+                headline += "."
+                registry_lines.append(f"Executive headline: {headline}")
             bridge = (metrics_registry.get("revenue_bridge") or {}).get("steps") or []
             registry_lines.extend(
                 f"Canonical bridge step: {step.get('label')} = "
@@ -6087,6 +6391,10 @@ def run_pipeline(
             )
             summary_sections.extend(["## Canonical metrics registry", *registry_lines])
             summary_pdf_sections.extend(["## Canonical metrics registry", *registry_lines])
+            headline_line = next((line for line in registry_lines if line.startswith("Executive headline: ")), None)
+            if headline_line:
+                summary_sections.insert(0, headline_line)
+                summary_pdf_sections.insert(0, headline_line)
             pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_pdf_sections, report_images[:2])
             md_lines = [
                 "# Executive Summary", "", f"Run: {run_name}", "", *summary_sections, "",

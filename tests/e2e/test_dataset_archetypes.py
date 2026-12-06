@@ -447,4 +447,6 @@ def test_survey_non_pii_analysis_columns_are_preserved(survey_run, survey):
     assert int(master[income].isna().sum()) == missing
     scorecard = pd.read_csv(survey_run / "data_quality_scorecard.csv").iloc[0]
     assert float(scorecard["completeness_after"]) < 1.0
-    assert set(master[next(c for c in master.columns if c.lower() == "city")]) == set(survey["City"])
+    masked_cities = set(master[next(c for c in master.columns if c.lower() == "city")].dropna().astype(str))
+    assert set(survey["City"]).isdisjoint(masked_cities)
+    assert all(value.startswith("sha256:") for value in masked_cities)

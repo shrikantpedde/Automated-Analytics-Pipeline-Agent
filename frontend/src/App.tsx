@@ -479,6 +479,37 @@ function renderInsightHighlights(value: string, currencyCode?: string | null): R
 
 const fileUrl = (runId: string, fileName: string) => apiUrl("/api/runs/" + encodeURIComponent(runId) + "/files/" + encodeURIComponent(fileName));
 const imageUrl = (runId: string, name: string) => apiUrl("/api/runs/" + encodeURIComponent(runId) + "/images/" + encodeURIComponent(name));
+const runImageRequests = new Map<string, Promise<string>>();
+
+function loadRunImage(src: string): Promise<string> {
+  const existing = runImageRequests.get(src);
+  if (existing) return existing;
+  const request = fetch(src, { cache: "force-cache" }).then(async (response) => {
+    if (!response.ok) throw new Error(`Image request failed (${response.status}).`);
+    return URL.createObjectURL(await response.blob());
+  });
+  runImageRequests.set(src, request);
+  request.catch(() => runImageRequests.delete(src));
+  return request;
+}
+
+function RunImage({ src, alt, className }: { src: string; alt: string; className?: string }) {
+  const [cachedSrc, setCachedSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setCachedSrc(null);
+    setFailed(false);
+    void loadRunImage(src).then(
+      (value) => { if (active) setCachedSrc(value); },
+      () => { if (active) setFailed(true); },
+    );
+    return () => { active = false; };
+  }, [src]);
+  if (cachedSrc) return <img src={cachedSrc} alt={alt} className={className} />;
+  if (failed) return <span className={className} role="img" aria-label={alt}>Image unavailable</span>;
+  return <span className={className} role="img" aria-label={alt} />;
+}
 
 const sidebarNavItems: Array<{ id: View; icon: typeof LayoutGrid; label: string }> = [
   { id: "overview",     icon: LayoutGrid, label: "Overview" },
@@ -767,7 +798,13 @@ export default function App() {
       try {
         const job = await api<{ status: string; phase?: string; message: string; result?: Run; exports_status?: string }>("/api/jobs/" + jobId, { signal: controller.signal }, 10000);
         setRunMessage(job.message);
-        if (job.status === "completed" && job.result) {
+        if (job.status === "completed" || job.status === "core_ready" || job.phase === "core_ready") {
+          if (!job.result) {
+            clearJobPolls();
+            setError("The analysis reached a terminal state without a completed run result.");
+            setBusy(false);
+            return;
+          }
           clearJobPolls();
           const exportState = job.exports_status || job.result.exports_status || "completed";
           setRun({ ...job.result, exports_status: exportState as Run["exports_status"] });
@@ -784,7 +821,7 @@ export default function App() {
           }
           return;
         }
-        if (job.status === "failed") {
+        if (job.status === "failed" || job.phase === "failed" || job.status === "cancelled" || job.status === "canceled") {
           clearJobPolls();
           setError(job.message);
           setBusy(false);
@@ -792,9 +829,11 @@ export default function App() {
         }
         scheduleJobPoll(() => void poll(jobId));
       } catch (failure) {
-        setError(failure instanceof Error ? failure.message : "Could not read the run status.");
-        clearJobPolls();
-        setBusy(false);
+        if (!controller.signal.aborted) {
+          setError(failure instanceof Error ? failure.message : "Could not read the run status.");
+          clearJobPolls();
+          setBusy(false);
+        }
       } finally {
         jobPollControllersRef.current.delete(controller);
       }
@@ -885,7 +924,7 @@ export default function App() {
             });
             return;
           }
-          if (job.status === "failed") {
+          if (job.status === "failed" || job.status === "cancelled" || job.status === "canceled") {
             setEmail({ state: "error", message: job.message, driveUrl: job.drive_folder_url });
             return;
           }
@@ -1732,7 +1771,7 @@ export default function App() {
                       <div className="chart-gallery">
                         {visibleChartFiles.map((file) => (
                           <button key={file.name} type="button" className="chart-gallery-button" onClick={() => setLightboxChart(file)} aria-label={"Zoom chart " + prettify(file.name)}>
-                            <img src={imageUrl(run.run_id, file.name)} alt={prettify(file.name)} />
+                            <RunImage src={imageUrl(run.run_id, file.name)} alt={prettify(file.name)} />
                             <span>{prettify(file.name.replace(/\.[^.]+$/, ""))}</span>
                           </button>
                         ))}
@@ -1900,7 +1939,7 @@ export default function App() {
         <div className="chart-lightbox" role="dialog" aria-modal="true" aria-label={prettify(lightboxChart.name)} onClick={() => setLightboxChart(null)}>
           <button className="chart-lightbox-close" type="button" onClick={() => setLightboxChart(null)} aria-label="Close chart preview"><X size={18} /></button>
           <figure onClick={(event) => event.stopPropagation()}>
-            <img src={imageUrl(run.run_id, lightboxChart.name)} alt={prettify(lightboxChart.name)} />
+            <RunImage src={imageUrl(run.run_id, lightboxChart.name)} alt={prettify(lightboxChart.name)} />
             <figcaption>{prettify(lightboxChart.name.replace(/\.[^.]+$/, ""))}</figcaption>
           </figure>
         </div>
@@ -2168,7 +2207,7 @@ function DashboardChartFrame({ title, subtitle, children, hide }: { title: strin
 function DashboardChartImage({ src, alt }: { src: string; alt: string }) {
   return (
     <div className="dashboard-chart-image-wrap">
-      <img src={src} alt={alt} className="dashboard-chart-image" />
+      <RunImage src={src} alt={alt} className="dashboard-chart-image" />
     </div>
   );
 }
@@ -3876,7 +3915,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         <iframe className="pdf-preview" sandbox="" src={fileUrl(run.run_id, file.name) + "?inline=true"} title={"PDF preview: " + file.name} />
       ) : isImage ? (
         <div className="image-preview">
-          <img src={imageUrl(run.run_id, file.name)} alt={file.name} />
+          <RunImage src={imageUrl(run.run_id, file.name)} alt={file.name} />
         </div>
       ) : loading ? (
         <p className="loading" role="status"><LoaderCircle className="spin" size={16} />Loading preview…</p>

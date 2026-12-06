@@ -139,6 +139,28 @@ _BLOCKED_SQL_FUNCTIONS = {
     "SQLITE_SCAN", "POSTGRES_SCAN", "MYSQL_SCAN", "ICEBERG_SCAN", "DELTA_SCAN",
     "NEXTVAL", "SETSEED",
 }
+_FUNCTION_FROM_KEYWORDS = {"EXTRACT", "SUBSTRING", "TRIM"}
+
+
+def _sql_relation_keyword_positions(tokens: list[re.Match[str]]) -> set[int]:
+    """Locate relation clauses while ignoring FROM syntax inside DuckDB functions."""
+    positions: set[int] = set()
+    function_stack: list[str | None] = []
+    for index, token in enumerate(tokens):
+        text = token.group(0)
+        if text == "(":
+            previous = tokens[index - 1] if index else None
+            function_name = previous.group("word").upper() if previous is not None and previous.lastgroup == "word" else None
+            function_stack.append(function_name)
+            continue
+        if text == ")":
+            if function_stack:
+                function_stack.pop()
+            continue
+        if token.lastgroup == "word" and token.group("word").upper() in {"FROM", "JOIN"}:
+            if not any(name in _FUNCTION_FROM_KEYWORDS for name in function_stack):
+                positions.add(index)
+    return positions
 
 
 def validate_read_only_analytical_sql(
@@ -205,8 +227,9 @@ def validate_read_only_analytical_sql(
 
     allowed_relations = {*data_tables, *cte_names}
     dataset_table_seen = False
+    relation_positions = _sql_relation_keyword_positions(tokens)
     for index, match in enumerate(tokens[:-1]):
-        if match.lastgroup != "word" or match.group("word").upper() not in {"FROM", "JOIN"}:
+        if index not in relation_positions:
             continue
         relation_token = tokens[index + 1]
         if relation_token.group(0) == "(":
@@ -234,7 +257,7 @@ def validate_read_only_analytical_sql(
         "WHERE", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT", "OFFSET",
         "FETCH", "UNION", "EXCEPT", "INTERSECT", "WINDOW", "RETURNING",
     }
-    for token in tokens:
+    for token_index, token in enumerate(tokens):
         if token.group(0) == "(":
             depth += 1
             continue
@@ -244,7 +267,7 @@ def validate_read_only_analytical_sql(
             continue
         if token.lastgroup == "word":
             word = token.group("word").upper()
-            if word == "FROM":
+            if word == "FROM" and token_index in relation_positions:
                 active_from_depths.add(depth)
             elif word in from_clause_end:
                 active_from_depths.discard(depth)
@@ -285,8 +308,9 @@ def execute_read_only_analytical_query(
     statement = validate_read_only_analytical_sql(sql, allowed_tables=source_names)
     sql_tokens = [match for match in _SQL_TOKEN.finditer(statement) if match.lastgroup not in {"line_comment", "block_comment"}]
     relation_names: set[str] = set()
+    relation_positions = _sql_relation_keyword_positions(sql_tokens)
     for index, token in enumerate(sql_tokens[:-1]):
-        if token.lastgroup == "word" and token.group("word").upper() in {"FROM", "JOIN"}:
+        if index in relation_positions:
             relation = sql_tokens[index + 1]
             relation_name = relation.group("word") if relation.lastgroup == "word" else relation.group(0)[1:-1].replace('""', '"') if relation.lastgroup == "quoted" else ""
             if relation_name.casefold() in {name.casefold() for name in source_names}:

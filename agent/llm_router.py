@@ -416,6 +416,8 @@ SYSTEM_PROMPT = (
 
 SQL_SYSTEM_PROMPT = (
     "Generate one read-only DuckDB query for the supplied analytical question using the complete registered catalog. "
+    "Use only the exact names in query_context.registered_duckdb_view_names and exact columns in query_context.registered_columns_by_view; "
+    "uploaded filenames are not DuckDB relation names. "
     "Use only the exact column names and table names in query_context.tables; quote identifiers with double quotes when needed. "
     "Use only query_context.verified_join_keys for joins, and join on the exact table and column pairs shown there. "
     "Treat query_context.canonical_full_population_metrics as authoritative for canonical totals; sampled summaries are not canonical. "

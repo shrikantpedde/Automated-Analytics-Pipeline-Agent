@@ -25,6 +25,7 @@ class ColumnProfileContract(BaseModel):
     semantic_role: str | None = None
     additive: bool | None = None            # emitted by the profiler: may this measure be summed?
     text_profile: dict[str, Any] | None = None
+    pii_redacted: bool | None = None         # governance annotation, not a source-data column
 
 
 class TableProfileContract(BaseModel):

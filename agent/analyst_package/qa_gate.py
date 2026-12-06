@@ -178,6 +178,8 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
         try:
             row = pd.read_csv(signoff).to_dict(orient="records")[0]
             check_value(signoff.name, row.get("primary_revenue_label"), row.get("primary_revenue_value"))
+            if str(row.get("reconciliation_status", "")).upper() != "PASS":
+                issues.append(f"{signoff.name}: reconciliation_status is {row.get('reconciliation_status') or 'missing'}.")
         except (OSError, IndexError, pd.errors.ParserError) as exc:
             issues.append(f"{signoff.name}: could not read canonical metric ({exc}).")
     else:
@@ -562,7 +564,7 @@ def _check_dashboard_registry_artifacts(payload: dict[str, Any], registry: dict[
     rollup = payload.get("rollup") or {}
     if expected_periods:
         if rollup.get("period_labels") != [item.get("label") for item in expected_periods] \
-                or rollup.get("partial") != [item.get("status") == "partial" for item in expected_periods]:
+                or rollup.get("partial") != [item.get("status") in {"partial", "incomplete"} for item in expected_periods]:
             issues.append("dashboard_payload.json: rollup period status disagrees with metrics_registry.json.")
 
 
@@ -598,6 +600,18 @@ def _check_formula_integrity(run_dir: Path) -> list[str]:
 def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> list[str]:
     """Verify headline KPIs match full DuckDB totals."""
     issues = []
+
+    signoff_path = run_dir / "metric_reconciliation_signoff.csv"
+    if signoff_path.is_file():
+        try:
+            signoff = pd.read_csv(signoff_path)
+            if signoff.empty:
+                issues.append("metric_reconciliation_signoff.csv contains no signoff row.")
+            elif str(signoff.iloc[0].get("reconciliation_status", "")).upper() != "PASS":
+                reason = str(signoff.iloc[0].get("status_reason") or "no reason provided")
+                issues.append(f"Metric reconciliation signoff is not PASS: {reason}")
+        except (OSError, UnicodeError, pd.errors.ParserError) as exc:
+            issues.append(f"Could not audit metric_reconciliation_signoff.csv: {exc}")
 
     reconciliation_rows = getattr(context, "reconciliation", None) or []
     for row in reconciliation_rows:

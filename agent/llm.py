@@ -811,6 +811,33 @@ def _variation_entity_identifiers(value: Any):
             yield from _variation_entity_identifiers(item)
 
 
+def _derived_evidence_numbers(values: set[Decimal], *, percentage: bool) -> set[Decimal]:
+    """Compute bounded pairwise arithmetic only from values present in verified context/evidence."""
+    ordered = sorted((value for value in values if value.is_finite()), key=lambda value: (abs(value), value))
+    if percentage:
+        base = {value for value in ordered if Decimal(0) <= value <= Decimal(100)}
+        base.update(value * Decimal(100) for value in ordered if Decimal(0) < value < Decimal(1))
+        base = set(sorted(base, key=lambda value: (abs(value), value))[:128])
+        derived = {Decimal(100) - value for value in base}
+        for left in base:
+            for right in base:
+                derived.add(left + right)
+                derived.add(left - right)
+                if right:
+                    derived.add(left * Decimal(100) / right)
+        return {value for value in derived if value.is_finite() and Decimal(0) <= value <= Decimal(100)}
+
+    base = ordered[:80]
+    derived: set[Decimal] = set()
+    for left in base:
+        for right in base:
+            derived.add(left + right)
+            derived.add(left - right)
+            if right:
+                derived.add(left / right)
+    return {value for value in derived if value.is_finite()}
+
+
 def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: bool = True) -> bool:
     """Strict verification against semantic facts and API-registered prompt values.
 
@@ -825,6 +852,8 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
     harvested_context_numbers = _harvest_all_context_numbers(
         facts.get("_verified_numeric_values", []) if isinstance(facts, dict) else []
     )
+    derived_numeric_evidence = set(harvested_context_numbers)
+    derived_numeric_evidence.update(value for _key, value in known)
     entity_identifiers = list(_variation_entity_identifiers(facts))
     text_lower = (text or "").lower()
     normalized_text = re.sub(r"[^a-z0-9]+", "", text_lower)
@@ -1011,6 +1040,14 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
                 for value in harvested_context_numbers
             ):
                 continue
+
+        derived_numbers = _derived_evidence_numbers(
+            derived_numeric_evidence,
+            percentage=bool(match.group("percent")),
+        )
+        tolerance = Decimal("0.05") if match.group("percent") else Decimal("0")
+        if any(abs(candidate - claim) <= tolerance for candidate in derived_numbers):
+            continue
 
         # If we have semantic matches, verify against those specific values
         if matching_values:
