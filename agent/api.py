@@ -387,7 +387,7 @@ def _read_json(path: Path, default: Any = None) -> Any:
 
 
 def _metadata_fingerprint(run_dir: Path) -> str:
-    names = ("analysis_summary.json", "relational_analysis.json", "model_schema.json", "profile.json", "metric_verification.json", "cohort_rfm.json", "quality_report.json", "data_quality_scorecard.csv")
+    names = ("analysis_summary.json", "relational_analysis.json", "model_schema.json", "profile.json", "metric_verification.json", "metrics_registry.json", "cohort_rfm.json", "quality_report.json", "data_quality_scorecard.csv")
     identity = []
     for name in names:
         path = run_dir / name
@@ -428,6 +428,7 @@ def _cached_ask_run_context(
         "model_schema": _read_json(run_dir / "model_schema.json", {}) or {},
         "profile": _read_json(run_dir / "profile.json", {}) or {},
         "metric_verification": _read_json(run_dir / "metric_verification.json", {}) or {},
+        "metrics_registry": _read_json(run_dir / "metrics_registry.json", {}) or {},
         "cohort_rfm": _read_json(run_dir / "cohort_rfm.json", {}) or {},
         "quality_report": _read_json(run_dir / "quality_report.json", {}) or {},
     }
@@ -653,6 +654,8 @@ def _ask_requires_dynamic_sql(
 ) -> bool:
     """Use live SQL for explicit data fields, filters, aggregations, and comparisons."""
     if "_agent_" in question.casefold():
+        return True
+    if _ASK_COMPLEX_QUERY_INTENT.search(question):
         return True
     normalized_question = " ".join(re.findall(r"[a-z0-9]+", question.casefold()))
     mentioned_values = [str(column.get("name", "")) for column in columns or []]
@@ -889,17 +892,40 @@ _ASK_QUERY_DEFERRAL = re.compile(
     r"to calculate .{0,80}(?:run|query|filter))\b",
     re.IGNORECASE,
 )
+_ASK_COMPLEX_QUERY_INTENT = re.compile(
+    r"\b(?:cohort|repeat|reorder|reconciliation|reconcile|late|on[- ]?time|delivery\s+(?:delay|days|time)|"
+    r"compare|comparison|versus|\bvs\b|year[- ]over[- ]year|month[- ]over[- ]month|period[- ]over[- ]period)\b|"
+    r"customer[_ ]unique[_ ]id",
+    re.IGNORECASE,
+)
 _TRANSIENT_PROVIDER_STATUSES = frozenset({408, 500, 502, 503, 504})
 
 
 def _ask_schema_columns(compact_context: dict[str, Any]) -> list[dict[str, str]]:
     query_schema = compact_context.get("query_schema")
-    if isinstance(query_schema, dict) and isinstance(query_schema.get("columns"), list):
-        return [
-            {"name": str(column["name"]), "type": str(column.get("type") or "UNKNOWN"), **({"table": str(column["table"])} if column.get("table") else {})}
-            for column in query_schema["columns"]
+    if isinstance(query_schema, dict):
+        catalog_columns = [
+            {
+                **column,
+                **({"table": str(column.get("table") or table.get("name"))} if column.get("table") or table.get("name") else {}),
+            }
+            for table in (query_schema.get("tables") or [])
+            if isinstance(table, dict)
+            for column in (table.get("columns") or [])
             if isinstance(column, dict) and column.get("name")
         ]
+        raw_columns = query_schema.get("columns")
+        schema_columns = catalog_columns or (raw_columns if isinstance(raw_columns, list) else [])
+        if schema_columns:
+            return [
+                {
+                    "name": str(column["name"]),
+                    "type": str(column.get("type") or "UNKNOWN"),
+                    **({"table": str(column["table"])} if column.get("table") else {}),
+                }
+                for column in schema_columns
+                if isinstance(column, dict) and column.get("name")
+            ]
     context = compact_context.get("context", {})
     return [
         {"name": str(column[0]), "type": str(column[1]) if len(column) > 1 else "UNKNOWN"}
@@ -950,6 +976,7 @@ def _ask_query_context(
     question: str,
     compact_context: dict[str, Any],
     evidence: dict[str, Any],
+    canonical_metrics: dict[str, Any] | None = None,
 ) -> str:
     context_data = compact_context.get("context", {})
     query_schema = compact_context.get("query_schema")
@@ -960,28 +987,145 @@ def _ask_query_context(
             "categorical_samples": context_data.get("categorical_top_values", []),
         }
     columns = query_schema.get("columns", [])
+    from agent.chat_context import _column_unit_class
+
+    tables = []
+    for table in query_schema.get("tables", []):
+        if not isinstance(table, dict):
+            continue
+        table_columns = []
+        for column in table.get("columns", []):
+            if isinstance(column, dict) and column.get("name"):
+                table_columns.append({
+                    "name": str(column["name"]),
+                    "type": str(column.get("type") or "UNKNOWN"),
+                    "unit": _column_unit_class(str(column["name"]), str(column.get("type") or "")),
+                })
+        tables.append({"name": str(table.get("name") or ""), "columns": table_columns})
+    model_schema = context_data.get("model_schema", {}) if isinstance(context_data, dict) else {}
+    relationships = model_schema.get("relationships", []) if isinstance(model_schema, dict) else []
+    verified_joins = [
+        relationship for relationship in relationships
+        if isinstance(relationship, dict)
+        and (relationship.get("join_allowed") is True or relationship.get("usedInMasterTable") is True)
+    ][:24]
     payload = {
         "run_id": run_id,
         "table_name": query_schema.get("table_name", "active_dataset"),
-        "columns": columns,
-        "tables": query_schema.get("tables", []),
+        "columns": [
+            {**column, "unit": _column_unit_class(str(column.get("name") or ""), str(column.get("type") or ""))}
+            for column in columns if isinstance(column, dict)
+        ],
+        "tables": tables,
+        "verified_join_keys": verified_joins,
         "categorical_samples": query_schema.get("categorical_samples", {}),
         "verified_run_summary": context_data.get("summary", {}),
         "verified_audit_and_kpi_evidence": evidence.get("evidence", [])[:10],
+        "canonical_full_population_metrics": canonical_metrics or {},
         "question": question,
     }
     payload = filter_internal_agent_columns(payload, include_internal="_agent_" in question.casefold())
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(encoded) > MAX_CONTEXT_CHARS:
+    sql_context_limit = 32_000
+    if len(encoded) > sql_context_limit:
         payload["verified_audit_and_kpi_evidence"] = []
         payload["categorical_samples"] = {}
         payload["verified_run_summary"] = {}
-        for limit in (256, 128, 64, 32, 16, 8, 4, 2, 1, 0):
-            payload["columns"] = columns[:limit]
-            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-            if len(encoded) <= MAX_CONTEXT_CHARS:
-                break
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return encoded
+
+
+def _ask_full_population_metrics(
+    dataset_path: Path | dict[str, Path],
+    query_schema: dict[str, Any],
+    metrics_registry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Recompute canonical totals against the full active relation, never sampled KPI summaries."""
+    from agent.chat_context import NUMERIC_TYPES, _column_unit_class
+
+    tables = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+    active_table = next(
+        (table for table in tables if isinstance(table, dict) and table.get("name") == "active_dataset"),
+        None,
+    )
+    if not isinstance(active_table, dict):
+        return {}
+    columns = [column for column in active_table.get("columns", []) if isinstance(column, dict) and column.get("name")]
+    numeric = [
+        column for column in columns
+        if str(column.get("type") or "").upper().split("(", 1)[0] in NUMERIC_TYPES
+    ]
+    registry_revenue = (metrics_registry or {}).get("canonical_revenue", {})
+    registered_source = str(registry_revenue.get("source_column") or "") if isinstance(registry_revenue, dict) else ""
+    sums: list[dict[str, str]] = []
+    for column in numeric:
+        name = str(column["name"])
+        unit = _column_unit_class(name, str(column.get("type") or ""))
+        if unit == "currency" or name.casefold() == registered_source.casefold():
+            sums.append({"name": name, "alias": f"sum_metric_{len(sums)}"})
+    order_columns = [
+        str(column["name"]) for column in columns
+        if re.search(r"(?:^|[^a-z0-9])order(?:s)?(?:[^a-z0-9]|$)", str(column["name"]), re.I)
+        and re.search(r"(?:^|[^a-z0-9])(?:id|key|number)(?:$|[^a-z0-9])", str(column["name"]), re.I)
+    ]
+    order_column = next((name for name in order_columns if name.casefold() == "order_id"), None)
+    order_column = order_column or (order_columns[0] if order_columns else None)
+    registered_orders = (metrics_registry or {}).get("canonical_orders", {})
+    if not isinstance(registered_orders, dict):
+        registered_orders = {}
+    registered_order_column = str(registered_orders.get("source_column") or "")
+    if registered_order_column and any(name.casefold() == registered_order_column.casefold() for name in order_columns):
+        order_column = registered_order_column
+
+    expressions = ["COUNT(*)::BIGINT AS full_population_rows"]
+    if order_column:
+        expressions.append(f"COUNT(DISTINCT {_sql_ident(order_column)})::BIGINT AS distinct_orders")
+    for metric in sums:
+        expressions.append(
+            f"SUM(TRY_CAST({_sql_ident(metric['name'])} AS DOUBLE)) AS {_sql_ident(metric['alias'])}"
+        )
+    sql = "SELECT " + ", ".join(expressions) + " FROM active_dataset"
+    allowed_tables = [str(table["name"]) for table in tables if isinstance(table, dict) and table.get("name")]
+    validated_sql = validate_read_only_analytical_sql(sql, allowed_tables=allowed_tables or {"active_dataset"})
+    primary_columns = [column for column in columns if isinstance(column, dict)]
+    result = execute_read_only_analytical_query(
+        dataset_path,
+        validated_sql,
+        columns=primary_columns,
+        table_schemas=tables,
+    )
+    row = (result.get("rows") or [{}])[0]
+    values: dict[str, Any] = {
+        "full_population_rows": row.get("full_population_rows"),
+        "distinct_orders": row.get("distinct_orders"),
+        "distinct_orders_source_column": order_column,
+        "canonical_orders": {
+            "label": registered_orders.get("label") or "Distinct Orders",
+            "source_column": order_column,
+            "aggregation": registered_orders.get("aggregation") or "count_distinct",
+            "value": row.get("distinct_orders"),
+        } if order_column else None,
+    }
+    totals = []
+    for metric in sums:
+        item = {"source_column": metric["name"], "aggregation": "sum", "value": row.get(metric["alias"]), "unit": "currency"}
+        totals.append(item)
+        if metric["name"].casefold() == registered_source.casefold():
+            values["canonical_revenue"] = {
+                "label": registry_revenue.get("label") or metric["name"],
+                "source_column": metric["name"],
+                "aggregation": registry_revenue.get("aggregation") or "sum",
+                "value": row.get(metric["alias"]),
+                "currency_code": registry_revenue.get("currency_code"),
+                "currency_symbol": registry_revenue.get("currency_symbol"),
+            }
+    values["monetary_totals"] = totals
+    values["population_scope"] = "Full active_dataset relation; recomputed at query time. Stored sampled summaries are not canonical."
+    return values
+
+
+def _sql_ident(name: str) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
 
 
 def _log_rejected_numeric_tokens(source: str, run_id: str, tokens: list[str]) -> None:
@@ -1060,6 +1204,9 @@ def _deterministic_chat_fallback(
                     "intent": facts.get("intent"),
                     "title": facts.get("title"),
                     "unit_hint": facts.get("unit_hint"),
+                    "unit_hints": facts.get("unit_hints"),
+                    "source_columns": facts.get("source_columns"),
+                    "primary_metric_column": facts.get("primary_metric_column"),
                 }
                 result_uses_currency = (
                     _ask_context_uses_currency(question, facts)
@@ -1129,12 +1276,26 @@ def _ask_repairable_duckdb_error(exc: Exception) -> bool:
     name = type(exc).__name__.casefold()
     message = str(exc).casefold()
     return (
-        any(token in name for token in ("parser", "binder", "conversion"))
+        any(token in name for token in ("parser", "binder", "conversion", "catalog", "syntax"))
         or any(token in message for token in (
-            "parser error", "binder error", "conversion error", "type mismatch",
-            "cannot cast", "does not exist", "no function matches",
+            "parser error", "binder error", "conversion error", "catalog error", "syntax error", "type mismatch",
+            "cannot cast", "does not exist", "no function matches", "not found in from clause",
         ))
     )
+
+
+def _ask_llm_sql_configured(settings: Settings) -> bool:
+    """Require an enabled provider and a configured credential before Text-to-SQL calls."""
+    provider = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
+    if provider == "disabled":
+        return False
+    if provider in {"ollama", "lmstudio"}:
+        return True
+    if provider == "openai-compatible":
+        return bool(str(getattr(settings, "llm_api_key", "") or "").strip())
+    from agent.llm_router import configured_provider_credentials
+
+    return bool(configured_provider_credentials(settings))
 
 
 def _ask_live_query(
@@ -1144,6 +1305,7 @@ def _ask_live_query(
     compact_context: dict[str, Any],
     evidence: dict[str, Any],
     settings: Settings,
+    metrics_registry: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Generate, validate, and run an active-run SQL query, falling back deterministically on 429/error."""
     from agent.chat_context import plan_deterministic_analytical_sql
@@ -1152,6 +1314,7 @@ def _ask_live_query(
     query_schema = compact_context.get("query_schema", {})
     categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
     requires_sql = _ask_requires_dynamic_sql(question, visible_columns, categorical_samples, evidence)
+    llm_sql_configured = _ask_llm_sql_configured(settings)
     planned = plan_deterministic_analytical_sql(
         question,
         visible_columns,
@@ -1161,53 +1324,77 @@ def _ask_live_query(
     )
     if planned and planned.get("intent") == "schema_refusal":
         return {"status": "schema_refusal", "message": planned.get("refusal", "The active dataset does not support this request.")}
-    deterministic_intents = {"row_lookup", "top_n", "bottom_n", "time_trend"}
+    is_complex_query = bool(_ASK_COMPLEX_QUERY_INTENT.search(question))
+    if is_complex_query and not llm_sql_configured:
+        return {"status": "unavailable"}
     force_deterministic_plan = bool(
         planned
         and planned.get("sql")
         and (
-            planned.get("intent") in deterministic_intents
-            or (planned.get("intent") == "kpi_summary" and re.search(r"\b(?:19|20)\d{2}\b", question))
+            planned.get("intent") == "row_lookup"
+            or (
+                planned.get("intent") == "kpi_summary"
+                and not is_complex_query
+                and re.search(r"\b(?:19|20)\d{2}\b", question)
+            )
         )
     )
     if not requires_sql and not planned:
         return None
-    # Preserve static summary behavior when Groq is configured and executive intent lacks analytical detail
-    if not requires_sql and settings.groq_api_key.strip() and not force_deterministic_plan:
+    # Preserve static summary behavior when an enabled provider lacks query-specific detail.
+    if not requires_sql and llm_sql_configured and not force_deterministic_plan:
         return None
 
-    query_context = _ask_query_context(run_id, question, compact_context, evidence)
+    canonical_metrics: dict[str, Any] = {}
+    query_context: dict[str, Any] | None = None
     rate_limited = False
     sql: str | None = None
     active_plan: dict[str, Any] | None = planned
+    generated: dict[str, Any] | None = None
+    variation_sql = build_variation_summary_sql(question, visible_columns)
 
     try:
-        variation_sql = build_variation_summary_sql(question, visible_columns)
         if force_deterministic_plan and planned:
             sql = str(planned["sql"])
             active_plan = planned
-        elif variation_sql:
-            sql = variation_sql
-            active_plan = None
-        elif planned and planned.get("intent") in {"top_n", "bottom_n", "row_lookup"}:
+        elif planned and planned.get("intent") == "row_lookup":
             # Ranking queries use the deterministic semantic plan so NULL labels
             # cannot displace a requested entity from the returned top N.
             sql = str(planned["sql"])
             active_plan = planned
-        elif not settings.groq_api_key.strip():
+        elif variation_sql:
+            # This pre-verified aggregate handles named high-cardinality entities
+            # without an LLM inventing distribution logic for the same question.
+            sql = variation_sql
+            active_plan = None
+        elif llm_sql_configured:
+            canonical_metrics = _ask_full_population_metrics(
+                dataset_path,
+                query_schema,
+                metrics_registry,
+            )
+            query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
+            generated = asyncio.run(generate_readonly_sql(question, query_context, settings))
+            sql = generated.get("sql")
+            active_plan = dict(planned or {})
+            if generated.get("unit_hints"):
+                active_plan["unit_hints"] = generated["unit_hints"]
+            if generated.get("source_columns"):
+                active_plan["source_columns"] = generated["source_columns"]
+            if generated.get("summary"):
+                active_plan["answer_summary"] = generated["summary"]
+            if generated.get("primary_metric_column"):
+                active_plan["primary_metric_column"] = generated["primary_metric_column"]
+        else:
             if planned and planned.get("sql"):
                 sql = str(planned["sql"])
             else:
                 return {"status": "unavailable"}
-        else:
-            generated = asyncio.run(generate_readonly_sql(question, query_context, settings))
-            sql = generated.get("sql")
-            active_plan = planned
     except ChatProviderError as exc:
         err_msg = str(exc)
         rate_limited = "429" in err_msg or "rate" in err_msg.casefold()
-        logger.warning("Groq SQL generation was unavailable for run %s: %s", run_id, err_msg)
-        if planned and planned.get("sql"):
+        logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, err_msg)
+        if planned and planned.get("sql") and not is_complex_query:
             sql = str(planned["sql"])
         else:
             return {"status": "unavailable", "rate_limited": rate_limited}
@@ -1227,18 +1414,39 @@ def _ask_live_query(
             table_schemas=table_schemas,
         )
 
+    def _retain_result_primary(result: dict[str, Any], plan: dict[str, Any] | None) -> None:
+        if not isinstance(plan, dict):
+            return
+        primary = plan.get("primary_metric_column")
+        if primary and primary not in (result.get("columns") or []):
+            plan.pop("primary_metric_column", None)
+
     if sql:
         try:
             result = _run_validated(sql)
-            return {"status": "ok", "plan": active_plan, "rate_limited": rate_limited, **result}
+            _retain_result_primary(result, active_plan)
+            return {
+                "status": "ok",
+                "plan": active_plan,
+                "canonical_metrics": canonical_metrics,
+                "rate_limited": rate_limited,
+                **result,
+            }
         except Exception as first_error:
             if isinstance(first_error, TimeoutError):
                 return {"status": "resource_limited", "message": str(first_error), "rate_limited": rate_limited}
             repairable = _ask_repairable_duckdb_error(first_error)
             if isinstance(first_error, ValueError) and not repairable:
                 logger.warning("Rejected unsafe SQL for run %s; trying deterministic planner", run_id)
-            elif not variation_sql and settings.groq_api_key.strip() and not rate_limited and repairable:
+            elif llm_sql_configured and not rate_limited and repairable:
                 try:
+                    if query_context is None:
+                        canonical_metrics = _ask_full_population_metrics(
+                            dataset_path,
+                            query_schema,
+                            metrics_registry,
+                        )
+                        query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
                     repaired = asyncio.run(generate_readonly_sql(
                         question,
                         query_context,
@@ -1248,8 +1456,25 @@ def _ask_live_query(
                     ))
                     repaired_sql = repaired.get("sql")
                     if repaired_sql:
+                        if active_plan is None:
+                            active_plan = {}
+                        if repaired.get("unit_hints"):
+                            active_plan["unit_hints"] = repaired["unit_hints"]
+                        if repaired.get("source_columns"):
+                            active_plan["source_columns"] = repaired["source_columns"]
+                        if repaired.get("summary"):
+                            active_plan["answer_summary"] = repaired["summary"]
+                        if repaired.get("primary_metric_column"):
+                            active_plan["primary_metric_column"] = repaired["primary_metric_column"]
                         result = _run_validated(str(repaired_sql))
-                        return {"status": "ok", "plan": active_plan, "rate_limited": rate_limited, **result}
+                        _retain_result_primary(result, active_plan)
+                        return {
+                            "status": "ok",
+                            "plan": active_plan,
+                            "canonical_metrics": canonical_metrics,
+                            "rate_limited": rate_limited,
+                            **result,
+                        }
                 except ChatProviderError as exc:
                     rate_limited = rate_limited or ("429" in str(exc) or "rate" in str(exc).casefold())
                 except Exception as repair_error:
@@ -1257,11 +1482,18 @@ def _ask_live_query(
             else:
                 logger.warning("DuckDB SQL query failed for run %s: %s", run_id, str(first_error)[:500])
 
-    # Final safety fallback: execute deterministic semantic SQL plan if Groq SQL failed/invalid/rejected
-    if planned and planned.get("sql") and planned.get("sql") != sql:
+    # Final safety fallback: execute the deterministic semantic plan if generated SQL failed or was rejected.
+    if planned and planned.get("sql") and planned.get("sql") != sql and not is_complex_query:
         try:
             result = _run_validated(str(planned["sql"]))
-            return {"status": "ok", "plan": planned, "rate_limited": rate_limited, **result}
+            _retain_result_primary(result, planned)
+            return {
+                "status": "ok",
+                "plan": planned,
+                "canonical_metrics": canonical_metrics,
+                "rate_limited": rate_limited,
+                **result,
+            }
         except Exception as plan_err:
             if isinstance(plan_err, TimeoutError):
                 return {"status": "resource_limited", "message": str(plan_err), "rate_limited": rate_limited}
@@ -2776,6 +3008,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     parquet_path = run_dir / "master_analytics.parquet"
     if not parquet_path.exists():
         return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
+    dataset_sources = _ask_dataset_sources(run_dir)
 
     normalized_question = re.sub(r"\s+", " ", question).strip().casefold()
     cache_key = CHAT_RESPONSE_CACHE.key(run_dir.name, normalized_question)
@@ -2802,6 +3035,12 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
             str(parquet_path.resolve()),
             parquet_fingerprint,
             metadata_fingerprint,
+            False,
+            tuple(
+                (name, str(path), _parquet_fingerprint(path))
+                for name, path in dataset_sources.items()
+                if name != "active_dataset"
+            ),
         )
         evidence, compact_context = await asyncio.gather(evidence_task, context_task)
         compact_context = copy.deepcopy(compact_context)
@@ -2898,10 +3137,11 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 _ask_live_query,
                 question,
                 run_dir.name,
-                parquet_path.resolve(),
+                dataset_sources if len(dataset_sources) > 1 else parquet_path.resolve(),
                 compact_context,
                 evidence,
                 settings,
+                run_context.get("metrics_registry"),
             )
         except Exception:
             logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)
@@ -2910,6 +3150,29 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
             return {
                 "answer": str(live_query.get("message") or "The active dataset does not support this request."),
                 "provider": "schema-validation",
+                "model": None,
+                "citations": [],
+                "run_id": run_dir.name,
+                "session_id": run_dir.name,
+                "evidence": evidence.get("evidence", []),
+                "charts": [],
+                "insights": [],
+                "error": None,
+            }
+        if (
+            live_query
+            and live_query.get("status") in {"failed", "unavailable", "resource_limited"}
+            and _ASK_COMPLEX_QUERY_INTENT.search(question)
+            and _ask_requires_dynamic_sql(
+                question,
+                _ask_schema_columns(compact_context),
+                compact_context.get("query_schema", {}).get("categorical_samples", {}),
+                evidence,
+            )
+        ):
+            return {
+                "answer": "I could not compute a verified live result for this query. Please simplify the requested comparison or try again.",
+                "provider": "duckdb-query-unavailable",
                 "model": None,
                 "citations": [],
                 "run_id": run_dir.name,
@@ -2932,8 +3195,17 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 live_facts["intent"] = plan_meta.get("intent")
                 live_facts["title"] = plan_meta.get("title")
                 live_facts["unit_hint"] = plan_meta.get("unit_hint")
+                for metadata_key in ("unit_hints", "source_columns", "primary_metric_column"):
+                    if plan_meta.get(metadata_key) is not None:
+                        live_facts[metadata_key] = plan_meta[metadata_key]
             if live_query.get("top_n_summary"):
                 live_facts["top_n_summary"] = live_query["top_n_summary"]
+            if live_query.get("canonical_metrics"):
+                live_facts["canonical_metrics"] = live_query["canonical_metrics"]
+            if plan_meta.get("answer_summary") and not re.search(r"\d", str(plan_meta["answer_summary"])):
+                live_facts["summary_hint"] = str(plan_meta["answer_summary"])[:300]
+            if plan_meta.get("unit_hints"):
+                live_facts["unit_hints"] = plan_meta["unit_hints"]
             evidence.setdefault("evidence", []).append({
                 "id": f"E{len(evidence.get('evidence', [])) + 1}",
                 "label": "Live DuckDB analytical query result",
@@ -3311,6 +3583,9 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     live_facts["intent"] = plan_meta.get("intent")
                     live_facts["title"] = plan_meta.get("title")
                     live_facts["unit_hint"] = plan_meta.get("unit_hint")
+                    for metadata_key in ("unit_hints", "source_columns", "primary_metric_column"):
+                        if plan_meta.get(metadata_key) is not None:
+                            live_facts[metadata_key] = plan_meta[metadata_key]
                 if query_result.get("top_n_summary"):
                     live_facts["top_n_summary"] = query_result["top_n_summary"]
                 evidence.setdefault("evidence", []).append({

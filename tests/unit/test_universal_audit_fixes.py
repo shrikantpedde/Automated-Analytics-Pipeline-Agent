@@ -230,6 +230,92 @@ def test_ask_catalog_exposes_secondary_table_schema_and_queries_it(tmp_path: Pat
     assert result["rows"] == [{"customer_rows": 2}]
 
 
+def test_chat_schema_validation_uses_secondary_tables_and_refuses_absent_concepts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from fastapi.testclient import TestClient
+
+    from agent import api
+    from agent.config import Settings
+
+    run_id = "run_20261206_120000"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    pd.DataFrame({"order_id": [1, 2], "amount": [12.0, 18.0]}).to_parquet(
+        run_dir / "master_analytics.parquet",
+        index=False,
+    )
+    pd.DataFrame({"product_id": [10, 11, 12], "product_category_name": ["books", "books", "toys"]}).to_csv(
+        run_dir / "cleaned_products.csv",
+        index=False,
+    )
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+    api.CHAT_RESPONSE_CACHE.clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+
+    generated_questions: list[str] = []
+
+    async def generate_sql(question, _context_json, _settings):
+        generated_questions.append(question)
+        return {
+            "sql": "SELECT product_category_name, COUNT(*) AS product_count "
+            "FROM products GROUP BY product_category_name ORDER BY product_count DESC",
+            "provider": "groq",
+            "model": "test",
+        }
+
+    async def synthesize(_question, context_json, _settings, **_kwargs):
+        context = json.loads(context_json)
+        live = next(
+            item for item in context["question_evidence"]
+            if item["label"] == "Live DuckDB analytical query result"
+        )
+        return {
+            "answer": f"Product categories are listed in the verified result [{live['id']}].",
+            "provider": "groq",
+            "model": "test",
+        }
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_sql)
+    monkeypatch.setattr(api, "route_dataset_chat", synthesize)
+    client = TestClient(api.app)
+
+    accepted = client.post("/api/chat", json={
+        "run_id": run_id,
+        "question": "How many products are in each product category?",
+    })
+
+    assert accepted.status_code == 200
+    accepted_payload = accepted.json()
+    assert accepted_payload["provider"] == "groq"
+    live = next(item for item in accepted_payload["evidence"] if item["label"] == "Live DuckDB analytical query result")
+    assert live["facts"]["rows"] == [
+        {"product_category_name": "books", "product_count": 2},
+        {"product_category_name": "toys", "product_count": 1},
+    ]
+    assert generated_questions == ["How many products are in each product category?"]
+
+    for question, missing_capability in (
+        ("What is the profit margin by product category?", "profit-margin column"),
+        ("What is the discount by product category?", "discount or promotional pricing column"),
+        ("What is the average age by product category?", "age column"),
+        ("What is the churn rate by product category?", "churn or attrition outcome column"),
+    ):
+        api.CHAT_RESPONSE_CACHE.clear()
+        refused = client.post("/api/chat", json={"run_id": run_id, "question": question})
+
+        assert refused.status_code == 200
+        assert refused.json()["provider"] == "schema-validation"
+        assert missing_capability in refused.json()["answer"]
+    assert generated_questions == ["How many products are in each product category?"]
+
+
 def test_dashboard_json_and_api_responses_sanitize_nonfinite_numbers(tmp_path: Path):
     from agent import api
     from agent.analyst_package.dashboard_html import _safe_json
@@ -564,3 +650,363 @@ def test_deterministic_sync_does_not_change_process_working_directory(tmp_path: 
         assert Path.cwd() == original_cwd
     finally:
         os.chdir(original_cwd)
+
+
+def test_order_status_cancellation_values_pass_schema_validation_and_breakdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fastapi.testclient import TestClient
+
+    from agent import api
+    from agent.config import Settings
+
+    run_id = "run_20261206_120001"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    pd.DataFrame({
+        "order_id": ["o-1", "o-2", "o-3"],
+        "order_status": ["delivered", "canceled", "unavailable"],
+        "gmv": [10.0, 20.0, 30.0],
+    }).to_parquet(run_dir / "master_analytics.parquet", index=False)
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(llm_provider="disabled"))
+    async def synthesize(_question, context_json, _settings, **_kwargs):
+        context = json.loads(context_json)
+        live = next(item for item in context["question_evidence"] if item["label"] == "Live DuckDB analytical query result")
+        assert {row["Order Status"] for row in live["facts"]["rows"]} == {"delivered", "canceled", "unavailable"}
+        return {"answer": f"Status breakdown verified [{live['id']}].", "provider": "test", "model": None}
+
+    monkeypatch.setattr(api, "route_dataset_chat", synthesize)
+    api.CHAT_RESPONSE_CACHE.clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+
+    client = TestClient(api.app)
+    response = client.post("/api/chat", json={
+        "run_id": run_id,
+        "question": "Give a breakdown of order counts across every order_status including canceled and unavailable orders.",
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["provider"] != "schema-validation"
+    live = next(item for item in body["evidence"] if item["label"] == "Live DuckDB analytical query result")
+    assert {row["Order Status"] for row in live["facts"]["rows"]} == {"delivered", "canceled", "unavailable"}
+    assert {row["order_count"] for row in live["facts"]["rows"]} == {1}
+
+
+def test_offline_multi_metric_rank_keeps_primary_revenue_and_formats_each_unit(tmp_path: Path):
+    from agent.chat_context import (
+        build_compact_dataset_context,
+        execute_read_only_analytical_query,
+        format_deterministic_analyst_response,
+        plan_deterministic_analytical_sql,
+    )
+
+    source = tmp_path / "master_analytics.parquet"
+    pd.DataFrame({
+        "product_category": ["electronics", "electronics", "books", "toys"],
+        "revenue": [80.0, 20.0, 90.0, 10.0],
+        "review_score": [4.0, 5.0, 3.0, 5.0],
+    }).to_parquet(source, index=False)
+    question = "Show the top 5 product categories by total sales revenue, along with their average review score."
+    compact = build_compact_dataset_context(source)
+    plan = plan_deterministic_analytical_sql(
+        question,
+        compact["query_schema"]["columns"],
+        compact_context=compact,
+        categorical_samples=compact["query_schema"]["categorical_samples"],
+    )
+    assert plan is not None
+    assert plan["primary_metric_column"] == "Total Revenue"
+    assert "ORDER BY sum_val DESC" in plan["sql"]
+    assert "AVG(TRY_CAST(\"review_score\" AS DOUBLE))" in plan["sql"]
+    result = execute_read_only_analytical_query(source, plan["sql"], columns=compact["query_schema"]["columns"])
+    assert result["rows"][0]["Product Category"] == "electronics"
+    assert result["rows"][0]["Total Revenue"] == 100.0
+    assert result["rows"][0]["Avg Review Score"] == 4.5
+
+    answer = format_deterministic_analyst_response(
+        question,
+        query_result=result,
+        query_plan=plan,
+        context_data={"currency": {"symbol": "R$"}},
+    )
+    assert "R$100.00" in answer
+    assert "R$4.50" not in answer
+    assert "4.50" in answer
+
+
+def test_full_population_registry_and_multi_metric_total_query_ignore_sampled_values(tmp_path: Path):
+    from agent.analyst_package.metrics_registry import build_metrics_registry
+    from agent.chat_context import build_compact_dataset_context, execute_read_only_analytical_query, plan_deterministic_analytical_sql
+    from agent.api import _ask_full_population_metrics
+
+    source = tmp_path / "master_analytics.parquet"
+    full = pd.DataFrame({
+        "order_id": ["o-1", "o-1", "o-2"],
+        "gmv": [50.0, 50.0, 25.0],
+        "freight_value": [5.0, 5.0, 2.0],
+    })
+    full.to_parquet(source, index=False)
+    compact = build_compact_dataset_context(source)
+    stale_registry = {
+        "canonical_revenue": {
+            "label": "Revenue", "value": 12.5, "source_column": "gmv", "aggregation": "sum",
+            "currency_code": "BRL", "currency_symbol": "R$",
+        }
+    }
+    canonical = _ask_full_population_metrics(
+        source,
+        compact["query_schema"],
+        stale_registry,
+    )
+    assert canonical["full_population_rows"] == 3
+    assert canonical["distinct_orders"] == 2
+    assert canonical["canonical_revenue"]["value"] == 125.0
+    assert {item["source_column"]: item["value"] for item in canonical["monetary_totals"]} == {
+        "gmv": 125.0,
+        "freight_value": 12.0,
+    }
+
+    sample_context = SimpleNamespace(
+        frame=full.iloc[:1].copy(),
+        data_source_path=source,
+        source_row_count=len(full),
+        analysis=SimpleNamespace(
+            fields=SimpleNamespace(metric="gmv", metric_agg="sum", dims=[]),
+            kpis=[], timeseries={},
+        ),
+        audit={"dataset_reconciliation": {"metric_totals": {
+            "primary_revenue_value": 12.5, "metric_column": "gmv", "primary_revenue_label": "Revenue",
+        }}},
+        currency={"code": "BRL", "symbol": "R$"},
+    )
+    registered = build_metrics_registry(sample_context)
+    assert registered["canonical_revenue"]["value"] == 125.0
+    assert registered["canonical_orders"]["value"] == 2
+
+    reconciled_context = SimpleNamespace(
+        frame=full.copy(),
+        data_source_path=source,
+        source_row_count=len(full),
+        analysis=sample_context.analysis,
+        audit={"dataset_reconciliation": {"metric_totals": {
+            "primary_revenue_value": 130.0, "metric_column": "gmv", "primary_revenue_label": "Net Revenue",
+        }}},
+        currency=sample_context.currency,
+    )
+    reconciled = build_metrics_registry(reconciled_context)
+    assert reconciled["canonical_revenue"]["value"] == 130.0
+
+    question = "What is the total revenue, total freight value, and total count of distinct orders?"
+    plan = plan_deterministic_analytical_sql(
+        question,
+        compact["query_schema"]["columns"],
+        compact_context=compact,
+    )
+    assert plan is not None
+    result = execute_read_only_analytical_query(source, plan["sql"], columns=compact["query_schema"]["columns"])
+    assert result["rows"] == [{"Revenue": 125.0, "Freight Value": 12.0, "Distinct Orders": 2}]
+    distinct_plan = plan_deterministic_analytical_sql(
+        "How many distinct orders are there?",
+        compact["query_schema"]["columns"],
+        compact_context=compact,
+    )
+    assert distinct_plan is not None
+    distinct_result = execute_read_only_analytical_query(
+        source,
+        distinct_plan["sql"],
+        columns=compact["query_schema"]["columns"],
+    )
+    assert distinct_result["rows"] == [{"Distinct Orders": 2}]
+
+
+def test_hinglish_ranking_uses_revenue_and_keeps_delivery_days_secondary(tmp_path: Path):
+    from agent.chat_context import build_compact_dataset_context, execute_read_only_analytical_query, plan_deterministic_analytical_sql
+
+    source = tmp_path / "master_analytics.parquet"
+    pd.DataFrame({
+        "customer_state": ["SP", "RJ", "SP", "RJ"],
+        "revenue": [60.0, 45.0, 40.0, 45.0],
+        "delivery_days": [2.0, 30.0, 2.0, 30.0],
+    }).to_parquet(source, index=False)
+    compact = build_compact_dataset_context(source)
+    question = "Sabse zyada revenue dene wale top 2 customer states aur unka average delivery time days mein batao."
+    plan = plan_deterministic_analytical_sql(
+        question,
+        compact["query_schema"]["columns"],
+        compact_context=compact,
+    )
+    assert plan is not None
+    assert plan["metric"] == "revenue"
+    assert plan["primary_metric_column"] == "Total Revenue"
+    assert "ORDER BY sum_val DESC" in plan["sql"]
+    assert "Avg Delivery Days" in plan["sql"]
+    result = execute_read_only_analytical_query(source, plan["sql"], columns=compact["query_schema"]["columns"])
+    assert result["rows"][0]["Customer State"] == "SP"
+    assert result["rows"][0]["Total Revenue"] == 100.0
+    assert result["rows"][0]["Avg Delivery Days"] == 2.0
+
+
+def test_chat_text_to_sql_runs_repairs_once_and_blocks_drop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fastapi.testclient import TestClient
+
+    from agent import api
+    from agent.config import Settings
+
+    run_id = "run_20261206_120002"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    pd.DataFrame({
+        "order_id": ["o-1", "o-2"],
+        "customer_unique_id": ["c-1", "c-2"],
+        "gmv": [10.0, 20.0],
+        "order_purchase_timestamp": ["2018-01-01", "2018-01-10"],
+        "order_delivered_customer_date": ["2018-01-04", "2018-01-11"],
+        "order_estimated_delivery_date": ["2018-01-03", "2018-01-15"],
+    }).to_parquet(
+        run_dir / "master_analytics.parquet", index=False,
+    )
+    pd.DataFrame({"order_id": ["o-1", "o-1", "o-2"], "payment_value": [5.0, 5.0, 20.0]}).to_csv(
+        run_dir / "cleaned_order_payments.csv", index=False,
+    )
+    pd.DataFrame({"order_id": ["o-1", "o-2"], "review_score": [2.0, 4.0]}).to_csv(
+        run_dir / "cleaned_order_reviews.csv", index=False,
+    )
+    (run_dir / "model_schema.json").write_text(json.dumps({
+        "relationships": [
+            {
+                "fromTable": "active_dataset", "fromColumn": "order_id",
+                "toTable": "order_payments", "toColumn": "order_id", "usedInMasterTable": True,
+            },
+            {
+                "fromTable": "active_dataset", "fromColumn": "order_id",
+                "toTable": "order_reviews", "toColumn": "order_id", "usedInMasterTable": True,
+            },
+        ],
+    }), encoding="utf-8")
+    (run_dir / "metrics_registry.json").write_text(json.dumps({
+        "canonical_revenue": {"label": "Revenue", "value": 1.0, "source_column": "gmv", "aggregation": "sum"},
+        "canonical_orders": {"label": "Distinct Orders", "value": 1, "source_column": "order_id", "aggregation": "count_distinct"},
+    }), encoding="utf-8")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
+        llm_provider="groq", groq_api_key="configured",
+    ))
+    api.CHAT_RESPONSE_CACHE.clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+
+    generation_calls: list[dict[str, object]] = []
+    def generate_sql(question, query_context_json, _settings, *, repair_error=None, previous_sql=None):
+        query_context = json.loads(query_context_json)
+        generation_calls.append({
+            "question": question,
+            "query_context": query_context,
+            "repair_error": repair_error,
+            "previous_sql": previous_sql,
+        })
+        if question == "How many payments are recorded?":
+            if repair_error:
+                return {
+                    "sql": "SELECT COUNT(*) AS payment_rows FROM order_payments",
+                    "provider": "groq", "model": "mock",
+                    "summary": "Count the complete order payment relation.",
+                    "unit_hints": {"payment_rows": "count"},
+                    "source_columns": {"payment_rows": "payment_value"},
+                }
+            return {
+                "sql": "SELECT COUNT(*) AS payment_rows FROM order_payments WHERE missing_payment_column = 1",
+                "provider": "groq", "model": "mock",
+            }
+        if question == "Compare average review scores for late vs on-time deliveries by month":
+            return {
+                "sql": (
+                    "SELECT CASE WHEN CAST(o.order_delivered_customer_date AS DATE) > "
+                    "CAST(o.order_estimated_delivery_date AS DATE) THEN 'Late' ELSE 'On-time' END AS delivery_status, "
+                    "date_trunc('month', TRY_CAST(o.order_purchase_timestamp AS TIMESTAMP)) AS purchase_month, "
+                    "AVG(TRY_CAST(r.review_score AS DOUBLE)) AS avg_review_score "
+                    "FROM active_dataset AS o JOIN order_reviews AS r ON r.order_id = o.order_id "
+                    "GROUP BY 1, 2 ORDER BY 1"
+                ),
+                "provider": "groq", "model": "mock",
+                "summary": "Compare review scores after classifying deliveries against their estimate.",
+                "unit_hints": {"avg_review_score": "number"},
+                "source_columns": {"avg_review_score": "review_score"},
+            }
+        return {"sql": "DROP TABLE active_dataset", "provider": "groq", "model": "mock"}
+
+    async def generate_sql_async(*args, **kwargs):
+        return generate_sql(*args, **kwargs)
+
+    async def synthesize(_question, context_json, _settings, **_kwargs):
+        context = json.loads(context_json)
+        live = next((item for item in context.get("question_evidence", []) if item.get("label") == "Live DuckDB analytical query result"), None)
+        return {"answer": "Verified result attached." if live else "No live result was returned.", "provider": "groq", "model": "mock"}
+
+    validator_calls: list[str] = []
+    original_validator = api.validate_read_only_analytical_sql
+    def tracked_validator(sql, **kwargs):
+        validator_calls.append(str(sql))
+        return original_validator(sql, **kwargs)
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_sql_async)
+    monkeypatch.setattr(api, "route_dataset_chat", synthesize)
+    monkeypatch.setattr(api, "validate_read_only_analytical_sql", tracked_validator)
+    client = TestClient(api.app)
+
+    repaired = client.post("/api/chat", json={"run_id": run_id, "question": "How many payments are recorded?"})
+    assert repaired.status_code == 200
+    payment_live = next(item for item in repaired.json()["evidence"] if item["label"] == "Live DuckDB analytical query result")
+    assert payment_live["facts"]["rows"] == [{"payment_rows": 3}]
+    assert len(generation_calls) == 2
+    assert "missing_payment_column" in str(generation_calls[1]["repair_error"])
+    assert "missing_payment_column" in str(generation_calls[1]["previous_sql"])
+    catalog = {table["name"] for table in generation_calls[0]["query_context"]["tables"]}
+    assert {"active_dataset", "order_payments"}.issubset(catalog)
+    assert generation_calls[0]["query_context"]["verified_join_keys"]
+    assert generation_calls[0]["query_context"]["canonical_full_population_metrics"]["distinct_orders"] == 2
+    assert generation_calls[0]["query_context"]["canonical_full_population_metrics"]["canonical_revenue"]["value"] == 30.0
+
+    api.CHAT_RESPONSE_CACHE.clear()
+    comparison = client.post("/api/chat", json={
+        "run_id": run_id,
+        "question": "Compare average review scores for late vs on-time deliveries by month",
+    })
+    assert comparison.status_code == 200
+    comparison_live = next(
+        item for item in comparison.json()["evidence"]
+        if item["label"] == "Live DuckDB analytical query result"
+    )
+    comparison_rows = comparison_live["facts"]["rows"]
+    assert {row["delivery_status"] for row in comparison_rows} == {"Late", "On-time"}
+    assert {row["avg_review_score"] for row in comparison_rows} == {2.0, 4.0}
+    assert generation_calls[-1]["query_context"]["question"].startswith("Compare average review scores")
+    assert any(
+        item.get("toTable") == "order_reviews"
+        for item in generation_calls[-1]["query_context"]["verified_join_keys"]
+    )
+
+    api.CHAT_RESPONSE_CACHE.clear()
+    blocked = client.post("/api/chat", json={"run_id": run_id, "question": "How many orders are there?"})
+    assert blocked.status_code == 200
+    assert "DROP TABLE active_dataset" in validator_calls
+    con = duckdb.connect(database=":memory:")
+    try:
+        assert con.execute(f"SELECT COUNT(*) FROM read_parquet('{(run_dir / 'master_analytics.parquet').as_posix()}')").fetchone()[0] == 2
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("concept", ["profit margin", "discount", "churn", "age"])
+def test_olist_absent_business_concepts_remain_schema_refused(concept: str):
+    from agent.chat_context import missing_schema_capability
+
+    columns = [
+        {"name": "order_id", "type": "VARCHAR"},
+        {"name": "order_status", "type": "VARCHAR"},
+        {"name": "gmv", "type": "DOUBLE"},
+        {"name": "customer_unique_id", "type": "VARCHAR"},
+    ]
+    assert missing_schema_capability(f"What is the {concept}?", columns) is not None

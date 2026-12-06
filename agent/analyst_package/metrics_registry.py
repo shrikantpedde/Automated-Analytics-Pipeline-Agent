@@ -39,6 +39,70 @@ def _cents(value: Any) -> float | None:
         return None
 
 
+def _full_population_metric_value(ctx: Any, metric: str, aggregation: str) -> Any:
+    """Recompute the canonical metric from its complete source when one is available."""
+    source = _duckdb_source(ctx)
+    if not source or metric not in ctx.frame.columns:
+        return None
+    aggregate = str(aggregation or "sum").casefold()
+    expression = _full_metric_expression(ctx, metric)
+    if aggregate in {"sum", "total"}:
+        select_expression = f"SUM({expression})"
+    elif aggregate in {"mean", "avg", "average"}:
+        select_expression = f"AVG({expression})"
+    elif aggregate in {"min", "minimum"}:
+        select_expression = f"MIN({expression})"
+    elif aggregate in {"max", "maximum"}:
+        select_expression = f"MAX({expression})"
+    elif aggregate in {"count", "count_non_null"}:
+        select_expression = f"COUNT({expression})"
+    elif aggregate in {"nunique", "count_distinct"}:
+        select_expression = f"COUNT(DISTINCT {expression})"
+    else:
+        return None
+
+    import duckdb
+
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+    try:
+        return connection.execute(f"SELECT {select_expression} FROM {source}").fetchone()[0]
+    finally:
+        connection.close()
+
+
+def _full_population_order_count(ctx: Any) -> dict[str, Any] | None:
+    """Register a distinct order total only when a complete source and order key exist."""
+    source = _duckdb_source(ctx)
+    if not source:
+        return None
+    candidates = [str(column) for column in ctx.frame.columns]
+    order_columns = [
+        column for column in candidates
+        if re.search(r"order", _normalized_name(column))
+        and re.search(r"(?:id|key|number)$", _normalized_name(column))
+    ]
+    if not order_columns:
+        return None
+    column = next((name for name in order_columns if _normalized_name(name) == "orderid"), order_columns[0])
+    import duckdb
+
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+    try:
+        value = connection.execute(
+            f"SELECT COUNT(DISTINCT CAST({qi(column)} AS VARCHAR)) FROM {source}"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    if value is None:
+        return None
+    return {
+        "label": "Distinct Orders",
+        "value": int(value),
+        "source_column": column,
+        "aggregation": "count_distinct",
+    }
+
+
 def _normalized_name(value: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(value).casefold())
 
@@ -244,21 +308,27 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
     reconciliation = (ctx.audit or {}).get("dataset_reconciliation") or {}
     totals = reconciliation.get("metric_totals") or {}
     metric = ctx.analysis.fields.metric
+    aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum")
     raw_value = totals.get("primary_revenue_value")
     if raw_value is None:
         raw_value = next(
             (item.get("value") for item in ctx.analysis.kpis if item.get("key") in {"metric_total", "total_gmv"}),
             None,
         )
+    source_row_count = int(getattr(ctx, "source_row_count", len(ctx.frame)) or 0)
+    sampled_frame = source_row_count > len(ctx.frame)
+    full_value = _full_population_metric_value(ctx, metric, aggregation) if metric and sampled_frame else None
+    if full_value is not None:
+        raw_value = full_value
     canonical_value = _cents(raw_value)
     currency = ctx.currency or {}
-    return {
+    registry = {
         "version": 1,
         "canonical_revenue": {
             "label": str(totals.get("primary_revenue_label") or (label(metric) if metric else "Primary Metric")),
             "value": canonical_value,
             "source_column": totals.get("metric_column") or metric,
-            "aggregation": str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum"),
+            "aggregation": aggregation,
             "currency_code": currency.get("code"),
             "currency_symbol": currency.get("symbol"),
         },
@@ -266,6 +336,10 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
         "periods": _periods(ctx),
         "revenue_bridge": _bridge(ctx),
     }
+    canonical_orders = _full_population_order_count(ctx)
+    if canonical_orders is not None:
+        registry["canonical_orders"] = canonical_orders
+    return registry
 
 
 def metrics_registry_for(ctx: Any) -> dict[str, Any]:
