@@ -28,6 +28,7 @@ from agent.analyst_package.engine import (
     whale_core_split,
 )
 from agent.analyst_package.qa_gate import run_qa_audit
+from agent.analyst_package.quality import ISSUE_REGISTER_COLUMNS, issues_register
 from agent.analyst_package.workbook import _reference_sheets, _sample, _senior_analysis_sheets, _top_products
 from agent.analyst_package.quality import cleaning_log
 from agent.chat_context import MAX_CONTEXT_CHARS, build_compact_dataset_context
@@ -82,6 +83,43 @@ def test_reconciliation_bridge_passes_and_qa_audit_records_failures(tmp_path: Pa
     assert not any("total_freight" in detail for detail in audit["checks"]["reconciliation"]["details"])
     report = json.loads((tmp_path / "qa_audit_report.json").read_text(encoding="utf-8"))
     assert "Reconciliation check failed" in " ".join(report["checks"]["reconciliation"]["details"])
+
+
+def test_empty_issues_register_is_a_valid_qa_state_with_its_schema(tmp_path: Path):
+    from PIL import Image
+
+    from agent.analyst_package.qa_gate import _check_visuals_tables
+
+    empty_issues = issues_register({}, {})
+    assert empty_issues.empty
+    assert tuple(empty_issues.columns) == ISSUE_REGISTER_COLUMNS
+
+    for chart in (
+        "category_pareto.png", "product_pareto.png", "chart_correlation.png",
+        "chart_data_quality.png", "chart_distribution.png", "chart_trend.png",
+        "chart_segment_revenue.png",
+    ):
+        Image.new("RGB", (2, 2), color="white").save(tmp_path / chart)
+
+    required_csvs = (
+        "category_revenue.csv", "category_performance.csv", "recommendations.csv",
+        "insights.csv", "kpi_definitions.csv", "data_quality_scorecard.csv",
+        "column_quality.csv", "cleaning_log.csv", "data_issues_register.csv",
+        "data_dictionary.csv", "reconciliation_report.csv", "advanced_metrics.csv",
+    )
+    for name in required_csvs:
+        if name == "data_issues_register.csv":
+            empty_issues.to_csv(tmp_path / name, index=False)
+        else:
+            pd.DataFrame({"value": [1]}).to_csv(tmp_path / name, index=False)
+
+    assert _check_visuals_tables(tmp_path) == []
+
+    pd.DataFrame(columns=["issue_id", "severity"]).to_csv(
+        tmp_path / "data_issues_register.csv", index=False,
+    )
+    issues = _check_visuals_tables(tmp_path)
+    assert "Empty CSV table: data_issues_register.csv" in issues
 
 
 def test_workbook_assumptions_carry_canonical_metric_and_bridge(tmp_path: Path):

@@ -1192,6 +1192,44 @@ def _log_rejected_numeric_tokens(source: str, run_id: str, tokens: list[str]) ->
         )
 
 
+def _row_count_result_for_display(question: str, facts: dict[str, Any]) -> dict[str, Any]:
+    """Use the user's row-count wording when formatting a verified count result."""
+    asks_for_row_count = re.search(
+        r"\b(?:how many|number of|count of)\s+(?:the\s+)?(?:rows?|records?|entries|observations)\b|"
+        r"\b(?:row|record)\s+count\b",
+        question,
+        re.IGNORECASE,
+    )
+    if not asks_for_row_count:
+        return facts
+
+    def label(name: Any) -> str:
+        text = str(name)
+        normalized = re.sub(r"[_\-]+", " ", text).casefold().strip()
+        return "Row Count" if normalized in {"total rows", "row count"} else text
+
+    display_facts = dict(facts)
+    row_count = facts.get("row_count")
+    if isinstance(row_count, int) and not isinstance(row_count, bool):
+        display_facts["columns"] = ["Row Count"]
+        display_facts["rows"] = [{"Row Count": row_count}]
+        return display_facts
+
+    columns = facts.get("columns")
+    if isinstance(columns, list):
+        display_facts["columns"] = [label(column) for column in columns]
+
+    rows = facts.get("rows")
+    if isinstance(rows, list):
+        display_facts["rows"] = [
+            {label(column): value for column, value in row.items()}
+            if isinstance(row, dict)
+            else row
+            for row in rows
+        ]
+    return display_facts
+
+
 def _deterministic_chat_fallback(
     run_id: str,
     evidence: dict[str, Any] | None,
@@ -1250,28 +1288,29 @@ def _deterministic_chat_fallback(
         if re.fullmatch(r"E\d+", evidence_id):
             citations.append(evidence_id)
         facts = selected.get("facts", {})
-        if live is not None and isinstance(facts, dict):
+        display_facts = _row_count_result_for_display(question, facts) if isinstance(facts, dict) else facts
+        if (live is not None or display_facts is not facts) and isinstance(display_facts, dict):
             try:
                 from agent.chat_context import format_deterministic_analyst_response
-                plan_meta = facts.get("plan") if isinstance(facts.get("plan"), dict) else {
-                    "intent": facts.get("intent"),
-                    "title": facts.get("title"),
-                    "unit_hint": facts.get("unit_hint"),
-                    "unit_hints": facts.get("unit_hints"),
-                    "source_columns": facts.get("source_columns"),
-                    "primary_metric_column": facts.get("primary_metric_column"),
+                plan_meta = display_facts.get("plan") if isinstance(display_facts.get("plan"), dict) else {
+                    "intent": display_facts.get("intent"),
+                    "title": display_facts.get("title"),
+                    "unit_hint": display_facts.get("unit_hint"),
+                    "unit_hints": display_facts.get("unit_hints"),
+                    "source_columns": display_facts.get("source_columns"),
+                    "primary_metric_column": display_facts.get("primary_metric_column"),
                 }
                 result_uses_currency = (
-                    _ask_context_uses_currency(question, facts)
-                    and _ask_result_currency_is_safe(facts)
+                    _ask_context_uses_currency(question, display_facts)
+                    and _ask_result_currency_is_safe(display_facts)
                 )
                 if not result_uses_currency:
                     # Dataset-level DATAPILOT_CURRENCY must not decorate ratios,
                     # flags, or other non-monetary SQL columns.
                     plan_meta = {**plan_meta, "unit_hint": ""}
                 formatted = format_deterministic_analyst_response(
-                    question or str(facts.get("title") or ""),
-                    query_result=facts,
+                    question or str(display_facts.get("title") or ""),
+                    query_result=display_facts,
                     query_plan=plan_meta,
                     evidence_id=evidence_id or "E1",
                     context_data=(
@@ -1359,6 +1398,8 @@ def _ask_live_query(
     evidence: dict[str, Any],
     settings: Settings,
     metrics_registry: dict[str, Any] | None = None,
+    *,
+    allow_row_count_query: bool = False,
 ) -> dict[str, Any] | None:
     """Generate, validate, and run an active-run SQL query, falling back deterministically on 429/error."""
     from agent.chat_context import plan_deterministic_analytical_sql
@@ -1375,6 +1416,8 @@ def _ask_live_query(
         categorical_samples=categorical_samples,
         evidence=evidence,
     )
+    if planned and planned.get("intent") == "row_count" and not allow_row_count_query:
+        planned = None
     if planned and planned.get("intent") == "schema_refusal":
         return {"status": "schema_refusal", "message": planned.get("refusal", "The active dataset does not support this request.")}
     is_complex_query = bool(_ASK_COMPLEX_QUERY_INTENT.search(question))
@@ -1384,7 +1427,7 @@ def _ask_live_query(
         planned
         and planned.get("sql")
         and (
-            planned.get("intent") == "row_lookup"
+            planned.get("intent") in {"row_lookup", "row_count"}
             or (
                 planned.get("intent") == "kpi_summary"
                 and not is_complex_query
@@ -3198,6 +3241,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 evidence,
                 settings,
                 run_context.get("metrics_registry"),
+                allow_row_count_query=True,
             )
         except Exception:
             logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)

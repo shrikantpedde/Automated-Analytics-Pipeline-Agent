@@ -18,3 +18,22 @@ def test_legacy_model_names_are_normalized_to_current_models():
 
     assert gemini.llm_model == "gemini-3.8-flash"
     assert groq.groq_model == "openai/gpt-oss-20b"
+
+
+def test_settings_ignore_implicit_dotenv_but_support_an_explicit_file(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "GROQ_API_KEY=isolated-test-key\nGROQ_MODEL=isolated-test-model\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+
+    isolated = Settings()
+    explicit = load_settings(env_file)
+
+    assert isolated.groq_api_key == ""
+    assert isolated.groq_model == "openai/gpt-oss-20b"
+    assert explicit.groq_api_key == "isolated-test-key"
+    assert explicit.groq_model == "isolated-test-model"

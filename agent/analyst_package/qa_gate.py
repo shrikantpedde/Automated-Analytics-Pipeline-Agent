@@ -6,6 +6,7 @@ from typing import Any
 import pandas as pd
 from ..excel_warnings import suppress_openpyxl_extension_warnings
 from .engine import as_jsonable
+from .quality import ISSUE_REGISTER_COLUMNS
 
 
 def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[str, Any]:
@@ -829,6 +830,8 @@ def _check_visuals_tables(run_dir: Path) -> list[str]:
             try:
                 df = pd.read_csv(csv_path)
                 if df.empty:
+                    if csv_file == "data_issues_register.csv" and set(ISSUE_REGISTER_COLUMNS).issubset(df.columns):
+                        continue
                     issues.append(f"Empty CSV table: {csv_file}")
                 elif df.dropna(how="all").empty:
                     issues.append(f"CSV has only NaN rows: {csv_file}")

@@ -43,7 +43,15 @@ from .dashboard_payload import build_dashboard_payload
 from .docs import (reconciliation_markdown, analysis_sql, build_assumptions, build_dictionary, deliverables_index, kpi_definitions, lineage_md, make_charts,
                    reconcile)
 from .engine import (Analysis, analyze, as_jsonable, detect_fields, entity_label, impact_effort_lines, is_sensitive, label)
-from .quality import audit_issues, cleaning_log, column_quality, issues_register, overall_score, table_scorecard
+from .quality import (
+    ISSUE_REGISTER_COLUMNS,
+    audit_issues,
+    cleaning_log,
+    column_quality,
+    issues_register,
+    overall_score,
+    table_scorecard,
+)
 from .excel_dashboard import build_excel_dashboard
 from .notebook import build_notebook
 from .report import build_executive_report
@@ -1211,7 +1219,7 @@ def build_analyst_package(
         ("data_quality_scorecard.csv", ctx.scorecard, ["table", "rows_raw", "rows_clean", "columns", "analysis_column_count", "dq_score_before", "dq_score_after", "rag_before", "rag_after"]),
         ("column_quality.csv", ctx.column_quality, ["table", "column", "type", "null_count", "null_percent", "distinct_count", "flags"]),
         ("cleaning_log.csv", ctx.cleaning_log, ["step", "stage", "table", "column", "rule", "detail", "rows_or_cells_affected", "rows_before", "rows_after"]),
-        ("data_issues_register.csv", ctx.issues, ["issue_id", "severity", "category", "table", "column", "description", "rows_affected", "pct_affected", "action_taken", "residual_risk", "recommended_follow_up", "owner", "status"]),
+        ("data_issues_register.csv", ctx.issues, list(ISSUE_REGISTER_COLUMNS)),
         ("data_dictionary.csv", ctx.dictionary, ["table", "column", "data_type", "role", "description"]),
         ("reconciliation_report.csv", pd.DataFrame(ctx.reconciliation), ["check", "expected", "actual", "difference", "status", "note"]),
     ]

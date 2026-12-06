@@ -21,6 +21,10 @@ from .engine import snake
 
 # Documented weights. Completeness is exact; the others are rule-conformance measures (see README).
 WEIGHTS = {"completeness": 0.35, "validity": 0.25, "uniqueness": 0.20, "consistency": 0.20}
+ISSUE_REGISTER_COLUMNS: tuple[str, ...] = (
+    "issue_id", "severity", "category", "table", "column", "description", "rows_affected",
+    "pct_affected", "action_taken", "residual_risk", "recommended_follow_up", "owner", "status",
+)
 RAG_GREEN, RAG_AMBER = 95.0, 85.0
 _NON_NEGATIVE = re.compile(r"(^|_)(price|amount|qty|quantity|age|weight|height|length|width|revenue|sales|cost|freight|count|units)(_|$)")
 
@@ -388,7 +392,7 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
     for w in business_warnings or []:
         add("Medium", "Business logic", "(analysis)", "", str(w)[:240], None, None, "Reported in the analysis.", "Derived metrics may be misleading.", "Check timestamp/timezone handling and metric definitions.", "Analytics", "Open")
 
-    df = pd.DataFrame(issues)
+    df = pd.DataFrame(issues, columns=ISSUE_REGISTER_COLUMNS)
     if not df.empty:
         order = {"High": 0, "Medium": 1, "Low": 2}
         df = df.sort_values(by=["severity", "category"], key=lambda s: s.map(order) if s.name == "severity" else s, kind="stable").reset_index(drop=True)

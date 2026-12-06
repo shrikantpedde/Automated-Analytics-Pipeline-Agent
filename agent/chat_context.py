@@ -1060,6 +1060,23 @@ def plan_deterministic_analytical_sql(
             "missing": missing,
         }
 
+    if re.search(
+        r"\b(?:how many|number of|count of)\s+(?:the\s+)?(?:rows?|records?|entries|observations)\b|"
+        r"\b(?:row|record)\s+count\b",
+        q_lower,
+    ):
+        return {
+            "intent": "row_count",
+            "sql": 'SELECT COUNT(*) AS "row_count" FROM active_dataset',
+            "title": "Row Count",
+            "metric": None,
+            "dimension": None,
+            "time_col": None,
+            "grain": None,
+            "top_n": 1,
+            "unit_hint": "",
+        }
+
     requested_totals = _requested_total_metrics(q_clean, schema)
     if requested_totals and not _extract_year_filters(q_lower):
         select_items = []
