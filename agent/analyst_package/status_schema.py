@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import traceback
 from datetime import datetime
 from decimal import Decimal
@@ -13,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ..excel_warnings import suppress_openpyxl_extension_warnings
+from agent.config import duckdb_connection_config
 
 log = logging.getLogger(__name__)
 
@@ -156,23 +156,14 @@ def run_deterministic_sync_check(
     results = {"passed": True, "mismatches": [], "details": {}}
 
     # 1. Load source frame from master_analytics.csv
+    csv_path = (run_dir / "master_analytics.csv").resolve()
+    csv_path_sql = "'" + str(csv_path).replace("'", "''") + "'"
     try:
-        conn = duckdb.connect(database=":memory:")
-        conn.execute(f"CREATE VIEW analysis AS SELECT * FROM read_csv_auto('{run_dir}/master_analytics.csv', header = true, sample_size = -1)")
+        conn = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+        conn.execute(f"CREATE VIEW analysis AS SELECT * FROM read_csv_auto({csv_path_sql}, header = true, sample_size = -1)")
     except Exception as exc:
         results["passed"] = False
         results["mismatches"].append({"check": "source_load", "error": str(exc)})
-        return results
-
-    # 1b. Subsequent queries in analysis_queries.sql reference files by bare
-    #     name (e.g. master_analytics.csv), so resolve them against run_dir.
-    #     Save and restore cwd so concurrent/parent callers are unaffected.
-    saved_cwd = os.getcwd()
-    try:
-        os.chdir(str(run_dir))
-    except OSError as exc:
-        results["passed"] = False
-        results["mismatches"].append({"check": "cwd", "error": str(exc)})
         return results
 
     # 2. Parse and execute each query from analysis_queries.sql
@@ -180,14 +171,20 @@ def run_deterministic_sync_check(
     if not sql_path.is_file():
         results["passed"] = False
         results["mismatches"].append({"check": "sql_file", "error": "analysis_queries.sql not found"})
+        conn.close()
         return results
 
     sql_text = sql_path.read_text(encoding="utf-8")
+    # Keep the checked-in SQL portable while executing its relative source path
+    # against this run. Changing os.getcwd() is process-global and unsafe when
+    # multiple API jobs execute on worker threads.
+    sql_text = sql_text.replace("'master_analytics.csv'", csv_path_sql)
     try:
         statement_objs = conn.extract_statements(sql_text)
     except Exception as exc:
         results["passed"] = False
         results["mismatches"].append({"check": "sql_parse", "error": f"Failed to parse SQL: {exc}"})
+        conn.close()
         return results
 
     query_results: dict[int, list[dict]] = {}
@@ -288,10 +285,6 @@ def run_deterministic_sync_check(
             results["mismatches"].append({"check": "notebook_cross_check", "error": str(exc)})
 
     conn.close()
-    try:
-        os.chdir(str(Path.cwd()))
-    except OSError:
-        pass
     return results
 
 

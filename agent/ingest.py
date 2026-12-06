@@ -10,7 +10,7 @@ from typing import Any
 
 import pandas as pd
 
-from .config import Settings, default_duckdb_memory_limit, duckdb_memory_limit_is_explicit
+from .config import Settings, duckdb_memory_limit_is_explicit, effective_duckdb_memory_limit
 from .excel_cache import EXCEL_CACHE_LOCK, pandas_sheet_cache_path, publish_cached_file, temporary_parquet_path
 from .excel_warnings import suppress_openpyxl_extension_warnings
 from .semantic_profile import profile_dataset
@@ -30,10 +30,9 @@ PANDAS_ENCODINGS = {
 # temp_directory: per-run temp directory for spill-to-disk
 def _configure_duckdb_pragmas(conn: Any, temp_dir: Path, memory_limit: str | None = None) -> None:
     """Configure memory, ordering, and disk spill for a DuckDB connection."""
-    if memory_limit is None:
-        memory_limit = os.getenv("DUCKDB_MEMORY_LIMIT") or default_duckdb_memory_limit()
-    elif not duckdb_memory_limit_is_explicit(memory_limit):
+    if memory_limit is not None and not duckdb_memory_limit_is_explicit(memory_limit):
         raise ValueError("DuckDB memory limit must be a size such as 512MB or 4GB")
+    memory_limit = effective_duckdb_memory_limit(memory_limit)
 
     conn.execute(f"SET memory_limit='{memory_limit}'")
     conn.execute("SET threads=2")
@@ -132,14 +131,19 @@ def detect_file_encoding(path: Path) -> str:
 
         matches = list(from_bytes(window))[:5]
         if matches:
-            top = matches[0]
-            # Short single-byte files often score identically under cp1250/cp1252/iso8859-x
-            # and the tie is broken arbitrarily (cp1250 turns "Luleå" into "Luleĺ"). When the
-            # detector genuinely cannot tell, choose the most common Windows default.
-            tied = [m.encoding for m in matches if (m.chaos, m.coherence) == (top.chaos, top.coherence)]
-            if "cp1252" in tied:
-                candidates.append("cp1252")
-        candidates += [m.encoding for m in matches]
+            # Prefer an identified multibyte codec for CJK and similar inputs. For
+            # ambiguous single-byte candidates, use the common Windows CSV codec.
+            multibyte_codecs = {
+                "big5", "big5hkscs", "euc_jp", "euc_jis_2004", "euc_kr", "gb18030", "gbk",
+                "hz", "iso2022_jp", "johab", "shift_jis", "shift_jis_2004",
+                "utf_16_be", "utf_16_le", "utf_32_be", "utf_32_le",
+            }
+            multibyte = [
+                match.encoding for match in matches
+                if (_canonical_codec(match.encoding) or "").replace("-", "_") in multibyte_codecs
+            ]
+            single_byte = [match.encoding for match in matches if match.encoding not in multibyte]
+            candidates += multibyte + ["cp1252"] + single_byte
     except Exception:
         pass  # detection is best-effort; the fixed fallbacks below still apply
     candidates += ["cp1252", "latin-1"]
@@ -176,57 +180,35 @@ class DataAsset:
                 gc.collect()
 
 def _read_csv(path: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
-    error: Exception | None = None
-    # Read a bounded sample once; charset_normalizer + pandas both decode from
-    # bytes so the file is never opened twice during the sniff step.
-    sample = path.read_bytes()[:64_000]
-    # A BOM is unambiguous, so it wins over statistical detection. The "utf-16"/"utf-32"
-    # codecs consume the BOM and pick endianness, so it never leaks into a header name.
-    detected: str | None = _sniff_bom(sample)
-    if detected is None:
-        try:
-            from charset_normalizer import from_bytes
-            best = from_bytes(sample).best()
-            if best is not None and _canonical_codec(best.encoding) in _ALLOWED_CANONICAL:
-                detected = best.encoding
-        except Exception as exc:  # detection tool itself failed — best-effort below
-            error = exc
+    if path.stat().st_size == 0:
+        raise ValueError(f"CSV file is empty: {path.name}. Add a header row and at least one record, or choose another file.")
 
-    if detected is None:
-        # No confident match. Try a short ordered fallback chain for files that
-        # look like classic Western encodings (cp1252 / latin-1 / windows-1252).
-        for enc in ("utf-8-sig", "cp1252", "latin-1"):
-            if enc not in PANDAS_ENCODINGS:
-                continue
-            try:
-                with path.open("r", encoding=enc, newline="") as handle:
-                    handle.read(32_000)
-                detected = enc
+    has_content = False
+    with path.open("rb") as handle:
+        while chunk := handle.read(_CHUNK):
+            if any(byte not in b" \t\r\n\v\f" for byte in chunk):
+                has_content = True
                 break
-            except UnicodeDecodeError:
-                continue
-        else:
-            nonascii = sum(1 for b in sample[:1024] if b >= 0x80)
-            raise ValueError(
-                f"Could not decode CSV using any supported encoding; first 1 KB "
-                f"contains {nonascii} non-ASCII byte(s). Try converting to UTF-8."
-            ) from error
+    if not has_content:
+        raise ValueError(f"CSV file contains only whitespace: {path.name}. Add a header row and at least one record, or choose another file.")
+
+    # Validate the complete byte stream in bounded chunks; a late single-byte
+    # character must not invalidate a UTF-8 guess based only on the file prefix.
+    detected = detect_file_encoding(path)
 
     # Sniff delimiter only after the encoding has been validated against bytes.
     delimiter = ","
+    with path.open("r", encoding=detected, newline="") as handle:
+        delim_sample = handle.read(4_096)
     try:
-        with path.open("r", encoding=detected, newline="") as handle:
-            delim_sample = handle.read(4_096)
-        try:
-            delimiter = csv.Sniffer().sniff(delim_sample, delimiters=",;\t|").delimiter
-        except csv.Error:
-            delimiter = ","
-    except UnicodeDecodeError as exc:
-        raise ValueError(
-            f"Encoding '{detected}' produced a decode error near line {sum(1 for _ in open(path, 'rb'))}; "
-            f"file size={path.stat().st_size} bytes"
-        ) from exc
-    return pd.read_csv(path, sep=delimiter, encoding=detected, low_memory=False), {"encoding": detected, "delimiter": delimiter}
+        delimiter = csv.Sniffer().sniff(delim_sample, delimiters=",;\t|").delimiter
+    except csv.Error:
+        delimiter = ","
+    try:
+        frame = pd.read_csv(path, sep=delimiter, encoding=detected, low_memory=False)
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError(f"CSV file contains no readable header row: {path.name}.") from exc
+    return frame, {"encoding": detected, "delimiter": delimiter}
 
 def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'

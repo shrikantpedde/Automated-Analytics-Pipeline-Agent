@@ -36,6 +36,7 @@ import uuid
 import zipfile
 
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from functools import lru_cache
 
@@ -49,14 +50,15 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 
 from fastapi.middleware.cors import CORSMiddleware
 
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, JSONResponse as StarletteJSONResponse, StreamingResponse
 
 from fastapi.staticfiles import StaticFiles
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
-from agent.config import Settings, load_settings
+from agent.config import Settings, duckdb_connection_config, effective_duckdb_memory_limit, is_constrained_container, load_settings
 
 from agent.emailer import parse_recipients, submit_email
 from agent.excel_warnings import suppress_openpyxl_extension_warnings
@@ -111,6 +113,9 @@ MAX_TOTAL_UPLOAD_BYTES = 1024 * 1024 * 1024
 
 MAX_UPLOAD_COUNT = 100
 
+CONSTRAINED_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+CONSTRAINED_MAX_DATASET_ROWS = 100_000
+
 ALLOWED_EXTENSIONS = {
 
     ".csv", ".xlsx", ".xls", ".xlsm", ".tsv", ".json", ".jsonl",
@@ -127,7 +132,43 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 logger = logging.getLogger("datapilot.api")
 
-app = FastAPI(title="DataPilot AI local API", version="1.0.0")
+def _strict_json_value(value: Any) -> Any:
+    """Recursively convert non-finite numeric values to JSON null."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if type(value).__name__ in {"NAType", "NaTType"}:
+        return None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Decimal):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, dict):
+        return {str(key): _strict_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json_value(item) for item in value]
+    if hasattr(value, "tolist"):
+        return _strict_json_value(value.tolist())
+    if hasattr(value, "item"):
+        return _strict_json_value(value.item())
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value
+
+
+class JSONResponse(StarletteJSONResponse):
+    """API JSON response that never emits JavaScript-only NaN/Infinity tokens."""
+
+    def render(self, content: Any) -> bytes:
+        return json.dumps(
+            jsonable_encoder(_strict_json_value(content)),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+
+app = FastAPI(title="DataPilot AI local API", version="1.0.0", default_response_class=JSONResponse)
 
 
 class ChartConfig(BaseModel):
@@ -277,7 +318,7 @@ def _persist_job_locked(job_id: str) -> None:
     JOB_STATE_ROOT.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(json.dumps(job, ensure_ascii=False, default=str), encoding="utf-8")
+        temporary.write_text(json.dumps(_strict_json_value(job), ensure_ascii=False, default=str, allow_nan=False), encoding="utf-8")
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -413,12 +454,16 @@ def _cached_ask_dataset_context(
     parquet_fingerprint: str,
     metadata_fingerprint: str,
     include_internal_columns: bool = False,
+    additional_sources: tuple[tuple[str, str, str], ...] = (),
 ) -> dict[str, Any]:
     """Cache a compact schema/statistics/sample context while a run is unchanged."""
     del parquet_fingerprint
     metadata = _cached_ask_run_context(workspace, run_id, run_dir_name, metadata_fingerprint)
+    catalog: str | dict[str, str] = parquet_path
+    if additional_sources:
+        catalog = {"active_dataset": parquet_path, **{name: path for name, path, _fingerprint in additional_sources}}
     return build_compact_dataset_context(
-        parquet_path,
+        catalog,
         profile=metadata["profile"],
         summary=metadata["analysis_summary"],
         model_schema=metadata["model_schema"],
@@ -666,6 +711,49 @@ def _ask_dataset_path(run_dir: Path) -> Path | None:
     return None
 
 
+def _ask_dataset_sources(run_dir: Path) -> dict[str, Path]:
+    """Catalog the primary analytics table and all cleaned/staged run-local tables."""
+    primary = _ask_dataset_path(run_dir)
+    if primary is None:
+        return {}
+    root = run_dir.resolve()
+    sources: dict[str, Path] = {"active_dataset": primary}
+    used = {str(primary).casefold()}
+    candidates = sorted(
+        (
+            path for path in run_dir.rglob("*")
+            if path.is_file() and not path.is_symlink()
+            and path.suffix.casefold() in {".csv", ".parquet"}
+            and (
+                path.name.casefold().startswith(("cleaned_", "staged_", "fact_", "dim_"))
+                or any(part.casefold() in {"cleaned", "staged", "tables"} for part in path.relative_to(run_dir).parts[:-1])
+            )
+        ),
+        key=lambda path: path.as_posix().casefold(),
+    )
+    aliases: set[str] = {"active_dataset"}
+    for path in candidates:
+        resolved = path.resolve()
+        if root not in resolved.parents or str(resolved).casefold() in used:
+            continue
+        stem = path.stem.casefold()
+        for prefix in ("cleaned_", "staged_", "fact_", "dim_"):
+            if stem.startswith(prefix):
+                stem = stem[len(prefix):]
+                break
+        alias = re.sub(r"[^A-Za-z0-9_]+", "_", stem).strip("_") or "table"
+        if not alias[0].isalpha() and alias[0] != "_":
+            alias = "table_" + alias
+        base, suffix = alias, 2
+        while alias.casefold() in aliases:
+            alias = f"{base}_{suffix}"
+            suffix += 1
+        aliases.add(alias.casefold())
+        sources[alias] = resolved
+        used.add(str(resolved).casefold())
+    return sources
+
+
 def _ask_result_fallback(query_result: dict[str, Any], evidence_id: str) -> str:
     """Give a direct, evidence-cited answer if synthesis defers despite a live result."""
     rows = query_result.get("rows", [])
@@ -808,7 +896,7 @@ def _ask_schema_columns(compact_context: dict[str, Any]) -> list[dict[str, str]]
     query_schema = compact_context.get("query_schema")
     if isinstance(query_schema, dict) and isinstance(query_schema.get("columns"), list):
         return [
-            {"name": str(column["name"]), "type": str(column.get("type") or "UNKNOWN")}
+            {"name": str(column["name"]), "type": str(column.get("type") or "UNKNOWN"), **({"table": str(column["table"])} if column.get("table") else {})}
             for column in query_schema["columns"]
             if isinstance(column, dict) and column.get("name")
         ]
@@ -876,6 +964,7 @@ def _ask_query_context(
         "run_id": run_id,
         "table_name": query_schema.get("table_name", "active_dataset"),
         "columns": columns,
+        "tables": query_schema.get("tables", []),
         "categorical_samples": query_schema.get("categorical_samples", {}),
         "verified_run_summary": context_data.get("summary", {}),
         "verified_audit_and_kpi_evidence": evidence.get("evidence", [])[:10],
@@ -1013,7 +1102,7 @@ def _deterministic_chat_fallback(
             ) if isinstance(rows[0], dict) else str(rows[0])[:300]
             detail = "The deterministic DuckDB result reports " + (facts_text or "a matching row") + "."
         elif isinstance(facts, dict):
-            facts_text = json.dumps(facts, ensure_ascii=False, separators=(",", ":"), default=str)[:420]
+            facts_text = json.dumps(_strict_json_value(facts), ensure_ascii=False, separators=(",", ":"), default=str, allow_nan=False)[:420]
             detail = f"Verified run evidence ({str(selected.get('label') or 'dataset aggregate')[:100]}): {facts_text}."
         else:
             detail = "No matching aggregate is available in the verified run evidence."
@@ -1051,7 +1140,7 @@ def _ask_repairable_duckdb_error(exc: Exception) -> bool:
 def _ask_live_query(
     question: str,
     run_id: str,
-    dataset_path: Path,
+    dataset_path: Path | dict[str, Path],
     compact_context: dict[str, Any],
     evidence: dict[str, Any],
     settings: Settings,
@@ -1124,14 +1213,27 @@ def _ask_live_query(
             return {"status": "unavailable", "rate_limited": rate_limited}
 
     def _run_validated(raw_sql: str) -> dict[str, Any]:
-        validated = validate_read_only_analytical_sql(str(raw_sql))
-        return execute_read_only_analytical_query(dataset_path, validated, columns=visible_columns)
+        table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+        allowed_tables = [str(item["name"]) for item in table_schemas if isinstance(item, dict) and item.get("name")]
+        validated = validate_read_only_analytical_sql(
+            str(raw_sql),
+            allowed_tables=allowed_tables or {"active_dataset"},
+        )
+        primary_columns = [column for column in visible_columns if not column.get("table") or column.get("table") == "active_dataset"]
+        return execute_read_only_analytical_query(
+            dataset_path,
+            validated,
+            columns=primary_columns,
+            table_schemas=table_schemas,
+        )
 
     if sql:
         try:
             result = _run_validated(sql)
             return {"status": "ok", "plan": active_plan, "rate_limited": rate_limited, **result}
         except Exception as first_error:
+            if isinstance(first_error, TimeoutError):
+                return {"status": "resource_limited", "message": str(first_error), "rate_limited": rate_limited}
             repairable = _ask_repairable_duckdb_error(first_error)
             if isinstance(first_error, ValueError) and not repairable:
                 logger.warning("Rejected unsafe SQL for run %s; trying deterministic planner", run_id)
@@ -1161,6 +1263,8 @@ def _ask_live_query(
             result = _run_validated(str(planned["sql"]))
             return {"status": "ok", "plan": planned, "rate_limited": rate_limited, **result}
         except Exception as plan_err:
+            if isinstance(plan_err, TimeoutError):
+                return {"status": "resource_limited", "message": str(plan_err), "rate_limited": rate_limited}
             logger.warning("Deterministic SQL plan execution failed for run %s: %s", run_id, str(plan_err)[:500])
     return {"status": "failed", "rate_limited": rate_limited}
 
@@ -1186,6 +1290,236 @@ def _safe_relative_path(raw_name: str) -> PurePosixPath:
         raise HTTPException(status_code=400, detail="An uploaded file has an unsafe path.")
 
     return PurePosixPath(*parts)
+
+
+def _upload_limits() -> tuple[int, int]:
+    """Return per-file and total byte caps for the active container size."""
+    if is_constrained_container():
+        return CONSTRAINED_MAX_UPLOAD_BYTES, CONSTRAINED_MAX_UPLOAD_BYTES
+    return MAX_FILE_BYTES, MAX_TOTAL_UPLOAD_BYTES
+
+
+def _constrained_upload_detail(reason: str) -> str:
+    return (
+        f"{reason} This container is limited to 25 MiB and 100,000 data rows because it has "
+        "600 MiB RAM or less. Split the dataset or deploy on a larger-memory container."
+    )
+
+
+def _upload_size_detail(name: str, *, total: bool = False, uncompressed: bool = False) -> str:
+    if is_constrained_container():
+        label = "The total uncompressed dataset" if uncompressed else "The total selected upload" if total else name
+        return _constrained_upload_detail(f"{label} exceeds the 25 MiB constrained-container limit.")
+    if uncompressed:
+        return "The total uncompressed dataset size exceeds the 1 GB per-run limit."
+    if total:
+        return "The total selected size exceeds the 1 GB per-run limit."
+    return f"{name} exceeds the 200 MB per-file limit."
+
+
+def _count_csv_rows(path: Path, row_limit: int) -> int:
+    """Count logical records, including quoted multiline fields, without loading the file."""
+    with path.open("rb") as handle:
+        sample = handle.read(64 * 1024)
+    delimiter = "\t" if path.suffix.casefold() == ".tsv" else ","
+    try:
+        dialect = csv.Sniffer().sniff(sample.decode("utf-8-sig", errors="replace"), delimiters=",\t;|")
+        delimiter = dialect.delimiter
+    except csv.Error:
+        pass
+
+    def count(encoding: str) -> int:
+        total = 0
+        with path.open("r", encoding=encoding, newline="") as handle:
+            for row in csv.reader(handle, delimiter=delimiter):
+                if not row or not any(str(cell).strip() for cell in row):
+                    continue
+                total += 1
+                if total > row_limit + 1:
+                    return row_limit + 1
+        return max(0, total - 1)  # Uploaded tabular files use their first record as a header.
+
+    try:
+        return count("utf-8-sig")
+    except UnicodeDecodeError:
+        return count("latin1")
+
+
+def _count_dataset_rows(path: Path, row_limit: int) -> int:
+    """Count records in formats that can be checked within the constrained memory budget."""
+    suffix = path.suffix.casefold()
+    if suffix in {".csv", ".tsv", ".txt"}:
+        return _count_csv_rows(path, row_limit)
+    if suffix == ".jsonl":
+        with path.open("rb") as handle:
+            return sum(1 for line in handle if line.strip())
+    if suffix in {".xlsx", ".xlsm"}:
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        try:
+            total = 0
+            for sheet in workbook.worksheets:
+                sheet_rows = 0
+                for row in sheet.iter_rows(values_only=True):
+                    if any(value is not None and str(value).strip() for value in row):
+                        sheet_rows += 1
+                        if total + sheet_rows > row_limit + len(workbook.worksheets):
+                            return row_limit + 1
+                total += max(0, sheet_rows - 1)  # Each worksheet has its own header row.
+                if total > row_limit:
+                    return total
+            return total
+        finally:
+            workbook.close()
+    if suffix in {".sqlite", ".db"}:
+        import sqlite3
+        from urllib.parse import quote
+
+        uri_path = quote(path.resolve().as_posix(), safe="/:\\")
+        connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
+        try:
+            tables = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            total = 0
+            for (table_name,) in tables:
+                escaped_name = str(table_name).replace('"', '""')
+                total += int(connection.execute(f'SELECT COUNT(*) FROM "{escaped_name}"').fetchone()[0])
+                if total > row_limit:
+                    return total
+            return total
+        finally:
+            connection.close()
+
+    readers = {".parquet": "read_parquet", ".json": "read_json_auto", ".orc": "read_orc"}
+    reader = readers.get(suffix)
+    if reader:
+        import duckdb
+
+        connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+        try:
+            escaped_path = str(path.resolve()).replace("'", "''")
+            return int(connection.execute(f"SELECT COUNT(*) FROM {reader}('{escaped_path}')").fetchone()[0])
+        finally:
+            connection.close()
+    raise HTTPException(
+        status_code=413,
+        detail=_constrained_upload_detail(
+            f"The row count for {path.name} cannot be safely verified in this container."
+            " Convert it to CSV, Parquet, JSON, SQLite, or XLSX and retry."
+        ),
+    )
+
+
+def _validate_constrained_dataset(input_dir: Path) -> None:
+    """Fail before the worker starts if an upload exceeds the constrained row budget."""
+    if not is_constrained_container():
+        return
+    remaining_rows = CONSTRAINED_MAX_DATASET_ROWS
+    for path in sorted(input_dir.rglob("*"), key=lambda item: item.as_posix().casefold()):
+        if path.is_symlink() or not path.is_file() or path.suffix.casefold() not in ALLOWED_EXTENSIONS:
+            continue
+        row_count = _count_dataset_rows(path, remaining_rows)
+        remaining_rows -= row_count
+        if remaining_rows < 0:
+            raise HTTPException(
+                status_code=413,
+                detail=_constrained_upload_detail("The selected dataset exceeds 100,000 data rows."),
+            )
+
+
+def _extract_zip_tree(
+    archive_path: Path,
+    output_root: Path,
+    archive_root: str | PurePosixPath,
+    *,
+    max_depth: int = 2,
+    counters: dict[str, int] | None = None,
+    saved_paths: set[str] | None = None,
+) -> list[Path]:
+    """Safely extract supported files from nested archives within bounded limits."""
+    if output_root.is_symlink():
+        raise HTTPException(status_code=400, detail="The ZIP extraction directory is unsafe.")
+    root = output_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    root_name = str(archive_root).replace("\\", "/")
+    root_relative = PurePosixPath() if root_name in {"", "."} else _safe_relative_path(root_name)
+    limits = counters if counters is not None else {"uncompressed_bytes": 0, "accepted_files": 0}
+    limits.setdefault("uncompressed_bytes", 0)
+    limits.setdefault("accepted_files", 0)
+    seen = saved_paths if saved_paths is not None else set()
+    extracted: list[Path] = []
+
+    def is_junk(path: PurePosixPath) -> bool:
+        return any(
+            part == "__MACOSX" or part.startswith("._") or part in {".DS_Store", "Thumbs.db"}
+            for part in path.parts
+        )
+
+    def copy_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, destination: Path, *, nested: bool) -> int:
+        max_file_bytes, max_total_bytes = _upload_limits()
+        if member.file_size > max_file_bytes:
+            raise HTTPException(status_code=413, detail=_upload_size_detail(member.filename))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        resolved = destination.resolve()
+        if root not in resolved.parents or destination.is_symlink():
+            raise HTTPException(status_code=400, detail="A ZIP entry has an unsafe extraction path.")
+        written = 0
+        with archive.open(member, "r") as source, destination.open("wb") as target:
+            while chunk := source.read(1024 * 1024):
+                written += len(chunk)
+                limits["uncompressed_bytes"] += len(chunk)
+                if written > max_file_bytes:
+                    raise HTTPException(status_code=413, detail=_upload_size_detail(member.filename))
+                if limits["uncompressed_bytes"] > max_total_bytes:
+                    raise HTTPException(status_code=413, detail=_upload_size_detail(member.filename, total=True, uncompressed=True))
+                target.write(chunk)
+        if written != member.file_size:
+            raise HTTPException(status_code=400, detail=f"ZIP member {member.filename} has an invalid size record.")
+        return written
+
+    def walk(current_archive: Path, relative_root: PurePosixPath, depth: int) -> None:
+        try:
+            with zipfile.ZipFile(current_archive) as archive:
+                for member in archive.infolist():
+                    member_path = _safe_relative_path(member.filename)
+                    if member.is_dir() or is_junk(member_path):
+                        continue
+                    if stat.S_ISLNK((member.external_attr >> 16) & 0xFFFF):
+                        raise HTTPException(status_code=400, detail="ZIP archives containing symbolic links are not accepted.")
+                    target_relative = _safe_relative_path((relative_root / member_path).as_posix())
+                    suffix = Path(member_path.name).suffix.casefold()
+                    if suffix == ".zip":
+                        if depth >= max_depth:
+                            raise HTTPException(status_code=413, detail=f"Nested ZIP depth exceeds the maximum of {max_depth}.")
+                        with tempfile.NamedTemporaryFile(prefix=".nested-", suffix=".zip", dir=root, delete=False) as nested_file:
+                            nested_path = Path(nested_file.name)
+                        try:
+                            copy_member(archive, member, nested_path, nested=True)
+                            walk(nested_path, target_relative.with_suffix(""), depth + 1)
+                        finally:
+                            nested_path.unlink(missing_ok=True)
+                        continue
+                    if suffix not in ALLOWED_EXTENSIONS:
+                        continue
+                    if suffix in {".pkl", ".pickle"} and not _pickle_loading_enabled():
+                        raise HTTPException(status_code=400, detail="The ZIP contains a pickle file. Set DATAPILOT_ALLOW_PICKLE=true on the server only for trusted inputs.")
+                    key = target_relative.as_posix().casefold()
+                    if key in seen:
+                        raise HTTPException(status_code=400, detail=f"Duplicate uploaded path: {target_relative.name}")
+                    if limits["accepted_files"] >= MAX_UPLOAD_COUNT:
+                        raise HTTPException(status_code=413, detail=f"A run may contain at most {MAX_UPLOAD_COUNT} data files, including files inside ZIP archives.")
+                    destination = root.joinpath(*target_relative.parts)
+                    copy_member(archive, member, destination, nested=False)
+                    seen.add(key)
+                    limits["accepted_files"] += 1
+                    extracted.append(destination)
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(status_code=400, detail=f"{current_archive.name} is not a valid ZIP archive.") from exc
+
+    walk(Path(archive_path), root_relative, 0)
+    return extracted
 
 def _cleanup_staged_uploads() -> None:
 
@@ -1433,6 +1767,8 @@ def _sanitize_public_payload(value: Any) -> Any:
         if value.startswith(("__agent_", "_source_")):
             return None
         return _PUBLIC_INTERNAL_RE.sub("", value).strip() if _PUBLIC_INTERNAL_RE.search(value) else value
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value
 
 
@@ -1777,6 +2113,8 @@ async def stage_upload(
 
     accepted = 0
 
+    max_file_bytes, max_total_bytes = _upload_limits()
+
     seen_paths: set[str] = set()
 
     try:
@@ -1823,13 +2161,13 @@ async def stage_upload(
 
                     total_bytes += len(chunk)
 
-                    if file_bytes > MAX_FILE_BYTES:
+                    if file_bytes > max_file_bytes:
 
-                        raise HTTPException(status_code=413, detail=f"{relative.name} exceeds the 200 MB per-file limit.")
+                        raise HTTPException(status_code=413, detail=_upload_size_detail(relative.name))
 
-                    if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+                    if total_bytes > max_total_bytes:
 
-                        raise HTTPException(status_code=413, detail="The total selected size exceeds the 1 GB per-run limit.")
+                        raise HTTPException(status_code=413, detail=_upload_size_detail(relative.name, total=True))
 
                     target.write(chunk)
 
@@ -1838,6 +2176,18 @@ async def stage_upload(
         if accepted == 0:
 
             raise HTTPException(status_code=400, detail="No supported data files were found. Choose a folder, supported data files, or a ZIP archive.")
+
+        if is_constrained_container():
+            remaining_rows = CONSTRAINED_MAX_DATASET_ROWS
+            for path in sorted(stage_dir.rglob("*"), key=lambda item: item.as_posix().casefold()):
+                if path.is_symlink() or not path.is_file() or path.suffix.casefold() not in ALLOWED_EXTENSIONS:
+                    continue
+                remaining_rows -= _count_dataset_rows(path, remaining_rows)
+                if remaining_rows < 0:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=_constrained_upload_detail("The selected dataset exceeds 100,000 data rows."),
+                    )
 
         return {"upload_id": upload_id, "file_count": accepted, "size_bytes": total_bytes}
 
@@ -1882,6 +2232,8 @@ async def start_run(
     if memory_limit not in {None, "1GB", "2GB", "4GB", "8GB"}:
 
         raise HTTPException(status_code=422, detail="Choose a supported memory limit: 1GB, 2GB, 4GB, or 8GB.")
+
+    effective_memory_limit = effective_duckdb_memory_limit(memory_limit)
 
     uploads = files or []
 
@@ -1963,6 +2315,8 @@ async def start_run(
 
     accepted = 0
 
+    max_file_bytes, max_total_bytes = _upload_limits()
+
     def destination_for(relative: PurePosixPath) -> Path:
 
         destination = input_dir.joinpath(*relative.parts)
@@ -2005,21 +2359,21 @@ async def start_run(
 
                 total_upload_bytes += len(chunk)
 
-                if file_bytes > MAX_FILE_BYTES:
+                if file_bytes > max_file_bytes:
 
-                    raise HTTPException(status_code=413, detail=f"{upload.filename or destination.name} exceeds the 200 MB per-file limit.")
+                    raise HTTPException(status_code=413, detail=_upload_size_detail(upload.filename or destination.name))
 
-                if total_upload_bytes > MAX_TOTAL_UPLOAD_BYTES:
+                if total_upload_bytes > max_total_bytes:
 
-                    raise HTTPException(status_code=413, detail="The total uploaded size exceeds the 1 GB per-run limit.")
+                    raise HTTPException(status_code=413, detail=_upload_size_detail(upload.filename or destination.name, total=True))
 
                 if not is_archive:
 
                     total_dataset_bytes += len(chunk)
 
-                    if total_dataset_bytes > MAX_TOTAL_UPLOAD_BYTES:
+                    if total_dataset_bytes > max_total_bytes:
 
-                        raise HTTPException(status_code=413, detail="The total uncompressed dataset size exceeds the 1 GB per-run limit.")
+                        raise HTTPException(status_code=413, detail=_upload_size_detail(upload.filename or destination.name, total=True, uncompressed=True))
 
                 target.write(chunk)
 
@@ -2054,72 +2408,17 @@ async def start_run(
                 await upload.close()
 
                 try:
-
-                    with zipfile.ZipFile(temp_archive) as archive:
-
-                        for member in archive.infolist():
-
-                            if member.is_dir():
-
-                                continue
-
-                            if stat.S_ISLNK((member.external_attr >> 16) & 0xFFFF):
-
-                                raise HTTPException(status_code=400, detail="ZIP archives containing symbolic links are not accepted.")
-
-                            member_path = _safe_relative_path(member.filename)
-
-                            if any(part == "__MACOSX" or part.startswith("._") for part in member_path.parts) or member_path.name == ".DS_Store":
-
-                                continue
-
-                            member_suffix = Path(member_path.name).suffix.lower()
-
-                            if member_suffix not in ALLOWED_EXTENSIONS:
-
-                                continue
-
-                            if member_suffix in {".pkl", ".pickle"} and not _pickle_loading_enabled():
-
-                                raise HTTPException(status_code=400, detail="The ZIP contains a pickle file. Set DATAPILOT_ALLOW_PICKLE=true on the server only for trusted inputs.")
-
-                            if member.file_size > MAX_FILE_BYTES:
-
-                                raise HTTPException(status_code=413, detail=f"{member_path.name} inside the ZIP exceeds the 200 MB per-file limit.")
-
-                            if total_dataset_bytes + member.file_size > MAX_TOTAL_UPLOAD_BYTES:
-
-                                raise HTTPException(status_code=413, detail="The uncompressed ZIP contents exceed the 1 GB per-run dataset limit.")
-
-                            target_relative = archive_root / member_path
-
-                            destination = destination_for(target_relative)
-
-                            written = 0
-
-                            with archive.open(member, "r") as source, destination.open("wb") as target:
-
-                                while chunk := source.read(1024 * 1024):
-
-                                    written += len(chunk)
-
-                                    total_dataset_bytes += len(chunk)
-
-                                    if written > MAX_FILE_BYTES or total_dataset_bytes > MAX_TOTAL_UPLOAD_BYTES:
-
-                                        raise HTTPException(status_code=413, detail="The uncompressed ZIP contents exceed the configured per-file or per-run limit.")
-
-                                    target.write(chunk)
-
-                            if written != member.file_size:
-
-                                raise HTTPException(status_code=400, detail=f"ZIP member {member_path.name} has an invalid size record.")
-
-                            accepted += 1
-
-                            if accepted > MAX_UPLOAD_COUNT:
-
-                                raise HTTPException(status_code=413, detail=f"A run may contain at most {MAX_UPLOAD_COUNT} data files, including files inside ZIP archives.")
+                    archive_counters = {"uncompressed_bytes": total_dataset_bytes, "accepted_files": accepted}
+                    _extract_zip_tree(
+                        temp_archive,
+                        input_dir,
+                        archive_root,
+                        max_depth=2,
+                        counters=archive_counters,
+                        saved_paths=saved_paths,
+                    )
+                    total_dataset_bytes = archive_counters["uncompressed_bytes"]
+                    accepted = archive_counters["accepted_files"]
 
                 except zipfile.BadZipFile as exc:
 
@@ -2161,6 +2460,8 @@ async def start_run(
 
             raise HTTPException(status_code=400, detail="No supported table files were found. Choose a folder, supported CSV/Excel/JSON/database/statistical/text files, or a ZIP archive containing them.")
 
+        _validate_constrained_dataset(input_dir)
+
         with _jobs_lock:
 
             _jobs[job_id] = {
@@ -2187,7 +2488,7 @@ async def start_run(
 
             target=_run_pipeline_job,
 
-            args=(job_id, input_dir, min_retention, use_ai, memory_limit),
+            args=(job_id, input_dir, min_retention, use_ai, effective_memory_limit),
 
             name=f"datapilot-{job_id[:8]}",
 
@@ -2871,6 +3172,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
     dataset_path = _ask_dataset_path(run_dir)
     if dataset_path is None:
         return _ask_error(409, "analytics_data_missing", "This run has no cleaned Parquet or CSV analytics table. Start a new analysis before using Ask AI.")
+    dataset_sources = _ask_dataset_sources(run_dir)
     try:
         normalized_question = re.sub(r"\s+", " ", question).strip().casefold()
         evidence = _cached_question_evidence(
@@ -2879,7 +3181,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             _parquet_fingerprint(dataset_path),
             normalized_question,
         )
-        evidence = json.loads(json.dumps(evidence))
+        evidence = json.loads(json.dumps(_strict_json_value(evidence), allow_nan=False))
     except FileNotFoundError as exc:
         return _ask_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
     except Exception as exc:
@@ -2915,6 +3217,11 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                 _parquet_fingerprint(dataset_path),
                 metadata_fingerprint,
                 "_agent_" in question.casefold(),
+                tuple(
+                    (name, str(path), _parquet_fingerprint(path))
+                    for name, path in dataset_sources.items()
+                    if name != "active_dataset"
+                ),
             )
             compact_context = copy.deepcopy(compact_context)
             compact_context.setdefault("context", {})["run_id"] = run_dir.name
@@ -2968,7 +3275,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                 _ask_live_query(
                     question,
                     run_dir.name,
-                    dataset_path,
+                    dataset_sources if len(dataset_sources) > 1 else dataset_path,
                     compact_context,
                     evidence,
                     settings,
@@ -3338,7 +3645,7 @@ def _ask_parquet_columns(path: Path) -> list[dict[str, str]]:
     """Read final-table column names and types from Parquet metadata only."""
     import duckdb
 
-    connection = duckdb.connect(database=":memory:")
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     try:
         description = connection.execute(
             "DESCRIBE SELECT * FROM read_parquet(?)",

@@ -8,6 +8,8 @@ ARG VITE_API_URL=
 ENV VITE_API_URL=${VITE_API_URL}
 RUN npm run build
 
+FROM caddy:2-alpine AS caddy-runtime
+
 FROM python:3.12-slim-bookworm AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -28,6 +30,7 @@ RUN python -m pip install --upgrade pip \
 
 COPY . ./
 COPY --from=frontend-build /workspace/frontend/dist ./frontend/dist
+COPY --from=caddy-runtime /usr/bin/caddy /usr/local/bin/caddy
 RUN groupadd --system datapilot \
     && useradd --system --gid datapilot --home-dir /app --shell /usr/sbin/nologin datapilot \
     && mkdir -p /app/outputs /app/work/duckdb_tmp /app/work/web_uploads /app/work/excel_cache \
@@ -37,4 +40,4 @@ USER datapilot
 EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '7860') + '/api/health', timeout=4).read()" || exit 1
-CMD ["sh", "-c", "exec uvicorn agent.api:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]
+CMD ["sh", "-c", "if [ \"${DATAPILOT_REQUIRE_WEB_AUTH:-0}\" = \"1\" ] && { [ -z \"${DATAPILOT_WEB_AUTH_USER:-}\" ] || [ -z \"${DATAPILOT_WEB_AUTH_PASSWORD_HASH:-}\" ]; }; then echo 'Render requires DATAPILOT_WEB_AUTH_USER and a Caddy password hash.' >&2; exit 1; fi; if [ -n \"${DATAPILOT_WEB_AUTH_PASSWORD_HASH:-}\" ]; then uvicorn agent.api:app --host 127.0.0.1 --port 7861 --workers 1 & exec caddy run --config /app/deploy/render.Caddyfile --adapter caddyfile; fi; exec uvicorn agent.api:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]

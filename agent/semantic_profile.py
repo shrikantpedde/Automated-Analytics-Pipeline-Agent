@@ -50,8 +50,15 @@ _CURRENCY_TOKENS = {
     "mrr", "payment", "price", "profit", "revenue", "salary", "sales", "spend", "value",
 }
 _COUNT_TOKENS = {"count", "frequency", "quantity", "qty", "seats", "units", "volume"}
-_PERCENT_TOKENS = {"conversion", "ctr", "margin", "percent", "percentage", "pct", "rate", "ratio", "share"}
+_PERCENT_TOKENS = {"conversion", "ctr", "margin", "percent", "percentage", "pct", "share"}
 _RATE_TOKENS = {"age", "discount", "margin", "pct", "percent", "percentage", "price", "rate", "ratio", "score", "tenure"}
+_PHYSICAL_RATE_TOKENS = {
+    "baud", "bit", "bpm", "flow", "frame", "hash", "heart", "pulse", "respiratory",
+    "sample", "sampling", "temperature", "temp",
+}
+_PHYSICAL_MEASUREMENT_TOKENS = {
+    "bpm", "cm", "dl", "glucose", "kg", "mg", "mm", "ms", "temperature", "temp",
+}
 _DATE_NAME_TOKENS = {"date", "datetime", "time", "timestamp"}
 
 # These are broad concept indicators, not required schemas or fixed column names.
@@ -288,6 +295,23 @@ def _date_parse(sample: pd.Series) -> tuple[float, tuple[str, ...]]:
     return rate, tuple(sorted(patterns))
 
 
+def _is_physical_rate(name: str, tokens: tuple[str, ...]) -> bool:
+    compact = _compact(tokens)
+    if set(tokens) & _PHYSICAL_RATE_TOKENS:
+        return True
+    return any(compact.startswith(prefix) for prefix in (
+        "heartrate", "pulserate", "respiratoryrate", "framerate", "bitrate", "baudrate",
+        "samplerate", "samplingrate", "flowrate", "hashrate",
+    ))
+
+
+def _is_physical_measurement(name: str, tokens: tuple[str, ...]) -> bool:
+    compact = _compact(tokens)
+    return bool(set(tokens) & _PHYSICAL_MEASUREMENT_TOKENS) or bool(re.search(
+        r"(?:mgdl|bpm|kg|cm|mm|ms|celsius|fahrenheit)$", compact
+    )) or _is_physical_rate(name, tokens)
+
+
 def _looks_like_identifier(name: str, tokens: tuple[str, ...], sample: pd.Series, distinct: int, non_null: int, *, temporal_candidate: bool = False) -> tuple[bool, float, list[str]]:
     compact = _compact(tokens)
     evidence: list[str] = []
@@ -321,15 +345,26 @@ def _looks_like_identifier(name: str, tokens: tuple[str, ...], sample: pd.Series
         return True, 0.88 if not token_id else 0.99, evidence
     if token_id or geo_id:
         return True, 0.96 if token_id else 0.94, evidence
-    if unique_ratio >= 0.995 and non_null >= 30 and not temporal_candidate and not set(tokens) & _METRIC_TOKENS:
+    numeric_values = pd.to_numeric(sample, errors="coerce")
+    is_floating_measure = pd.api.types.is_float_dtype(sample.dtype) or bool(
+        (numeric_values.dropna() % 1 != 0).any()
+    )
+    measurement_name = _is_physical_measurement(name, tokens)
+    if (unique_ratio >= 0.995 and non_null >= 30 and not temporal_candidate
+            and not set(tokens) & _METRIC_TOKENS and not is_floating_measure and not measurement_name):
         evidence.append("near_unique_values")
         return True, 0.78, evidence
     return False, 0.0, evidence
 
 
-def _unit(tokens: tuple[str, ...], patterns: tuple[str, ...]) -> str | None:
-    if "percentage_suffix" in patterns or set(tokens) & _PERCENT_TOKENS:
+def _unit(tokens: tuple[str, ...], patterns: tuple[str, ...], sample: pd.Series | None = None, *, name: str = "") -> str | None:
+    token_set = set(tokens)
+    if "percentage_suffix" in patterns or token_set & _PERCENT_TOKENS:
         return "percent"
+    if sample is not None and token_set & {"rate", "ratio"} and not _is_physical_rate(name, tokens):
+        values = pd.to_numeric(sample, errors="coerce").dropna()
+        if not values.empty and (values.between(0, 1).all() or values.between(0, 100).all()):
+            return "percent"
     compact = _compact(tokens)
     if set(tokens) & _CURRENCY_TOKENS:
         return "currency"
@@ -412,7 +447,8 @@ def _semantic_role(
     if _is_boolean_flag(name, series, sample):
         return "boolean_flag"
     if role == "metric":
-        if unit == "percent" or set(_tokens(name)) & _RATE_TOKENS:
+        name_tokens = tuple(_tokens(name))
+        if unit == "percent" or (set(name_tokens) & _RATE_TOKENS and not _is_physical_rate(name, name_tokens)):
             return "measure_ratio_or_rate"
         return "measure_additive"
     return "dimension_categorical"
@@ -519,7 +555,7 @@ def profile_dataset(
         is_identifier, id_confidence, id_evidence = _looks_like_identifier(
             name, tokens, sample, distinct, non_null, temporal_candidate=is_temporal
         )
-        unit = _unit(tokens, tuple(patterns))
+        unit = _unit(tokens, tuple(patterns), sample, name=name)
         evidence: list[str] = []
         if coverage >= 0.95:
             evidence.append("high_coverage")

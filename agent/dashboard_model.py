@@ -102,7 +102,7 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
         "dim_keys": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
         "date_key": {"type": ["string", "null"]},
         "metrics_registry": {"type": ["object", "null"]},
-        "currency_code": {"type": "string", "pattern": "^[A-Z]{3}$"},
+        "currency_code": {"type": "string", "pattern": "^(?:[A-Z]{3})?$"},
         "currency_symbol": {"type": "string"},
         "currency": {
             "oneOf": [
@@ -112,7 +112,7 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
                     "properties": {
                         "code": {"type": "string"}, "locale": {"type": "string"},
                         "source": {"type": "string"}, "symbol": {"type": "string"},
-                        "confidence": {"enum": ["high", "low"]},
+                        "confidence": {"enum": ["high", "low", "none"]},
                     },
                 },
             ],
@@ -211,8 +211,8 @@ def _unavailable_model(run_id: str, reason: str) -> dict[str, Any]:
         "date_key": None,
         "metrics_registry": None,
         "currency": None,
-        "currency_code": "USD",
-        "currency_symbol": "$",
+        "currency_code": "",
+        "currency_symbol": "",
         "kpi_definitions": [],
         "records": {
             "columns": [], "rows": [], "held": 0, "truncated": False,

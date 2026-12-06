@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 
 from .engine import label
+from agent.config import duckdb_connection_config
 from agent.sql_utils import qi, ql
 
 
@@ -60,6 +61,19 @@ def _country_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
     dimension = _country_column(frame, list(getattr(fields, "dims", []) or []))
     if not metric or metric not in frame.columns or not dimension:
         return {"dimension": dimension, "denominator": canonical_value, "values": [], "reconciles": None}
+    aggregation = str(getattr(fields, "metric_agg", "sum") or "sum").casefold()
+    if aggregation != "sum":
+        # Country contribution shares only reconcile for additive measures. A
+        # mean, rate, or score cannot be reconciled to its sum-by-country values.
+        return {
+            "dimension": dimension,
+            "denominator": canonical_value,
+            "grouped_total": None,
+            "reconciliation_adjustments": [],
+            "reconciled_total": None,
+            "reconciles": None,
+            "values": [],
+        }
 
     records: list[dict[str, Any]] = []
     source = _duckdb_source(ctx)
@@ -67,31 +81,35 @@ def _country_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
         import duckdb
         metric_expr = _full_metric_expression(ctx, metric)
         dimension_expr = f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
-        connection = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+        connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
         try:
             grouped_rows = connection.execute(
-                f"SELECT {dimension_expr} AS label, "
+                f"SELECT {dimension_expr} AS label, COUNT(*) AS records, "
                 f"SUM({metric_expr}) FILTER (WHERE {metric_expr} IS NOT NULL AND isfinite({metric_expr})) AS value "
                 f"FROM {source} GROUP BY 1 HAVING value IS NOT NULL ORDER BY ABS(value) DESC, label"
             ).fetchall()
         finally:
             connection.close()
-        grouped_total_source = sum(float(value) for _name, value in grouped_rows if value is not None)
-        for country_label, raw_value in grouped_rows:
+        grouped_total_source = sum(float(value) for _name, _records, value in grouped_rows if value is not None)
+        for country_label, row_count, raw_value in grouped_rows:
             amount = _cents(raw_value)
             share = round((amount / canonical_value * 100), 2) if amount is not None and canonical_value not in (None, 0) else None
-            records.append({"label": str(country_label), "value": amount, "share_pct": share})
+            records.append({"label": str(country_label), "value": amount, "share_pct": share, "records": int(row_count or 0)})
     else:
         values = pd.to_numeric(frame[metric], errors="coerce").replace(
             [float("inf"), float("-inf")], pd.NA
         )
         labels = frame[dimension].astype("string").fillna("(missing)").replace("", "(missing)")
         grouped = values.groupby(labels, dropna=False).sum(min_count=1).dropna()
+        record_counts = labels.value_counts(dropna=False)
         grouped_total_source = float(grouped.sum()) if not grouped.empty else 0.0
         for country_label, raw_value in grouped.items():
             amount = _cents(raw_value)
             share = round((amount / canonical_value * 100), 2) if amount is not None and canonical_value not in (None, 0) else None
-            records.append({"label": str(country_label), "value": amount, "share_pct": share})
+            records.append({
+                "label": str(country_label), "value": amount, "share_pct": share,
+                "records": int(record_counts.get(country_label, 0)),
+            })
     denominator = canonical_value if canonical_value is not None else _cents(grouped_total_source)
     if canonical_value is None:
         for item in records:
@@ -153,7 +171,7 @@ def _periods(ctx: Any) -> dict[str, Any]:
             aggregate = f"AVG({metric_expr}) FILTER (WHERE {finite})" if aggregation == "mean" else f"SUM({metric_expr}) FILTER (WHERE {finite})"
         else:
             aggregate = "COUNT(*)"
-        connection = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+        connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
         try:
             period_rows = connection.execute(
                 f"SELECT {period_expr} AS period_start, {aggregate} AS value "
@@ -269,11 +287,20 @@ def apply_country_shares_to_segments(analysis: Any, registry: dict[str, Any]) ->
         if segment.get("dim") != dimension or not isinstance(segment.get("full"), pd.DataFrame):
             continue
         full = segment["full"].copy()
-        registered = [item for item in values if item.get("label") in full.index]
-        if not registered:
+        if not values:
             continue
-        labels = [item["label"] for item in registered]
-        full = full.loc[labels].copy()
+        prior_records = full["records"].to_dict() if "records" in full.columns else {}
+        registered = [item for item in values if item.get("label") is not None]
+        labels = [str(item["label"]) for item in registered]
+        full.index = full.index.map(str)
+        full = full.reindex(labels).copy()
+        if "records" not in full.columns:
+            full["records"] = 0
+        full["records"] = [
+            int(item.get("records")) if item.get("records") is not None
+            else int(prior_records.get(item["label"], 0) or 0)
+            for item in registered
+        ]
         full["value"] = [float(item.get("value") or 0.0) for item in registered]
         full["share"] = [float(item.get("share_pct") or 0.0) / 100 for item in registered]
         full["cum_share"] = full["share"].cumsum()

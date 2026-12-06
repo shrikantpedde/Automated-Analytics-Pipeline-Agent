@@ -26,6 +26,7 @@ from openpyxl.utils import get_column_letter
 from .context import PackageContext
 from .xlsx_cache import add_cached_values, register_cached, registry_for
 from .engine import fmt_num, fmt_pct, include_headline_kpi, label, MONTHS
+from .presentation import presentation_columns
 from agent.insights import strategic_memo_fields
 
 NAVY, SLATE, BLUE, LIGHT, ZEBRA, WHITE = "1B365D", "4A5568", "2A78D6", "EFF6FF", "F7FAFC", "FFFFFF"
@@ -1185,6 +1186,15 @@ def _insights_and_recs(wb: Workbook, ctx: PackageContext) -> None:
 
 
 def _quality_sheets(wb: Workbook, ctx: PackageContext) -> None:
+    summary_columns = presentation_columns(ctx.frame, ctx.safe_columns, ctx.analysis.fields)
+    is_wide = len(ctx.safe_columns) > 35
+
+    def bounded_column_rows(frame: pd.DataFrame) -> pd.DataFrame:
+        if not is_wide or frame.empty or "column" not in frame.columns:
+            return frame
+        generic = {"", "(row)", "(all)", "(multiple)", "(text columns)"}
+        return frame[frame["column"].astype(str).isin(set(summary_columns) | generic)].copy()
+
     ws = wb.create_sheet("DQ_Scorecard")
     _tab(ws, "ED8936")
     r = _title(ws, "Data-quality scorecard (before vs after cleaning)",
@@ -1212,7 +1222,7 @@ def _quality_sheets(wb: Workbook, ctx: PackageContext) -> None:
     ws = wb.create_sheet("Column_Quality")
     _tab(ws, "ED8936")
     r = _title(ws, "Column-level quality", "Missingness, cardinality, imputation and automatic flags for every column.")
-    cq = ctx.column_quality.copy()
+    cq = bounded_column_rows(ctx.column_quality.copy())
     if not cq.empty:
         first, last = _write_df(ws, cq, r, 1, pct_cols={"null_pct"}, int_cols={"rows", "null_count", "null_before", "distinct", "imputed", "values_standardised", "unparseable_values"})
         ws.conditional_formatting.add(f"F{first}:F{last}", DataBarRule(start_type="num", start_value=0, end_type="num", end_value=1, color="ED8936"))
@@ -1222,7 +1232,7 @@ def _quality_sheets(wb: Workbook, ctx: PackageContext) -> None:
     ws = wb.create_sheet("Cleaning_Log")
     _tab(ws, "ED8936")
     r = _title(ws, "Cleaning log (audit trail)", "Every transformation applied between the raw upload and the cleaned tables. Source files are never modified.")
-    cl = ctx.cleaning_log.copy()
+    cl = bounded_column_rows(ctx.cleaning_log.copy())
     if not cl.empty:
         first, last = _write_df(ws, cl, r, 1, pct_cols={"pct_of_table"}, wrap_cols={"detail", "rule"}, max_width=60)
         _freeze(ws, f"A{r + 1}", f"A{r}:{get_column_letter(cl.shape[1])}{last}")
@@ -1231,7 +1241,7 @@ def _quality_sheets(wb: Workbook, ctx: PackageContext) -> None:
     ws = wb.create_sheet("Issues_Register")
     _tab(ws, "ED8936")
     r = _title(ws, "Data issues register", "What is wrong or risky in the data, how severe it is, what was done, and who should fix it at source.")
-    iss = ctx.issues.copy()
+    iss = bounded_column_rows(ctx.issues.copy())
     if iss.empty:
         _put(ws, r, 1, "No data-quality issues were detected by the configured checks.", bold=True, color=NAVY)
     else:
@@ -1249,6 +1259,9 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
     _tab(ws, "718096")
     r = _title(ws, "Data dictionary", "Column roles are inferred; business descriptions should be confirmed by the data owner. 'Sensitive' columns are excluded from samples and the dashboard.")
     dd = ctx.dictionary.copy()
+    if len(ctx.safe_columns) > 35 and not dd.empty and "column" in dd.columns:
+        selected_columns = presentation_columns(ctx.frame, ctx.safe_columns, ctx.analysis.fields)
+        dd = dd[dd["column"].astype(str).isin(selected_columns)].copy()
     if not dd.empty:
         first, last = _write_df(ws, dd, r, 1, pct_cols={"null_pct"}, int_cols={"distinct", "rows"}, wrap_cols={"description"}, max_width=60)
         _freeze(ws, f"C{r + 1}", f"A{r}:{get_column_letter(dd.shape[1])}{last}")
@@ -1340,7 +1353,7 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
 def _sample(wb: Workbook, ctx: PackageContext) -> None:
     ws = wb.create_sheet("Clean_Data_Sample")
     _tab(ws, "718096")
-    safe_columns = [column for column in ctx.safe_columns if column in ctx.frame.columns]
+    safe_columns = presentation_columns(ctx.frame, ctx.safe_columns, ctx.analysis.fields)
     # Preserve readable product labels when the same frame contains a
     # product-like identifier. A label is not treated as a sensitive key just
     # because it is a free-text field; ordinary PII exclusions still apply.
@@ -1354,7 +1367,7 @@ def _sample(wb: Workbook, ctx: PackageContext) -> None:
                      if set(tokens).intersection({"description", "name", "title", "label"})]
     if item_columns and label_columns:
         desc_col = next((column for column in label_columns if "description" in names[column]), label_columns[0])
-        if desc_col not in safe_columns:
+        if desc_col not in safe_columns and (len(ctx.safe_columns) <= 35 or len(safe_columns) < 30):
             safe_columns.append(desc_col)
     df = ctx.frame[safe_columns]
     total = len(df)

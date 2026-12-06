@@ -6,11 +6,14 @@ import json
 import math
 import re
 import threading
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
+from .config import duckdb_connection_config, effective_duckdb_memory_limit
 from .relational_analytics import _parquet_files
 from src.analytics_guardrails import classify_column_role
 
@@ -70,7 +73,12 @@ _BLOCKED_SQL_FUNCTIONS = {
 }
 
 
-def validate_read_only_analytical_sql(sql: str, table_name: str = "active_dataset") -> str:
+def validate_read_only_analytical_sql(
+    sql: str,
+    table_name: str = "active_dataset",
+    *,
+    allowed_tables: list[str] | set[str] | None = None,
+) -> str:
     """Reject non-SELECT SQL and any relation outside the active in-memory view."""
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError("Groq did not provide an analytical SQL query.")
@@ -121,11 +129,14 @@ def validate_read_only_analytical_sql(sql: str, table_name: str = "active_datase
     )
     for match in cte_pattern.finditer(sql):
         cte_names.add((match.group(1).replace('""', '"') if match.group(1) is not None else match.group(2)).casefold())
-    if table_name.casefold() in cte_names:
-        raise ValueError("A CTE cannot shadow the active run's dataset table.")
+    data_tables = {str(name).casefold() for name in (allowed_tables or {table_name})}
+    if not data_tables or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in data_tables):
+        raise ValueError("The active run's dataset catalog is invalid.")
+    if data_tables & cte_names:
+        raise ValueError("A CTE cannot shadow a run dataset table.")
 
-    allowed_relations = {table_name.casefold(), *cte_names}
-    active_table_seen = False
+    allowed_relations = {*data_tables, *cte_names}
+    dataset_table_seen = False
     for index, match in enumerate(tokens[:-1]):
         if match.lastgroup != "word" or match.group("word").upper() not in {"FROM", "JOIN"}:
             continue
@@ -142,12 +153,12 @@ def validate_read_only_analytical_sql(sql: str, table_name: str = "active_datase
             raise ValueError("The analytical query may read only the active run's dataset table.")
         if relation.upper() in {"INFORMATION_SCHEMA", "PG_CATALOG"} or relation.upper().startswith("DUCKDB_"):
             raise ValueError("System catalog relations are not allowed.")
-        if relation.casefold() == table_name.casefold():
-            active_table_seen = True
+        if relation.casefold() in data_tables:
+            dataset_table_seen = True
         if index + 2 < len(tokens) and tokens[index + 2].group(0) == ".":
             raise ValueError("Qualified relations are not allowed.")
-    if not active_table_seen:
-        raise ValueError("The analytical query must read the active run's dataset table.")
+    if not dataset_table_seen:
+        raise ValueError("The analytical query must read a table from the active run's dataset catalog.")
 
     depth = 0
     active_from_depths: set[int] = set()
@@ -176,54 +187,128 @@ def validate_read_only_analytical_sql(sql: str, table_name: str = "active_datase
 
 
 def execute_read_only_analytical_query(
-    parquet_path: str | Path,
+    parquet_path: str | Path | dict[str, str | Path],
     sql: str,
     *,
     timeout_seconds: float = 5.0,
     row_limit: int = 50,
     columns: list[dict[str, str]] | None = None,
+    table_schemas: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Execute one validated query against exactly one run-local Parquet or CSV file."""
-    source_path = Path(parquet_path)
-    if source_path.is_symlink() or not source_path.is_file() or source_path.suffix.casefold() not in {".parquet", ".csv"}:
+    """Execute a validated query over projected, run-local snapshots under one deadline."""
+    sources = dict(parquet_path) if isinstance(parquet_path, dict) else {"active_dataset": parquet_path}
+    primary = sources.get("active_dataset")
+    if primary is None:
         raise FileNotFoundError("The active run's analytics data file is unavailable.")
-    source_path = source_path.resolve()
-    statement = validate_read_only_analytical_sql(sql)
-    connection = duckdb.connect(database=":memory:")
-    timer = threading.Timer(timeout_seconds, connection.interrupt)
+    resolved_sources: dict[str, Path] = {}
+    source_root = Path(primary).resolve().parent
+    for table_name, raw_path in sources.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table_name)):
+            raise ValueError("The active run's dataset catalog contains an invalid table name.")
+        candidate = Path(raw_path)
+        if candidate.is_symlink() or not candidate.is_file() or candidate.suffix.casefold() not in {".parquet", ".csv"}:
+            raise FileNotFoundError("A cleaned table in the active run is unavailable.")
+        resolved = candidate.resolve()
+        if source_root not in resolved.parents:
+            raise FileNotFoundError("A cleaned table is outside the active run directory.")
+        resolved_sources[str(table_name)] = resolved
+    source_names = set(resolved_sources)
+    schemas_by_name = {str(item.get("name")): item for item in (table_schemas or []) if isinstance(item, dict)}
+    statement = validate_read_only_analytical_sql(sql, allowed_tables=source_names)
+    sql_tokens = [match for match in _SQL_TOKEN.finditer(statement) if match.lastgroup not in {"line_comment", "block_comment"}]
+    relation_names: set[str] = set()
+    for index, token in enumerate(sql_tokens[:-1]):
+        if token.lastgroup == "word" and token.group("word").upper() in {"FROM", "JOIN"}:
+            relation = sql_tokens[index + 1]
+            relation_name = relation.group("word") if relation.lastgroup == "word" else relation.group(0)[1:-1].replace('""', '"') if relation.lastgroup == "quoted" else ""
+            if relation_name.casefold() in {name.casefold() for name in source_names}:
+                relation_names.add(relation_name.casefold())
+    star_projection = any(
+        token.group(0) == "*" and index > 0
+        and (
+            sql_tokens[index - 1].group("word").upper() in {"SELECT", "DISTINCT", "ALL"}
+            if sql_tokens[index - 1].lastgroup == "word"
+            else sql_tokens[index - 1].group(0) in {",", "."}
+        )
+        for index, token in enumerate(sql_tokens)
+    )
+    referenced_tokens = {
+        (token.group(0)[1:-1].replace('""', '"') if token.lastgroup == "quoted" else token.group("word")).casefold()
+        for token in sql_tokens if token.lastgroup in {"quoted", "word"}
+    }
+    timeout_seconds = max(0.001, float(timeout_seconds))
+    deadline = time.monotonic() + timeout_seconds
+    timed_out = threading.Event()
+    connection_holder: list[Any] = []
+
+    def interrupt_query() -> None:
+        timed_out.set()
+        if connection_holder:
+            try:
+                connection_holder[0].interrupt()
+            except duckdb.Error:
+                pass
+
+    timer = threading.Timer(timeout_seconds, interrupt_query)
+    temp_root = tempfile.TemporaryDirectory(prefix="datapilot-ask-")
+    connection = None
+
+    def check_deadline(stage: str) -> None:
+        if timed_out.is_set() or time.monotonic() >= deadline:
+            raise TimeoutError(f"Ask AI exceeded its {timeout_seconds:g}s query deadline during {stage}.")
+
     try:
-        if source_path.suffix.casefold() == ".parquet":
-            reader = "read_parquet(" + _ql(source_path.as_posix()) + ")"
-        else:
-            reader = "read_csv_auto(" + _ql(source_path.as_posix()) + ", sample_size=-1)"
-        verified_columns = [
-            {"name": str(row[0]), "type": str(row[1]).upper()}
-            for row in connection.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
-        ]
-        available = {column["name"] for column in verified_columns}
-        selected = columns if columns is not None else verified_columns
-        selected_names = [str(column["name"]) for column in selected]
-        if not selected_names or any(name not in available for name in selected_names):
-            raise ValueError("The analytical query schema does not match the active run's Parquet table.")
-        projection = ", ".join(_qi(name) for name in selected_names)
-        connection.execute(
-            f"CREATE VIEW active_dataset AS SELECT {projection} FROM {reader}"
-        )
-        connection.execute("SET memory_limit='512MB'")
-        connection.execute(
-            "CREATE TEMP TABLE _ask_dataset_snapshot AS SELECT * FROM active_dataset"
-        )
-        connection.execute("DROP VIEW active_dataset")
-        connection.execute(
-            "CREATE VIEW active_dataset AS SELECT * FROM _ask_dataset_snapshot"
-        )
-        connection.execute("SET enable_external_access=false")
-        connection.execute("SET memory_limit='512MB'")
-        connection.execute("SET lock_configuration=true")
         timer.start()
+        database_path = Path(temp_root.name) / "ask-session.duckdb"
+        connection = duckdb.connect(database=str(database_path))
+        connection_holder.append(connection)
+        check_deadline("session startup")
+        connection.execute(f"SET memory_limit='{effective_duckdb_memory_limit('512MB')}'")
+        spill_directory = Path(temp_root.name) / "spill"
+        spill_directory.mkdir(parents=True, exist_ok=True)
+        connection.execute(f"SET temp_directory={_ql(spill_directory.as_posix())}")
+        folded_schema_lookup = {name.casefold(): item for name, item in schemas_by_name.items()}
+        schema_lookup = {
+            name.casefold(): (
+                columns if name.casefold() == "active_dataset" and columns is not None
+                else folded_schema_lookup.get(name.casefold(), {}).get("columns")
+            )
+            for name in resolved_sources
+        }
+        for table_name, source_path in resolved_sources.items():
+            check_deadline("schema setup")
+            reader = (
+                f"read_parquet({_ql(source_path.as_posix())})"
+                if source_path.suffix.casefold() == ".parquet"
+                else f"read_csv_auto({_ql(source_path.as_posix())}, sample_size=-1)"
+            )
+            verified = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in connection.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()]
+            check_deadline("schema setup")
+            allowed = schema_lookup.get(table_name.casefold())
+            if allowed is not None:
+                allowed_names = {str(column.get("name")) for column in allowed if isinstance(column, dict)}
+                verified = [column for column in verified if column["name"] in allowed_names]
+            if not verified:
+                raise ValueError(f"The analytical query schema for {table_name} has no user-visible columns.")
+            if table_name.casefold() not in relation_names:
+                continue
+            if star_projection:
+                selected = verified
+            else:
+                selected = [column for column in verified if column["name"].casefold() in referenced_tokens]
+                if not selected:
+                    selected = verified[:1]
+            projection = ", ".join(_qi(column["name"]) for column in selected)
+            connection.execute(f"CREATE TEMP TABLE {_qi(table_name)} AS SELECT {projection} FROM {reader}")
+            check_deadline("table snapshot setup")
+        connection.execute("SET enable_external_access=false")
+        connection.execute(f"SET memory_limit='{effective_duckdb_memory_limit('512MB')}'")
+        connection.execute("SET lock_configuration=true")
+        check_deadline("session setup")
         cursor = connection.execute(
             f"SELECT * FROM ({statement}) AS _ask_result LIMIT {max(1, min(int(row_limit), 50))}"
         )
+        check_deadline("query execution")
         columns = [str(column[0]) for column in cursor.description or []]
         identifier_pattern = re.compile(
             r"(?:^|[^a-z0-9])(?:id|identifier|uuid|guid|key|sku|code|reference|ref|number)(?:$|[^a-z0-9])",
@@ -231,6 +316,7 @@ def execute_read_only_analytical_query(
         )
         rows = []
         for raw_row in cursor.fetchall():
+            check_deadline("result materialization")
             result_row: dict[str, Any] = {}
             for name, value in zip(columns, raw_row):
                 if (identifier_pattern.search(name) and isinstance(value, (int, float))
@@ -246,9 +332,15 @@ def execute_read_only_analytical_query(
             "rows": rows,
             "truncated": len(rows) >= min(max(1, int(row_limit)), 50),
         }
+    except duckdb.Error as exc:
+        if timed_out.is_set() or time.monotonic() >= deadline:
+            raise TimeoutError(f"Ask AI exceeded its {timeout_seconds:g}s query deadline during setup or execution.") from exc
+        raise
     finally:
         timer.cancel()
-        connection.close()
+        if connection is not None:
+            connection.close()
+        temp_root.cleanup()
 
 
 _SQL_INTERNAL_PREFIXES = ("__", "_source_", "_agent_")
@@ -2282,7 +2374,7 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
 
 
 def build_compact_dataset_context(
-    parquet_path: str | Path,
+    parquet_path: str | Path | dict[str, str | Path],
     *,
     profile: dict[str, Any] | None = None,
     summary: dict[str, Any] | None = None,
@@ -2290,6 +2382,56 @@ def build_compact_dataset_context(
     include_internal_columns: bool = False,
 ) -> dict[str, Any]:
     """Return compact JSON with schema, nulls, measure stats, and category counts."""
+    if isinstance(parquet_path, dict):
+        sources = dict(parquet_path)
+        primary = sources.pop("active_dataset", None)
+        if primary is None:
+            raise FileNotFoundError("The active run has no primary analytics table.")
+        context = build_compact_dataset_context(
+            primary,
+            profile=profile,
+            summary=summary,
+            model_schema=model_schema,
+            include_internal_columns=include_internal_columns,
+        )
+        primary_root = Path(primary).resolve().parent
+        catalog: list[dict[str, Any]] = [{
+            "name": "active_dataset",
+            "columns": [{**column, "table": "active_dataset"} for column in context["query_schema"]["columns"]],
+        }]
+        all_columns = list(catalog[0]["columns"])
+        connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+        try:
+            for table_name, raw_path in sources.items():
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table_name)) or str(table_name).casefold() == "active_dataset":
+                    raise ValueError("The active run's dataset catalog contains an invalid table name.")
+                candidate = Path(raw_path)
+                if candidate.is_symlink() or not candidate.is_file() or candidate.suffix.casefold() not in {".parquet", ".csv"}:
+                    raise FileNotFoundError(f"The cleaned table {table_name} is unavailable.")
+                resolved = candidate.resolve()
+                if primary_root not in resolved.parents:
+                    raise FileNotFoundError(f"The cleaned table {table_name} is outside the active run directory.")
+                reader = (
+                    f"read_parquet({_ql(resolved.as_posix())})"
+                    if resolved.suffix.casefold() == ".parquet"
+                    else f"read_csv_auto({_ql(resolved.as_posix())}, sample_size=-1)"
+                )
+                described = connection.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
+                table_columns = [
+                    {"name": str(row[0]), "type": str(row[1]).upper(), "table": str(table_name)}
+                    for row in described
+                    if (include_internal_columns or not str(row[0]).startswith("_")) and not _sensitive(str(row[0]))
+                ]
+                if not table_columns:
+                    continue
+                catalog.append({"name": str(table_name), "columns": table_columns})
+                all_columns.extend(table_columns)
+        finally:
+            connection.close()
+        context["query_schema"]["columns"] = all_columns
+        context["query_schema"]["tables"] = catalog
+        return context
+
     source_path = Path(parquet_path)
     if source_path.is_file() and source_path.suffix.casefold() == ".csv" and not source_path.is_symlink():
         files = [source_path.resolve()]
@@ -2306,7 +2448,7 @@ def build_compact_dataset_context(
         reader = f"read_csv_auto({_ql(files[0].as_posix())}, sample_size=-1)"
     else:
         raise ValueError("The active run's analytics source must be Parquet data or one cleaned CSV file.")
-    connection = duckdb.connect(database=":memory:")
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     try:
         connection.execute(f"CREATE VIEW _chat_source AS SELECT * FROM {reader}")
         described = connection.execute("DESCRIBE SELECT * FROM _chat_source").fetchall()
@@ -2483,10 +2625,14 @@ def build_compact_dataset_context(
             "query_schema": {
                 "table_name": "active_dataset",
                 "columns": [
-                    {"name": column["name"], "type": column["type"]}
+                    {"name": column["name"], "type": column["type"], "table": "active_dataset"}
                     for column in safe_columns
                 ],
                 "categorical_samples": categorical_samples,
+                "tables": [{
+                    "name": "active_dataset",
+                    "columns": [{"name": column["name"], "type": column["type"], "table": "active_dataset"} for column in safe_columns],
+                }],
             },
         }
     finally:

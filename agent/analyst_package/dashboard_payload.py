@@ -14,7 +14,8 @@ from jsonschema import Draft202012Validator
 
 from ..date_parsing import parse_dates
 from .context import PackageContext
-from .engine import label
+from .engine import as_jsonable, label
+from .presentation import analytical_dimensions, presentation_columns
 from src.analytics_guardrails import classify_column_role, is_internal_column
 
 
@@ -35,7 +36,7 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
                 "row_count_clean": {"type": "integer", "minimum": 0},
                 "cleaned_column_count": {"type": "integer", "minimum": 0},
                 "data_source": {"type": "string"},
-                "currency_code": {"type": "string", "pattern": "^[A-Z]{3}$"},
+                "currency_code": {"type": "string", "pattern": "^(?:[A-Z]{3})?$"},
                 "currency_symbol": {"type": "string"},
                 "primary_revenue_label": {"type": "string"},
                 "primary_revenue_value": {"type": ["number", "null"]},
@@ -109,7 +110,7 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
                 "title": {"type": "string"},
                 "dimension": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9_]*$"},
                 "labels": {"type": "array", "items": {"type": "string"}},
-                "values": {"type": "array", "items": {"type": "number"}},
+                "values": {"type": "array", "items": {"type": ["number", "null"]}},
                 "total_value": {"type": "number"},
             },
         },
@@ -181,6 +182,34 @@ def _number(value: Any) -> float | None:
     return result if np.isfinite(result) else None
 
 
+def _bounded_records(
+    frame: pd.DataFrame,
+    columns: list[str],
+    key_map: dict[str, str],
+    *,
+    max_records: int,
+    max_bytes: int,
+) -> list[dict[str, Any]]:
+    """Return a deterministic preview bounded by row count and encoded JSON bytes."""
+    if frame.empty or not columns:
+        return []
+    row_limit = max(1, int(max_records))
+    byte_limit = max(1, int(max_bytes))
+    step = max(1, int(np.ceil(len(frame) / row_limit)))
+    preview = frame.iloc[::step][columns]
+    records: list[dict[str, Any]] = []
+    used_bytes = 2  # JSON list delimiters.
+    for values in preview.itertuples(index=False, name=None):
+        record = {key_map[column]: _primitive(value) for column, value in zip(columns, values)}
+        row_bytes = len(json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+        row_bytes += 1 if records else 0  # comma between JSON objects
+        if used_bytes + row_bytes > byte_limit:
+            break
+        records.append(record)
+        used_bytes += row_bytes
+    return records
+
+
 def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     """Create the schema-validated payload with full rollups and bounded row samples."""
     frame = ctx.frame
@@ -194,10 +223,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     canonical_revenue = metrics_registry.get("canonical_revenue") or {}
     country_shares = metrics_registry.get("country_shares") or {}
     registered_periods = (metrics_registry.get("periods") or {}).get("values") or []
-    source_columns = [
-        column for column in ctx.safe_columns
-        if column in frame.columns and not is_internal_column(str(column))
-    ]
+    source_columns = presentation_columns(frame, ctx.safe_columns, fields)
     key_map: dict[str, str] = {}
     used: set[str] = set()
     for column in source_columns:
@@ -214,16 +240,14 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     # HTML dashboard that inlines it) hundreds of MB. KPIs/charts are computed from the FULL frame below; only
     # the drill-down table uses an evenly spaced, deterministic sample, and the caveats say so.
     max_records = max(1, int(os.environ.get("DATAPILOT_DASHBOARD_MAX_RECORDS", "25000") or 25000))
-    records_sampled = len(frame) > max_records
-    if records_sampled:
-        step = int(np.ceil(len(frame) / max_records))
-        drill_frame = frame.iloc[::step][source_columns]
-    else:
-        drill_frame = frame[source_columns]
-    records = [
-        {key_map[column]: _primitive(value) for column, value in row.items()}
-        for row in drill_frame.to_dict(orient="records")
-    ]
+    records = _bounded_records(
+        frame,
+        source_columns,
+        key_map,
+        max_records=max_records,
+        max_bytes=1_300_000,
+    )
+    records_sampled = len(frame) > len(records) or len(source_columns) < len(ctx.safe_columns)
     metric_key = key_map.get(fields.metric) if fields.metric else None
     metric_values = (pd.to_numeric(frame[fields.metric], errors="coerce").replace([np.inf, -np.inf], np.nan)
                      if fields.metric else pd.Series(1.0, index=frame.index))
@@ -293,8 +317,10 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
 
     filter_dims: list[dict[str, Any]] = []
     country_dimension = country_shares.get("dimension")
-    candidate_dims: list[str] = ([country_dimension] if country_dimension in frame.columns else [])
-    candidate_dims.extend(dimension for dimension in fields.dims[:6] if dimension not in candidate_dims)
+    candidate_dims = analytical_dimensions(
+        frame,
+        ([country_dimension] if country_dimension in frame.columns else []) + list(fields.dims[:6]),
+    )
     # Fallback search if primary dims were filtered out, selecting clean 2..50 cardinality business dimensions
     if len(candidate_dims) < 2:
         for col in source_columns:
@@ -361,7 +387,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "values": values,
             "total_value": total_value,
         })
-    if len(charts) == 1 and filter_dims:
+    if filter_dims:
         single_dim = filter_dims[0]
         source = next((name for name, key in key_map.items() if key == single_dim["key"]), None)
         if source is not None:
@@ -395,7 +421,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                 "title": f"Track {metric_label} over time",
                 "dimension": date_key,
                 "labels": [str(item.get("label") or item.get("period")) for item in registered_periods],
-                "values": [_number(item.get("value")) or 0.0 for item in registered_periods],
+                "values": [_number(item.get("value")) for item in registered_periods],
                 "total_value": _number(canonical_revenue.get("value")) or 0.0,
             })
         elif not timeline.empty:
@@ -449,8 +475,8 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "row_count_clean": int(ctx.source_row_count or len(frame)),
             "cleaned_column_count": int(len(frame.columns)),
             "data_source": source_name,
-            "currency_code": str((ctx.currency or {}).get("code") or "USD"),
-            "currency_symbol": str((ctx.currency or {}).get("symbol") or "$"),
+            "currency_code": str((ctx.currency or {}).get("code") or ""),
+            "currency_symbol": str((ctx.currency or {}).get("symbol") or ""),
             "primary_revenue_label": primary_revenue_label,
             "primary_revenue_value": primary_revenue_value,
             "kpi_definitions": definitions,
@@ -463,6 +489,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         "records": records,
         "rollup": full_rollup,
     }
+    payload = as_jsonable(payload)
 
     errors = sorted(Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(payload),
                     key=lambda error: list(map(str, error.absolute_path)))

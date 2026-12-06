@@ -1,0 +1,32 @@
+services:
+  datapilot-ai:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: datapilot-ai:oracle-free
+    container_name: datapilot-ai
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - uvicorn
+      - agent.api:app
+      - --host
+      - 127.0.0.1
+      - --port
+      - "7860"
+      - --workers
+      - "1"
+    environment:
+      PORT: "7860"
+      PYTHONUNBUFFERED: "1"
+      DUCKDB_MEMORY_LIMIT: 6GB
+      DUCKDB_TEMP_DIRECTORY: /app/work/duckdb_tmp
+      DATAPILOT_MAX_STORED_RUNS: "100"
+    mem_limit: 8g
+    volumes:
+      - datapilot_outputs:/app/outputs
+      - datapilot_work:/app/work
+
+volumes:
+  datapilot_outputs:
+  datapilot_work:

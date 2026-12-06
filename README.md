@@ -189,7 +189,39 @@ docker run -p 7860:7860 --env-file .env automated-analytics-pipeline-agent
 
 This repository is configured as a Docker Space on port `7860`. Hugging Face CPU Basic lists 2 vCPU and 16 GB RAM at no hourly compute charge, but running Docker Spaces on that hardware requires a Hugging Face PRO subscription. Its default disk is not persistent, so generated runs and cache files can disappear after restarts. See [Hugging Face Spaces hardware and billing](https://huggingface.co/docs/hub/en/spaces-overview).
 
-The included `render.yaml` selects Render Free with a 160 MB DuckDB cap, a 128 MiB Excel cache cap, and a 20-run retention limit. Render Free has 512 MB RAM, sleeps after 15 minutes without traffic, and loses local files on restarts; Render describes it as unsuitable for production. It is suitable for a zero-dollar preview, but durable production storage and availability cannot be promised on that plan. See [Render's free service limits](https://render.com/docs/free).
+The repository includes deployment profiles for Cloud Run, Oracle Cloud Infrastructure (OCI), and Render. They are zero-cost eligible configurations, not a promise of unlimited free usage: provider quotas, bandwidth, storage, region capacity, and account requirements still apply.
+
+#### Google Cloud Run
+
+After authenticating `gcloud` and selecting a project with billing enabled, deploy from the repository root with one command:
+
+```powershell
+.\deploy\deploy-cloud-run.ps1 -ProjectId YOUR_PROJECT_ID -Region us-central1
+```
+
+The script builds the Docker image and applies [`deploy/cloud-run.yaml`](deploy/cloud-run.yaml), which sets 2 GiB RAM, 2 CPU, one concurrent request, a 900-second request timeout, scale-to-zero, a one-instance maximum, and `/api/health` startup/liveness probes. The service keeps Cloud Run IAM authentication enabled. To open it through your authenticated Google account, run `gcloud run services proxy datapilot-ai --region us-central1 --project YOUR_PROJECT_ID` and browse to `http://localhost:8080`. Runs and DuckDB spill files use ephemeral instance storage; persist outputs externally before treating Cloud Run as durable storage. The free quota is finite and workloads beyond it can incur charges. See [Cloud Run pricing](https://cloud.google.com/run/pricing) and [Cloud Run IAM access control](https://cloud.google.com/run/docs/securing/managing-access).
+
+#### OCI Always Free Ampere A1
+
+On an OCI Linux VM with Docker Compose installed, clone the repository and deploy with one command from its root:
+
+```bash
+docker compose -f deploy/docker-compose.oracle-free.yml up -d --build
+```
+
+The profile keeps the API bound to VM loopback, sets an 8 GiB container memory limit, and persists `outputs/` and `work/` in Docker volumes. OCI Always Free currently covers up to 2 OCPUs and 12 GiB RAM total for Ampere A1, subject to home-region capacity and account quotas. Connect through an SSH tunnel (`ssh -L 7860:127.0.0.1:7860 USER@YOUR_VM`) and open `http://127.0.0.1:7860`; do not publish port 7860 directly. See [OCI Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm).
+
+#### Render Free
+
+Create the Blueprint from `render.yaml`, configure `DATAPILOT_WEB_AUTH_USER` and `DATAPILOT_WEB_AUTH_PASSWORD_HASH` as service secrets, then redeploy any later commit with one command:
+
+```bash
+render deploys create YOUR_RENDER_SERVICE_ID --wait
+```
+
+Generate a Caddy bcrypt hash locally with `docker run --rm caddy:2-alpine caddy hash-password --plaintext YOUR_PASSWORD`; store only the resulting hash in Render. The container requires those credentials and places Caddy Basic Auth in front of the app while keeping the FastAPI process loopback-bound, preserving the API's public-bind token guard. The health endpoint remains available to Render's probe. The 512 MiB plan is automatically restricted to 25 MiB and 100,000 rows per run, with DuckDB capped at 256 MiB and spilling to disk. Render Free sleeps after 15 minutes idle, has ephemeral storage, and can restart at any time, so it is for authenticated previews and not durable production. See [Render Free limits](https://render.com/docs/free) and the [Render CLI](https://render.com/docs/cli-reference).
+
+The authoritative analysis invariants are documented in [`docs/DATA_ANALYSIS_STANDARDS.md`](docs/DATA_ANALYSIS_STANDARDS.md).
 
 The analytics pipeline runs without paid API keys. Optional external LLM providers may incur charges according to their own terms.
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 import pandas as pd
 from ..excel_warnings import suppress_openpyxl_extension_warnings
+from .engine import as_jsonable
 
 
 def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[str, Any]:
@@ -118,7 +119,7 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
 
     # Write audit report
     audit_file = run_dir / "qa_audit_report.json"
-    audit_file.write_text(json.dumps(audit, indent=2))
+    audit_file.write_text(json.dumps(as_jsonable(audit), indent=2, allow_nan=False))
 
     return audit
 
@@ -602,7 +603,8 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
         if not isinstance(row, dict):
             continue
         difference = row.get("difference")
-        if row.get("status") == "FAIL" or (
+        status = str(row.get("status", "")).upper()
+        if status == "FAIL" or (status != "INFO" and
             isinstance(difference, (int, float)) and abs(float(difference)) >= 0.01
         ):
             issues.append(
@@ -616,7 +618,8 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             recon = pd.read_csv(reconciliation_path)
             for row in recon.to_dict(orient="records"):
                 difference = pd.to_numeric(row.get("difference"), errors="coerce")
-                if str(row.get("status", "")).upper() == "FAIL" or (
+                status = str(row.get("status", "")).upper()
+                if status == "FAIL" or (status != "INFO" and
                     pd.notna(difference) and abs(float(difference)) >= 0.01
                 ):
                     message = (
@@ -745,15 +748,25 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             prod_df = pd.read_csv(product_rev_path)
             if "Total Revenue" in prod_df.columns:
                 prod_total = float(prod_df["Total Revenue"].sum())
-                # Compare with summary if available
+                registry = getattr(context, "metrics_registry", {}) or {}
+                canonical = registry.get("canonical_revenue") or {}
+                canonical_total = canonical.get("value")
+                if canonical_total is None:
+                    canonical_total = next(
+                        (kpi.get("value") for kpi in kpis if kpi.get("key") == "total_gmv"),
+                        None,
+                    )
                 for kpi in kpis:
                     if kpi.get("key") == "total_gmv":
-                        reported = float(kpi.get("value", 0))
-                        # Product revenue is subset (merchandise only), so should be <= total
-                        if prod_total > reported * 1.01:
-                            issues.append(f"Product revenue sum {prod_total:,.2f} exceeds total GMV {reported:,.2f}")
-        except Exception:
-            pass
+                        if canonical_total is not None:
+                            reported = float(canonical_total)
+                            # Product output may cover the full source while detailed KPIs use a bounded sample.
+                            # Compare its subset against the canonical full-population revenue denominator.
+                            if prod_total > reported * 1.01:
+                                issues.append(f"Product revenue sum {prod_total:,.2f} exceeds canonical revenue {reported:,.2f}")
+                        break
+        except (OSError, UnicodeError, pd.errors.EmptyDataError, pd.errors.ParserError, TypeError, ValueError) as exc:
+            issues.append(f"Could not audit product_revenue.csv: {exc}")
 
     return issues
 
@@ -835,9 +848,9 @@ def _check_narrative(run_dir: Path) -> list[str]:
         r"\bTBC\b", r"\bTODO\b", r"\bFIXME\b", r"\bXXX\b",
         r"\blorem\s+ipsum\b", r"\bplaceholder\b", r"\bcoming\s+soon\b",
         r"\binsert\s+text\b", r"\badd\s+content\b", r"\bwrite\s+here\b",
-        r"\[\s*[A-Z_]+\s*\]",  # [PLACEHOLDER] style - uppercase/underscore words in brackets
-        r"\{\s*[A-Z_]+\s*\}",  # {PLACEHOLDER} style - uppercase/underscore words in braces
-        r"__[A-Z_]+__",        # __PLACEHOLDER__ style - uppercase/underscore with double underscore
+        r"(?-i:\[\s*[A-Z_]+\s*\])",  # [PLACEHOLDER] style; case-sensitive to allow dtype units such as [us]
+        r"(?-i:\{\s*[A-Z_]+\s*\})",  # {PLACEHOLDER} style - uppercase/underscore words in braces
+        r"(?-i:__[A-Z_]+__)",        # __PLACEHOLDER__ style - uppercase/underscore with double underscore
     ]
 
     # Files to check - exclude notebook since it contains code with variable names

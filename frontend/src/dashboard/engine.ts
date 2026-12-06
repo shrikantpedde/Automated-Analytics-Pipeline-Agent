@@ -37,7 +37,7 @@ export function fmtExact(v: number | null | undefined, currency?: string | null,
     }
     return formatter.format(v);
   } catch {
-    return `${currencySymbol || currency || ""}${v.toLocaleString("en", { maximumFractionDigits: 2 })}`;
+    return `${currency ? currencySymbol || currency : ""}${v.toLocaleString("en", { maximumFractionDigits: 2 })}`;
   }
 }
 
@@ -149,6 +149,7 @@ export function aggregateCube(m: DashboardModel, f: Filters, opt: AggOptions = {
 export function metricOf(agg: Agg, a: A3): number | null {
   if (a.n === 0) return null;
   if (agg === "mean") return a.nn > 0 ? a.val / a.nn : null;
+  if (a.nn === 0) return null;
   return a.val; // sum (and count, where val is the row count)
 }
 

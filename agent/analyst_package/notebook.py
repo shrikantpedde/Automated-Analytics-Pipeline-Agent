@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 from .context import PackageContext
-from .engine import label
+from .engine import as_jsonable, label
 
 
 def _md(text: str) -> dict:
@@ -239,5 +239,5 @@ else:
         cell["id"] = hashlib.sha1(seed).hexdigest()[:12]
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 5}
-    path.write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps(as_jsonable(nb), indent=1, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     return path

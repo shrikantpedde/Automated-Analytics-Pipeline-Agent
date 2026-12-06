@@ -1,0 +1,12 @@
+:{$PORT} {
+	@health path /api/health
+	handle @health {
+		reverse_proxy 127.0.0.1:7861
+	}
+	handle {
+		basic_auth {
+			{$DATAPILOT_WEB_AUTH_USER} {$DATAPILOT_WEB_AUTH_PASSWORD_HASH}
+		}
+		reverse_proxy 127.0.0.1:7861
+	}
+}

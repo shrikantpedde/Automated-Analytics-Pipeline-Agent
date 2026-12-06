@@ -19,6 +19,7 @@ import pandas as pd
 from ..date_parsing import parse_dates
 from .context import PackageContext
 from .engine import entity_label, fmt_num, label
+from .presentation import analytical_dimensions, is_high_cardinality, presentation_columns
 from src.analytics_guardrails import classify_column_role
 
 TOP_VALUES = 12
@@ -72,8 +73,7 @@ def build_cube(ctx: PackageContext) -> dict[str, Any]:
         if match:
             preferred.append(match)
     candidates = list(dict.fromkeys([*preferred, *f.dims]))
-    dims = [c for c in candidates if c in df.columns and df[c].nunique(dropna=True) > 1
-            and classify_column_role(c, df[c].dropna().head(100).tolist(), str(df[c].dtype)) not in {"free_text", "lifecycle_status"}][:4]
+    dims = [c for c in analytical_dimensions(df, candidates) if df[c].nunique(dropna=True) > 1][:4]
     skipped = 0
     if f.date and ts.get("available"):
         per = df[f.date].dt.to_period(ts["grain"])
@@ -561,7 +561,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
 
     # Enterprise three-tier tabs; the legacy Dashboard/Data/Lists views above stay
     # intact for existing consumers while these sheets provide the governed model.
-    safe_columns = [column for column in ctx.safe_columns if column in ctx.frame.columns]
+    safe_columns = presentation_columns(ctx.frame, ctx.safe_columns, ctx.analysis.fields)
     clean_headers: list[str] = []
     source_for_header: dict[str, str] = {}
     for source_column in safe_columns:
@@ -590,7 +590,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         tab.set_tab_color(color)
         tab.hide_gridlines(2)
 
-    export_frame, total_clean_rows = _excel_detail_preview(ctx.frame)
+    export_frame, total_clean_rows = _excel_detail_preview(ctx.frame[safe_columns])
     export_rows = len(export_frame)
     is_truncated = export_rows < total_clean_rows
     clean_note = (
@@ -643,7 +643,7 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         if source not in source_to_clean:
             continue
         role = classify_column_role(source, ctx.frame[source].dropna().head(100).tolist(), str(ctx.frame[source].dtype))
-        if role not in {"free_text", "lifecycle_status"} and ctx.frame[source].nunique(dropna=True) > 1:
+        if role not in {"free_text", "lifecycle_status"} and ctx.frame[source].nunique(dropna=True) > 1 and not is_high_cardinality(ctx.frame[source], str(source)):
             dim_sources.append(source)
         if len(dim_sources) >= 4:
             break

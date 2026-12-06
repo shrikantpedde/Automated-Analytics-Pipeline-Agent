@@ -12,6 +12,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
 
+CONSTRAINED_MEMORY_LIMIT_BYTES = 600 * 1024 * 1024
+CONSTRAINED_DUCKDB_MEMORY_LIMIT = "256MB"
+
 
 def available_memory_bytes() -> int | None:
     """Return the effective container memory limit, falling back to system RAM."""
@@ -48,6 +51,8 @@ def default_duckdb_memory_limit() -> str:
     total = available_memory_bytes()
     if total is None:
         return "512MB"
+    if total <= CONSTRAINED_MEMORY_LIMIT_BYTES:
+        return CONSTRAINED_DUCKDB_MEMORY_LIMIT
     mebibytes = max(1, int(total * 0.35 / (1024**2)))
     return f"{mebibytes}MB"
 
@@ -55,6 +60,49 @@ def default_duckdb_memory_limit() -> str:
 def duckdb_memory_limit_is_explicit(value: str | None) -> bool:
     """Validate a DuckDB memory quantity before passing it to SQL."""
     return bool(value and re.fullmatch(r"\s*\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)\s*", value, re.I))
+
+
+def is_constrained_container(total_memory_bytes: int | None = None) -> bool:
+    """Whether the process runs under a memory cap that needs stricter upload limits."""
+    total = available_memory_bytes() if total_memory_bytes is None else total_memory_bytes
+    return total is not None and total <= CONSTRAINED_MEMORY_LIMIT_BYTES
+
+
+def effective_duckdb_memory_limit(
+    requested: str | None = None,
+    *,
+    total_memory_bytes: int | None = None,
+) -> str:
+    """Validate and clamp DuckDB memory to the safe cap for the current container."""
+    value = (requested or os.getenv("DUCKDB_MEMORY_LIMIT") or default_duckdb_memory_limit()).strip()
+    if not duckdb_memory_limit_is_explicit(value):
+        raise ValueError("DuckDB memory limit must be a size such as 512MB or 4GB")
+    if not is_constrained_container(total_memory_bytes):
+        return value
+
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB)\s*", value, re.I)
+    assert match is not None  # validated above
+    factor = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}[match.group(2).upper()]
+    requested_bytes = int(float(match.group(1)) * factor)
+    maximum_bytes = 256 * 1024 * 1024
+    return value if requested_bytes <= maximum_bytes else CONSTRAINED_DUCKDB_MEMORY_LIMIT
+
+
+def duckdb_connection_config(
+    requested_memory: str | None = None,
+    *,
+    temp_directory: str | Path | None = None,
+) -> dict[str, str]:
+    """Return bounded DuckDB settings with a writable disk-spill directory."""
+    memory_limit = effective_duckdb_memory_limit(requested_memory)
+    spill_directory = Path(
+        temp_directory or os.getenv("DUCKDB_TEMP_DIRECTORY") or "work/duckdb_tmp"
+    ).expanduser()
+    spill_directory.mkdir(parents=True, exist_ok=True)
+    return {
+        "memory_limit": memory_limit,
+        "temp_directory": str(spill_directory.resolve()),
+    }
 
 
 class Settings(BaseSettings):
@@ -188,7 +236,7 @@ class Settings(BaseSettings):
         value = v.strip()
         if not duckdb_memory_limit_is_explicit(value):
             raise ValueError("DUCKDB_MEMORY_LIMIT must be a size such as 512MB or 4GB")
-        return value
+        return effective_duckdb_memory_limit(value)
 
     @field_validator("duckdb_temp_directory")
     @classmethod

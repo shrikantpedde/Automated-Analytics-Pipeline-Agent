@@ -6,6 +6,11 @@ from typing import Any, Iterable
 
 
 _FREE_TEXT = ("message", "comment", "description", "title", "reviewtext", "freeform", "remark", "notes")
+_MEASUREMENT_TOKENS = {
+    "amount", "balance", "baud", "bit", "bpm", "cm", "dl", "flow", "frame",
+    "glucose", "hash", "heart", "kg", "mg", "mm", "ms", "pulse", "rate",
+    "respiratory", "sample", "sampling", "score", "temp", "temperature",
+}
 _LIFECYCLE = {
     "delivered", "canceled", "cancelled", "pending", "processing", "shipped", "invoiced",
     "approved", "unavailable", "created", "returned", "refunded", "active", "inactive",
@@ -97,12 +102,26 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
     ):
         return "identifier"
 
+    measurement_name = bool(name_tokens & _MEASUREMENT_TOKENS) or bool(re.search(
+        r"(?:mgdl|bpm|kg|cm|mm|ms|celsius|fahrenheit)$", normalized
+    ))
+    is_floating_column = any(token in dtype_upper for token in ("DOUBLE", "FLOAT", "REAL"))
+
     # Dynamic uniqueness ratio & integer sequence detection (no hardcoded domain names)
     if values is not None:
         raw_vals = [v for v in values if v is not None and str(v).strip() != ""]
         if len(raw_vals) >= 15:
             uniqueness_ratio = len(set(raw_vals)) / len(raw_vals)
-            if uniqueness_ratio >= 0.95:
+            has_fractional_values = False
+            if not is_floating_column and not measurement_name:
+                try:
+                    has_fractional_values = any(
+                        float(value) % 1 != 0 for value in raw_vals
+                        if isinstance(value, (int, float)) or re.fullmatch(r"[-+]?\d+(?:\.\d+)?", str(value).strip())
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    has_fractional_values = False
+            if uniqueness_ratio >= 0.95 and not is_floating_column and not measurement_name and not has_fractional_values:
                 try:
                     int_vals = [int(float(v)) for v in raw_vals]
                     if len(int_vals) == len(raw_vals):

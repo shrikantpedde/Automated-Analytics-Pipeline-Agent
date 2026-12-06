@@ -10,6 +10,8 @@ from typing import Any
 
 import duckdb
 
+from .config import duckdb_connection_config
+
 
 _NUMERIC_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL", "REAL")
 _PRIMARY_MEASURE_TERMS = ("revenue", "gmv", "sales", "amount", "payment", "price", "total")
@@ -109,7 +111,7 @@ def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) ->
     if not files:
         return None
     reader_sql = "read_parquet([" + ", ".join(_ql(path.as_posix()) for path in files) + "], hive_partitioning = true, union_by_name = true)"
-    connection = duckdb.connect(database=":memory:")
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     try:
         connection.execute(f"CREATE VIEW _currency_source AS SELECT * FROM {reader_sql}")
         columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in connection.execute("DESCRIBE SELECT * FROM _currency_source").fetchall()]
@@ -140,7 +142,7 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
     if not files:
         raise FileNotFoundError(f"No generated Parquet data is available at {parquet_path}.")
     reader_sql = "read_parquet([" + ", ".join(_ql(path.as_posix()) for path in files) + "], hive_partitioning = true, union_by_name = true)"
-    connection = duckdb.connect(database=":memory:")
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     evidence: list[dict[str, Any]] = []
     try:
         connection.execute(f"CREATE VIEW _qa_fact AS SELECT * FROM {reader_sql}")
@@ -572,7 +574,7 @@ def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
 
     file_list = ", ".join(_ql(file.as_posix()) for file in parquet_files)
     reader_sql = f"read_parquet([{file_list}], hive_partitioning = true, union_by_name = true)"
-    connection = duckdb.connect(database=":memory:")
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     queries: list[dict[str, Any]] = []
     query_sql: list[str] = []
 

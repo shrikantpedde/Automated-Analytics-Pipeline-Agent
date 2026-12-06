@@ -363,9 +363,10 @@ export function normalizeDashboardModel(value: unknown): DashboardModel {
     : Array.isArray(partialSource) && partialSource.length === periods.length && partialSource.every((item) => typeof item === "boolean")
       ? partialSource
       : (() => { throw new Error("Dashboard model contains invalid partial-period flags."); })();
-  const hasTime = typeof cubeSource.has_time === "boolean"
-    ? cubeSource.has_time
-    : periods.length > 0 && periods[0] !== "All";
+  const hasDateKey = source.date_key === undefined
+    || (typeof source.date_key === "string" && source.date_key.trim().length > 0);
+  const hasTime = periods.length > 0 && periods[0] !== "All" && hasDateKey
+    && (typeof cubeSource.has_time === "boolean" ? cubeSource.has_time : true);
 
   const recordsSource = asRecord(source.records) ?? {};
   const columns = normalizeTextArray(recordsSource.columns, "record columns");
@@ -395,8 +396,9 @@ export function normalizeDashboardModel(value: unknown): DashboardModel {
     : null;
   const currencySource = asRecord(source.currency) ?? {};
   const currencyCodeValue = typeof source.currency_code === "string" ? source.currency_code
-    : typeof currencySource?.code === "string" ? currencySource.code : "USD";
+    : typeof currencySource?.code === "string" ? currencySource.code : "";
   const localeCurrencySymbol = () => {
+    if (!currencyCodeValue) return "";
     try {
       return new Intl.NumberFormat("en", { style: "currency", currency: currencyCodeValue })
         .formatToParts(0).find((part) => part.type === "currency")?.value || currencyCodeValue;

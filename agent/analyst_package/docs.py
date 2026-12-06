@@ -15,6 +15,7 @@ import pandas as pd
 from ..currency import unit_statement
 from .context import PackageContext
 from .engine import Analysis, fmt_num, fmt_pct, include_headline_kpi, is_sensitive, label, snake
+from .presentation import analytical_dimensions
 
 BLUE, ORANGE, INK, MUTED, GRID = "#2a78d6", "#eb6834", "#0b0b0b", "#898781", "#e1e0d9"
 
@@ -90,7 +91,8 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         actual_value = round(float(actual), 2)
         diff = round(actual_value - expected_value, 2)
         ok = abs(diff) < 0.01
-        out.append({"check": check, "expected": expected_value, "actual": actual_value, "difference": diff, "status": "PASS" if ok else "FAIL", "note": note})
+        status = "INFO" if info else "PASS" if ok else "FAIL"
+        out.append({"check": check, "expected": expected_value, "actual": actual_value, "difference": diff, "status": status, "note": note})
 
     n = len(df)
     eligibility = ctx.audit.get("eligibility") or {}
@@ -210,7 +212,24 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             add("Trend series total = grand total", total, in_series + undated, f"Series {fmt_num(in_series)} + rows with no date {fmt_num(undated)}.")
         for s in a.segments:
             if f.metric_agg == "sum":
-                add(f"Segments by {s['dim']} sum to grand total", total, float(s["full"]["value"].sum()), "Includes a '(missing)' segment for NULL values.")
+                country_shares = (ctx.metrics_registry or {}).get("country_shares") or {}
+                if s["dim"] == country_shares.get("dimension") and country_shares.get("grouped_total") is not None:
+                    add(
+                        f"Segments by {s['dim']} sum to full-population country total",
+                        float(country_shares["grouped_total"]), float(s["full"]["value"].sum()),
+                        "The complete country breakdown is reconciled against full-population registry totals; unmatched credits remain unallocated.",
+                    )
+                    canonical = (ctx.metrics_registry or {}).get("canonical_revenue") or {}
+                    reconciled_total = country_shares.get("reconciled_total")
+                    canonical_value = canonical.get("value", country_shares.get("denominator"))
+                    if canonical_value is not None and reconciled_total is not None:
+                        add(
+                            "Country contributions and registry adjustments reconcile to canonical revenue",
+                            float(canonical_value), float(reconciled_total),
+                            "Country totals and explicit unallocated adjustments must reconcile to the canonical full-population measure.",
+                        )
+                else:
+                    add(f"Segments by {s['dim']} sum to grand total", total, float(s["full"]["value"].sum()), "Includes a '(missing)' segment for NULL values.")
         for k in a.kpis:
             if k["key"] == "metric_total" and f.metric_agg == "sum":
                 add("KPI total = recomputed total", total, float(k["value"]), "KPI_Summary vs direct SUM over the analysis table.")
@@ -848,7 +867,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
 
     # Category revenue and Pareto outputs use the selected real dimension and
     # measure, or row counts when no business measure was available.
-    dimension = next((name for name in f.dims if name in ctx.frame.columns), None)
+    dimension = next(iter(analytical_dimensions(ctx.frame, list(f.dims))), None)
     if dimension:
         source = ctx.frame[[dimension] + ([f.metric] if f.metric and f.metric != dimension else [])].copy()
         source[dimension] = source[dimension].astype("string").fillna("(Missing)")
@@ -914,7 +933,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
 
     segment_charts = list(out_dir.glob("chart_segment_*.png"))
     if not segment_charts:
-        segment_dimension = next((name for name in f.dims if name in ctx.frame.columns), None)
+        segment_dimension = next(iter(analytical_dimensions(ctx.frame, list(f.dims))), None)
         if segment_dimension:
             counts = ctx.frame[segment_dimension].astype("string").fillna("(Missing)").value_counts().head(10)
             fig, ax = plt.subplots(figsize=(9, max(3.4, 0.34 * len(counts) + 1.2)))

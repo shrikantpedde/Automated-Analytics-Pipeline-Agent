@@ -1181,7 +1181,14 @@ def _event_date_column(columns: list[dict[str, Any]]) -> str | None:
 
 def _excel_serial_date_sql(value_sql: str) -> str:
     numeric = f"TRY_CAST({value_sql} AS DOUBLE)"
-    return f"CASE WHEN {numeric} BETWEEN 1 AND 2958465 THEN TIMESTAMP '1899-12-30' + ({numeric} * INTERVAL 1 DAY) ELSE TRY_CAST({value_sql} AS TIMESTAMP) END"
+    return (
+        f"CASE WHEN {numeric} BETWEEN 1 AND 2958465 "
+        f"THEN TIMESTAMP '1899-12-30' + ({numeric} * INTERVAL 1 DAY) "
+        f"WHEN {numeric} BETWEEN 1e8 AND 1e10 THEN CAST(to_timestamp({numeric}) AS TIMESTAMP) "
+        f"WHEN {numeric} BETWEEN 1e11 AND 1e13 THEN CAST(to_timestamp({numeric} / 1000.0) AS TIMESTAMP) "
+        f"WHEN {numeric} BETWEEN 1e14 AND 1e16 THEN CAST(to_timestamp({numeric} / 1000000.0) AS TIMESTAMP) "
+        "ELSE NULL END"
+    )
 
 
 def _sheet_decision_view(item: dict[str, Any]) -> dict[str, Any]:
@@ -1617,15 +1624,26 @@ def make_clean_table(
         # Always use original column name for source queries (DuckDB preserves original names)
         source_col = '"' + name.replace(chr(34), chr(34)*2) + '"'
         if _is_excel_date_name(name) and _numeric_type(dtype):
-            expressions.append(f"{_excel_serial_date_sql(source_col)} AS {source_col}")
+            parse_expr = _excel_serial_date_sql(source_col)
+            nonempty, parsed = con.execute(
+                f"SELECT COUNT({source_col}), COUNT({parse_expr}) FROM {qi(raw_table)}"
+            ).fetchone()
+            nonempty, parsed = int(nonempty or 0), int(parsed or 0)
+            invalid = nonempty - parsed
+            parse_ratio = parsed / nonempty if nonempty else 0.0
+            converted = bool(nonempty and parsed > 0)
             timestamp_checks.append({
-                "column": name, "attempted": True, "converted": True,
-                "nonempty_values": int(con.execute(f"SELECT COUNT({source_col}) FROM {qi(raw_table)}").fetchone()[0] or 0),
-                "parsed_values": int(con.execute(f"SELECT COUNT({_excel_serial_date_sql(source_col)}) FROM {qi(raw_table)}").fetchone()[0] or 0),
-                "invalid_values": 0, "parse_ratio": 1.0,
-                "action": "parsed numeric Excel serial dates using the 1899-12-30 epoch",
-                "formats": ["Excel serial"], "parse_sql": _excel_serial_date_sql(source_col),
+                "column": name, "attempted": bool(nonempty), "converted": converted,
+                "nonempty_values": nonempty, "parsed_values": parsed,
+                "invalid_values": invalid, "parse_ratio": round(parse_ratio, 5),
+                "action": (
+                    "parsed numeric Excel serial or Unix epoch timestamps by magnitude; unparseable values become NULL"
+                    if converted else "kept numeric values; no supported timestamp magnitudes were found"
+                ),
+                "formats": ["Excel serial days", "Unix epoch seconds", "Unix epoch milliseconds", "Unix epoch microseconds"],
+                "parse_sql": parse_expr,
             })
+            expressions.append(f"{parse_expr} AS {source_col}" if converted else f"{source_col} AS {source_col}")
         elif dtype.startswith("VARCHAR") and is_date_like_column(name):
             parse_expr, date_formats, date_order_ambiguous = _date_parse_plan(con, raw_table, source_col)
             nonempty, parsed = con.execute(
@@ -2560,91 +2578,155 @@ def detect_joins(
     fact_table = clean_tables[fact_name]
     fact_columns = profiles[fact_name]["columns"]
     candidates: list[dict[str, Any]] = []
+    def normalized(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(name).casefold())
 
-    for fact_column in fact_columns:
-        if not key_like(fact_column["name"]):
+    def integer_type(dtype: str) -> bool:
+        upper = dtype.upper()
+        return any(token in upper for token in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"))
+
+    def compatible(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        left_type, right_type = str(left.get("type", "")).upper(), str(right.get("type", "")).upper()
+        left_string = any(token in left_type for token in ("VARCHAR", "CHAR", "STRING", "TEXT"))
+        right_string = any(token in right_type for token in ("VARCHAR", "CHAR", "STRING", "TEXT"))
+        return (_numeric_type(left_type) and _numeric_type(right_type)) or (left_string and right_string) or (integer_type(left_type) and right_string) or (integer_type(right_type) and left_string)
+
+    def table_name_matches(fk_name: str, dim_name: str) -> bool:
+        key = normalized(fk_name)
+        if not key.endswith("id"):
+            return False
+        base = key[:-2]
+        table = normalized(dim_name)
+        for prefix in ("dimension", "dim", "table", "tbl"):
+            if table.startswith(prefix) and len(table) > len(prefix):
+                table = table[len(prefix):]
+                break
+        variants = {table}
+        if table.endswith("ies") and len(table) > 3:
+            variants.add(table[:-3] + "y")
+        if table.endswith("s") and not table.endswith("ss"):
+            variants.add(table[:-1])
+        else:
+            variants.add(table + "s")
+        return base in variants
+
+    def key_expression(alias: str, column: dict[str, Any], peer: dict[str, Any]) -> str:
+        value = f"{alias}.{qi(str(column['name']))}"
+        dtype, peer_type = str(column.get("type", "")).upper(), str(peer.get("type", "")).upper()
+        if integer_type(dtype) and any(token in peer_type for token in ("VARCHAR", "CHAR", "STRING", "TEXT")):
+            return f"TRY_CAST(NULLIF(TRIM(CAST({value} AS VARCHAR)), '') AS HUGEINT)"
+        if integer_type(peer_type) and any(token in dtype for token in ("VARCHAR", "CHAR", "STRING", "TEXT")):
+            return f"TRY_CAST(NULLIF(TRIM(CAST({value} AS VARCHAR)), '') AS HUGEINT)"
+        if _numeric_type(dtype):
+            return f"TRY_CAST({value} AS DOUBLE)" if any(token in dtype for token in ("FLOAT", "DOUBLE", "REAL", "DECIMAL")) else f"TRY_CAST({value} AS HUGEINT)"
+        return f"NULLIF(TRIM(CAST({value} AS VARCHAR)), '')"
+
+    def pair_join(fact_alias: str, dim_alias: str, fact_column: dict[str, Any], dim_column: dict[str, Any]) -> str:
+        return f"{key_expression(fact_alias, fact_column, dim_column)} = {key_expression(dim_alias, dim_column, fact_column)}"
+
+    for dim_name, dim_table in clean_tables.items():
+        if dim_name == fact_name:
             continue
-
-        normalized_fk = re.sub(
-            r"[^a-z0-9]", "", fact_column["name"].lower()
-        )
-
-        for dim_name, dim_table in clean_tables.items():
-            if dim_name == fact_name:
+        dim_columns = profiles[dim_name]["columns"]
+        matched_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for fact_column in fact_columns:
+            if not key_like(fact_column["name"]):
                 continue
-
-            for dim_column in profiles[dim_name]["columns"]:
-                if not key_like(dim_column["name"]):
+            for dim_column in dim_columns:
+                if not key_like(dim_column["name"]) or not compatible(fact_column, dim_column):
                     continue
+                exact = normalized(fact_column["name"]) == normalized(dim_column["name"])
+                fk_to_id = normalized(dim_column["name"]) == "id" and table_name_matches(fact_column["name"], dim_name)
+                if exact or fk_to_id:
+                    matched_pairs.append((fact_column, dim_column))
 
-                normalized_pk = re.sub(
-                    r"[^a-z0-9]", "", dim_column["name"].lower()
-                )
-                if normalized_fk != normalized_pk:
+        pair_stats: list[dict[str, Any]] = []
+        for fact_column, dim_column in matched_pairs:
+            predicate = pair_join("f", "d", fact_column, dim_column)
+            fact_value = key_expression("f", fact_column, dim_column)
+            dim_value = key_expression("d", dim_column, fact_column)
+            fact_total, fact_non_null, fact_distinct = con.execute(
+                f"SELECT COUNT(*), COUNT({fact_value}), COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f"
+            ).fetchone()
+            dim_total, dim_non_null, dim_distinct = con.execute(
+                f"SELECT COUNT(*), COUNT({dim_value}), COUNT(DISTINCT {dim_value}) FROM {qi(dim_table)} d"
+            ).fetchone()
+            denominator = int(con.execute(
+                f"SELECT COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f WHERE {fact_value} IS NOT NULL"
+            ).fetchone()[0] or 0)
+            numerator = int(con.execute(
+                f"SELECT COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f JOIN {qi(dim_table)} d ON {predicate}"
+            ).fetchone()[0] or 0)
+            fact_total, dim_total = int(fact_total or 0), int(dim_total or 0)
+            fact_unique = int(fact_non_null or 0) > 0 and int(fact_distinct or 0) == int(fact_non_null or 0)
+            dim_unique = dim_total > 0 and int(dim_non_null or 0) == dim_total and int(dim_distinct or 0) == dim_total
+            coverage = numerator / denominator if denominator else 0.0
+            pair_stats.append({
+                "fact": fact_column, "dim": dim_column, "fact_rows": fact_total, "dim_rows": dim_total,
+                "fact_unique": fact_unique, "dim_unique": dim_unique, "coverage": coverage,
+            })
+            if coverage >= 0.20 and (dim_unique or include_blocked):
+                cardinality = "1:1" if fact_unique and dim_unique else "N:1" if dim_unique else "1:N" if fact_unique else "N:M"
+                allowed = dim_unique
+                candidates.append({
+                    "id": f"J{len(candidates) + 1:04d}", "fact_table": fact_name,
+                    "fact_column": fact_column["name"], "dimension_table": dim_name,
+                    "dimension_column": dim_column["name"], "fact_columns": [fact_column["name"]],
+                    "dimension_columns": [dim_column["name"]], "pk_unique_non_null": dim_unique,
+                    "fact_key_unique_non_null": fact_unique, "cardinality": cardinality,
+                    "join_allowed": allowed,
+                    "block_reason": None if allowed else (
+                        "N:M cardinality may multiply both sides and is blocked."
+                        if cardinality == "N:M"
+                        else "Dimension key is non-unique, so the fact-grain join could fan out."
+                    ),
+                    "fact_rows": fact_total, "dimension_rows": dim_total,
+                    "pre_join_metric_totals": {}, "post_join_metric_totals": {},
+                    "fk_value_coverage": round(coverage, 4),
+                })
+
+        composite_pool = [item for item in pair_stats if not item["dim_unique"] and item["coverage"] >= 0.20]
+        for left_index in range(len(composite_pool)):
+            for right_index in range(left_index + 1, len(composite_pool)):
+                selected_pairs = [composite_pool[left_index], composite_pool[right_index]]
+                fact_pair = [item["fact"] for item in selected_pairs]
+                dim_pair = [item["dim"] for item in selected_pairs]
+                if len({item["fact"]["name"] for item in selected_pairs}) != 2 or len({item["dim"]["name"] for item in selected_pairs}) != 2:
                     continue
-
-                pk = qi(dim_column["name"])
-                fk = qi(fact_column["name"])
-                fact_total, fact_non_null, fact_distinct = con.execute(
-                    f"SELECT COUNT(*), COUNT({fk}), COUNT(DISTINCT CAST({fk} AS VARCHAR)) FROM {qi(fact_table)}"
+                fact_exprs = [key_expression("f", item["fact"], item["dim"]) for item in selected_pairs]
+                dim_exprs = [key_expression("d", item["dim"], item["fact"]) for item in selected_pairs]
+                fact_tuple = "(" + ", ".join(fact_exprs) + ")"
+                dim_tuple = "(" + ", ".join(dim_exprs) + ")"
+                fact_non_null = " AND ".join(f"{expr} IS NOT NULL" for expr in fact_exprs)
+                dim_non_null = " AND ".join(f"{expr} IS NOT NULL" for expr in dim_exprs)
+                fact_total = int(con.execute(f"SELECT COUNT(*) FROM {qi(fact_table)}").fetchone()[0] or 0)
+                dim_total, dim_valid, dim_distinct = con.execute(
+                    f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {dim_non_null}), COUNT(DISTINCT {dim_tuple}) FROM {qi(dim_table)} d"
                 ).fetchone()
-                dim_total, dim_non_null, dim_distinct = con.execute(
-                    f"SELECT COUNT(*), COUNT({pk}), COUNT(DISTINCT CAST({pk} AS VARCHAR)) FROM {qi(dim_table)}"
-                ).fetchone()
-                fact_unique = int(fact_non_null) > 0 and int(fact_distinct) == int(fact_non_null)
-                dim_unique = int(dim_total) > 0 and int(dim_non_null) == int(dim_total) and int(dim_distinct) == int(dim_total)
-                if fact_unique and dim_unique:
-                    cardinality, allowed = "1:1", True
-                elif not fact_unique and dim_unique:
-                    cardinality, allowed = "N:1", True
-                elif fact_unique and not dim_unique:
-                    cardinality, allowed = "1:N", False
-                else:
-                    cardinality, allowed = "N:M", False
+                dim_unique = int(dim_total or 0) > 0 and int(dim_valid or 0) == int(dim_total or 0) and int(dim_distinct or 0) == int(dim_total or 0)
+                denominator = int(con.execute(
+                    f"SELECT COUNT(DISTINCT {fact_tuple}) FROM {qi(fact_table)} f WHERE {fact_non_null}"
+                ).fetchone()[0] or 0)
+                predicate = " AND ".join(pair_join("f", "d", fact_column, dim_column) for fact_column, dim_column in zip(fact_pair, dim_pair))
+                numerator = int(con.execute(
+                    f"SELECT COUNT(DISTINCT {fact_tuple}) FROM {qi(fact_table)} f JOIN {qi(dim_table)} d ON {predicate}"
+                ).fetchone()[0] or 0)
+                coverage = numerator / denominator if denominator else 0.0
+                if dim_unique and coverage >= 0.20:
+                    candidates.append({
+                        "id": f"J{len(candidates) + 1:04d}", "fact_table": fact_name,
+                        "fact_column": fact_pair[0]["name"], "dimension_table": dim_name,
+                        "dimension_column": dim_pair[0]["name"],
+                        "fact_columns": [column["name"] for column in fact_pair],
+                        "dimension_columns": [column["name"] for column in dim_pair],
+                        "pk_unique_non_null": True, "fact_key_unique_non_null": False,
+                        "cardinality": "N:1", "join_allowed": True, "block_reason": None,
+                        "fact_rows": fact_total, "dimension_rows": int(dim_total or 0),
+                        "pre_join_metric_totals": {}, "post_join_metric_totals": {},
+                        "fk_value_coverage": round(coverage, 4),
+                    })
 
-                denominator = con.execute(
-                    f"SELECT COUNT(DISTINCT CAST({fk} AS VARCHAR)) "
-                    f"FROM {qi(fact_table)} WHERE {fk} IS NOT NULL"
-                ).fetchone()[0]
-                numerator = con.execute(
-                    f"SELECT COUNT(DISTINCT CAST(f.{fk} AS VARCHAR)) "
-                    f"FROM {qi(fact_table)} f JOIN {qi(dim_table)} d "
-                    f"ON CAST(f.{fk} AS VARCHAR) = "
-                    f"CAST(d.{pk} AS VARCHAR)"
-                ).fetchone()[0]
-
-                coverage = (
-                    float(numerator) / float(denominator)
-                    if denominator else 0.0
-                )
-                if coverage > 0 and (allowed or include_blocked):
-                    candidates.append(
-                        {
-                            "id": f"J{len(candidates) + 1:04d}",
-                            "fact_table": fact_name,
-                            "fact_column": fact_column["name"],
-                            "dimension_table": dim_name,
-                            "dimension_column": dim_column["name"],
-                            "pk_unique_non_null": dim_unique,
-                            "fact_key_unique_non_null": fact_unique,
-                            "cardinality": cardinality,
-                            "join_allowed": allowed,
-                            "block_reason": None if allowed else (
-                                "N:M cardinality may multiply both sides and is blocked."
-                                if cardinality == "N:M" else
-                                "Dimension key is non-unique, so the fact-grain join would fan out."
-                            ),
-                            "fact_rows": int(fact_total), "dimension_rows": int(dim_total),
-                            "pre_join_metric_totals": {}, "post_join_metric_totals": {},
-                            "fk_value_coverage": round(coverage, 4),
-                        }
-                    )
-
-    return sorted(
-        candidates,
-        key=lambda item: item["fk_value_coverage"],
-        reverse=True,
-    )
+    return sorted(candidates, key=lambda item: item["fk_value_coverage"], reverse=True)
 
 
 def select_fact_table(quality: dict[str, Any], profiles: dict[str, Any]) -> str:
@@ -2702,12 +2784,14 @@ def infer_model_relationships(
 ) -> list[dict[str, Any]]:
     """Infer validated many-to-one relations across every table pair."""
     relationships: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, tuple[str, ...], str, tuple[str, ...]]] = set()
     for source_name in clean_tables:
         for candidate in detect_joins(con, source_name, clean_tables, profiles):
+            fact_columns = tuple(candidate.get("fact_columns") or [candidate["fact_column"]])
+            dimension_columns = tuple(candidate.get("dimension_columns") or [candidate["dimension_column"]])
             identity = (
-                candidate["fact_table"], candidate["fact_column"],
-                candidate["dimension_table"], candidate["dimension_column"],
+                candidate["fact_table"], fact_columns,
+                candidate["dimension_table"], dimension_columns,
             )
             if identity in seen:
                 continue
@@ -2715,8 +2799,10 @@ def infer_model_relationships(
             relationships.append({
                 "fromTable": candidate["fact_table"],
                 "fromColumn": candidate["fact_column"],
+                "fromColumns": list(fact_columns),
                 "toTable": candidate["dimension_table"],
                 "toColumn": candidate["dimension_column"],
+                "toColumns": list(dimension_columns),
                 "cardinality": "many-to-one",
                 "observed_cardinality": candidate.get("cardinality"),
                 "crossFilterDirection": "single",
@@ -2761,8 +2847,10 @@ def llm_choose(
             "id": item["id"],
             "fact_table": item["fact_table"],
             "fact_column": item["fact_column"],
+            "fact_columns": item.get("fact_columns") or [item["fact_column"]],
             "dimension_table": item["dimension_table"],
             "dimension_column": item["dimension_column"],
+            "dimension_columns": item.get("dimension_columns") or [item["dimension_column"]],
             "coverage": item["fk_value_coverage"],
         }
         for item in candidates[:50]
@@ -2771,8 +2859,8 @@ def llm_choose(
     # coverage and dimension-key uniqueness are computed locally in DuckDB.
     schema_columns: dict[str, set[str]] = {}
     for candidate in safe_candidates:
-        schema_columns.setdefault(candidate["fact_table"], set()).add(candidate["fact_column"])
-        schema_columns.setdefault(candidate["dimension_table"], set()).add(candidate["dimension_column"])
+        schema_columns.setdefault(candidate["fact_table"], set()).update(candidate["fact_columns"])
+        schema_columns.setdefault(candidate["dimension_table"], set()).update(candidate["dimension_columns"])
     safe_schema = [
         {
             "table": table_name,
@@ -4366,13 +4454,35 @@ def run_pipeline(
 
                 alias = f"d{index}"
                 dim_table = clean_tables[dim_name]
-                fk = candidate["fact_column"]
-                pk = candidate["dimension_column"]
+                fact_keys = list(candidate.get("fact_columns") or [candidate["fact_column"]])
+                dim_keys = list(candidate.get("dimension_columns") or [candidate["dimension_column"]])
+                fact_types = {str(column["name"]): str(column.get("type", "")).upper() for column in profiles[fact_name]["columns"]}
+                dim_types = {str(column["name"]): str(column.get("type", "")).upper() for column in profiles[dim_name]["columns"]}
+
+                def normalized_join_value(table_alias: str, column_name: str, dtype: str, peer_type: str) -> str:
+                    value = f"{table_alias}.{qi(column_name)}"
+                    is_int = any(token in dtype for token in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"))
+                    peer_is_string = any(token in peer_type for token in ("VARCHAR", "CHAR", "STRING", "TEXT"))
+                    if is_int and peer_is_string:
+                        return f"TRY_CAST(NULLIF(TRIM(CAST({value} AS VARCHAR)), '') AS HUGEINT)"
+                    if any(token in dtype for token in ("VARCHAR", "CHAR", "STRING", "TEXT")) and any(token in peer_type for token in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT")):
+                        return f"TRY_CAST(NULLIF(TRIM(CAST({value} AS VARCHAR)), '') AS HUGEINT)"
+                    if _numeric_type(dtype):
+                        cast_type = "DOUBLE" if any(token in dtype for token in ("FLOAT", "DOUBLE", "REAL", "DECIMAL")) else "HUGEINT"
+                        return f"TRY_CAST({value} AS {cast_type})"
+                    return f"NULLIF(TRIM(CAST({value} AS VARCHAR)), '')"
+
+                join_conditions = [
+                    normalized_join_value("f", fk, fact_types.get(fk, ""), dim_types.get(pk, ""))
+                    + " = "
+                    + normalized_join_value(alias, pk, dim_types.get(pk, ""), fact_types.get(fk, ""))
+                    for fk, pk in zip(fact_keys, dim_keys)
+                ]
                 sensitive_tokens = ("email", "phone", "address", "password", "token", "ssn", "passport")
                 dim_cols = [
                     column["name"]
                     for column in profiles[dim_name]["columns"]
-                    if column["name"] != pk
+                    if column["name"] not in dim_keys
                     and not is_internal_column(str(column["name"]))
                     and not any(token in column["name"].casefold() for token in sensitive_tokens)
                 ][:12]
@@ -4381,8 +4491,7 @@ def run_pipeline(
 
                 proposed_join = (
                     f"LEFT JOIN {qi(dim_table)} {alias} "
-                    f"ON CAST(f.{qi(fk)} AS VARCHAR) = "
-                    f"CAST({alias}.{qi(pk)} AS VARCHAR)"
+                    f"ON {' AND '.join(join_conditions)}"
                 )
                 proposed_select = master_select + [
                     f"{alias}.{qi(col)} AS {qi(dim_name + '__' + col)}"
@@ -4437,9 +4546,11 @@ def run_pipeline(
                 applied_relationships.append(
                     {
                         "fromTable": fact_name,
-                        "fromColumn": fk,
+                        "fromColumn": fact_keys[0],
+                        "fromColumns": fact_keys,
                         "toTable": dim_name,
-                        "toColumn": pk,
+                        "toColumn": dim_keys[0],
+                        "toColumns": dim_keys,
                         "cardinality": "many-to-one",
                         "observed_cardinality": candidate.get("cardinality"),
                         "crossFilterDirection": "single",

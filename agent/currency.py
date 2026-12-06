@@ -15,6 +15,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .config import duckdb_connection_config
+
 KNOWN_CODES = {"BRL": "pt-BR", "USD": "en-US", "EUR": "de-DE", "GBP": "en-GB", "CAD": "en-CA", "AUD": "en-AU",
                "JPY": "ja-JP", "INR": "en-IN", "MXN": "es-MX", "CHF": "de-CH", "CNY": "zh-CN", "SEK": "sv-SE",
                "NZD": "en-NZ", "ZAR": "en-ZA", "SGD": "en-SG", "AED": "ar-AE"}
@@ -27,6 +29,12 @@ CODE_SYMBOLS = {"GBP": "£", "EUR": "€", "INR": "₹", "BRL": "R$", "JPY": "¥
                 "CAD": "C$", "AUD": "A$", "CHF": "CHF", "CNY": "¥", "MXN": "MX$", "SEK": "kr",
                 "NZD": "NZ$", "ZAR": "R", "SGD": "S$", "AED": "د.إ"}
 _WORDS = {"sterling": "GBP", "pounds": "GBP", "rupees": "INR", "rupee": "INR", "euros": "EUR", "dollars": "USD"}
+_MONETARY_TOKENS = {
+    "revenue", "sales", "price", "amount", "cost", "salary", "fee", "balance",
+    "income", "expense", "payment", "profit", "spend", "debit", "credit", "mrr", "arr",
+}
+_CURRENCY_COLUMN_NAMES = {"currency", "currencycode", "transactioncurrency"}
+_CURRENCY_HEADER_SYMBOLS = ("R$", "$", "€", "£", "₹", "¥")
 
 
 def _tokens(name: str) -> list[str]:
@@ -107,7 +115,51 @@ _COUNTRY_CURRENCY = {
 }
 
 
-def currency_from_dominant_country(parquet_path: Path | None, min_share: float = 0.75) -> dict[str, str] | None:
+def _profile_has_monetary_evidence(semantic_profiles: dict[str, Any] | None) -> bool:
+    if not isinstance(semantic_profiles, dict):
+        return False
+    possible_profiles = [semantic_profiles, *[value for value in semantic_profiles.values() if isinstance(value, dict)]]
+    for profile in possible_profiles:
+        columns = profile.get("columns")
+        if not isinstance(columns, list):
+            continue
+        for column in columns:
+            if not isinstance(column, dict):
+                continue
+            if str(column.get("unit") or "").casefold() == "currency":
+                return True
+            if any(str(pattern).startswith("currency_symbol:") for pattern in (column.get("sample_patterns") or [])):
+                return True
+    return False
+
+
+def _parquet_has_monetary_evidence(parquet_path: Path | None) -> bool:
+    if not parquet_path or not Path(parquet_path).is_file():
+        return False
+    import duckdb
+
+    source = str(Path(parquet_path).resolve()).replace("'", "''")
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+    try:
+        columns = connection.execute(f"DESCRIBE SELECT * FROM read_parquet('{source}')").fetchall()
+        for row in columns:
+            name = str(row[0])
+            normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+            if normalized in _CURRENCY_COLUMN_NAMES or set(token.casefold() for token in _tokens(name)) & _MONETARY_TOKENS:
+                return True
+            if any(symbol in name for symbol in _CURRENCY_HEADER_SYMBOLS):
+                return True
+    finally:
+        connection.close()
+    return False
+
+
+def currency_from_dominant_country(
+    parquet_path: Path | None,
+    min_share: float = 0.75,
+    *,
+    monetary_evidence: bool | None = None,
+) -> dict[str, str] | None:
     """Infer a currency from a country column dominated (>= 75 % of rows) by one country.
 
     It is evidence, not proof, so confidence is "medium" and the source says exactly what was seen; a declared
@@ -115,10 +167,14 @@ def currency_from_dominant_country(parquet_path: Path | None, min_share: float =
     """
     if not parquet_path or not Path(parquet_path).is_file():
         return None
+    if monetary_evidence is None:
+        monetary_evidence = _parquet_has_monetary_evidence(parquet_path)
+    if not monetary_evidence:
+        return None
     try:
         import duckdb
 
-        con = duckdb.connect()
+        con = duckdb.connect(config=duckdb_connection_config())
         try:
             columns = [row[0] for row in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{str(parquet_path).replace(chr(39), chr(39) * 2)}')").fetchall()]
             for name in columns:
@@ -150,11 +206,15 @@ def detect_currency(
     declared = os.environ.get("DATAPILOT_CURRENCY", "").strip().upper()
     if declared in KNOWN_CODES:  # the operator knows the dataset's currency even if the file does not say
         return {"code": declared, "locale": KNOWN_CODES[declared], "source": "declared via DATAPILOT_CURRENCY", "confidence": "high"}
+    monetary_evidence = _parquet_has_monetary_evidence(parquet_path) or _profile_has_monetary_evidence(semantic_profiles)
+    excel_currency = currency_from_excel_formats([Path(p) for p in (input_files or [])])
+    if not monetary_evidence and excel_currency is None:
+        return None
     found = infer_currency_metadata(parquet_path, domain_id) if parquet_path else None
     if found:
         found.setdefault("confidence", "high")
         return found
-    found = currency_from_dominant_country(parquet_path)
+    found = currency_from_dominant_country(parquet_path, monetary_evidence=monetary_evidence)
     if found:
         return found
     symbol = ""
@@ -165,17 +225,24 @@ def detect_currency(
     found = detect_symbol_currency(symbol if symbol in SYMBOLS else (symbol if symbol.upper() in KNOWN_CODES else ""))
     if found:
         return found
-    return currency_from_excel_formats([Path(p) for p in (input_files or [])])
+    return excel_currency
 
 
 def dashboard_currency(currency: dict[str, Any] | None = None) -> dict[str, str]:
-    """Resolve the shared dashboard/report currency; configured code wins, USD is the documented fallback."""
+    """Resolve a known currency, preserving currency-neutral units when evidence is absent."""
     import os
 
     configured = os.environ.get("DATAPILOT_CURRENCY", "").strip().upper()
-    code = configured if configured in KNOWN_CODES else str((currency or {}).get("code") or "USD").upper()
-    if code not in KNOWN_CODES:
-        code = "USD"
+    detected = str((currency or {}).get("code") or "").upper()
+    code = configured if configured in KNOWN_CODES else detected if detected in KNOWN_CODES else ""
+    if not code:
+        return {
+            "code": "",
+            "locale": "",
+            "symbol": "",
+            "source": str((currency or {}).get("source") or "currency not identified in source data"),
+            "confidence": str((currency or {}).get("confidence") or "none"),
+        }
     result = {
         "code": code,
         "locale": KNOWN_CODES[code],

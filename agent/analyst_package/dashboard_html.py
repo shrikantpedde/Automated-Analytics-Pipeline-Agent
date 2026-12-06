@@ -17,11 +17,12 @@ import pandas as pd
 
 from .context import PackageContext
 from .dashboard_payload import create_dashboard_payload
-from .engine import fmt_num, fmt_pct, label
+from .engine import as_jsonable, fmt_num, fmt_pct, label
+from .presentation import analytical_dimensions
+from agent.config import duckdb_connection_config
 from agent.insights import strategic_memo_fields
-from src.analytics_guardrails import classify_column_role, is_internal_column
 
-MAX_CUBE_ROWS = 30_000
+MAX_CUBE_ROWS = 12_000
 TOP_VALUES = 12
 
 
@@ -42,19 +43,13 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
     a, fields, df = ctx.analysis, ctx.analysis.fields, ctx.frame
     ts = a.timeseries if isinstance(a.timeseries, dict) else {}
     country = metrics_registry.get("country_shares") or {}
-    dims = [
-        dimension for dimension in fields.dims[:3]
-        if dimension in df.columns
-        and not is_internal_column(str(dimension))
-        and classify_column_role(dimension, df[dimension].dropna().head(100).tolist(), str(df[dimension].dtype))
-        not in {"identifier", "internal_metadata", "free_text", "lifecycle_status"}
-    ]
+    dims = analytical_dimensions(df, list(fields.dims))[:3]
     country_dimension = country.get("dimension")
     if country_dimension in df.columns and country_dimension not in dims:
         dims.insert(0, country_dimension)
     dims = dims[:3]
 
-    connection = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     try:
         schema = connection.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
         type_by_name = {str(row[0]): str(row[1]).upper() for row in schema}
@@ -78,6 +73,11 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
 
         dim_specs: list[tuple[str, list[str]]] = []
         for dimension in dims:
+            distinct, non_null = connection.execute(
+                f"SELECT COUNT(DISTINCT {qi(dimension)}), COUNT({qi(dimension)}) FROM {source}"
+            ).fetchone()
+            if int(distinct or 0) > 500 and non_null and int(distinct) / int(non_null) > 0.5:
+                continue
             dimension_expr = f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
             if country.get("dimension") == dimension and country.get("values"):
                 keep = [str(item.get("label")) for item in country["values"][:TOP_VALUES]]
@@ -215,7 +215,7 @@ def _safe_json(obj: Any) -> str:
         if isinstance(o, (np.floating,)):
             return float(o)
         return str(o)
-    return json.dumps(obj, default=default, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    return json.dumps(as_jsonable(obj), default=default, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 def _clean_num(x: float) -> float:
@@ -233,13 +233,7 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
     f = a.fields
     df = ctx.frame
     ts = a.timeseries
-    dims = [
-        d for d in f.dims[:3]
-        if d in df.columns
-        and not is_internal_column(str(d))
-        and classify_column_role(d, df[d].dropna().head(100).tolist(), str(df[d].dtype))
-        not in {"identifier", "internal_metadata", "free_text", "lifecycle_status"}
-    ]
+    dims = analytical_dimensions(df, list(f.dims))[:3]
     country_dimension = (metrics_registry.get("country_shares") or {}).get("dimension")
     if country_dimension in df.columns and country_dimension not in dims:
         dims.insert(0, country_dimension)

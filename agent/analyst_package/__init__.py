@@ -53,8 +53,9 @@ from agent.semantic_profile import profile_dataset
 from agent.sql_utils import ql
 from src.analytics_guardrails import classify_column_role, is_internal_column
 from agent.insights import build_insights as build_strategic_insights
-from agent.config import Settings
+from agent.config import Settings, duckdb_connection_config
 from .qa_gate import run_qa_audit
+from .presentation import is_high_cardinality
 
 log = logging.getLogger(__name__)
 __all__ = ["build_analyst_package", "impact_effort_lines"]
@@ -89,7 +90,7 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
 )
 
 MAX_ANALYSIS_ROWS = 100_000
-MAX_ANALYSIS_CELLS = 5_000_000
+MAX_ANALYSIS_CELLS = 750_000
 
 _INTERNAL_FIELD_RE = re.compile(r"(?<![A-Za-z0-9])_[A-Za-z0-9][A-Za-z0-9_]*", re.I)
 
@@ -339,7 +340,7 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
         f"read_parquet({ql(str(parquet_path))})" if parquet_path.is_file()
         else f"read_csv_auto({ql(str(path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
     )
-    conn = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+    conn = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     try:
         conn.execute(f"CREATE VIEW _analysis_source AS SELECT * FROM {source_sql}")
         source_rows = int(conn.execute("SELECT COUNT(*) FROM _analysis_source").fetchone()[0])
@@ -455,7 +456,7 @@ def _product_revenue_from_duckdb(
         label_join = " LEFT JOIN label_counts labels ON labels.product_key = top_products.product_key AND labels.label_rank = 1"
         label_expression = "COALESCE(labels.label_value, CAST(top_products.product_key AS VARCHAR))"
 
-    connection = duckdb.connect(database=":memory:", config={"memory_limit": "4GB"})
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     try:
         description_filter = " AND " + (f"{desc_q} IS NOT NULL" if desc_q else "TRUE")
         excluded_filter = []
@@ -668,7 +669,7 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
         written.append("product_revenue.csv")
     if ctx.entity_label_lookups:
         (run_dir / "entity_label_lookups.json").write_text(
-            json.dumps(ctx.entity_label_lookups, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(as_jsonable(ctx.entity_label_lookups), ensure_ascii=False, separators=(",", ":"), allow_nan=False),
             encoding="utf-8",
         )
 
@@ -684,7 +685,8 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
         return list(dict.fromkeys(written + ["category_revenue.csv", "category_performance.csv"]))
 
     has_product_perf = hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty
-    dimension = next((name for name in a.fields.dims if name in frame.columns and name in ctx.safe_columns), None)
+    dimension = next((name for name in a.fields.dims if name in frame.columns and name in ctx.safe_columns and not is_high_cardinality(frame[name], str(name))), None)
+    metric = a.fields.metric if a.fields.metric in frame.columns else None
     is_geo_dim = bool(dimension and re.search(r"country|nation|state|region|city|geo", str(dimension).lower()))
 
     if has_product_perf and (is_geo_dim or not dimension or "category" not in str(dimension).lower()):
@@ -694,7 +696,6 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
         summary["measure_total"] = summary["Total Revenue"]
         summary = summary.sort_values("measure_total", ascending=False, kind="stable").reset_index(drop=True)
     elif dimension:
-        metric = a.fields.metric if a.fields.metric in frame.columns else None
         group_labels = frame[dimension].astype("string").fillna("(Missing)")
         working = frame.assign(_analysis_segment=group_labels)
         grouped = working.groupby("_analysis_segment", dropna=False, sort=False)
@@ -833,7 +834,7 @@ def _verify_package(run_dir: Path) -> VerificationResult:
 
         sql_path = run_dir / "analysis_queries.sql"
         if sql_path.is_file() and sql_path.stat().st_size:
-            connection = duckdb.connect(database=":memory:")
+            connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
             try:
                 parsed = connection.extract_statements(sql_path.read_text(encoding="utf-8"))
                 if not parsed:
@@ -1004,7 +1005,7 @@ def build_analyst_package(
     except Exception as exc:  # the analysis itself failed: nothing else can be built
         log.exception("analyst package: analysis failed")
         status.update(status="failed", warnings=[f"Analysis failed: {type(exc).__name__}: {exc}"])
-        (run_dir / "analyst_package_status.json").write_text(json.dumps(status, indent=2), encoding="utf-8")
+        (run_dir / "analyst_package_status.json").write_text(json.dumps(as_jsonable(status), indent=2, allow_nan=False), encoding="utf-8")
         return status
     if frame is None or frame.empty:
         status.update(status="skipped", warnings=["Analysis table is empty."])
@@ -1030,7 +1031,7 @@ def build_analyst_package(
     from .metrics_registry import apply_country_shares_to_segments
     apply_country_shares_to_segments(ctx.analysis, ctx.metrics_registry)
     (run_dir / "metrics_registry.json").write_text(
-        json.dumps(as_jsonable(ctx.metrics_registry), indent=2, default=str), encoding="utf-8"
+        json.dumps(as_jsonable(ctx.metrics_registry), indent=2, default=str, allow_nan=False), encoding="utf-8"
     )
     status["files"].append("metrics_registry.json")
     ctx.entity_label_lookups = dict(
@@ -1327,7 +1328,7 @@ def build_analyst_package(
                              "statistics": sorted(advanced_metrics["statistic"].dropna().astype(str).unique().tolist()) if "statistic" in advanced_metrics else []},
         "reconciliation": ctx.reconciliation, "issues_by_severity": (ctx.issues["severity"].value_counts().to_dict() if not ctx.issues.empty else {}),
     }
-    guard("analysis_summary.json", lambda: (run_dir / "analysis_summary.json").write_text(json.dumps(as_jsonable(summary), indent=2, default=str), encoding="utf-8"))
+    guard("analysis_summary.json", lambda: (run_dir / "analysis_summary.json").write_text(json.dumps(as_jsonable(summary), indent=2, default=str, allow_nan=False), encoding="utf-8"))
     status["files"].append("analysis_summary.json")
     existing = sorted(p.name for p in run_dir.iterdir() if p.is_file())
     guard("lineage", lambda: (run_dir / "data_lineage.md").write_text(lineage_md(ctx, list(applied_relationships or []), list(input_files or []), existing), encoding="utf-8"))
@@ -1345,7 +1346,7 @@ def build_analyst_package(
             "checks": {},
             "summary": ["QA deferred until the pipeline executive summary is complete"],
         }
-        (run_dir / "qa_audit_report.json").write_text(json.dumps(qa_result, indent=2), encoding="utf-8")
+        (run_dir / "qa_audit_report.json").write_text(json.dumps(as_jsonable(qa_result), indent=2, allow_nan=False), encoding="utf-8")
         status["files"].append("qa_audit_report.json")
         status["warnings"].append("Package QA is pending the pipeline executive summary.")
     else:

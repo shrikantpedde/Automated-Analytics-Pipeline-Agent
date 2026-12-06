@@ -257,12 +257,12 @@ type DashboardPayload = {
     title: string;
     dimension: string | null;
     labels: string[];
-    values: number[];
+    values: Array<number | null>;
     total_value: number;
     kind?: "trend" | "breakdown" | "performers" | "distribution" | "correlation";
     metric_key?: string | null;
     period_grain?: "D" | "W" | "M" | "Q" | "Y";
-    series?: Array<{ key: string; label: string; values: number[] }>;
+    series?: Array<{ key: string; label: string; values: Array<number | null> }>;
     stats?: { min?: number | null; p25?: number | null; median?: number | null; p75?: number | null; max?: number | null; count?: number };
     matrix_columns?: string[];
     matrix_pairs?: Array<{ x: string; y: string; value: number }>;
@@ -283,6 +283,7 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
   const stringArray = (item: unknown): item is string[] => Array.isArray(item) && item.every((entry) => typeof entry === "string");
   const numberArray = (item: unknown): item is number[] => Array.isArray(item) && item.every((entry) => typeof entry === "number" && Number.isFinite(entry));
   const numberOrNull = (item: unknown) => item === null || (typeof item === "number" && Number.isFinite(item));
+  const numberOrNullArray = (item: unknown): item is Array<number | null> => Array.isArray(item) && item.every(numberOrNull);
   const exactKeys = (item: Record<string, unknown>, expected: string[]) =>
     Object.keys(item).sort().join(",") === expected.slice().sort().join(",");
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)
@@ -294,7 +295,7 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
     || !Number.isInteger(metadata.row_count_clean) || Number(metadata.row_count_clean) < 0
     || !Number.isInteger(metadata.cleaned_column_count) || Number(metadata.cleaned_column_count) < 0
     || typeof metadata.data_source !== "string"
-    || typeof metadata.currency_code !== "string" || !/^[A-Z]{3}$/.test(metadata.currency_code)
+    || typeof metadata.currency_code !== "string" || !/^(?:[A-Z]{3})?$/.test(metadata.currency_code)
     || typeof metadata.currency_symbol !== "string"
     || typeof metadata.primary_revenue_label !== "string"
     || !(metadata.primary_revenue_value === null || (typeof metadata.primary_revenue_value === "number" && Number.isFinite(metadata.primary_revenue_value)))
@@ -335,7 +336,7 @@ function isDashboardPayload(value: unknown): value is DashboardPayload {
       && typeof chart.key === "string" && keyPattern.test(chart.key)
       && typeof chart.title === "string"
       && (chart.dimension === null || (typeof chart.dimension === "string" && keyPattern.test(chart.dimension)))
-      && stringArray(chart.labels) && numberArray(chart.values)
+      && stringArray(chart.labels) && numberOrNullArray(chart.values)
       && chart.labels.length === chart.values.length
       && typeof chart.total_value === "number" && Number.isFinite(chart.total_value);
   })) return false;
@@ -466,8 +467,12 @@ const isGenericColumnHeader = (header: string): boolean => {
   return /^column_\d+$/i.test(header) || /^Column\s*\d+$/i.test(header);
 };
 
-function renderInsightHighlights(value: string): ReactNode {
-  return value.split(/((?:R\$\s*|[$€£]\s*)?-?\d[\d,]*(?:\.\d+)?%?)/g).map((part, index) =>
+function renderInsightHighlights(value: string, currencyCode?: string | null): ReactNode {
+  const hasCurrency = /^[A-Z]{3}$/i.test(String(currencyCode || "").trim());
+  const displayValue = hasCurrency ? value : value
+    .replace(/(?:R\$|C\$|A\$|MX\$|S\$|[$€£₹¥])\s*(?=-?\d)/g, "")
+    .replace(/\b(?:USD|BRL|EUR|GBP|INR|JPY|CAD|AUD|CHF|CNY|MXN|SEK|NZD|ZAR)\s+(?=-?\d)/gi, "");
+  return displayValue.split(/((-?\d[\d,]*(?:\.\d+)?%?))/g).map((part, index) =>
     /\d/.test(part) ? <strong key={index}>{part}</strong> : part,
   );
 }
@@ -1491,7 +1496,7 @@ export default function App() {
                   <KpiCard
                     key={card.key}
                     label={card.label.toUpperCase()}
-                    value={formatJoinedKpiDisplay(card)}
+                    value={formatJoinedKpiDisplay(card, run?.currency?.code)}
                     note={card.note || "from the final dataset"}
                     accent={["amber", "blue", "cyan", "purple"][index % 4]}
                   />
@@ -1541,11 +1546,11 @@ export default function App() {
                     <div className="top-insights-heading"><div><span className="eyebrow">EXECUTIVE BRIEF</span><h2>Executive Summary &amp; Key Findings</h2></div><span>{topInsights.length} findings</span></div>
                     <p className="executive-summary-lead">
                       {topInsights[0]
-                        ? renderInsightHighlights(topInsights[0])
+                        ? renderInsightHighlights(topInsights[0], run.currency?.code)
                         : (
                           <>
                             This analysis evaluates <strong>{n(run.rows_kept)}</strong> verified records
-                            {datasetKpiCards[0] ? <> totaling <strong>{formatJoinedKpiDisplay(datasetKpiCards[0])}</strong> in {datasetKpiCards[0].label.toLowerCase()}</> : null}
+                            {datasetKpiCards[0] ? <> totaling <strong>{formatJoinedKpiDisplay(datasetKpiCards[0], run?.currency?.code)}</strong> in {datasetKpiCards[0].label.toLowerCase()}</> : null}
                             {categoryChartData[0] ? <>, with <strong>{categoryChartData[0].name}</strong> leading {categoryChartData[0].dimension.toLowerCase()} at <strong>{categoryChartData[0].share.toFixed(1)}%</strong></> : null}.
                           </>
                         )}
@@ -1553,7 +1558,7 @@ export default function App() {
                     {topInsights.length > 1 ? (
                       <ul>
                         {(showAllInsights ? topInsights.slice(1) : topInsights.slice(1, 5)).map((insight) => (
-                          <li key={insight}>{renderInsightHighlights(insight)}</li>
+                          <li key={insight}>{renderInsightHighlights(insight, run.currency?.code)}</li>
                         ))}
                       </ul>
                     ) : topInsights.length === 1 ? null : (
@@ -1928,6 +1933,16 @@ function AskAiDrawer({ open, onClose, runId, schema }: {
     }));
     return [...collected.values()];
   }, [schema]);
+  const catalogTables = useMemo(() => {
+    const seen = new Set<string>();
+    return (schema?.tables || []).flatMap((table) => {
+      const name = String(table.name || "").trim();
+      const key = name.toLocaleLowerCase();
+      if (!name || key === "final_analytics_dataset" || seen.has(key)) return [];
+      seen.add(key);
+      return [{ name, columnCount: Array.isArray(table.columns) ? table.columns.length : 0 }];
+    });
+  }, [schema]);
   const safeAskColumns = useMemo(() => columns.filter((column) => {
     const normalized = column.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
     const tokens = new Set(normalized.split("_"));
@@ -2006,7 +2021,9 @@ function AskAiDrawer({ open, onClose, runId, schema }: {
     setError("");
     setResponse(null);
     try {
-      const datasetContext = safeAskColumns.length ? `Available business metrics and dimensions: ${safeAskColumns.map((column) => column.name).join(", ")}` : "";
+      const tableContext = catalogTables.length ? `Available source tables: ${catalogTables.slice(0, 25).map((table) => table.name).join(", ")}. ` : "";
+      const columnContext = safeAskColumns.length ? `Available business metrics and dimensions: ${safeAskColumns.map((column) => column.name).join(", ")}` : "";
+      const datasetContext = `${tableContext}${columnContext}`.slice(0, 4000);
       const answer = await api<AskResponse>("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2053,6 +2070,12 @@ function AskAiDrawer({ open, onClose, runId, schema }: {
         {!runId ? <div className="ask-ai-empty">Run an analysis to ask questions about its data.</div> : (
           <>
             <div className="ask-ai-content">
+              <details className="ask-ai-table-catalog">
+                <summary>Available tables ({catalogTables.length})</summary>
+                {catalogTables.length ? (
+                  <ul>{catalogTables.map((table) => <li key={table.name}><span>{table.name}</span><small>{table.columnCount} fields</small></li>)}</ul>
+                ) : <p>No source-table catalog is available yet.</p>}
+              </details>
               {!response && !busy && <div className="ask-ai-starters"><h3>Start with a dataset question</h3>{starters.length ? starters.map((prompt) => <button key={prompt} type="button" onClick={() => selectStarter(prompt)}>{prompt}<ArrowRight size={13} /></button>) : <p>Dataset columns are still loading. You can enter a question below.</p>}</div>}
               {busy && <div className="ask-ai-loading" role="status"><LoaderCircle size={18} className="spin" /><div><strong>Analyzing the active dataset</strong><span>Computing DuckDB evidence and preparing a cited answer…</span></div><i /><i /><i /></div>}
               {error && <div className="ask-ai-error" role="alert"><AlertCircle size={15} /><span>{error}</span></div>}
@@ -2100,7 +2123,9 @@ function formatBridgeCurrency(value: number | string, code: string, symbol: stri
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return String(value);
   const amount = Math.abs(parsed).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return `${parsed < 0 ? "−" : ""}${symbol || code}${amount}`;
+  const normalizedCode = code.trim().toUpperCase();
+  const currencyPrefix = /^[A-Z]{3}$/.test(normalizedCode) ? symbol || normalizedCode : "";
+  return `${parsed < 0 ? "−" : ""}${currencyPrefix}${amount}`;
 }
 
 function formatAnalyticValue(value: number, unit = "") {
@@ -2114,11 +2139,16 @@ function formatAnalyticValue(value: number, unit = "") {
   return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
 }
 
-function formatJoinedKpiDisplay(item: JoinedKpi): string {
+function formatJoinedKpiDisplay(item: JoinedKpi, currencyCode?: string | null): string {
   const display = String(item.display || "").trim();
   const financial = /revenue|gmv|sales|amount|payment|price|freight|profit|cost|metric_total|average.*order/i.test(`${item.key} ${item.label} ${item.note || ""}`);
-  if (!financial || /[^\d,.+\-\s]/.test(display)) return display;
-  const value = Number(display.replaceAll(",", ""));
+  if (!financial) return display;
+  const hasCurrency = /^[A-Z]{3}$/i.test(String(currencyCode || "").trim());
+  const numericDisplay = hasCurrency ? display : display
+    .replace(/^(?:R\$|C\$|A\$|MX\$|S\$|[$€£₹¥]|(?:USD|BRL|EUR|GBP|INR|JPY|CAD|AUD|CHF|CNY|MXN|SEK|NZD|ZAR))\s*/i, "")
+    .trim();
+  if (/[^\d,.+\-\s]/.test(numericDisplay)) return display;
+  const value = Number(numericDisplay.replaceAll(",", ""));
   if (!Number.isFinite(value)) return display;
   return new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 }
@@ -2190,7 +2220,7 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
       && !isUnavailableProfitMetric(item.label)
       && !kpis.some((kpi) => normalizeKpiLabel(kpi.label) === normalizeKpiLabel(item.label)),
   ).slice(0, 2);
-  joinedKpis.forEach((item) => kpis.push({ label: item.label, value: formatJoinedKpiDisplay(item), subtitle: item.note || "Dataset metric" }));
+  joinedKpis.forEach((item) => kpis.push({ label: item.label, value: formatJoinedKpiDisplay(item, run.currency?.code), subtitle: item.note || "Dataset metric" }));
   summaryKpis.forEach((item) => {
     if (kpis.length >= 6) return;
     const label = String(item.name || item.label || item.metric || "").trim();
@@ -2430,7 +2460,7 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
       <section className="dashboard-insights-section">
         <div className="dashboard-section-title"><div><span className="eyebrow">DECISION SUPPORT</span><h2>Actionable Insights &amp; Quantified Follow-ups</h2></div><span>{insights.length} executive findings</span></div>
         {insights.length ? <div className="dashboard-insight-grid">{insights.map((item) => <article className={`dashboard-insight-card insight-${item.tag.toLowerCase()}`} key={`${item.tag}-${item.finding}`}>
-          <span className="dashboard-insight-tag">[{item.tag}]</span><p className="dashboard-insight-finding">{renderInsightHighlights(item.finding)}</p>{item.recommendation && <p className="dashboard-insight-action"><strong>Recommended action</strong>{item.recommendation}</p>}
+          <span className="dashboard-insight-tag">[{item.tag}]</span><p className="dashboard-insight-finding">{renderInsightHighlights(item.finding, run.currency?.code)}</p>{item.recommendation && <p className="dashboard-insight-action"><strong>Recommended action</strong>{item.recommendation}</p>}
         </article>)}</div> : <div className="dashboard-insights-empty">No validated risk, opportunity, performance, or anomaly findings are available for this run.</div>}
       </section>
     </section>
@@ -2573,7 +2603,7 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
     if (!chartHasContext(chart)) {
       return {
         labels: chart.labels,
-        values: chart.values,
+        values: chart.values.filter((value): value is number => value !== null),
         stats: chart.stats || {},
       };
     }
@@ -2679,7 +2709,8 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
 
   const renderTrend = (chart: DashboardPayload["charts"][number]) => {
     const trend = trendSeriesFor(chart);
-    const values = trend.series.flatMap((series) => series.values).filter(Number.isFinite);
+    const values = trend.series.flatMap((series) => series.values)
+      .filter((value): value is number => value !== null && Number.isFinite(value));
     if (!trend.labels.length || !values.length) {
       return <p className="dashboard-chart-empty">No date-based measure is available for this run.</p>;
     }
@@ -2694,11 +2725,29 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
         {[0, 1, 2, 3].map((step) => <line key={step} x1="48" x2="620" y1={45 + step * 60} y2={45 + step * 60} stroke="var(--border-subtle)" strokeDasharray="3 5" />)}
         {trend.series.map((series, seriesIndex) => {
           const color = colors[seriesIndex % colors.length];
-          const points = series.values.map((value, index) => `${x(index)},${y(value)}`);
+          const segments: Array<Array<{ index: number; point: string }>> = [];
+          let segment: Array<{ index: number; point: string }> = [];
+          series.values.forEach((value, index) => {
+            if (value === null || !Number.isFinite(value)) {
+              if (segment.length) segments.push(segment);
+              segment = [];
+              return;
+            }
+            segment.push({ index, point: `${x(index)},${y(value)}` });
+          });
+          if (segment.length) segments.push(segment);
           return <g key={series.key}>
-            {seriesIndex === 0 && <path d={`M ${x(0)} 225 L ${points.join(" L ")} L ${x(trend.labels.length - 1)} 225 Z`} fill={color} opacity=".10" />}
-            <path d={`M ${points.join(" L ")}`} fill="none" stroke={color} strokeWidth="3" strokeLinejoin="round" />
+            {segments.map((points, index) => {
+              const line = points.map((item) => item.point).join(" L ");
+              const start = points[0].index;
+              const end = points[points.length - 1].index;
+              return <g key={`${series.key}-segment-${index}`}>
+                {seriesIndex === 0 && points.length > 1 && <path d={`M ${line} L ${x(end)} 225 L ${x(start)} 225 Z`} fill={color} opacity=".10" />}
+                <path d={`M ${line}`} fill="none" stroke={color} strokeWidth="3" strokeLinejoin="round" />
+              </g>;
+            })}
             {series.values.map((value, index) => {
+              if (value === null || !Number.isFinite(value)) return null;
               const label = trend.labels[index];
               return <g key={`${series.key}-${label}`} role="button" tabIndex={0}
                 aria-pressed={yearFilter === periodKey(label, chart.period_grain).slice(0, 4)}
@@ -3245,6 +3294,11 @@ function PreviewPanel({
   pageSize: number;
   setPageSize: (value: number) => void;
 }) {
+  const pageCount = preview?.page_count || 1;
+  const shownPage = preview?.page || page;
+  const [pageInput, setPageInput] = useState(String(page));
+  useEffect(() => setPageInput(String(page)), [page]);
+
   if (!files.length) {
     return (
       <Card className="panel">
@@ -3252,11 +3306,6 @@ function PreviewPanel({
       </Card>
     );
   }
-
-  const pageCount = preview?.page_count || 1;
-  const shownPage = preview?.page || page;
-  const [pageInput, setPageInput] = useState(String(page));
-  useEffect(() => setPageInput(String(page)), [page]);
 
   const goToPage = () => {
     const requested = Number(pageInput);

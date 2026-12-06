@@ -20,11 +20,13 @@ import re
 from itertools import combinations
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair, is_internal_column, verified_primary_metric
+from .presentation import is_high_cardinality
 
 try:  # scipy is a declared dependency, but never let a stats failure kill the package
     from scipy import stats as sps
@@ -1685,6 +1687,9 @@ def analyze(
     ts = build_timeseries(df, f)
     segs = []
     for dim in f.dims[:3]:
+        if is_high_cardinality(df[dim], str(dim)):
+            notes.append(f"Segment analysis for {dim} was skipped because it has high cardinality.")
+            continue
         if classify_column_role(dim, df[dim].dropna().head(100).tolist(), str(df[dim].dtype)) == "lifecycle_status":
             notes.append(f"Segment concentration/recommendations for {dim} were suppressed because it is a lifecycle status field.")
             continue
@@ -1696,6 +1701,7 @@ def analyze(
     eligible_dims = [
         dim for dim in f.dims
         if classify_column_role(dim, df[dim].dropna().head(100).tolist(), str(df[dim].dtype)) != "lifecycle_status"
+        and not is_high_cardinality(df[dim], str(dim))
     ]
     cross = None
     if f.metric and len(eligible_dims) >= 2:
@@ -2376,12 +2382,23 @@ def impact_effort_lines(recs: list[dict[str, Any]]) -> list[str]:
 
 def as_jsonable(obj: Any) -> Any:
     """Convert numpy/pandas containers to plain JSON types (used for analysis_summary.json)."""
+    if obj is pd.NA or obj is pd.NaT:
+        return None
+    if isinstance(obj, Decimal):
+        number = float(obj)
+        return number if math.isfinite(number) else None
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
     if isinstance(obj, (np.integer,)):
         return int(obj)
     if isinstance(obj, (np.floating, float)):
         return None if not math.isfinite(float(obj)) else float(obj)
     if isinstance(obj, (pd.Timestamp, datetime)):
         return obj.isoformat()
+    if isinstance(obj, np.datetime64):
+        return None if np.isnat(obj) else pd.Timestamp(obj).isoformat()
+    if isinstance(obj, np.ndarray):
+        return as_jsonable(obj.tolist())
     if isinstance(obj, pd.Period):
         return str(obj)
     if isinstance(obj, pd.DataFrame):

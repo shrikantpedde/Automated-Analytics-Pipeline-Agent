@@ -20,6 +20,12 @@ services:
       - key: DATAPILOT_EXCEL_CACHE_MAX_BYTES
         value: "134217728"
       - key: DUCKDB_MEMORY_LIMIT
-        value: 160MB
+        value: 256MB
       - key: DUCKDB_TEMP_DIRECTORY
         value: /app/work/duckdb_tmp
+      - key: DATAPILOT_REQUIRE_WEB_AUTH
+        value: "1"
+      - key: DATAPILOT_WEB_AUTH_USER
+        sync: false
+      - key: DATAPILOT_WEB_AUTH_PASSWORD_HASH
+        sync: false
