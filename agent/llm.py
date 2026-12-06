@@ -288,6 +288,30 @@ def _provider(settings: Settings) -> Provider:
     raise ValueError(f"No provider is configured for {settings.llm_provider!r}.")
 
 
+def _settings_for_candidate(settings: Settings, candidate: Any) -> Settings:
+    """Build provider settings for one key/model without exposing key material."""
+    updates: dict[str, Any] = {"llm_model": candidate.model}
+    if candidate.provider == "groq":
+        updates.update(
+            llm_provider="groq",
+            groq_api_key=candidate.api_key,
+            groq_base_url=candidate.base_url,
+            groq_model=candidate.model,
+        )
+    elif candidate.provider == "gemini":
+        updates.update(llm_provider="gemini", gemini_api_key=candidate.api_key)
+    elif candidate.provider == "openai":
+        updates.update(llm_provider="openai", openai_api_key=candidate.api_key)
+    else:
+        # OpenRouter, NVIDIA, and Cloudflare expose OpenAI-compatible APIs.
+        updates.update(
+            llm_provider="openai-compatible",
+            llm_api_key=candidate.api_key,
+            llm_base_url=candidate.base_url,
+        )
+    return settings.model_copy(update=updates)
+
+
 class LLMConfigurationError(ValueError):
     """Raised when an interactive answer cannot be generated with current settings."""
 
@@ -334,18 +358,9 @@ def _upstream_status_code(exception: Exception) -> int | None:
 
 def _upstream_reason(exception: Exception, settings: Settings) -> str:
     reason = str(getattr(exception, "message", "") or exception).strip()
-    for secret in (
-        settings.gemini_api_key,
-        settings.openai_api_key,
-        settings.anthropic_api_key,
-        settings.groq_api_key,
-        settings.nvidia_api_key,
-        settings.cloudflare_api_key,
-        settings.openrouter_api_key,
-        settings.llm_api_key,
-    ):
-        if secret:
-            reason = reason.replace(secret, "[redacted]")
+    from .llm_router import redact_provider_secrets
+
+    reason = redact_provider_secrets(reason, settings)
     return reason[:1200] or type(exception).__name__
 
 
@@ -353,8 +368,10 @@ def _classified_upstream_error(
     exception: Exception,
     settings: Settings,
     attempts: list[dict[str, Any]],
+    *,
+    provider: str | None = None,
 ) -> LLMUpstreamError:
-    provider = settings.llm_provider
+    provider = provider or settings.llm_provider
     status_code = _upstream_status_code(exception)
     reason = _upstream_reason(exception, settings)
     status_label = None
@@ -1495,20 +1512,7 @@ def summarize_facts(
         for candidate in candidates:
             if provider_model_cooling(candidate):
                 continue
-            updates: dict[str, Any] = {"llm_model": candidate.model}
-            if candidate.provider == "groq":
-                updates.update(llm_provider="groq", groq_api_key=candidate.api_key, groq_model=candidate.model)
-            elif candidate.provider == "gemini":
-                updates.update(llm_provider="gemini", gemini_api_key=candidate.api_key)
-            elif candidate.provider == "openai":
-                updates.update(llm_provider="openai", openai_api_key=candidate.api_key)
-            else:  # OpenRouter uses the OpenAI-compatible chat-completions API.
-                updates.update(
-                    llm_provider="openai-compatible",
-                    llm_api_key=candidate.api_key,
-                    llm_base_url=candidate.base_url,
-                )
-            candidate_settings = settings.model_copy(update=updates)
+            candidate_settings = _settings_for_candidate(settings, candidate)
             try:
                 client = _provider(candidate_settings)
                 raw_text = _strip_think_blocks(_generate(client, system_prompt, user_prompt, candidate.model))
@@ -1527,10 +1531,16 @@ def summarize_facts(
                     continue
                 validated = _parse_strategic_response(raw_text)
                 structured = [item.model_dump(mode="json") for item in validated.insights]
-                logger.info("Pipeline LLM provider selected: %s:%s", candidate.provider, candidate.model)
+                logger.info(
+                    "Pipeline LLM provider selected: %s:%s key #%s/%s",
+                    candidate.provider,
+                    candidate.model,
+                    candidate.key_index,
+                    candidate.key_count,
+                )
                 return LLMResponse(
                     text=json.dumps({"insights": structured}, ensure_ascii=False),
-                    provider=client.name,
+                    provider=candidate.provider,
                     status="ok",
                     structured_insights=structured,
                 )
@@ -1540,13 +1550,12 @@ def summarize_facts(
                 except Exception:
                     cooldown_seconds = 0
                 reason = _upstream_reason(exc, settings)
-                for configured in (candidate.api_key,):
-                    if configured:
-                        reason = reason.replace(configured, "[redacted]")
                 logger.debug(
-                    "Pipeline LLM attempt %s:%s failed (cooldown=%ss): %s",
+                    "Pipeline LLM attempt %s:%s key #%s/%s failed (cooldown=%ss): %s",
                     candidate.provider,
                     candidate.model,
+                    candidate.key_index,
+                    candidate.key_count,
                     int(cooldown_seconds),
                     reason[:500],
                 )
@@ -1685,8 +1694,134 @@ def answer_dataset_question(
     7. Return JSON only: {"answer": "...", "citations": ["E1", "E2"], "model": "..."}"""
 
     provider_name = settings.llm_provider
+
+    from .llm_router import (
+        _failover_reason,
+        _provider_status,
+        cool_provider_candidate,
+        provider_model_candidates,
+        provider_model_cooling,
+        redact_provider_secrets,
+        should_failover_provider_error,
+    )
+
+    candidates = provider_model_candidates(settings) if provider_name in {
+        "disabled", "openai", "groq", "gemini", "openrouter", "nvidia", "cloudflare",
+    } else []
     if provider_name == "disabled":
-        raise LLMConfigurationError("LLM provider is disabled")
+        if not candidates:
+            raise LLMConfigurationError("LLM provider is disabled")
+        provider_name = candidates[0].provider
+    if candidates and not (settings.llm_provider_order.strip() or os.getenv("LLM_PROVIDER_ORDER", "").strip()):
+        model_list_field = f"{provider_name}_models"
+        if not str(getattr(settings, model_list_field, "") or "").strip():
+            preferred_model = (
+                settings.groq_model.strip()
+                if provider_name == "groq"
+                else settings.llm_model.strip()
+            )
+            preferred = [
+                candidate for candidate in candidates
+                if candidate.provider == provider_name and candidate.model == preferred_model
+            ]
+            if preferred:
+                candidates = [*preferred, *(candidate for candidate in candidates if candidate not in preferred)]
+    if candidates:
+        attempts: list[dict[str, Any]] = []
+        last_error: Exception | None = None
+        last_provider = provider_name
+        for candidate in candidates:
+            if provider_model_cooling(candidate):
+                continue
+            last_provider = candidate.provider
+            try:
+                candidate_settings = _settings_for_candidate(settings, candidate)
+                client = _provider(candidate_settings)
+                raw_text = _strip_think_blocks(
+                    _generate_ask_answer(client, system_prompt, user_prompt, candidate.model)
+                )
+                if not raw_text:
+                    raise ValueError("Empty response from LLM")
+                response_data = json.loads(raw_text)
+                if not isinstance(response_data, dict):
+                    raise ValueError("LLM response must be a JSON object")
+                answer = response_data.get("answer", "")
+                citations = response_data.get("citations", [])
+                if not isinstance(answer, str) or not answer.strip():
+                    raise ValueError("LLM response did not contain an answer")
+                if not citations:
+                    citations = list(dict.fromkeys(re.findall(r"(E\d+)", answer)))
+                rejected_tokens = unverified_numeric_claims(answer, facts, question=question)
+                if rejected_tokens:
+                    raise NumericClaimVerificationError(rejected_tokens)
+                logger.info(
+                    "Ask AI answer provider selected: %s:%s key #%s/%s (failover_count=%s)",
+                    candidate.provider,
+                    candidate.model,
+                    candidate.key_index,
+                    candidate.key_count,
+                    len(attempts),
+                )
+                return {
+                    "answer": answer,
+                    "citations": citations,
+                    "model": candidate.model,
+                    "provider": candidate.provider,
+                    "active_key_index": candidate.key_index,
+                    "active_key_count": candidate.key_count,
+                    "failover_reason": attempts[-1]["failure_reason"] if attempts else None,
+                    "routing_diagnostics": {
+                        "provider": candidate.provider,
+                        "model": candidate.model,
+                        "key_index": candidate.key_index,
+                        "key_count": candidate.key_count,
+                        "failover_count": len(attempts),
+                        "failover_reason": attempts[-1]["failure_reason"] if attempts else None,
+                    },
+                }
+            except NumericClaimVerificationError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                status_code = _provider_status(exc)
+                cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
+                failure_reason = _failover_reason(status_code, exc)
+                safe_reason = redact_provider_secrets(str(exc), settings)
+                attempts.append({
+                    "provider": candidate.provider,
+                    "model": candidate.model,
+                    "key_index": candidate.key_index,
+                    "key_count": candidate.key_count,
+                    "status_code": status_code,
+                    "failure_reason": failure_reason,
+                    "reason": safe_reason[:500],
+                })
+                logger.debug(
+                    "Ask AI answer provider %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
+                    candidate.provider,
+                    candidate.model,
+                    candidate.key_index,
+                    candidate.key_count,
+                    failure_reason,
+                    int(cooldown_seconds),
+                    safe_reason[:500],
+                )
+                if not should_failover_provider_error(exc):
+                    break
+        if last_error is not None:
+            raise _classified_upstream_error(last_error, settings, attempts, provider=last_provider)
+        raise LLMUpstreamError(
+            "llm_provider_unavailable",
+            "All configured LLM provider candidates are cooling down.",
+            provider_name,
+            attempts=[{
+                "provider": candidate.provider,
+                "model": candidate.model,
+                "key_index": candidate.key_index,
+                "key_count": candidate.key_count,
+                "failure_reason": "cooldown_active",
+            } for candidate in candidates],
+        )
 
     model = (
         settings.groq_model.strip() or settings.llm_model.strip()
@@ -1695,47 +1830,31 @@ def answer_dataset_question(
     )
     if not model and not (provider_name == "groq" and settings.groq_model.strip()):
         raise LLMConfigurationError(f"LLM model not configured for {provider_name}")
-
     try:
         client = _provider(settings)
     except Exception as exc:
-        raise LLMConfigurationError(f"Provider initialization failed: {exc}")
-
-    # For Gemini, normalize model name
-    if provider_name == "gemini" and model != "gemini-3.8-flash":
-        model = "gemini-3.8-flash"
+        raise LLMConfigurationError(f"Provider initialization failed: {exc}") from exc
 
     try:
-        raw_text = _generate_ask_answer(client, system_prompt, user_prompt, model)
+        raw_text = _strip_think_blocks(_generate_ask_answer(client, system_prompt, user_prompt, model))
         if not raw_text:
             raise ValueError("Empty response from LLM")
-
-        # Parse JSON response
         response_data = json.loads(raw_text)
+        if not isinstance(response_data, dict):
+            raise ValueError("LLM response must be a JSON object")
         answer = response_data.get("answer", "")
         citations = response_data.get("citations", [])
-
-        # Extract citations from answer text if not provided in JSON (backward compat)
         if not citations:
             citations = list(dict.fromkeys(re.findall(r"(E\d+)", answer)))
-
-        # Verify numeric claims
         rejected_tokens = unverified_numeric_claims(answer, facts, question=question)
         if rejected_tokens:
             raise NumericClaimVerificationError(rejected_tokens)
-
-        return {
-            "answer": answer,
-            "citations": citations,
-            "model": model,
-            "provider": client.name,
-        }
-    except json.JSONDecodeError:
-        raise ValueError("LLM response is not valid JSON")
+        return {"answer": answer, "citations": citations, "model": model, "provider": client.name}
+    except json.JSONDecodeError as exc:
+        raise ValueError("LLM response is not valid JSON") from exc
     except NumericClaimVerificationError:
         raise
     except LLMUpstreamError:
         raise
     except Exception as exc:
-        # Classify upstream error based on status code
-        raise _classified_upstream_error(exc, settings, [{"model": model, "error": str(exc)}])
+        raise _classified_upstream_error(exc, settings, [{"model": model, "error": _upstream_reason(exc, settings)}]) from exc

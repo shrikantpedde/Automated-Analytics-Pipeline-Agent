@@ -61,6 +61,8 @@ class ProviderCredential:
     provider: str
     api_key: str = field(repr=False)
     base_url: str = ""
+    key_index: int = 1
+    key_count: int = 1
 
     @property
     def key_hash(self) -> str:
@@ -73,6 +75,8 @@ class ProviderModelCandidate:
     api_key: str = field(repr=False)
     model: str
     base_url: str = ""
+    key_index: int = 1
+    key_count: int = 1
 
     @property
     def key_hash(self) -> str:
@@ -87,6 +91,18 @@ _PROVIDER_KEY_FIELDS = {
     "nvidia": ("NVIDIA_API_KEYS", "NVIDIA_API_KEY", "nvidia_api_keys", "nvidia_api_key"),
     "cloudflare": ("CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY", "cloudflare_api_keys", "cloudflare_api_key"),
 }
+_PROVIDER_NUMBERED_KEY_ENV = {
+    provider: tuple(f"{name.removesuffix('S')}_{index}" for index in range(1, 33))
+    for provider, (plural, _singular, _plural_setting, _singular_setting) in _PROVIDER_KEY_FIELDS.items()
+    for name in (plural,)
+}
+_PROVIDER_MODEL_FIELDS = {
+    "groq": ("GROQ_MODELS", "groq_models"),
+    "gemini": ("GEMINI_MODELS", "gemini_models"),
+    "openrouter": ("OPENROUTER_MODELS", "openrouter_models"),
+    "openai": ("OPENAI_MODELS", "openai_models"),
+}
+_SUPPORTED_PROVIDER_ORDER = tuple(_PROVIDER_KEY_FIELDS)
 _PROVIDER_ORDER = ("groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai")
 _COOLDOWN_LOCK = threading.RLock()
 _PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
@@ -103,42 +119,50 @@ def _split_api_keys(value: Any) -> list[str]:
     ))
 
 
+def _provider_order(settings: Settings, environ: Mapping[str, str]) -> list[str]:
+    preferred = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
+    configured = str(environ.get("LLM_PROVIDER_ORDER", "") or getattr(settings, "llm_provider_order", "") or "")
+    explicit = [item.strip().casefold() for item in re.split(r"[,\r\n]+", configured) if item.strip()]
+    ordered = [provider for provider in explicit if provider in _SUPPORTED_PROVIDER_ORDER]
+    if not ordered:
+        ordered = ([preferred] if preferred in _PROVIDER_KEY_FIELDS else [])
+    return list(dict.fromkeys([*ordered, *(provider for provider in _PROVIDER_ORDER if provider not in ordered)]))
+
+
 def configured_provider_credentials(
     settings: Settings,
     environ: Mapping[str, str] | None = None,
 ) -> list[ProviderCredential]:
     """Discover every configured supported provider/key pair without logging secrets."""
     env = os.environ if environ is None else environ
-    preferred = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
-    order = ([preferred] if preferred in _PROVIDER_KEY_FIELDS else []) + [
-        provider for provider in _PROVIDER_ORDER if provider != preferred
-    ]
     result: list[ProviderCredential] = []
-    for provider in order:
+    for provider in _provider_order(settings, env):
         plural_env, singular_env, plural_setting, singular_setting = _PROVIDER_KEY_FIELDS[provider]
         fields_set = getattr(settings, "model_fields_set", set())
         plural_value = str(getattr(settings, plural_setting, "") or "").strip()
         singular_value = str(getattr(settings, singular_setting, "") or "").strip()
-        plural_keys = _split_api_keys(env.get(plural_env, "") or plural_value)
-        if plural_keys:
-            keys = plural_keys
-        elif singular_setting in fields_set:
-            # An explicit empty value disables this provider even if another
-            # ambient singleton key exists in the process environment.
-            keys = _split_api_keys(singular_value)
-        else:
-            keys = _split_api_keys(singular_value)
-            keys.extend(_split_api_keys(env.get(singular_env, "")))
-        seen: set[str] = set()
+        keys = _split_api_keys(env.get(plural_env, "") or plural_value)
+        if not (singular_setting in fields_set and not singular_value):
+            keys.extend(_split_api_keys(singular_value))
+            if singular_setting not in fields_set:
+                keys.extend(_split_api_keys(env.get(singular_env, "")))
+        numbered_names = _PROVIDER_NUMBERED_KEY_ENV[provider]
+        for index, env_name in enumerate(numbered_names, start=1):
+            setting_name = f"{provider}_{'api_key' if provider != 'cloudflare' else 'api_key'}_{index}"
+            setting_value = getattr(settings, setting_name, "")
+            keys.extend(_split_api_keys(env.get(env_name, "") or setting_value))
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            continue
+        available_keys: list[str] = []
         for key in keys:
-            if key in seen:
-                continue
-            seen.add(key)
             if provider == "cloudflare":
                 account_id = str(env.get("CLOUDFLARE_ACCOUNT_ID", "") or settings.cloudflare_account_id).strip()
                 if not account_id:
                     logger.debug("Skipping Cloudflare key candidate because CLOUDFLARE_ACCOUNT_ID is not configured.")
                     continue
+            available_keys.append(key)
+        for key_index, key in enumerate(available_keys, start=1):
             if provider == "groq":
                 base_url = str(getattr(settings, "groq_base_url", "") or "https://api.groq.com/openai/v1")
             elif provider == "openrouter":
@@ -152,7 +176,13 @@ def configured_provider_credentials(
                 base_url = base_url.replace("{account_id}", account_id)
             else:
                 base_url = env.get("GEMINI_BASE_URL", settings.gemini_base_url)
-            result.append(ProviderCredential(provider=provider, api_key=key, base_url=base_url.rstrip("/")))
+            result.append(ProviderCredential(
+                provider=provider,
+                api_key=key,
+                base_url=base_url.rstrip("/"),
+                key_index=key_index,
+                key_count=len(available_keys),
+            ))
     return result
 
 
@@ -184,6 +214,10 @@ def provider_models(
             preferred = str(getattr(settings, "groq_model", "") or "").strip()
     elif provider in {"openai", "gemini", "openrouter"} and "llm_model" in fields_set and settings.llm_provider == provider:
         preferred = str(settings.llm_model or "").strip()
+    configured_env, configured_setting = _PROVIDER_MODEL_FIELDS.get(provider, ("", ""))
+    configured = _split_api_keys(env.get(configured_env, "") or getattr(settings, configured_setting, "")) if configured_env else []
+    if configured:
+        return tuple(configured)
     pool = PROVIDER_MODEL_POOLS[provider]
     return tuple(dict.fromkeys([*pool, *([preferred] if preferred else [])]))
 
@@ -253,15 +287,23 @@ def provider_model_candidates(
     environ: Mapping[str, str] | None = None,
 ) -> list[ProviderModelCandidate]:
     """Expand discovered credentials into deterministic provider/key/model attempts."""
+    credentials = configured_provider_credentials(settings, environ)
+    credentials_by_provider: dict[str, list[ProviderCredential]] = {}
+    for credential in credentials:
+        credentials_by_provider.setdefault(credential.provider, []).append(credential)
     candidates: list[ProviderModelCandidate] = []
-    for credential in configured_provider_credentials(settings, environ):
-        for model in provider_models(credential.provider, settings, environ, credential=credential):
-            candidates.append(ProviderModelCandidate(
-                provider=credential.provider,
-                api_key=credential.api_key,
-                model=model,
-                base_url=credential.base_url,
-            ))
+    for provider, provider_credentials in credentials_by_provider.items():
+        models = provider_models(provider, settings, environ, credential=provider_credentials[0])
+        for model in models:
+            for credential in provider_credentials:
+                candidates.append(ProviderModelCandidate(
+                    provider=credential.provider,
+                    api_key=credential.api_key,
+                    model=model,
+                    base_url=credential.base_url,
+                    key_index=credential.key_index,
+                    key_count=credential.key_count,
+                ))
     return candidates
 
 
@@ -293,8 +335,15 @@ def _provider_cooldown_policy(error: Exception, settings: Settings) -> tuple[flo
     message = str(error).casefold()
     if status == 429:
         quota = any(term in message for term in ("tokens per day", "tpd", "daily", "quota", "resource exhausted"))
-        seconds = settings.llm_cooldown_quota_seconds if quota else settings.llm_cooldown_rate_limit_seconds
-        return float(seconds), quota
+        configured_rate_cooldown = getattr(settings, "llm_rate_limit_cooldown_seconds", None)
+        seconds = (
+            settings.llm_cooldown_quota_seconds
+            if quota and any(term in message for term in ("tokens per day", "tpd", "daily", "quota"))
+            else configured_rate_cooldown
+            if configured_rate_cooldown is not None
+            else settings.llm_cooldown_rate_limit_seconds
+        )
+        return float(seconds), False
     if status in {401, 403}:
         return float(settings.llm_cooldown_auth_seconds), True
     if status in {404, 410}:
@@ -951,10 +1000,8 @@ async def generate_readonly_sql(
         return {"sql": None, "provider": "unconfigured", "model": None}
 
     attempts: list[dict[str, Any]] = []
-    blocked_credentials: set[tuple[str, str]] = set()
     for candidate in candidates:
-        credential_identity = (candidate.provider, candidate.key_hash)
-        if credential_identity in blocked_credentials:
+        if provider_model_cooling(candidate):
             continue
         try:
             if candidate.provider == "groq":
@@ -986,23 +1033,38 @@ async def generate_readonly_sql(
                 "sql": sql,
                 "provider": candidate.provider,
                 "model": used_model,
+                "routing_diagnostics": {
+                    "key_index": candidate.key_index,
+                    "key_count": candidate.key_count,
+                    "failover_count": len(attempts),
+                    "failover_reason": attempts[-1]["failure_reason"] if attempts else None,
+                },
                 **(metadata if isinstance(metadata, dict) else {}),
             }
         except Exception as exc:
             status_code = _provider_status(exc)
-            err_low = str(exc).casefold()
-            safe_reason = str(exc)
-            if candidate.api_key:
-                safe_reason = safe_reason.replace(candidate.api_key, "[redacted]")
+            cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
+            safe_reason = redact_provider_secrets(str(exc), settings)
+            failure_reason = _failover_reason(status_code, exc)
             attempts.append({
                 "provider": candidate.provider,
                 "model": candidate.model,
+                "key_index": candidate.key_index,
+                "key_count": candidate.key_count,
                 "status_code": status_code,
+                "failure_reason": failure_reason,
                 "reason": safe_reason[:500],
             })
-            logger.debug("%s SQL-generation attempt for %s failed: %s", candidate.provider, candidate.model, safe_reason[:500])
-            if status_code in {401, 403} or (status_code == 429 and ("tokens per day" in err_low or "tpd" in err_low or "daily" in err_low)):
-                blocked_credentials.add(credential_identity)
+            logger.debug(
+                "SQL-generation attempt %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
+                candidate.provider,
+                candidate.model,
+                candidate.key_index,
+                candidate.key_count,
+                failure_reason,
+                int(cooldown_seconds),
+                safe_reason[:500],
+            )
     raise ChatProviderError("Configured providers could not generate a valid analytical query.", attempts)
 
 
@@ -1751,11 +1813,69 @@ def deterministic_local_answer(question: str, context_json: str) -> str | None:
 def _provider_status(exc: Exception) -> int | None:
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code
-    value = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    for attribute in ("status_code", "code", "status"):
+        value = getattr(exc, attribute, None)
+        if value is None:
+            continue
+        for candidate in (value, getattr(value, "value", None)):
+            try:
+                if candidate is not None:
+                    return int(candidate)
+            except (TypeError, ValueError):
+                continue
+    details = " ".join((type(exc).__name__, str(exc), str(getattr(exc, "code", "")), str(getattr(exc, "status", "")))).casefold()
+    normalized = re.sub(r"[^a-z0-9]+", "", details)
+    if any(token in normalized for token in ("resourcelimitexceeded", "resourceexhausted", "quotaexceeded", "ratelimiterror", "toomanyrequests")):
+        return 429
+    if any(token in normalized for token in ("overloaded", "serviceunavailable", "temporarilyunavailable")):
+        return 503
+    if "unauthorized" in normalized:
+        return 401
+    if "permissiondenied" in normalized or "forbidden" in normalized:
+        return 403
+    match = re.search(r"\bHTTP\s+(\d{3})\b", details, re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def redact_provider_secrets(
+    message: str,
+    settings: Settings,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Remove every configured provider credential before logging or returning an error."""
+    secrets = [credential.api_key for credential in configured_provider_credentials(settings, environ)]
+    secrets.extend(str(getattr(settings, name, "") or "").strip() for name in (
+        "llm_api_key", "anthropic_api_key",
+    ))
+    safe = str(message)
+    for secret in sorted({item for item in secrets if item and item != "local"}, key=len, reverse=True):
+        safe = safe.replace(secret, "[redacted]")
+    return safe
+
+
+def _failover_reason(status_code: int | None, error: Exception | None = None) -> str | None:
+    if status_code == 429:
+        return "rate_limit_or_quota"
+    if status_code == 401:
+        return "authentication_failed"
+    if status_code == 403:
+        return "permission_denied"
+    if status_code in {502, 503, 504}:
+        return "provider_overloaded_or_unavailable"
+    if status_code in {404, 410}:
+        return "model_unavailable"
+    if error is not None and isinstance(error, (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError)):
+        return "provider_timeout_or_connection_error"
+    return "provider_error" if error is not None else None
+
+
+def should_failover_provider_error(error: Exception) -> bool:
+    """Whether another candidate can plausibly serve the same request immediately."""
+    status_code = _provider_status(error)
+    return status_code in {401, 403, 404, 408, 410, 429, 502, 503, 504} or isinstance(
+        error,
+        (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError),
+    )
 
 
 def _local_clarification_answer(question: str, context_json: str) -> str:
@@ -1831,31 +1951,53 @@ async def route_dataset_chat(
                 answer, used_model = await _openai_compatible_answer(
                     candidate.provider, question, context_json, candidate,
                 )
-            logger.info("Ask AI provider selected: %s:%s", candidate.provider, used_model)
+            failover_reason = attempts[-1]["failure_reason"] if attempts else None
+            logger.info(
+                "Ask AI provider selected: %s:%s key #%s/%s (failover_reason=%s)",
+                candidate.provider,
+                used_model,
+                candidate.key_index,
+                candidate.key_count,
+                failover_reason or "none",
+            )
             return {
                 "answer": answer,
                 "provider": candidate.provider,
                 "model": used_model,
                 "active_provider_model": f"{candidate.provider}:{used_model}",
+                "active_key_index": candidate.key_index,
+                "active_key_count": candidate.key_count,
+                "failover_reason": failover_reason,
+                "routing_diagnostics": {
+                    "provider": candidate.provider,
+                    "model": used_model,
+                    "key_index": candidate.key_index,
+                    "key_count": candidate.key_count,
+                    "failover_count": len(attempts),
+                    "failover_reason": failover_reason,
+                },
             }
         except Exception as exc:
             status_code = _provider_status(exc)
             cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
-            safe_error = str(exc)
-            for configured in configured_provider_credentials(settings):
-                if configured.api_key:
-                    safe_error = safe_error.replace(configured.api_key, "[redacted]")
+            safe_error = redact_provider_secrets(str(exc), settings)
+            failure_reason = _failover_reason(status_code, exc)
             attempts.append({
                 "provider": candidate.provider,
                 "model": candidate.model,
+                "key_index": candidate.key_index,
+                "key_count": candidate.key_count,
                 "status_code": status_code,
+                "failure_reason": failure_reason,
                 "reason": safe_error[:500],
             })
             logger.debug(
-                "Ask AI provider attempt %s:%s failed (status=%s, cooldown=%ss): %s",
+                "Ask AI provider attempt %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
                 candidate.provider,
                 candidate.model,
-                status_code,
+                candidate.key_index,
+                candidate.key_count,
+                failure_reason,
                 int(cooldown_seconds),
                 safe_error[:500],
             )

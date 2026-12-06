@@ -134,25 +134,45 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = Field(default=30, ge=1)
     llm_max_retries: int = Field(default=2, ge=0)
     llm_cooldown_rate_limit_seconds: int = Field(default=60, ge=0, le=3600)
+    llm_rate_limit_cooldown_seconds: int | None = Field(default=None, ge=0, le=3600)
     llm_cooldown_quota_seconds: int = Field(default=900, ge=0, le=86400)
     llm_cooldown_auth_seconds: int = Field(default=300, ge=0, le=3600)
     llm_cooldown_missing_model_seconds: int = Field(default=300, ge=0, le=3600)
     llm_cooldown_transient_seconds: int = Field(default=30, ge=0, le=1800)
     llm_base_url: str = "http://localhost:11434/v1"
     llm_api_key: str = "local"
+    llm_provider_order: str = ""
 
     # Provider-specific API keys (optional, can also be set via standard env vars)
     openai_api_key: str = ""
+    openai_api_key_1: str = ""
+    openai_api_key_2: str = ""
+    openai_api_key_3: str = ""
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
+    gemini_api_key_1: str = ""
+    gemini_api_key_2: str = ""
+    gemini_api_key_3: str = ""
     openai_api_keys: str = ""
     gemini_api_keys: str = ""
+    openai_models: str = ""
+    gemini_models: str = ""
     openrouter_api_key: str = ""
+    openrouter_api_key_1: str = ""
+    openrouter_api_key_2: str = ""
+    openrouter_api_key_3: str = ""
     openrouter_api_keys: str = ""
+    openrouter_models: str = ""
     nvidia_api_key: str = ""
+    nvidia_api_key_1: str = ""
+    nvidia_api_key_2: str = ""
+    nvidia_api_key_3: str = ""
     nvidia_api_keys: str = ""
     cloudflare_account_id: str = ""
     cloudflare_api_key: str = ""
+    cloudflare_api_key_1: str = ""
+    cloudflare_api_key_2: str = ""
+    cloudflare_api_key_3: str = ""
     cloudflare_api_keys: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
@@ -162,7 +182,11 @@ class Settings(BaseSettings):
 
     # Fast conversational routing credentials and local Ollama fallback.
     groq_api_key: str = ""
+    groq_api_key_1: str = ""
+    groq_api_key_2: str = ""
+    groq_api_key_3: str = ""
     groq_api_keys: str = ""
+    groq_models: str = ""
     groq_model: str = Field(default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), validate_default=True)
     groq_base_url: str = "https://api.groq.com/openai/v1"
     ollama_chat_base_url: str = "http://127.0.0.1:11434"

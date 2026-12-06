@@ -350,5 +350,11 @@ def test_chat_returns_200_with_bounded_context_when_provider_fails(tmp_path, mon
 
     assert response.status_code == 200
     assert response.json()["provider"] == "deterministic DuckDB fallback"
-    assert "row_count" in response.json()["answer"]
-    assert response.json()["citations"] == ["E1"]
+    assert "Row Count" in response.json()["answer"]
+    assert "| 1 |" in response.json()["answer"]
+    live_result = next(
+        item for item in response.json()["evidence"]
+        if item["label"] == "Live DuckDB analytical query result"
+    )
+    assert live_result["facts"]["rows"] == [{"row_count": 1}]
+    assert response.json()["citations"] == [live_result["id"]]

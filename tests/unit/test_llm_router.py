@@ -138,6 +138,7 @@ def test_multi_key_provider_waterfall_rotates_to_gemini_without_sleep(monkeypatc
     import agent.llm_router as router
 
     monkeypatch.setenv("GROQ_API_KEYS", "groq-key-one,\ngroq-key-two")
+    monkeypatch.setenv("GROQ_MODELS", "groq-primary")
     monkeypatch.setenv("GEMINI_API_KEYS", "gemini-key-one")
     attempted: list[tuple[str, str]] = []
 

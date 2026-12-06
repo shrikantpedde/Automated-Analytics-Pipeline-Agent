@@ -380,7 +380,7 @@ def test_legacy_gemini_model_normalizes_to_current_stable_model(monkeypatch):
 
 
 @pytest.mark.parametrize("status_code", [400, 429])
-def test_gemini_non_not_found_errors_do_not_retry_models(monkeypatch, status_code):
+def test_gemini_rotates_on_rate_limit_but_stops_on_bad_request(monkeypatch, status_code):
     settings = Settings(llm_provider="gemini", llm_model="gemini-2.5-flash", gemini_api_key="configured")
     monkeypatch.setattr(llm, "_provider", lambda _settings: SimpleNamespace(name="gemini"))
     attempted_models = []
@@ -403,7 +403,11 @@ def test_gemini_non_not_found_errors_do_not_retry_models(monkeypatch, status_cod
         llm.answer_dataset_question("What is the total?", {"evidence": []}, settings)
 
     assert failure.value.status_code == status_code
-    assert attempted_models == ["gemini-3.8-flash"]
+    assert attempted_models == (
+        ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+        if status_code == 429
+        else ["gemini-3.8-flash"]
+    )
 
 
 def test_answer_accepts_currency_rounding_and_grouped_citations(monkeypatch):
@@ -451,7 +455,7 @@ def test_gemini_uses_only_the_current_stable_model(monkeypatch):
     (429, "RESOURCE_EXHAUSTED", "Quota exceeded for this project.", "llm_quota_exceeded"),
     (400, "INVALID_ARGUMENT", "The request was invalid.", "llm_provider_error"),
 ])
-def test_gemini_non404_errors_do_not_try_fallback_models(monkeypatch, status_code, status, reason, error_code):
+def test_gemini_rate_limit_rotates_but_bad_request_does_not(monkeypatch, status_code, status, reason, error_code):
     class ClientError(Exception):
         def __init__(self):
             self.code = status_code
@@ -478,7 +482,11 @@ def test_gemini_non404_errors_do_not_try_fallback_models(monkeypatch, status_cod
             settings,
         )
 
-    assert calls == ["gemini-3.8-flash"]
+    assert calls == (
+        ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+        if status_code == 429
+        else ["gemini-3.8-flash"]
+    )
     assert raised.value.code == error_code
     assert raised.value.status_code == status_code
     assert raised.value.reason == reason

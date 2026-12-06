@@ -523,6 +523,30 @@ def missing_schema_capability(
         re.sub(r"[^a-z0-9]+", " ", str(column.get("name") or "").casefold()).strip()
         for column in visible_columns
     ]
+    known_identifiers = set(names)
+    known_identifiers.update(
+        re.sub(r"[^a-z0-9]+", " ", str(table.get("name") or "").casefold()).strip()
+        for table in (table_schemas or []) if isinstance(table, dict)
+    )
+    explicit_identifiers = [
+        next(group for group in match.groups() if group)
+        for match in re.finditer(
+            r"`([^`]+)`|\"([^\"]+)\"|(?<![\w])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![\w])",
+            folded,
+            re.IGNORECASE,
+        )
+    ]
+    for identifier in explicit_identifiers:
+        normalized_identifier = re.sub(r"[^a-z0-9]+", " ", identifier.casefold()).strip()
+        if "_" in identifier and normalized_identifier and normalized_identifier not in known_identifiers:
+            return identifier.strip()
+    if re.search(r"\b(forecast|forecasting|predict|prediction|project(?:ion)?)\b", folded):
+        return "a verified forecasting model or future observed data"
+    if re.search(r"\b(sentiment|sentiment\s+score|polarity)\b", folded) and not any(
+        re.search(r"\b(sentiment|polarity|review\s+text|feedback\s+text)\b", name)
+        for name in names
+    ):
+        return "review text or a sentiment column"
     if re.search(r"\b(churn|churned|attrition)\b", folded) and not any(
         re.search(r"\b(churn|churned|attrition|exited|left)\b", name) for name in names
     ):
@@ -1037,7 +1061,7 @@ def plan_deterministic_analytical_sql(
         }
 
     requested_totals = _requested_total_metrics(q_clean, schema)
-    if requested_totals:
+    if requested_totals and not _extract_year_filters(q_lower):
         select_items = []
         for label, expression, _source in requested_totals:
             aggregate = expression if expression.startswith("COUNT(") else f"SUM(TRY_CAST({expression} AS DOUBLE))"
@@ -1452,7 +1476,11 @@ def plan_deterministic_analytical_sql(
     if year_filters and time_col and qm and asks_year_filtered_metric and not is_top_n and not is_breakdown and not is_time_series_question:
         qt = _q_ident(time_col)
         years = ", ".join(str(year) for year in year_filters)
-        where = f"EXTRACT(YEAR FROM TRY_CAST({qt} AS TIMESTAMP)) IN ({years})"
+        where = "(" + " OR ".join(
+            f"(TRY_CAST({qt} AS DATE) >= DATE '{year}-01-01' AND "
+            f"TRY_CAST({qt} AS DATE) < DATE '{year + 1}-01-01')"
+            for year in year_filters
+        ) + ")"
         sql = (
             f"SELECT 'Total {metric_label}' AS \"Metric\", CAST(ROUND(COALESCE(SUM({qm}), 0), 2) AS VARCHAR) AS \"Value\", "
             f"'Filtered to {', '.join(str(year) for year in year_filters)}' AS \"Context\" FROM active_dataset WHERE {where} "
@@ -1948,6 +1976,17 @@ def format_deterministic_analyst_response(
     col_idx = {c: i for i, c in enumerate(cols)}
     first_row = rows[0] if rows else []
 
+    def add_verified_result_summary() -> None:
+        nonlocal headline
+        headline = f"**Verified Query Result**{cite}"
+        pairs = [
+            f"**{cols[index]}:** {format_cell(index, first_row[index])}"
+            for index in range(min(len(cols), len(first_row)))
+            if first_row[index] is not None
+        ]
+        if pairs:
+            takeaways.append(" · ".join(pairs) + f"{cite}.")
+
     if intent in {"top_n", "bottom_n", "breakdown"} and len(cols) >= 3:
         share_col = next((c for c in cols if "Share (%)" in c), None)
         requested_primary = _humanize_sql_header(str(plan.get("primary_metric_column") or ""))
@@ -2033,18 +2072,24 @@ def format_deterministic_analyst_response(
         takeaways.append("Addressing the highest concentration and unattributed-record exposures will materially improve forecast stability and downstream reporting accuracy.")
 
     elif intent == "missing_quality":
-        worst = rows[0]
-        m_pct = _fmt_cell(worst[col_idx["Missing (%)"]], "Missing (%)") if "Missing (%)" in col_idx else ""
-        headline = f"**Highest missingness occurs in `{worst[0]}` with {_fmt_cell(worst[col_idx['Missing Rows']], 'Missing Rows')} missing rows ({m_pct}).**{cite}"
-        unattr_col = next((c for c in cols if c.startswith("Unattributed ")), None)
-        if unattr_col and isinstance(worst[col_idx[unattr_col]], (int, float)) and float(worst[col_idx[unattr_col]]) != 0:
-            takeaways.append(f"Records missing `{worst[0]}` leave **{_fmt_cell(worst[col_idx[unattr_col]], unattr_col, unit_hint)}** in unattributed {unattr_col.replace('Unattributed ', '').lower()}{cite}.")
+        if "Missing Rows" not in col_idx:
+            add_verified_result_summary()
+        else:
+            worst = rows[0]
+            m_pct = _fmt_cell(worst[col_idx["Missing (%)"]], "Missing (%)") if "Missing (%)" in col_idx else ""
+            headline = f"**Highest missingness occurs in `{worst[0]}` with {_fmt_cell(worst[col_idx['Missing Rows']], 'Missing Rows')} missing rows ({m_pct}).**{cite}"
+            unattr_col = next((c for c in cols if c.startswith("Unattributed ")), None)
+            if unattr_col and isinstance(worst[col_idx[unattr_col]], (int, float)) and float(worst[col_idx[unattr_col]]) != 0:
+                takeaways.append(f"Records missing `{worst[0]}` leave **{_fmt_cell(worst[col_idx[unattr_col]], unattr_col, unit_hint)}** in unattributed {unattr_col.replace('Unattributed ', '').lower()}{cite}.")
 
     elif intent == "rfm_segments":
-        headline = f"**{first_row[0]} drives the largest segment share at {_fmt_cell(first_row[col_idx.get('Value Share (%)', cols[-1])], 'Share (%)')} ({_fmt_cell(first_row[col_idx.get('Entities', cols[1])], 'Entities')} entities).**{cite}"
-        at_risk = next((r for r in rows if "at-risk" in str(r[0]).lower() or "hibernating" in str(r[0]).lower()), None)
-        if at_risk and "Value Share (%)" in col_idx:
-            takeaways.append(f"`{at_risk[0]}` still holds **{_fmt_cell(at_risk[col_idx['Value Share (%)']], 'Value Share (%)')}** of total value—prime candidates for targeted retention outreach{cite}.")
+        if not {"Value Share (%)", "Entities"}.issubset(col_idx):
+            add_verified_result_summary()
+        else:
+            headline = f"**{first_row[0]} drives the largest segment share at {_fmt_cell(first_row[col_idx['Value Share (%)']], 'Value Share (%)')} ({_fmt_cell(first_row[col_idx['Entities']], 'Entities')} entities).**{cite}"
+            at_risk = next((r for r in rows if "at-risk" in str(r[0]).lower() or "hibernating" in str(r[0]).lower()), None)
+            if at_risk:
+                takeaways.append(f"`{at_risk[0]}` still holds **{_fmt_cell(at_risk[col_idx['Value Share (%)']], 'Value Share (%)')}** of total value—prime candidates for targeted retention outreach{cite}.")
 
     elif intent == "anomalies":
         total_out = sum(int(r[col_idx["Outlier Rows"]] or 0) for r in rows if "Outlier Rows" in col_idx and isinstance(r[col_idx["Outlier Rows"]], (int, float)))

@@ -303,6 +303,59 @@ _email_jobs: dict[str, dict[str, Any]] = {}
 
 _email_jobs_lock = threading.RLock()
 
+_CHAT_FOLLOWUP_CONTEXT: dict[str, tuple[float, str, str]] = {}
+_CHAT_FOLLOWUP_CONTEXT_LOCK = threading.RLock()
+_CHAT_FOLLOWUP_CONTEXT_TTL_SECONDS = 30 * 60
+_CHAT_FOLLOWUP_CONTEXT_MAX_ENTRIES = 512
+
+
+def _resolve_chat_follow_up(question: str, run_id: str, session_id: str | None) -> str:
+    """Expand the supported bottom-N refinement using only this session's last question."""
+    match = re.fullmatch(
+        r"\s*(?:now\s+)?(?:show|list|display|give\s+me)\s+only\s+(?:the\s+)?bottom\s+(\d+)\s*[?.!]*\s*",
+        question,
+        re.IGNORECASE,
+    )
+    if not match or not session_id:
+        return question
+    now = time.monotonic()
+    with _CHAT_FOLLOWUP_CONTEXT_LOCK:
+        previous = _CHAT_FOLLOWUP_CONTEXT.get(session_id)
+        if previous is None:
+            return question
+        expires_at, previous_run_id, previous_question = previous
+        if expires_at <= now or previous_run_id != run_id:
+            _CHAT_FOLLOWUP_CONTEXT.pop(session_id, None)
+            return question
+    count = max(1, min(25, int(match.group(1))))
+    refined, replacements = re.subn(
+        r"\b(?:top|bottom)\s+\d+\b",
+        f"bottom {count}",
+        previous_question,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    if replacements:
+        return refined
+    return f"{previous_question.rstrip(' ?.!')}, bottom {count}"
+
+
+def _remember_chat_follow_up(session_id: str | None, run_id: str, question: str) -> None:
+    if not session_id:
+        return
+    now = time.monotonic()
+    with _CHAT_FOLLOWUP_CONTEXT_LOCK:
+        expired = [key for key, value in _CHAT_FOLLOWUP_CONTEXT.items() if value[0] <= now]
+        for key in expired:
+            _CHAT_FOLLOWUP_CONTEXT.pop(key, None)
+        _CHAT_FOLLOWUP_CONTEXT[session_id] = (
+            now + _CHAT_FOLLOWUP_CONTEXT_TTL_SECONDS,
+            run_id,
+            question,
+        )
+        while len(_CHAT_FOLLOWUP_CONTEXT) > _CHAT_FOLLOWUP_CONTEXT_MAX_ENTRIES:
+            _CHAT_FOLLOWUP_CONTEXT.pop(next(iter(_CHAT_FOLLOWUP_CONTEXT)))
+
 
 def _job_state_path(job_id: str) -> Path | None:
     if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", job_id, re.IGNORECASE):
@@ -620,7 +673,7 @@ _ASK_EXECUTIVE_DETAIL_RE = _ASK_SQL_SIGNAL = re.compile(
     r"greater\s+than|less\s+than|at\s+least|at\s+most|between|equal(?:s)?|"
     r"by|per|across|within|group(?:ed)?|breakdown|distribution|"
     r"rate|rates|percent|percentage|share|conditional|percentile|quantile|quartile|"
-    r"count|sum|total|average|avg|mean|median|min(?:imum)?|max(?:imum)?|"
+    r"count|sum|totals?|average|avg|mean|median|min(?:imum)?|max(?:imum)?|"
     r"customer(?:s)?|cohort(?:s)?|categor(?:y|ies)|correlation|correlate|compare|compared|comparison|difference|versus|"
     r"segment|segments|filter|filtered|condition|conditions|top|bottom|highest|lowest|"
     r"anomal(?:y|ies)|outlier(?:s)?|trend(?:s)?|month|monthly|weekly|quarterly|yearly|"
@@ -1325,7 +1378,7 @@ def _ask_live_query(
     if planned and planned.get("intent") == "schema_refusal":
         return {"status": "schema_refusal", "message": planned.get("refusal", "The active dataset does not support this request.")}
     is_complex_query = bool(_ASK_COMPLEX_QUERY_INTENT.search(question))
-    if is_complex_query and not llm_sql_configured:
+    if is_complex_query and not llm_sql_configured and not (planned and planned.get("sql")):
         return {"status": "unavailable"}
     force_deterministic_plan = bool(
         planned
@@ -1394,7 +1447,7 @@ def _ask_live_query(
         err_msg = str(exc)
         rate_limited = "429" in err_msg or "rate" in err_msg.casefold()
         logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, err_msg)
-        if planned and planned.get("sql") and not is_complex_query:
+        if planned and planned.get("sql"):
             sql = str(planned["sql"])
         else:
             return {"status": "unavailable", "rate_limited": rate_limited}
@@ -1483,7 +1536,7 @@ def _ask_live_query(
                 logger.warning("DuckDB SQL query failed for run %s: %s", run_id, str(first_error)[:500])
 
     # Final safety fallback: execute the deterministic semantic plan if generated SQL failed or was rejected.
-    if planned and planned.get("sql") and planned.get("sql") != sql and not is_complex_query:
+    if planned and planned.get("sql") and planned.get("sql") != sql:
         try:
             result = _run_validated(str(planned["sql"]))
             _retain_result_primary(result, planned)
@@ -3014,7 +3067,10 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     cache_key = CHAT_RESPONSE_CACHE.key(run_dir.name, normalized_question)
     cached = CHAT_RESPONSE_CACHE.get(cache_key)
     if cached is not None:
+        _remember_chat_follow_up(request.session_id, run_dir.name, question)
         return cached
+
+    question = _resolve_chat_follow_up(question, run_dir.name, request.session_id)
 
     settings = load_settings(PROJECT_ROOT / ".env")
     evidence: dict[str, Any] = {"evidence": []}
@@ -3404,6 +3460,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         "insights": [],
         "error": None,
     }
+    _remember_chat_follow_up(request.session_id, run_dir.name, question)
     CHAT_RESPONSE_CACHE.set(cache_key, payload)
     return payload
 
