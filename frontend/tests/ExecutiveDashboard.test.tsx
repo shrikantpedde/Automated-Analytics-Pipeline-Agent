@@ -167,7 +167,7 @@ describe("ExecutiveDashboard", () => {
     expect(vi.mocked(api)).toHaveBeenCalledTimes(1);
   });
 
-  it("normalizes an incomplete YYYY-MM canonical period to a partial period", () => {
+  it("normalizes incomplete and sparse canonical periods to partial periods", () => {
     const model = normalizeDashboardModel({
       ...fixture(),
       metrics_registry: {
@@ -176,7 +176,11 @@ describe("ExecutiveDashboard", () => {
         country_shares: { dimension: null, denominator: 100, values: [] },
         periods: {
           grain: "month",
-          values: [{ period: "2018-09", value: 100, status: "incomplete", label: "2018-09 (incomplete)" }],
+          values: [
+            { period: "2018-09", value: 100, status: "incomplete", label: "2018-09 (incomplete)" },
+            { period: "2018-10", value: 0, status: "sparse", label: "2018-10 (sparse / cutoff period)" },
+            { period: "2018-11", value: 0, status: "no_observations", label: "2018-11 (no observations)" },
+          ],
         },
         revenue_bridge: { steps: [], foots: true, difference: 0 },
       },
@@ -184,6 +188,8 @@ describe("ExecutiveDashboard", () => {
 
     expect(model.metrics_registry?.periods.values).toEqual([
       { period: "2018-09", value: 100, status: "partial", label: "2018-09 (incomplete)" },
+      { period: "2018-10", value: 0, status: "partial", label: "2018-10 (sparse / cutoff period)" },
+      { period: "2018-11", value: 0, status: "partial", label: "2018-11 (no observations)" },
     ]);
   });
 

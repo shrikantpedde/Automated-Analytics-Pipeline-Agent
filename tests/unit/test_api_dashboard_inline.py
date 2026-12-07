@@ -26,6 +26,23 @@ def test_html_dashboard_can_be_embedded_inline(tmp_path: Path, monkeypatch):
     assert response.headers["content-disposition"].startswith("inline")
 
 
+def test_inline_pdf_allows_same_origin_framing(tmp_path: Path, monkeypatch):
+    run_id = "run_20261112_174714"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    report = run_dir / "business_report.pdf"
+    report.write_bytes(b"%PDF-test")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+
+    response = TestClient(api.app).get(f"/api/runs/{run_id}/files/{report.name}?inline=true")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["content-disposition"].startswith("inline")
+    assert response.headers["x-frame-options"] == "SAMEORIGIN"
+    assert response.headers["content-security-policy"] == "frame-ancestors 'self'"
+
+
 def test_dashboard_data_reads_summary_and_advanced_metrics(tmp_path: Path, monkeypatch):
     run_id = "run_20261112_174713"
     run_dir = tmp_path / run_id

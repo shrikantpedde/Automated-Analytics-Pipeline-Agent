@@ -37,7 +37,7 @@ PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
     "gemini": ("gemini-3.8-flash", "gemini-3.5-flash-lite"),
     "openrouter": ("openrouter/free",),
     "openai": ("gpt-4o-mini",),
-    "nvidia": ("nvidia/llama-3.3-nemotron-super-49b-v1",),
+    "nvidia": ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",),
     "cloudflare": (
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         "@cf/meta/llama-3.1-8b-instruct-fast",

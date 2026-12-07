@@ -3931,7 +3931,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
       ) : isBinaryOffice ? (
         <p className="loading" role="status">PowerPoint files cannot be previewed in the browser. Use the download button to open the deck.</p>
       ) : isPdf ? (
-        <iframe className="pdf-preview" sandbox="" src={fileUrl(run.run_id, file.name) + "?inline=true"} title={"PDF preview: " + file.name} />
+        <iframe className="pdf-preview" src={fileUrl(run.run_id, file.name) + "?inline=true"} title={"PDF preview: " + file.name} />
       ) : isImage ? (
         <div className="image-preview">
           <RunImage src={imageUrl(run.run_id, file.name)} alt={file.name} />

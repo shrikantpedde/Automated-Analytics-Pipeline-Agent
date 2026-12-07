@@ -269,6 +269,7 @@ function normalizeMetricsRegistry(value: unknown): MetricsRegistry | null {
     const status: "complete" | "partial" | null = row?.status === "complete"
       ? "complete"
       : row?.status === "partial" || row?.status === "incomplete"
+        || row?.status === "sparse" || row?.status === "no_observations"
         ? "partial"
         : null;
     if (!row || typeof row.period !== "string" || !row.period.trim() || typeof row.label !== "string"

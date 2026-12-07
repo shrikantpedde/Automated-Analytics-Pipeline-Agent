@@ -169,7 +169,7 @@ class Settings(BaseSettings):
     nvidia_api_key_3: str = ""
     nvidia_api_keys: str = ""
     nvidia_models: str = ""
-    nvidia_model: str = "nvidia/llama-3.3-nemotron-super-49b-v1"
+    nvidia_model: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
     cloudflare_account_id: str = ""
     cloudflare_api_key: str = ""
     cloudflare_api_key_1: str = ""

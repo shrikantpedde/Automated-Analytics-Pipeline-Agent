@@ -281,7 +281,7 @@ def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
     )
     candidates = router.provider_model_candidates(settings)
     assert [(item.provider, item.model) for item in candidates[:2]] == [
-        ("nvidia", "nvidia/llama-3.3-nemotron-super-49b-v1"),
+        ("nvidia", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
         ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
     ]
     assert candidates[1].base_url == (
@@ -305,7 +305,7 @@ def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
     ))
 
     assert attempted == [
-        ("nvidia", "nvidia/llama-3.3-nemotron-super-49b-v1"),
+        ("nvidia", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
         ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
     ]
     assert result["provider"] == "cloudflare"
@@ -445,7 +445,7 @@ def test_nvidia_default_model_avoids_catalog_request(monkeypatch, caplog):
         second = router.provider_model_candidates(settings)
 
     assert first == second
-    assert first[0].model == "nvidia/llama-3.3-nemotron-super-49b-v1"
+    assert first[0].model == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
     assert calls == []
     assert not caplog.records
 

@@ -4580,7 +4580,16 @@ def download_file(run_id: str, filename: str, inline: bool = False) -> FileRespo
         raise HTTPException(status_code=404, detail="Output file was not found.")
 
     if inline and target.suffix.lower() == ".pdf":
-        return FileResponse(target, filename=target.name, media_type="application/pdf", content_disposition_type="inline")
+        return FileResponse(
+            target,
+            filename=target.name,
+            media_type="application/pdf",
+            content_disposition_type="inline",
+            headers={
+                "X-Frame-Options": "SAMEORIGIN",
+                "Content-Security-Policy": "frame-ancestors 'self'",
+            },
+        )
 
     if inline and target.suffix.lower() in {".html", ".htm"}:
         return FileResponse(target, filename=target.name, media_type="text/html; charset=utf-8", content_disposition_type="inline")
