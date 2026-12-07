@@ -16,6 +16,7 @@ from agent.config import Settings
 from agent import llm
 from agent import llm_router
 from agent.llm import LLMUpstreamError
+from agent.chat_context import plan_deterministic_analytical_sql
 
 
 @pytest.fixture(autouse=True)
@@ -1732,3 +1733,37 @@ def test_model_schema_starters_include_derived_final_table_metrics(tmp_path: Pat
     assert prompts[0] == "What are the total GMV and total orders?"
     assert "payment" in prompts[1]
     assert "product category" in prompts[2]
+
+
+@pytest.mark.parametrize("monetary_column", ["gmv", "total_revenue", "revenue", "payment_value", "price"])
+def test_rfm_sql_uses_a_monetary_column_present_in_the_active_schema(monetary_column):
+    columns = [
+        {"name": "customer_id", "type": "VARCHAR", "table": "active_dataset"},
+        {"name": "order_purchase_timestamp", "type": "TIMESTAMP", "table": "active_dataset"},
+        {"name": monetary_column, "type": "DOUBLE", "table": "active_dataset"},
+    ]
+
+    plan = plan_deterministic_analytical_sql("Show RFM customer segments", columns)
+
+    assert plan is not None and plan["intent"] == "rfm_segments"
+    assert f'COALESCE(SUM("{monetary_column}"), 0) AS monetary' in plan["sql"]
+
+    connection = duckdb.connect(database=":memory:")
+    try:
+        connection.execute(
+            f'CREATE TABLE active_dataset (customer_id VARCHAR, order_purchase_timestamp TIMESTAMP, "{monetary_column}" DOUBLE)'
+        )
+        connection.executemany(
+            f'INSERT INTO active_dataset VALUES (?, ?, ?)',
+            [
+                ("a", "2025-01-01", 10.0), ("a", "2025-01-02", 15.0),
+                ("b", "2025-01-02", 45.0), ("c", "2025-01-03", 5.0),
+                ("d", "2025-01-04", 25.0),
+            ],
+        )
+        rows = connection.execute(plan["sql"]).fetchall()
+    finally:
+        connection.close()
+
+    assert sum(row[1] for row in rows) == 4
+    assert sum(row[3] for row in rows) == pytest.approx(100.0)

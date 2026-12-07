@@ -131,8 +131,8 @@ class Settings(BaseSettings):
     ] = "disabled"
 
     llm_model: str = Field(default="", validate_default=True)
-    llm_timeout_seconds: int = Field(default=30, ge=1)
-    llm_max_retries: int = Field(default=2, ge=0)
+    llm_timeout_seconds: int = Field(default=12, ge=1)
+    llm_max_retries: int = Field(default=1, ge=0)
     llm_cooldown_rate_limit_seconds: int = Field(default=60, ge=0, le=3600)
     llm_rate_limit_cooldown_seconds: int | None = Field(default=None, ge=0, le=3600)
     llm_cooldown_quota_seconds: int = Field(default=900, ge=0, le=86400)

@@ -637,7 +637,7 @@ def missing_schema_capability(
             return "a customer, client, account, or user identifier column"
         has_quantity = any(re.fullmatch(r"(quantity|qty|units|unit qty|units sold)", name) for name in names)
         has_unit_price = any(re.fullmatch(r"(price|unit price|unitprice|item price|unit rate)", name) for name in names)
-        has_money = any(re.search(r"\b(revenue|sales|gmv|turnover|amount|total price|line total|payment value|monetary value|spend)\b", name) for name in names)
+        has_money = any(re.search(r"\b(revenue|sales|gmv|turnover|amount|total price|line total|payment value|monetary value|spend|price)\b", name) for name in names)
         has_other_numeric = any(
             re.search(r"\b(?:int|decimal|numeric|float|double|real|bigint|smallint)\b", str(column.get("type") or ""), re.I)
             and not re.fullmatch(r"(quantity|qty|units|unit qty|units sold|price|unit price|unitprice|item price|unit rate)", name)
@@ -941,6 +941,40 @@ def _pick_metric_spec(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) 
             return None, None, "Revenue"
 
     return best_col, _q_ident(best_col), _mlabel(best_col)
+
+
+def _resolve_rfm_monetary_metric(
+    schema: dict[str, Any],
+    metric: str | None,
+    expression: str | None,
+    metric_label: str,
+) -> tuple[str | None, str | None, str]:
+    """Resolve RFM value from a monetary measure that exists in active_dataset."""
+    measures = [
+        item for item in (schema.get("measures") or [])
+        if not item.get("table") or item.get("table") == "active_dataset"
+    ]
+    by_name = {re.sub(r"[^a-z0-9]", "", str(item.get("name") or "").casefold()): item for item in measures}
+    for alias in ("gmv", "totalrevenue", "revenue", "paymentvalue"):
+        item = by_name.get(alias)
+        if item:
+            name = str(item["name"])
+            return name, _q_ident(name), re.sub(r"[_\-]+", " ", name).strip().title()
+
+    # Keep a verified quantity × unit-price expression ahead of raw unit price.
+    if metric == "revenue" and expression and expression.startswith("("):
+        return metric, expression, metric_label
+
+    item = by_name.get("price")
+    if item:
+        name = str(item["name"])
+        return name, _q_ident(name), re.sub(r"[_\-]+", " ", name).strip().title()
+
+    selected = next((item for item in measures if item.get("name") == metric), None)
+    if selected and expression:
+        name = str(selected["name"])
+        return name, expression, re.sub(r"[_\-]+", " ", name).strip().title()
+    return None, None, "Value"
 
 
 def _requested_ranking_measure(question: str, schema: dict[str, Any]) -> dict[str, Any] | None:
@@ -1319,6 +1353,12 @@ def plan_deterministic_analytical_sql(
         metric = ranking_measure["name"]
         qm = _q_ident(metric)
         metric_label = re.sub(r"[_\-]+", " ", metric).strip().title()
+    rfm_intent = bool(
+        re.search(r"\b(rfm|cohort|loyal|loyalty|champion|hibernat|repeat|retention|at[- ]?risk)\b", q_lower)
+        or re.search(r"\b(customer|client|account|user|patient|member)s?\s+(segment|segments|tier|tiers|value|distribution)\b", q_lower)
+    )
+    if rfm_intent:
+        metric, qm, metric_label = _resolve_rfm_monetary_metric(schema, metric, qm, metric_label)
     timestamps = schema.get("timestamps") or []
     time_col = timestamps[0]["name"] if timestamps else None
     identifiers = schema.get("identifiers") or []
@@ -1630,10 +1670,7 @@ def plan_deterministic_analytical_sql(
             }
 
     # 5. Customer / RFM / Entity Segments Intent
-    if qm and entity_col and (
-        re.search(r"\b(rfm|cohort|loyal|loyalty|champion|hibernat|repeat|retention|at[- ]?risk)\b", q_lower)
-        or (re.search(r"\b(customer|client|account|user|patient|member)s?\s+(segment|segments|tier|tiers|value|distribution)\b", q_lower))
-    ):
+    if qm and entity_col and rfm_intent:
         qe = _q_ident(entity_col)
         ml = metric_label
         if time_col:

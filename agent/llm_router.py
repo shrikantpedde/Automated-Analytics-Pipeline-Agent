@@ -9,9 +9,10 @@ import os
 import re
 import threading
 import time
+import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Awaitable, Callable, Mapping
 
 import httpx
 
@@ -33,6 +34,8 @@ GROQ_CHAT_MAX_COMPLETION_TOKENS = 800
 ASK_MAX_OUTPUT_TOKENS = 800
 MODEL_UNAVAILABLE_HTTP_STATUSES = frozenset({404, 410})
 OLLAMA_CONNECT_TIMEOUT_SECONDS = 1.0
+MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 12.0
+MAX_PROVIDER_ROUTING_SECONDS = 55.0
 
 PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
     "groq": GROQ_CHAT_MODEL_FALLBACKS,
@@ -98,7 +101,7 @@ _PROVIDER_MODEL_FIELDS = {
     "nvidia": ("NVIDIA_MODELS", "nvidia_models"),
 }
 _SUPPORTED_PROVIDER_ORDER = tuple(_PROVIDER_KEY_FIELDS)
-_PROVIDER_ORDER = ("groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai")
+_PROVIDER_ORDER = ("groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai", "ollama")
 _COOLDOWN_LOCK = threading.RLock()
 _PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
 _NVIDIA_MODEL_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
@@ -118,10 +121,64 @@ def _provider_order(settings: Settings, environ: Mapping[str, str]) -> list[str]
     preferred = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
     configured = str(environ.get("LLM_PROVIDER_ORDER", "") or getattr(settings, "llm_provider_order", "") or "")
     explicit = [item.strip().casefold() for item in re.split(r"[,\r\n]+", configured) if item.strip()]
-    ordered = [provider for provider in explicit if provider in _SUPPORTED_PROVIDER_ORDER]
+    ordered = [provider for provider in explicit if provider in _SUPPORTED_PROVIDER_ORDER or provider == "ollama"]
     if not ordered:
-        ordered = ([preferred] if preferred in _PROVIDER_KEY_FIELDS else [])
+        ordered = ([preferred] if preferred in _PROVIDER_KEY_FIELDS or preferred == "ollama" else [])
+    if preferred == "ollama" and "ollama" in ordered:
+        ordered = ["ollama", *(provider for provider in ordered if provider != "ollama")]
     return list(dict.fromkeys([*ordered, *(provider for provider in _PROVIDER_ORDER if provider not in ordered)]))
+
+
+def _provider_attempt_sequence(
+    settings: Settings,
+    candidates: list[ProviderModelCandidate],
+    *,
+    include_ollama: bool,
+) -> list[ProviderModelCandidate | str]:
+    """Interleave the local Ollama attempt at its configured provider-order position."""
+    grouped: dict[str, list[ProviderModelCandidate]] = {}
+    for candidate in candidates:
+        grouped.setdefault(candidate.provider, []).append(candidate)
+    sequence: list[ProviderModelCandidate | str] = []
+    for provider in _provider_order(settings, os.environ):
+        if provider == "ollama":
+            if include_ollama:
+                sequence.append("ollama")
+            continue
+        sequence.extend(grouped.pop(provider, []))
+    for remaining in grouped.values():
+        sequence.extend(remaining)
+    return sequence
+
+
+def _provider_attempt_timeout_seconds(settings: Settings, deadline: float | None = None) -> float:
+    configured = float(getattr(settings, "llm_timeout_seconds", MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS))
+    timeout = min(configured, MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    return max(timeout, 0.0)
+
+
+async def _run_provider_attempt(
+    operation: Callable[[], Awaitable[Any]],
+    settings: Settings,
+    *,
+    deadline: float | None = None,
+) -> Any:
+    """Bound the full provider attempt, including local availability probes and fallback calls."""
+    timeout = _provider_attempt_timeout_seconds(settings, deadline)
+    if timeout <= 0:
+        raise TimeoutError("The provider routing deadline has elapsed.")
+    try:
+        return await asyncio.wait_for(operation(), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(f"Provider attempt exceeded {timeout:g} seconds.") from exc
+
+
+def _provider_http_timeout(settings: Settings | None = None, *, connect_seconds: float = 3.0) -> httpx.Timeout:
+    timeout = _provider_attempt_timeout_seconds(settings) if settings is not None else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
+    connect_timeout = min(timeout, connect_seconds)
+    return httpx.Timeout(connect=connect_timeout, read=timeout, write=timeout, pool=connect_timeout)
 
 
 def configured_provider_credentials(
@@ -132,6 +189,8 @@ def configured_provider_credentials(
     env = os.environ if environ is None else environ
     result: list[ProviderCredential] = []
     for provider in _provider_order(settings, env):
+        if provider == "ollama":
+            continue
         plural_env, singular_env, plural_setting, singular_setting = _PROVIDER_KEY_FIELDS[provider]
         fields_set = getattr(settings, "model_fields_set", set())
         plural_value = str(getattr(settings, plural_setting, "") or "").strip()
@@ -574,7 +633,7 @@ async def _groq_answer(
         "max_completion_tokens": max_output_tokens_for_model(selected_model, ask_ai=True),
         "response_format": {"type": "json_object"},
     }
-    timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+    timeout = _provider_http_timeout()
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post((base_url or settings.groq_base_url).rstrip("/") + "/chat/completions", headers=headers, json=payload)
         # Some Groq model families reject JSON mode despite accepting the same
@@ -621,7 +680,7 @@ async def _openai_compatible_answer(
         "max_tokens": max_output_tokens_for_model(candidate.model, ask_ai=True),
         "response_format": {"type": "json_object"},
     }
-    timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+    timeout = _provider_http_timeout()
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
         if response.status_code == 400 and any(token in response.text.casefold() for token in ("response_format", "json_object", "json mode")):
@@ -656,7 +715,7 @@ async def _gemini_answer(
         },
     }
     url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
-    timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+    timeout = _provider_http_timeout()
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
@@ -702,7 +761,7 @@ async def _openai_compatible_sql(
         "max_tokens": 768,
         "response_format": {"type": "json_object"},
     }
-    timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+    timeout = _provider_http_timeout()
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
@@ -748,7 +807,7 @@ async def _gemini_sql(
     }
     headers = {"x-goog-api-key": candidate.api_key, "Content-Type": "application/json"}
     url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
-    timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+    timeout = _provider_http_timeout()
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
@@ -794,12 +853,7 @@ async def _ollama_sql(
         "format": "json",
         "options": {"temperature": 0, "num_ctx": 8192},
     }
-    timeout = httpx.Timeout(
-        connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
-        read=30.0,
-        write=10.0,
-        pool=OLLAMA_CONNECT_TIMEOUT_SECONDS,
-    )
+    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS)
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(base_url + "/api/chat", json=payload)
     if response.is_error:
@@ -898,7 +952,7 @@ async def _groq_sql(
     # strict JSON mode. The system prompt still explicitly requires JSON.
     if "gpt-oss" not in model.casefold():
         payload["response_format"] = {"type": "json_object"}
-    timeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+    timeout = _provider_http_timeout()
     headers = {"Authorization": f"Bearer {settings.groq_api_key.strip()}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(
@@ -1028,6 +1082,7 @@ async def generate_readonly_sql(
     previous_sql: str | None = None,
 ) -> dict[str, Any]:
     """Generate one catalog-grounded analytical query through a configured provider."""
+    deadline = time.monotonic() + MAX_PROVIDER_ROUTING_SECONDS
     candidates = provider_model_candidates(settings)
     provider = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
     if provider in {"openai-compatible", "lmstudio"} and str(settings.llm_api_key or "").strip():
@@ -1038,18 +1093,56 @@ async def generate_readonly_sql(
             base_url=settings.llm_base_url,
         ))
     if provider == "ollama":
-        return await _generate_ollama_sql(
-            question,
-            query_context_json,
+        return await _run_provider_attempt(
+            lambda: _generate_ollama_sql(
+                question,
+                query_context_json,
+                settings,
+                repair_error=repair_error,
+                previous_sql=previous_sql,
+            ),
             settings,
-            repair_error=repair_error,
-            previous_sql=previous_sql,
+            deadline=deadline,
         )
-    if not candidates:
+    configured_order = str(os.environ.get("LLM_PROVIDER_ORDER", "") or settings.llm_provider_order or "")
+    include_ollama = any(item.strip().casefold() == "ollama" for item in re.split(r"[,\r\n]+", configured_order))
+    sequence = _provider_attempt_sequence(settings, candidates, include_ollama=include_ollama)
+    if not sequence:
         return {"sql": None, "provider": "unconfigured", "model": None}
 
     attempts: list[dict[str, Any]] = []
-    for candidate in candidates:
+    for provider_attempt in sequence:
+        if time.monotonic() >= deadline:
+            break
+        if provider_attempt == "ollama":
+            try:
+                generated = await _run_provider_attempt(
+                    lambda: _generate_ollama_sql(
+                        question,
+                        query_context_json,
+                        settings,
+                        repair_error=repair_error,
+                        previous_sql=previous_sql,
+                    ),
+                    settings,
+                    deadline=deadline,
+                )
+                generated["routing_diagnostics"] = {
+                    "failover_count": len(attempts),
+                    "failover_reason": attempts[-1].get("failure_reason") if attempts else None,
+                }
+                return generated
+            except Exception as exc:
+                status_code = _provider_status(exc)
+                attempts.append({
+                    "provider": "ollama",
+                    "model": settings.ollama_chat_model,
+                    "status_code": status_code,
+                    "failure_reason": _failover_reason(status_code, exc),
+                    "reason": str(exc)[:500],
+                })
+                continue
+        candidate = provider_attempt
         if provider_model_cooling(candidate):
             continue
         try:
@@ -1058,23 +1151,35 @@ async def generate_readonly_sql(
                     "groq_api_key": candidate.api_key,
                     "groq_base_url": candidate.base_url,
                 })
-                generated = await _groq_sql(
-                    question,
-                    query_context_json,
-                    keyed_settings,
-                    model=candidate.model,
-                    repair_error=repair_error,
-                    previous_sql=previous_sql,
+                generated = await _run_provider_attempt(
+                    lambda: _groq_sql(
+                        question,
+                        query_context_json,
+                        keyed_settings,
+                        model=candidate.model,
+                        repair_error=repair_error,
+                        previous_sql=previous_sql,
+                    ),
+                    settings,
+                    deadline=deadline,
                 )
             elif candidate.provider == "gemini":
-                generated = await _gemini_sql(
-                    question, query_context_json, candidate,
-                    repair_error=repair_error, previous_sql=previous_sql,
+                generated = await _run_provider_attempt(
+                    lambda: _gemini_sql(
+                        question, query_context_json, candidate,
+                        repair_error=repair_error, previous_sql=previous_sql,
+                    ),
+                    settings,
+                    deadline=deadline,
                 )
             else:
-                generated = await _openai_compatible_sql(
-                    question, query_context_json, candidate,
-                    repair_error=repair_error, previous_sql=previous_sql,
+                generated = await _run_provider_attempt(
+                    lambda: _openai_compatible_sql(
+                        question, query_context_json, candidate,
+                        repair_error=repair_error, previous_sql=previous_sql,
+                    ),
+                    settings,
+                    deadline=deadline,
                 )
             sql, used_model = generated
             metadata = getattr(generated, "metadata", {})
@@ -1146,12 +1251,7 @@ async def _ollama_answer(question: str, context_json: str, settings: Settings) -
     model_name = settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
     base_url = settings.ollama_chat_base_url.rstrip("/")
     await _require_ollama_model(base_url, model_name)
-    timeout = httpx.Timeout(
-        connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
-        read=25.0,
-        write=5.0,
-        pool=OLLAMA_CONNECT_TIMEOUT_SECONDS,
-    )
+    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS)
     payload = {
         "model": model_name,
         "messages": [
@@ -1962,6 +2062,7 @@ async def route_dataset_chat(
     skip_groq: bool = False,
 ) -> dict[str, str]:
     """Try Groq first, optionally Ollama, then local evidence as an offline fallback."""
+    deadline = time.monotonic() + MAX_PROVIDER_ROUTING_SECONDS
     if context_json:
         try:
             payload = json.loads(context_json)
@@ -1977,18 +2078,32 @@ async def route_dataset_chat(
         except (TypeError, ValueError, json.JSONDecodeError):
             pass
     attempts: list[dict[str, Any]] = []
-    ollama_attempted = False
-    if allow_ollama and str(getattr(settings, "llm_provider", "")).casefold() == "ollama":
-        ollama_attempted = True
-        try:
-            answer, model = await _ollama_answer(question, context_json, settings)
-            return {"answer": answer, "provider": "ollama", "model": model}
-        except OllamaUnavailable as exc:
-            attempts.append({"provider": "ollama", "status_code": None, "reason": str(exc)[:200]})
-        except Exception as exc:
-            attempts.append({"provider": "ollama", "status_code": _provider_status(exc), "reason": str(exc)[:500]})
     candidates = provider_model_candidates(settings)
-    for candidate in candidates:
+    sequence = _provider_attempt_sequence(settings, candidates, include_ollama=allow_ollama)
+    for provider_attempt in sequence:
+        if time.monotonic() >= deadline:
+            break
+        if provider_attempt == "ollama":
+            try:
+                answer, model = await _run_provider_attempt(
+                    lambda: _ollama_answer(question, context_json, settings),
+                    settings,
+                    deadline=deadline,
+                )
+                return {"answer": answer, "provider": "ollama", "model": model}
+            except OllamaUnavailable as exc:
+                attempts.append({
+                    "provider": "ollama", "status_code": None,
+                    "failure_reason": "local_provider_unavailable", "reason": str(exc)[:200],
+                })
+            except Exception as exc:
+                status_code = _provider_status(exc)
+                attempts.append({
+                    "provider": "ollama", "status_code": status_code,
+                    "failure_reason": _failover_reason(status_code, exc), "reason": str(exc)[:500],
+                })
+            continue
+        candidate = provider_attempt
         if skip_groq and candidate.provider == "groq":
             continue
         if provider_model_cooling(candidate):
@@ -1996,16 +2111,28 @@ async def route_dataset_chat(
         try:
             if candidate.provider == "groq":
                 keyed_settings = settings.model_copy(update={"groq_api_key": candidate.api_key})
-                answer, used_model = await _groq_answer(
-                    question, context_json, keyed_settings, model=candidate.model,
+                answer, used_model = await _run_provider_attempt(
+                    lambda: _groq_answer(
+                        question, context_json, keyed_settings, model=candidate.model,
+                    ),
+                    settings,
+                    deadline=deadline,
                 )
             elif candidate.provider == "gemini":
-                answer, used_model = await _gemini_answer(question, context_json, candidate)
-            else:
-                answer, used_model = await _openai_compatible_answer(
-                    candidate.provider, question, context_json, candidate,
+                answer, used_model = await _run_provider_attempt(
+                    lambda: _gemini_answer(question, context_json, candidate),
+                    settings,
+                    deadline=deadline,
                 )
-            failover_reason = attempts[-1]["failure_reason"] if attempts else None
+            else:
+                answer, used_model = await _run_provider_attempt(
+                    lambda: _openai_compatible_answer(
+                        candidate.provider, question, context_json, candidate,
+                    ),
+                    settings,
+                    deadline=deadline,
+                )
+            failover_reason = attempts[-1].get("failure_reason") if attempts else None
             logger.info(
                 "Ask AI provider selected: %s:%s key #%s/%s (failover_reason=%s)",
                 candidate.provider,
@@ -2086,17 +2213,6 @@ async def route_dataset_chat(
             "status_code": None,
             "reason": "No supported provider API keys are configured.",
         })
-
-    if allow_ollama and not ollama_attempted:
-        try:
-            answer, model = await _ollama_answer(question, context_json, settings)
-            return {"answer": answer, "provider": "ollama", "model": model}
-        except OllamaUnavailable as exc:
-            attempts.append({"provider": "ollama", "status_code": None, "reason": str(exc)[:200]})
-        except Exception as exc:
-            logger.warning("Ollama chat fallback failed: %s", str(exc)[:500])
-            status_code = _provider_status(exc)
-            attempts.append({"provider": "ollama", "status_code": status_code, "reason": str(exc)[:500]})
 
     # Prefer rich Senior Data Analyst Markdown brief + table for live DuckDB planned SQL queries
     try:

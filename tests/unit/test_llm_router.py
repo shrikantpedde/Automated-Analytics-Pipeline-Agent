@@ -76,6 +76,55 @@ def test_groq_advances_through_configured_model_fallbacks_on_404(monkeypatch):
     assert result["model"] == GROQ_CHAT_MODEL_FALLBACKS[-1]
 
 
+def test_provider_order_retains_ollama_at_its_configured_position():
+    import agent.llm_router as router
+
+    settings = Settings(
+        llm_provider="groq",
+        llm_provider_order="groq,nvidia,ollama,gemini,openrouter,cloudflare",
+    )
+    candidates = [
+        ProviderModelCandidate(provider=provider, api_key="configured", model=f"{provider}-model")
+        for provider in ("groq", "nvidia", "gemini", "openrouter", "cloudflare")
+    ]
+
+    sequence = router._provider_attempt_sequence(settings, candidates, include_ollama=True)
+
+    assert [item if isinstance(item, str) else item.provider for item in sequence] == [
+        "groq", "nvidia", "ollama", "gemini", "openrouter", "cloudflare",
+    ]
+
+
+def test_chat_attempt_timeout_fails_over_to_next_provider(monkeypatch):
+    import agent.llm_router as router
+
+    settings = Settings(llm_provider="groq", llm_timeout_seconds=1, groq_api_key="configured")
+    candidates = [
+        ProviderModelCandidate(provider="groq", api_key="groq-key", model="slow-model"),
+        ProviderModelCandidate(provider="nvidia", api_key="nvidia-key", model="fast-model"),
+    ]
+    attempted = []
+
+    async def slow_groq(*_args, **_kwargs):
+        attempted.append("groq")
+        await asyncio.sleep(1.1)
+        return "Late answer [E1].", "slow-model"
+
+    async def fast_compatible(provider, _question, _context, candidate):
+        attempted.append(provider)
+        return "Fallback answer [E1].", candidate.model
+
+    monkeypatch.setattr(router, "provider_model_candidates", lambda *_args: candidates)
+    monkeypatch.setattr(router, "_groq_answer", slow_groq)
+    monkeypatch.setattr(router, "_openai_compatible_answer", fast_compatible)
+
+    result = asyncio.run(route_dataset_chat("Question?", "{}", settings, allow_ollama=False))
+
+    assert attempted == ["groq", "nvidia"]
+    assert result["provider"] == "nvidia"
+    assert result["routing_diagnostics"]["failover_count"] == 1
+
+
 @pytest.mark.parametrize("question", [
     "Which month had the highest revenue?",
     "How many At-Risk customers are there?",

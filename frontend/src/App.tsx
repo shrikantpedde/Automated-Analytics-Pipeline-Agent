@@ -2086,7 +2086,7 @@ function AskAiDrawer({ open, onClose, runId, schema }: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: runId, question: question.trim(), dataset_context: datasetContext }),
-      });
+      }, 60000);
       if (currentRunIdRef.current !== submittedRunId) return;
       const safeAnswer: AskResponse = {
         ...answer,
