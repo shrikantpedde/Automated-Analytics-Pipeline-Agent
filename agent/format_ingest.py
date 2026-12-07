@@ -14,6 +14,7 @@ import itertools
 import os
 import re
 import sqlite3
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 from urllib.parse import quote
@@ -553,11 +554,12 @@ def detect_delimiter(path: Path, candidates: tuple[str, ...] = (",", ";", "\t", 
     A hardcoded ``,`` turns every semicolon-separated export (the default of Excel in many
     locales) into a single giant column, so nothing downstream can clean or analyse it.
     Each candidate is scored on the first rows with the csv module (so quoted fields that
-    contain the delimiter are respected): it must yield 2+ fields, and the same field count
-    on at least 80% of rows. Ties keep the order of ``candidates``; no signal means ``,``.
+    contain the delimiter are respected): it must yield 2+ fields, and the modal field count
+    must occur on at least half the records. This tolerates ragged rows without accepting a
+    one-column interpretation. Ties keep the order of ``candidates``; no signal means ``,``.
     """
     limit = 256_000
-    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+    with path.open("r", encoding=detect_file_encoding(path), errors="strict", newline="") as handle:
         sample = handle.read(limit)
     if len(sample) >= limit and "\n" in sample:
         sample = sample[: sample.rindex("\n")]  # drop a record cut in half by the read limit
@@ -575,9 +577,155 @@ def detect_delimiter(path: Path, candidates: tuple[str, ...] = (",", ";", "\t", 
             counts[len(row)] = counts.get(len(row), 0) + 1
         modal_fields, modal_rows = max(counts.items(), key=lambda item: (item[1], item[0]))
         consistency = modal_rows / len(rows)
-        if modal_fields >= 2 and consistency >= 0.8 and consistency > best_score:
+        if modal_fields >= 2 and consistency >= 0.5 and consistency > best_score:
             best, best_score = delimiter, consistency
     return best
+
+
+def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str, Any]]:
+    """Validate a delimited text file and repair only unescaped interior quotes.
+
+    The input is streamed into UTF-8 staging. Ragged records are retained by
+    padding short rows and assigning deterministic names to extra fields.
+    """
+    source = Path(path)
+    target_dir = Path(staging)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if source.stat().st_size == 0:
+        raise ValueError(f"CSV file {source.name} is empty (line 1: no header row).")
+
+    encoding = detect_file_encoding(source)
+    delimiter = "\t" if source.suffix.casefold() == ".tsv" else detect_delimiter(source)
+    token = _staging_token(source)
+    repaired_path = target_dir / f"{safe_name(source.stem)}_{token}_preflight.csv"
+    control_count = 0
+    sample_chars = 0
+    repaired_quotes = 0
+    in_quotes = False
+    field_start = True
+
+    with source.open("r", encoding=encoding, errors="strict", newline="") as input_stream, \
+            repaired_path.open("w", encoding="utf-8", newline="") as output_stream:
+        for physical_line, line in enumerate(input_stream, start=1):
+            inspected = line[:128_000]
+            sample_chars += len(inspected)
+            control_count += sum(
+                unicodedata.category(char) == "Cc" and char not in "\r\n\t\f"
+                for char in inspected
+            )
+            if '"' not in line and not in_quotes:
+                output_stream.write(line)
+                field_start = True
+                continue
+
+            index = 0
+            while index < len(line):
+                char = line[index]
+                if in_quotes:
+                    if char != '"':
+                        output_stream.write(char)
+                        index += 1
+                        continue
+                    following = line[index + 1] if index + 1 < len(line) else ""
+                    if following == '"':
+                        output_stream.write('""')
+                        index += 2
+                    elif following in {delimiter, "\r", "\n"} or (not following and physical_line == 1 and not line.endswith(("\r", "\n"))):
+                        output_stream.write(char)
+                        in_quotes = False
+                        field_start = False
+                        index += 1
+                    elif not following and not line.endswith(("\r", "\n")):
+                        output_stream.write(char)
+                        in_quotes = False
+                        field_start = False
+                        index += 1
+                    else:
+                        output_stream.write('""')
+                        repaired_quotes += 1
+                        index += 1
+                    continue
+
+                if char == '"':
+                    if field_start:
+                        in_quotes = True
+                        output_stream.write(char)
+                    else:
+                        output_stream.write('""')
+                        repaired_quotes += 1
+                    index += 1
+                    continue
+
+                output_stream.write(char)
+                if char == delimiter:
+                    field_start = True
+                elif char not in "\r\n":
+                    field_start = False
+                else:
+                    field_start = True
+                index += 1
+
+    if sample_chars and control_count / sample_chars > 0.02:
+        repaired_path.unlink(missing_ok=True)
+        raise ValueError(f"CSV file {source.name} contains binary/control data near line 1.")
+
+    row_count = 0
+    data_rows = 0
+    maximum_width = 0
+    ragged_rows = False
+    header: list[str] | None = None
+    try:
+        with repaired_path.open("r", encoding="utf-8", newline="") as stream:
+            reader = csv.reader(stream, delimiter=delimiter, strict=True)
+            for row in reader:
+                row_count += 1
+                if not row:
+                    continue
+                if header is None:
+                    header = row
+                    maximum_width = len(row)
+                    continue
+                data_rows += 1
+                maximum_width = max(maximum_width, len(row))
+                ragged_rows = ragged_rows or len(row) != len(header)
+    except (UnicodeDecodeError, csv.Error) as exc:
+        line_number = max(1, getattr(locals().get("reader"), "line_num", 1))
+        detail = "unclosed quoted field" if "unexpected end of data" in str(exc).casefold() else str(exc)
+        repaired_path.unlink(missing_ok=True)
+        raise ValueError(f"CSV file {source.name} is malformed at line {line_number}: {detail}.") from exc
+
+    if header is None:
+        repaired_path.unlink(missing_ok=True)
+        raise ValueError(f"CSV file {source.name} has no readable header row (line 1).")
+
+    original_width = len(header)
+    if ragged_rows:
+        normalized_path = target_dir / f"{safe_name(source.stem)}_{token}_normalized.csv"
+        expanded_header = [*header, *(f"column_{index + 1}" for index in range(original_width, maximum_width))]
+        with repaired_path.open("r", encoding="utf-8", newline="") as input_stream, \
+                normalized_path.open("w", encoding="utf-8", newline="") as output_stream:
+            reader = csv.reader(input_stream, delimiter=delimiter, strict=True)
+            writer = csv.writer(output_stream, delimiter=delimiter, lineterminator="\n")
+            next(reader, None)
+            writer.writerow(expanded_header)
+            for row in reader:
+                if row:
+                    writer.writerow([*row, *([""] * (maximum_width - len(row)))])
+        repaired_path.unlink(missing_ok=True)
+        repaired_path = normalized_path
+    elif encoding.casefold().replace("_", "-") in {"utf-8", "utf-8-sig"} and repaired_quotes == 0:
+        repaired_path.unlink(missing_ok=True)
+        repaired_path = source
+
+    return repaired_path, {
+        "encoding": encoding,
+        "delimiter": delimiter,
+        "rows": row_count,
+        "data_rows": data_rows,
+        "columns": maximum_width,
+        "repaired_quotes": repaired_quotes,
+        "ragged_rows_normalized": ragged_rows,
+    }
 
 
 def _ensure_utf8_text(path: Path, staging: Path) -> Path:
@@ -588,17 +736,18 @@ def _ensure_utf8_text(path: Path, staging: Path) -> Path:
     UTF-8 are used in place; anything else is streamed into a UTF-8 copy in ``staging``.
     Line endings are preserved byte-for-byte (newline="").
     """
-    encoding = detect_file_encoding(path)
-    if encoding in {"utf-8", "utf-8-sig"}:  # DuckDB reads a UTF-8 BOM natively
-        return path
-    target = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_utf8{path.suffix.lower()}"
-    with path.open("r", encoding=encoding, newline="") as src, \
-            target.open("w", encoding="utf-8", newline="") as dst:
-        while True:
-            chunk = src.read(1024 * 1024)
-            if not chunk:
-                break
-            dst.write(chunk)
+    target, report = preflight_csv(path, staging)
+    source = Path(path)
+    encoding = str(report.get("encoding") or "").casefold().replace("_", "-")
+    if (
+        target != source
+        and encoding not in {"utf-8", "utf-8-sig"}
+        and not report.get("ragged_rows_normalized")
+        and not report.get("repaired_quotes")
+    ):
+        utf8_target = Path(staging) / f"{safe_name(source.stem)}_{_staging_token(source)}_utf8{source.suffix.lower()}"
+        target.replace(utf8_target)
+        return utf8_target
     return target
 
 

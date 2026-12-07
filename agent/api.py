@@ -128,7 +128,8 @@ ALLOWED_EXTENSIONS = {
 
 }
 
-load_dotenv(PROJECT_ROOT / ".env")
+if os.environ.get("PYTHON_DOTENV_DISABLED") != "1":
+    load_dotenv(PROJECT_ROOT / ".env")
 
 logger = logging.getLogger("datapilot.api")
 
@@ -1771,6 +1772,21 @@ def _count_dataset_rows(path: Path, row_limit: int) -> int:
     )
 
 
+def _preflight_csv_uploads(input_dir: Path) -> None:
+    """Reject malformed text tables before accepting an asynchronous run."""
+    from agent.format_ingest import preflight_csv
+
+    text_extensions = {".csv", ".tsv", ".txt"}
+    with tempfile.TemporaryDirectory(prefix="datapilot-upload-preflight-") as staging:
+        for path in sorted(input_dir.rglob("*"), key=lambda item: item.as_posix().casefold()):
+            if path.is_symlink() or not path.is_file() or path.suffix.casefold() not in text_extensions:
+                continue
+            try:
+                preflight_csv(path, Path(staging) / path.stem)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 def _validate_constrained_dataset(input_dir: Path) -> None:
     """Fail before the worker starts if an upload exceeds the constrained row budget."""
     if not is_constrained_container():
@@ -2565,6 +2581,8 @@ async def stage_upload(
 
             raise HTTPException(status_code=400, detail="No supported data files were found. Choose a folder, supported data files, or a ZIP archive.")
 
+        _preflight_csv_uploads(stage_dir)
+
         if is_constrained_container():
             remaining_rows = CONSTRAINED_MAX_DATASET_ROWS
             for path in sorted(stage_dir.rglob("*"), key=lambda item: item.as_posix().casefold()):
@@ -2847,6 +2865,8 @@ async def start_run(
         if accepted == 0:
 
             raise HTTPException(status_code=400, detail="No supported table files were found. Choose a folder, supported CSV/Excel/JSON/database/statistical/text files, or a ZIP archive containing them.")
+
+        _preflight_csv_uploads(input_dir)
 
         _validate_constrained_dataset(input_dir)
 

@@ -285,6 +285,11 @@ class Settings(BaseSettings):
 
 def load_settings(env_file: str | Path | None = None) -> Settings:
     """Load settings from environment and optional .env file."""
+    if os.environ.get("PYTHON_DOTENV_DISABLED") == "1":
+        repository_env = Path(__file__).resolve().parent.parent / ".env"
+        requested_env = Path(env_file).expanduser().resolve() if env_file else None
+        if requested_env is None or requested_env == repository_env.resolve():
+            return Settings(_env_file=None)
     if env_file:
         return Settings(_env_file=env_file, _env_file_encoding="utf-8")
     return Settings()

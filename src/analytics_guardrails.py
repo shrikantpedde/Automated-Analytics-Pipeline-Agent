@@ -103,6 +103,15 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
     ):
         return "identifier"
 
+    if (
+        any(token in name_tokens for token in ("port", "protocol"))
+        or (
+            any(token in name_tokens for token in ("status", "state"))
+            and any(token in dtype_upper for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT"))
+        )
+    ):
+        return "categorical"
+
     measurement_name = bool(name_tokens & _MEASUREMENT_TOKENS) or bool(re.search(
         r"(?:mgdl|bpm|kg|cm|mm|ms|celsius|fahrenheit)$", normalized
     ))

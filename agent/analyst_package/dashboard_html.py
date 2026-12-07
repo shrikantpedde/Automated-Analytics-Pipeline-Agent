@@ -185,11 +185,20 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
             order_q = qi(fields.order)
             distinct_orders, order_rows = connection.execute(f"SELECT COUNT(DISTINCT {order_q}), COUNT(*) FROM {source}").fetchone()
             order_unique = bool(order_rows and distinct_orders >= 0.999 * order_rows)
+        # A registry may describe periods from another uploaded table. The
+        # dashboard cube must only expose labels for periods present in this
+        # selected source, and all period metadata arrays must stay aligned.
         period_labels = [
-            str(item.get("label") or item.get("period") or labels_full[index])
-            for index, item in enumerate(period_rows)
+            str(
+                period_rows[index].get("label")
+                or period_rows[index].get("period")
+                or period
+            )
+            if index < len(period_rows) and isinstance(period_rows[index], dict)
+            else period
+            for index, period in enumerate(labels_full)
         ]
-        period_labels.extend(labels_full[len(period_labels):])
+        partial = (partial[:len(labels_full)] + [False] * max(0, len(labels_full) - len(partial)))
         return {
             "periods": labels_full,
             "period_labels": period_labels,

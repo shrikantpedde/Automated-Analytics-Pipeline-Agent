@@ -97,14 +97,61 @@ def enforce_iso_formats(frame: pd.DataFrame) -> pd.DataFrame:
         name = column.lower()
         if not re.search(r"(date|time|timestamp|_at$|^dt_|period|month|day)", name):
             continue
-        converted = pd.to_datetime(out[column], errors="coerce", format="ISO8601", utc=True)
+        original = out[column]
+        text = original.astype("string").str.strip()
+        numeric = pd.to_numeric(original, errors="coerce")
+        numeric_mask = numeric.notna() & original.notna()
+        converted = pd.Series(pd.NaT, index=out.index, dtype="datetime64[ns, UTC]")
+
+        # Numeric timestamps in uploaded data can mix epoch seconds and
+        # milliseconds. Eight-digit calendar dates are handled separately so
+        # YYYYMMDD is never mistaken for an epoch value.
+        calendar_mask = (
+            numeric_mask
+            & text.str.fullmatch(r"\d{8}").fillna(False)
+            & numeric.between(19000101, 20991231)
+        )
+        if calendar_mask.any():
+            converted.loc[calendar_mask] = pd.to_datetime(
+                text.loc[calendar_mask], format="%Y%m%d", errors="coerce", utc=True
+            )
+        magnitude = numeric.abs()
+        seconds_mask = numeric_mask & ~calendar_mask & magnitude.between(100_000_000, 100_000_000_000, inclusive="left")
+        milliseconds_mask = numeric_mask & ~calendar_mask & magnitude.between(100_000_000_000, 100_000_000_000_000, inclusive="left")
+        if seconds_mask.any():
+            converted.loc[seconds_mask] = pd.to_datetime(
+                numeric.loc[seconds_mask], unit="s", errors="coerce", utc=True
+            )
+        if milliseconds_mask.any():
+            converted.loc[milliseconds_mask] = pd.to_datetime(
+                numeric.loc[milliseconds_mask], unit="ms", errors="coerce", utc=True
+            )
+
+        text_mask = original.notna() & ~numeric_mask
+        if text_mask.any():
+            date_text = text.loc[text_mask]
+            converted.loc[text_mask] = pd.to_datetime(
+                date_text, errors="coerce", format="ISO8601", utc=True
+            )
+            # Resolve slash dates only when one ordering is valid and the
+            # other is not. Values such as 01/02/2025 remain unchanged because
+            # their meaning cannot be inferred safely from the value alone.
+            day_first = pd.to_datetime(date_text, errors="coerce", format="%d/%m/%Y", utc=True)
+            month_first = pd.to_datetime(date_text, errors="coerce", format="%m/%d/%Y", utc=True)
+            only_day_first = day_first.notna() & month_first.isna()
+            only_month_first = month_first.notna() & day_first.isna()
+            converted.loc[only_day_first.index[only_day_first]] = day_first.loc[only_day_first]
+            converted.loc[only_month_first.index[only_month_first]] = month_first.loc[only_month_first]
+
         valid = converted.notna()
         if not valid.any():
             continue
+        formatted = original.astype(object).copy()
         if re.search(r"(timestamp|datetime|time|_at$)", name):
-            out[column] = converted.dt.strftime("%Y-%m-%dT%H:%M:%SZ").where(valid)
+            formatted.loc[valid] = converted.loc[valid].dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         else:
-            out[column] = converted.dt.strftime("%Y-%m-%d").where(valid)
+            formatted.loc[valid] = converted.loc[valid].dt.strftime("%Y-%m-%d")
+        out[column] = formatted
     return out
 
 

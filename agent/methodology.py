@@ -18,7 +18,7 @@ def _identifier_like(name: str) -> bool:
     normalized = re.sub(r"[^a-z0-9]", "", str(name).casefold())
     words = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name)).casefold()))
     return bool(
-        words.intersection({"id", "uuid", "guid", "key", "code", "zip", "postal", "phone", "sku", "invoice"})
+        words.intersection({"id", "uuid", "guid", "key", "code", "zip", "postal", "phone", "sku", "invoice", "port", "protocol", "status"})
         or normalized in {"id", "uuid", "guid", "key", "code", "sku", "zipcode", "postalcode", "postcode"}
         or normalized.endswith((
             "customerid", "orderid", "productid", "userid", "invoiceid", "transactionid",

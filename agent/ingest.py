@@ -4,6 +4,7 @@ import codecs
 import csv
 import gc
 import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -100,61 +101,107 @@ def _decodes_fully(path: Path, encoding: str) -> int | None:
 
 
 def detect_file_encoding(path: Path) -> str:
-    """Return a Python codec that decodes the *entire* file strictly.
-
-    Order: BOM -> plain UTF-8 -> charset_normalizer candidates -> cp1252 -> latin-1.
-    latin-1 maps every byte, so this function always returns something usable.
-    Unlike ``PANDAS_ENCODINGS`` there is no allow-list here: callers decode with Python
-    (not pandas/DuckDB), so any codec Python knows is acceptable.
-    """
+    """Choose a strict codec using BOM evidence and decoded table plausibility."""
     size = path.stat().st_size
     with path.open("rb") as handle:
-        head = handle.read(64_000)
+        sample = handle.read(128_000)
 
-    bom = _sniff_bom(head)
+    bom = _sniff_bom(sample)
     if bom and _decodes_fully(path, bom) is None:
         return bom
     failure_at = _decodes_fully(path, "utf-8")
     if failure_at is None:
         return "utf-8"
 
-    # Run detection on a window around the first bad byte so late-appearing accents
-    # are part of what charset_normalizer sees (small files are read whole).
-    start = 0 if size <= 2 * _CHUNK else max(0, failure_at - 32_000)
-    with path.open("rb") as handle:
-        handle.seek(start)
-        window = handle.read(2 * _CHUNK if start == 0 else 64_000)
+    def plausible_text(text: str) -> tuple[float, bool]:
+        """Score printable text and consistent delimited records in a bounded sample."""
+        import io
 
-    candidates: list[str] = []
+        text = text[:128_000]
+        if not text:
+            return 0.0, False
+        visible = sum(char.isprintable() or char in "\r\n\t\f" for char in text)
+        controls = sum(
+            unicodedata.category(char) == "Cc" and char not in "\r\n\t\f"
+            for char in text
+        )
+        score = visible / len(text) - 4 * controls / len(text)
+        stable_table = False
+        for delimiter in (",", ";", "\t", "|"):
+            try:
+                rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))[:200]
+            except csv.Error:
+                continue
+            rows = [row for row in rows if row]
+            if len(rows) < 2:
+                continue
+            widths: dict[int, int] = {}
+            for row in rows:
+                widths[len(row)] = widths.get(len(row), 0) + 1
+            width, frequency = max(widths.items(), key=lambda item: (item[1], item[0]))
+            if width >= 2 and frequency / len(rows) >= 0.8:
+                stable_table = True
+                score += 0.75 + min(width, 12) / 120
+                break
+        if "\n" in text or "\r" in text:
+            score += 0.10
+        return score, stable_table
+
+    candidates: list[str] = ["cp1252", "latin-1"]
     try:
         from charset_normalizer import from_bytes
 
-        matches = list(from_bytes(window))[:5]
-        if matches:
-            # Prefer an identified multibyte codec for CJK and similar inputs. For
-            # ambiguous single-byte candidates, use the common Windows CSV codec.
-            multibyte_codecs = {
-                "big5", "big5hkscs", "euc_jp", "euc_jis_2004", "euc_kr", "gb18030", "gbk",
-                "hz", "iso2022_jp", "johab", "shift_jis", "shift_jis_2004",
-                "utf_16_be", "utf_16_le", "utf_32_be", "utf_32_le",
-            }
-            multibyte = [
-                match.encoding for match in matches
-                if (_canonical_codec(match.encoding) or "").replace("-", "_") in multibyte_codecs
-            ]
-            single_byte = [match.encoding for match in matches if match.encoding not in multibyte]
-            candidates += multibyte + ["cp1252"] + single_byte
-    except Exception:
-        pass  # detection is best-effort; the fixed fallbacks below still apply
-    candidates += ["cp1252", "latin-1"]
+        window_start = 0 if size <= 2 * _CHUNK else max(0, failure_at - 32_000)
+        with path.open("rb") as handle:
+            handle.seek(window_start)
+            window = handle.read(2 * _CHUNK if window_start == 0 else 64_000)
+        candidates.extend(match.encoding for match in list(from_bytes(window))[:8])
+    except (ImportError, LookupError, ValueError):
+        # Fixed codecs below still provide deterministic coverage without the optional detector.
+        pass
 
+    # BOM-less wide encodings are candidates only when null bytes establish a
+    # plausible byte lane; strict decodability by itself is not evidence.
+    even = sample[0::2]
+    odd = sample[1::2]
+    periodicity = max(
+        sum(byte == 0 for byte in even) / max(len(even), 1),
+        sum(byte == 0 for byte in odd) / max(len(odd), 1),
+    )
+    wide_candidates: list[str] = []
+    if periodicity >= 0.20 and len(sample) >= 8:
+        wide_candidates.extend(("utf-16-le", "utf-16-be"))
+    if len(sample) >= 16:
+        lanes = [sample[index::4] for index in range(4)]
+        if max(sum(byte == 0 for byte in lane) / max(len(lane), 1) for lane in lanes) >= 0.50:
+            wide_candidates.extend(("utf-32-le", "utf-32-be"))
+
+    ranked: list[tuple[float, str, bool]] = []
     seen: set[str] = set()
-    for encoding in candidates:
+    for encoding in [*wide_candidates, *candidates]:
         canonical = _canonical_codec(encoding)
-        if canonical is None or canonical in seen or canonical == "utf-8":
+        if canonical is None or canonical in seen or canonical in {"utf-8", "utf-8-sig"}:
             continue
         seen.add(canonical)
-        if _decodes_fully(path, encoding) is None:
+        if canonical in {"utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"} and not wide_candidates:
+            continue
+        if _decodes_fully(path, canonical) is not None:
+            continue
+        try:
+            text = sample.decode(canonical, errors="strict")
+        except UnicodeDecodeError:
+            continue
+        score, stable_table = plausible_text(text)
+        is_wide = canonical.startswith(("utf-16", "utf-32"))
+        if is_wide and (periodicity < 0.20 or not stable_table):
+            continue
+        # Prefer cp1252 over latin-1 for the ambiguous Western single-byte range.
+        preference = 0.01 if canonical == "cp1252" else 0.0
+        ranked.append((score + preference, canonical, stable_table))
+
+    if ranked:
+        score, encoding, stable_table = max(ranked, key=lambda item: item[0])
+        if score >= 0.65:
             return encoding
     return "latin-1"
 

@@ -1,6 +1,9 @@
 """Automated pre-delivery quality assurance gate for DataPilot AI."""
 import json
+import posixpath
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any
 import pandas as pd
@@ -569,30 +572,76 @@ def _check_dashboard_registry_artifacts(payload: dict[str, Any], registry: dict[
 
 
 def _check_formula_integrity(run_dir: Path) -> list[str]:
-    """Check Excel files for formula errors (#REF!, #VALUE!, #DIV/0!, #N/A, #NAME?, #NULL!, #NUM!)."""
-    issues = []
-    error_patterns = ["#REF!", "#VALUE!", "#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!"]
+    """Find actual formula errors in generated workbooks without scanning cell values as text."""
+    issues: list[str] = []
+    generated_workbooks = ("analysis_workbook.xlsx", "excel_interactive_dashboard.xlsx")
+    error_token = re.compile(
+        r"(?<![A-Z0-9_])#(?:REF!|VALUE!|DIV/0!|N/A|NAME\?|NULL!|NUM!)(?![A-Z0-9_])",
+        re.IGNORECASE,
+    )
+    spreadsheet_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    document_rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    package_rel_ns = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
-    excel_files = list(run_dir.glob("*.xlsx")) + list(run_dir.glob("*.xls"))
-
-    for excel_file in excel_files:
+    for filename in generated_workbooks:
+        excel_file = run_dir / filename
+        if not excel_file.is_file():
+            continue
         try:
-            import openpyxl
-            with suppress_openpyxl_extension_warnings():
-                wb = openpyxl.load_workbook(excel_file, data_only=False)
-            for sheet_name in wb.sheetnames:
-                ws = wb[sheet_name]
-                for row in ws.iter_rows():
-                    for cell in row:
-                        if cell.value and isinstance(cell.value, str):
-                            for err in error_patterns:
-                                if err in cell.value:
-                                    issues.append(f"{excel_file.name}/{sheet_name}/{cell.coordinate}: Found formula error '{err}'")
-        except ImportError:
-            issues.append("openpyxl not available for formula checking")
-            break
-        except Exception as e:
-            issues.append(f"Error checking {excel_file.name}: {e}")
+            with zipfile.ZipFile(excel_file) as workbook_zip:
+                workbook_xml = ET.fromstring(workbook_zip.read("xl/workbook.xml"))
+                relationships_xml = ET.fromstring(workbook_zip.read("xl/_rels/workbook.xml.rels"))
+                relationship_targets = {
+                    item.attrib["Id"]: item.attrib["Target"]
+                    for item in relationships_xml.findall(f"{package_rel_ns}Relationship")
+                    if "Id" in item.attrib and "Target" in item.attrib
+                }
+                sheet_paths: list[tuple[str, str]] = []
+                for sheet in workbook_xml.iter(f"{spreadsheet_ns}sheet"):
+                    relation_id = sheet.attrib.get(f"{document_rel_ns}id")
+                    target = relationship_targets.get(relation_id or "")
+                    if not target:
+                        continue
+                    member = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("xl", target))
+                    if member in workbook_zip.namelist():
+                        sheet_paths.append((sheet.attrib.get("name", member), member))
+
+                for sheet_name, member in sheet_paths:
+                    with workbook_zip.open(member) as stream:
+                        elements = ET.iterparse(stream, events=("start", "end"))
+                        stack: list[ET.Element] = []
+                        for event, element in elements:
+                            if event == "start":
+                                stack.append(element)
+                                continue
+                            if element.tag == f"{spreadsheet_ns}c":
+                                formula = element.find(f"{spreadsheet_ns}f")
+                                cached_value = element.find(f"{spreadsheet_ns}v")
+                                if formula is not None:
+                                    formula_text = formula.text or ""
+                                    # Excel string literals can contain error-looking text without being errors.
+                                    formula_text = re.sub(r'"(?:[^"]|"")*"', '""', formula_text)
+                                    invalid_formula = error_token.search(formula_text)
+                                    cached_error = (
+                                        element.attrib.get("t") == "e"
+                                        and cached_value is not None
+                                        and error_token.search(cached_value.text or "")
+                                    )
+                                    if invalid_formula or cached_error:
+                                        token = (invalid_formula.group(0) if invalid_formula else cached_value.text)
+                                        issues.append(
+                                            f"{excel_file.name}/{sheet_name}/{element.attrib.get('r', '?')}: "
+                                            f"Formula error '{token}'"
+                                        )
+                                element.clear()
+                            elif element.tag == f"{spreadsheet_ns}row":
+                                element.clear()
+                            if stack:
+                                if len(stack) > 1 and element.tag == f"{spreadsheet_ns}row":
+                                    stack[-2].remove(element)
+                                stack.pop()
+        except (OSError, KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
+            issues.append(f"Error checking {excel_file.name}: {exc}")
 
     return issues
 

@@ -989,28 +989,21 @@ def register_sources(
         try:
             con.execute(create_source)
         except Exception as first_error:
-            column_count_error = is_column_count_error(first_error)
             if reader_kind not in {"csv", "tsv", "txt"}:
                 raise
-            if column_count_error:
-                fallback_source = source_query.replace("parallel=true", "parallel=false").replace("null_padding=false", "null_padding=true")
-                fallback_create = create_source.replace(source_query, fallback_source)
-                try:
-                    con.execute(fallback_create)
-                except Exception as padded_error:
-                    if not is_column_count_error(padded_error):
-                        raise
-                    padded_tolerant = fallback_source.replace("ignore_errors=false", "ignore_errors=true")
-                    con.execute(create_source.replace(source_query, padded_tolerant))
-            else:
-                tolerant_source = source_query.replace("ignore_errors=false", "ignore_errors=true")
-                try:
-                    con.execute(create_source.replace(source_query, tolerant_source))
-                except Exception as tolerant_error:
-                    if not is_column_count_error(tolerant_error):
-                        raise
-                    fallback_source = tolerant_source.replace("parallel=true", "parallel=false").replace("null_padding=false", "null_padding=true")
-                    con.execute(create_source.replace(source_query, fallback_source))
+            if not is_column_count_error(first_error):
+                raise ValueError(
+                    f"Could not parse {Path(source_path).name} after CSV preflight: "
+                    f"{type(first_error).__name__}: {first_error}"
+                ) from first_error
+            fallback_source = source_query.replace("parallel=true", "parallel=false").replace("null_padding=false", "null_padding=true")
+            try:
+                con.execute(create_source.replace(source_query, fallback_source))
+            except Exception as padded_error:
+                raise ValueError(
+                    f"Could not preserve every row in {Path(source_path).name} after CSV preflight: "
+                    f"{type(padded_error).__name__}: {padded_error}"
+                ) from padded_error
         registry[name] = raw_table
         metadata = dict(provenance or {})
         cache_key = metadata.pop("_excel_cache_sha256", None)
@@ -1305,7 +1298,7 @@ def _numeric_type(dtype: str) -> bool:
 
 def _correlation_identifier_column(name: str) -> bool:
     words = _semantic_words(name)
-    return bool(words & {"id", "key", "invoice", "invoiceno", "invoice_number", "customer", "account"})
+    return bool(words & {"id", "key", "invoice", "invoiceno", "invoice_number", "customer", "account", "port", "protocol", "status"})
 
 
 def _numeric_text_candidate(name: str) -> bool:
@@ -2187,7 +2180,7 @@ def column_profile(
     additive: bool | None = None
     if numeric_type:
         non_additive_tokens = {"price", "rate", "ratio", "percent", "percentage", "average", "avg", "mean", "score", "index", "margin"}
-        additive = semantic_role != "identifier" and not bool(name_tokens.intersection(non_additive_tokens)) and not any(
+        additive = semantic_role == "numeric_measure" and not bool(name_tokens.intersection(non_additive_tokens)) and not any(
             token in normalized_name for token in ("unitprice", "unitcost", "conversionrate", "percent", "percentage")
         )
     mean = profile_stats.get("mean") if numeric_type else None
@@ -3510,6 +3503,7 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib import font_manager
     from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
     tables = [t for t in (schema.get("tables", []) or []) if t.get("name") and t.get("name") != "final_analytics_dataset"]
@@ -3579,27 +3573,37 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
 
     figure_height = max(5.0, 1.15 + max(group_heights, default=0.0))
     fig, axis = plt.subplots(figsize=(17.4, figure_height), dpi=130)
+    cjk_font = None
+    for family in ("Yu Gothic", "Microsoft YaHei", "Noto Sans CJK JP", "Noto Sans CJK SC", "SimHei"):
+        try:
+            cjk_font = font_manager.FontProperties(
+                fname=font_manager.findfont(family, fallback_to_default=False)
+            )
+            break
+        except ValueError:
+            continue
     background = "#0b1220"
     fig.patch.set_facecolor(background)
     axis.set_facecolor(background)
     axis.set_xlim(0, 17.4)
     axis.set_ylim(figure_height, 0)
     axis.axis("off")
-    axis.text(0.45, 0.32, str(schema.get("modelName") or "Data model schema"), color="#edf3ff", fontsize=20, fontweight="bold", va="center")
+    axis.text(0.45, 0.32, str(schema.get("modelName") or "Data model schema"), color="#edf3ff", fontsize=20, fontweight="bold", va="center", fontproperties=cjk_font)
     axis.text(0.47, 0.70, f"{len(tables)} tables · {len(relationships)} validated column relationships shown with arrows",
-              color="#a5b4cf", fontsize=10, va="center")
+              color="#a5b4cf", fontsize=10, va="center", fontproperties=cjk_font)
 
     for name, card in cards.items():
         fill, accent = role_colors.get(card["role"], ("#172941", "#60a5fa"))
         x, y, width, height = card["x"], card["y"], card["w"], card["h"]
         axis.add_patch(FancyBboxPatch((x, y), width, height, boxstyle="round,pad=0.025,rounding_size=0.10",
                                      linewidth=1.15, edgecolor=accent, facecolor=fill, zorder=2))
-        axis.text(x + 0.17, y + 0.23, name, color="#f1f5ff", fontsize=9.2, fontweight="bold", va="center", zorder=3)
+        axis.text(x + 0.17, y + 0.23, name, color="#f1f5ff", fontsize=9.2, fontweight="bold", va="center", zorder=3, fontproperties=cjk_font)
         axis.plot([x + 0.15, x + width - 0.15], [y + 0.46, y + 0.46], color="#ffffff24", linewidth=0.7, zorder=3)
         for wrapped, cursor, row_height in card["column_rows"]:
             text_y = y + body_top + cursor + row_height / 2
             axis.text(x + 0.17, text_y, "\n".join(wrapped), color="#dce6f6", fontsize=6.8,
-                      family="DejaVu Sans Mono", va="center", linespacing=1.0, zorder=5)
+                      family="DejaVu Sans Mono" if cjk_font is None else None,
+                      fontproperties=cjk_font, va="center", linespacing=1.0, zorder=5)
 
     pair_offsets: dict[tuple[str, str], int] = {}
     for source_name, source_column, target_name, target_column in relationships:
