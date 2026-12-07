@@ -3733,6 +3733,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                 compact_context,
                 evidence,
                 settings,
+                allow_row_count_query=True,
             ),
         )
         query_result = _prepare_top_n_query_result(question, query_result)
@@ -3849,6 +3850,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     compact_context,
                     evidence,
                     settings,
+                    allow_row_count_query=True,
                 ),
             )
             query_result = _prepare_top_n_query_result(question, query_result)

@@ -284,6 +284,32 @@ def test_ask_api_uses_verified_duckdb_plan_without_configured_llm(tmp_path: Path
     assert payload["error"] is None
 
 
+def test_ask_api_counts_rows_with_verified_duckdb_plan_when_llm_is_disabled(tmp_path: Path, monkeypatch):
+    run_id = "run_20261207_120001"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    pd = pytest.importorskip("pandas")
+    pd.DataFrame({"record_key": ["A", "B", "C"], "measure": [1.0, 2.0, 3.0]}).to_parquet(
+        run_dir / "master_analytics.parquet", index=False
+    )
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(llm_provider="disabled"))
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+
+    response = TestClient(api.app).post("/api/ask", json={
+        "question": "How many rows are in the dataset?",
+        "run_id": run_id,
+    })
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["provider"] == "deterministic DuckDB fallback"
+    assert "row count: 3" in payload["answer"].casefold()
+    assert payload["error"] is None
+
+
 def test_ask_api_rejects_whitespace_only_question():
     response = api.ask_dataset(api.AskRequest(question="   ", run_id="run_20261115_101530"))
 
@@ -1311,8 +1337,9 @@ def test_ask_uses_deterministic_fallback_when_groq_is_unconfigured(tmp_path: Pat
         run_id=run_id,
     ))
 
-    assert response["provider"] == "local-deterministic"
-    assert response["answer"] == "The dataset contains 2 rows [E1]."
+    assert response["provider"] == "local-deterministic-sql"
+    assert "row count" in response["answer"].casefold()
+    assert "| 2 |" in response["answer"]
 
 
 @pytest.mark.parametrize(
