@@ -175,6 +175,114 @@ def test_openrouter_free_model_precedes_legacy_configured_pool():
     )
 
 
+def test_openrouter_preset_model_is_passed_to_api_verbatim(monkeypatch):
+    import agent.llm_router as router
+
+    preset = "@preset/free-stack"
+    settings = Settings(openrouter_model=preset, openrouter_models="")
+    assert router.provider_models("openrouter", settings, {}) == (preset,)
+    candidate = ProviderModelCandidate(
+        provider="openrouter",
+        api_key="router-key",
+        model=router.provider_models(
+            "openrouter",
+            settings,
+            {"OPENROUTER_MODEL": preset, "OPENROUTER_MODELS": preset},
+        )[0],
+        base_url="https://openrouter.ai/api/v1",
+    )
+    requests = []
+
+    class FakeResponse:
+        status_code = 200
+        is_error = False
+
+        def json(self):
+            return {
+                "model": preset,
+                "choices": [{"message": {"content": '{"sql":"SELECT 1"}'}}],
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, _url, *, headers, json):
+            requests.append(json)
+            return FakeResponse()
+
+    monkeypatch.setattr(router.httpx, "AsyncClient", FakeAsyncClient)
+
+    generated = asyncio.run(router._openai_compatible_sql("Count rows", "{}", candidate))
+
+    assert generated[0] == "SELECT 1"
+    assert requests[0]["model"] == "@preset/free-stack"
+
+
+def test_ask_ai_sql_uses_dedicated_provider_order_and_fast_waterfall(monkeypatch):
+    import agent.llm_router as router
+
+    monkeypatch.setattr(router.time, "monotonic", lambda: 100.0)
+    settings = Settings(
+        llm_provider="ollama",
+        llm_provider_order="ollama,gemini",
+        ask_ai_provider_order="openrouter,groq,cloudflare,nvidia,gemini,ollama",
+    )
+    candidates = [
+        ProviderModelCandidate(provider=provider, api_key=f"{provider}-key", model=f"{provider}-model")
+        for provider in ("gemini", "nvidia", "cloudflare", "groq", "openrouter")
+    ]
+    attempted = []
+    deadlines = []
+    timeouts = []
+
+    def fake_candidates(_settings, *, discover_nvidia=True):
+        assert discover_nvidia is False
+        return candidates
+
+    async def unavailable(provider, *_args, **_kwargs):
+        attempted.append(provider)
+        raise RuntimeError("provider unavailable")
+
+    async def run_attempt(operation, _settings, *, deadline=None, max_timeout_seconds=None):
+        deadlines.append(deadline)
+        timeouts.append(max_timeout_seconds)
+        return await operation()
+
+    monkeypatch.setattr(router, "provider_model_candidates", fake_candidates)
+
+    async def fake_compatible(_question, _context_json, candidate, **_kwargs):
+        return await unavailable(candidate.provider)
+
+    async def fake_groq(*_args, **_kwargs):
+        return await unavailable("groq")
+
+    async def fake_gemini(_question, _context, candidate, **_kwargs):
+        return await unavailable(candidate.provider)
+
+    async def fake_ollama(*_args, **_kwargs):
+        return await unavailable("ollama")
+
+    monkeypatch.setattr(router, "_openai_compatible_sql", fake_compatible)
+    monkeypatch.setattr(router, "_groq_sql", fake_groq)
+    monkeypatch.setattr(router, "_gemini_sql", fake_gemini)
+    monkeypatch.setattr(router, "_generate_ollama_sql", fake_ollama)
+    monkeypatch.setattr(router, "_run_provider_attempt", run_attempt)
+
+    with pytest.raises(ChatProviderError):
+        asyncio.run(generate_readonly_sql("Count rows", "{}", settings, ask_ai=True))
+
+    assert attempted == ["openrouter", "groq", "cloudflare", "nvidia", "gemini", "ollama"]
+    assert deadlines == [115.0] * 6
+    assert timeouts == [6.0] * 6
+
+
 def test_ask_ai_fails_over_from_openrouter_403_to_configured_groq_model(monkeypatch):
     import agent.llm_router as router
 

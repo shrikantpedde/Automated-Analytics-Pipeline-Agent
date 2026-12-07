@@ -1711,7 +1711,7 @@ def _ask_live_query(
                 metrics_registry,
             )
             query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
-            generated = asyncio.run(generate_readonly_sql(question, query_context, settings))
+            generated = asyncio.run(generate_readonly_sql(question, query_context, settings, ask_ai=True))
             sql = generated.get("sql")
             active_plan = dict(planned or {})
             if generated.get("unit_hints"):
@@ -1790,6 +1790,7 @@ def _ask_live_query(
                         settings,
                         repair_error=str(first_error),
                         previous_sql=str(sql),
+                        ask_ai=True,
                     ))
                     repaired_sql = repaired.get("sql")
                     if repaired_sql:

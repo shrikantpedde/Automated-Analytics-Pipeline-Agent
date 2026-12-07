@@ -305,6 +305,8 @@ def provider_models(
     configured = _split_api_keys(env.get(configured_env, "") or getattr(settings, configured_setting, "")) if configured_env else []
     if configured:
         return tuple(dict.fromkeys([*([preferred] if preferred else []), *configured]))
+    if provider == "openrouter" and preferred.startswith("@preset/"):
+        return (preferred,)
     pool = PROVIDER_MODEL_POOLS[provider]
     if provider == "nvidia" and not preferred and credential is not None and discover_nvidia:
         return _discover_nvidia_chat_models(credential)
@@ -1125,10 +1127,15 @@ async def generate_readonly_sql(
     *,
     repair_error: str | None = None,
     previous_sql: str | None = None,
+    ask_ai: bool = False,
 ) -> dict[str, Any]:
     """Generate one catalog-grounded analytical query through a configured provider."""
-    deadline = time.monotonic() + MAX_PROVIDER_ROUTING_SECONDS
-    candidates = provider_model_candidates(settings)
+    routing_seconds = MAX_ASK_AI_ROUTING_SECONDS if ask_ai else MAX_PROVIDER_ROUTING_SECONDS
+    attempt_timeout_seconds = (
+        MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
+    )
+    deadline = time.monotonic() + routing_seconds
+    candidates = provider_model_candidates(settings, discover_nvidia=not ask_ai)
     provider = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
     if provider in {"openai-compatible", "lmstudio"} and str(settings.llm_api_key or "").strip():
         candidates.insert(0, ProviderModelCandidate(
@@ -1137,7 +1144,7 @@ async def generate_readonly_sql(
             model=settings.llm_model.strip() or "gpt-4o-mini",
             base_url=settings.llm_base_url,
         ))
-    if provider == "ollama":
+    if provider == "ollama" and not ask_ai:
         return await _run_provider_attempt(
             lambda: _generate_ollama_sql(
                 question,
@@ -1150,8 +1157,19 @@ async def generate_readonly_sql(
             deadline=deadline,
         )
     configured_order = str(os.environ.get("LLM_PROVIDER_ORDER", "") or settings.llm_provider_order or "")
+    if ask_ai:
+        configured_order = str(
+            os.environ.get("ASK_AI_PROVIDER_ORDER", "")
+            or settings.ask_ai_provider_order
+            or configured_order
+        )
     include_ollama = any(item.strip().casefold() == "ollama" for item in re.split(r"[,\r\n]+", configured_order))
-    sequence = _provider_attempt_sequence(settings, candidates, include_ollama=include_ollama)
+    sequence = _provider_attempt_sequence(
+        settings,
+        candidates,
+        include_ollama=include_ollama,
+        ask_ai=ask_ai,
+    )
     if not sequence:
         return {"sql": None, "provider": "unconfigured", "model": None}
 
@@ -1171,6 +1189,7 @@ async def generate_readonly_sql(
                     ),
                     settings,
                     deadline=deadline,
+                    max_timeout_seconds=attempt_timeout_seconds,
                 )
                 generated["routing_diagnostics"] = {
                     "failover_count": len(attempts),
@@ -1207,6 +1226,7 @@ async def generate_readonly_sql(
                     ),
                     settings,
                     deadline=deadline,
+                    max_timeout_seconds=attempt_timeout_seconds,
                 )
             elif candidate.provider == "gemini":
                 generated = await _run_provider_attempt(
@@ -1216,6 +1236,7 @@ async def generate_readonly_sql(
                     ),
                     settings,
                     deadline=deadline,
+                    max_timeout_seconds=attempt_timeout_seconds,
                 )
             else:
                 generated = await _run_provider_attempt(
@@ -1225,6 +1246,7 @@ async def generate_readonly_sql(
                     ),
                     settings,
                     deadline=deadline,
+                    max_timeout_seconds=attempt_timeout_seconds,
                 )
             sql, used_model = generated
             metadata = getattr(generated, "metadata", {})

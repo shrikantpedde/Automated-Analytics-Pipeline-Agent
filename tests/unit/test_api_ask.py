@@ -1467,10 +1467,12 @@ def test_ask_executes_live_filtered_duckdb_query(
     api._cached_ask_run_context.cache_clear()
     api._cached_ask_dataset_context.cache_clear()
     generated_contexts = []
+    generation_options = []
     live_ids = []
 
-    async def generate_sql(_question, context_json, _settings, **_kwargs):
+    async def generate_sql(_question, context_json, _settings, **kwargs):
         generated_contexts.append(json.loads(context_json))
+        generation_options.append(kwargs)
         return {"sql": query_sql, "provider": "groq", "model": "test"}
 
     async def synthesize(_question, context_json, _settings, **_kwargs):
@@ -1505,6 +1507,7 @@ def test_ask_executes_live_filtered_duckdb_query(
     assert response["provider"] == "groq"
     assert response["answer"].startswith("The ")
     assert generated_contexts[0]["run_id"] == run_id
+    assert generation_options[0]["ask_ai"] is True
     assert generated_contexts[0]["table_name"] == "active_dataset"
     assert "sibling_secret" not in json.dumps(generated_contexts[0])
     assert "sibling-only" not in json.dumps(generated_contexts[0])
@@ -1697,6 +1700,8 @@ def test_ask_repairs_duckdb_column_error_once(tmp_path: Path, monkeypatch):
 
     assert response["answer"].startswith("There was 1 matching order")
     assert len(generation_calls) == 2
+    assert generation_calls[0]["ask_ai"] is True
+    assert generation_calls[1]["ask_ai"] is True
     assert generation_calls[1]["repair_error"]
 
 
