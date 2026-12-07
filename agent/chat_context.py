@@ -896,7 +896,10 @@ def _pick_metric_for_question(q_lower: str, q_tokens: set[str], schema: dict[str
 
 def _pick_metric_spec(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) -> tuple[str | None, str | None, str]:
     """Resolve best metric column or derived (quantity * price) SQL expression for the prompt."""
-    measures = schema.get("measures") or []
+    measures = [
+        item for item in (schema.get("measures") or [])
+        if not item.get("table") or item.get("table") == "active_dataset"
+    ]
     if not measures:
         return None, None, "Value"
 
@@ -943,19 +946,26 @@ def _pick_metric_spec(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) 
     return best_col, _q_ident(best_col), _mlabel(best_col)
 
 
-def _resolve_rfm_monetary_metric(
+def _resolve_schema_monetary_metric(
     schema: dict[str, Any],
     metric: str | None,
     expression: str | None,
     metric_label: str,
+    *,
+    prefer_unit_price: bool = False,
 ) -> tuple[str | None, str | None, str]:
-    """Resolve RFM value from a monetary measure that exists in active_dataset."""
+    """Resolve a monetary value only to a measure present in active_dataset."""
     measures = [
         item for item in (schema.get("measures") or [])
         if not item.get("table") or item.get("table") == "active_dataset"
     ]
     by_name = {re.sub(r"[^a-z0-9]", "", str(item.get("name") or "").casefold()): item for item in measures}
-    for alias in ("gmv", "totalrevenue", "revenue", "paymentvalue"):
+    aliases = (
+        ("itemprice", "price", "gmv", "totalrevenue", "paymentvalue", "revenue")
+        if prefer_unit_price
+        else ("gmv", "totalrevenue", "revenue", "paymentvalue", "itemprice", "price")
+    )
+    for alias in aliases:
         item = by_name.get(alias)
         if item:
             name = str(item["name"])
@@ -964,11 +974,6 @@ def _resolve_rfm_monetary_metric(
     # Keep a verified quantity × unit-price expression ahead of raw unit price.
     if metric == "revenue" and expression and expression.startswith("("):
         return metric, expression, metric_label
-
-    item = by_name.get("price")
-    if item:
-        name = str(item["name"])
-        return name, _q_ident(name), re.sub(r"[_\-]+", " ", name).strip().title()
 
     selected = next((item for item in measures if item.get("name") == metric), None)
     if selected and expression:
@@ -1357,8 +1362,17 @@ def plan_deterministic_analytical_sql(
         re.search(r"\b(rfm|cohort|loyal|loyalty|champion|hibernat|repeat|retention|at[- ]?risk)\b", q_lower)
         or re.search(r"\b(customer|client|account|user|patient|member)s?\s+(segment|segments|tier|tiers|value|distribution)\b", q_lower)
     )
+    price_intent = bool(re.search(r"\b(?:price|unit\s+price|item\s+price|product\s+price)\b", q_lower))
     if rfm_intent:
-        metric, qm, metric_label = _resolve_rfm_monetary_metric(schema, metric, qm, metric_label)
+        metric, qm, metric_label = _resolve_schema_monetary_metric(schema, metric, qm, metric_label)
+    elif price_intent:
+        metric, qm, metric_label = _resolve_schema_monetary_metric(
+            schema,
+            metric,
+            qm,
+            metric_label,
+            prefer_unit_price=True,
+        )
     timestamps = schema.get("timestamps") or []
     time_col = timestamps[0]["name"] if timestamps else None
     identifiers = schema.get("identifiers") or []

@@ -36,7 +36,7 @@ def _isolated_provider_cooldowns(monkeypatch):
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
-        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
     ):
         monkeypatch.setenv(variable, "")
     yield
@@ -95,6 +95,111 @@ def test_provider_order_retains_ollama_at_its_configured_position():
     ]
 
 
+def test_ask_ai_provider_order_is_dedicated_and_limits_each_provider_to_primary_model():
+    import agent.llm_router as router
+
+    settings = Settings(
+        llm_provider="ollama",
+        llm_provider_order="groq,nvidia,ollama,gemini,openrouter,cloudflare",
+        ask_ai_provider_order="openrouter,groq,cloudflare,nvidia,gemini,ollama",
+    )
+    candidates = [
+        ProviderModelCandidate(provider="groq", api_key="groq-key", model="groq-primary"),
+        ProviderModelCandidate(provider="groq", api_key="groq-key", model="groq-fallback"),
+        ProviderModelCandidate(provider="openrouter", api_key="router-key", model="router-primary"),
+        ProviderModelCandidate(provider="openrouter", api_key="router-key", model="router-fallback"),
+        ProviderModelCandidate(provider="cloudflare", api_key="cf-key", model="cf-primary"),
+        ProviderModelCandidate(provider="nvidia", api_key="nvidia-key", model="nvidia-primary"),
+        ProviderModelCandidate(provider="gemini", api_key="gemini-key", model="gemini-primary"),
+    ]
+
+    sequence = router._provider_attempt_sequence(settings, candidates, include_ollama=True, ask_ai=True)
+
+    assert [item if isinstance(item, str) else f"{item.provider}:{item.model}" for item in sequence] == [
+        "openrouter:router-primary",
+        "groq:groq-primary",
+        "cloudflare:cf-primary",
+        "nvidia:nvidia-primary",
+        "gemini:gemini-primary",
+        "ollama",
+    ]
+
+
+def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
+    import agent.llm_router as router
+
+    groq_settings = Settings(
+        llm_provider="groq",
+        llm_model="global-model-must-not-win",
+        groq_model="llama-3.3-70b-versatile",
+    )
+    assert router.provider_models(
+        "groq",
+        groq_settings,
+        {"GROQ_MODEL": "llama-3.3-70b-versatile", "LLM_MODEL": "global-model-must-not-win"},
+    )[0] == "llama-3.3-70b-versatile"
+
+    router_settings = Settings(
+        llm_provider="openrouter",
+        llm_model="global-model-must-not-win",
+        openrouter_models="",
+        openrouter_model="router-specific-model",
+    )
+    assert router.provider_models(
+        "openrouter",
+        router_settings,
+        {"OPENROUTER_MODEL": "router-specific-model", "LLM_MODEL": "global-model-must-not-win"},
+    )[0] == "router-specific-model"
+
+    assert router.MAX_ASK_AI_ROUTING_SECONDS == 15
+    assert router._provider_attempt_timeout_seconds(
+        Settings(llm_timeout_seconds=12),
+        max_timeout_seconds=router.MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
+    ) == 6
+
+
+def test_ask_ai_fails_over_from_openrouter_403_to_configured_groq_model(monkeypatch):
+    import agent.llm_router as router
+
+    settings = Settings(
+        llm_provider="groq",
+        groq_api_key="groq-key",
+        groq_model="llama-3.3-70b-versatile",
+        openrouter_api_key="router-key",
+        ask_ai_provider_order="openrouter,groq,cloudflare,nvidia,gemini,ollama",
+    )
+    candidates = [
+        ProviderModelCandidate(provider="groq", api_key="groq-key", model="llama-3.3-70b-versatile"),
+        ProviderModelCandidate(provider="groq", api_key="groq-key", model="groq-fallback"),
+        ProviderModelCandidate(provider="openrouter", api_key="router-key", model="router-primary"),
+        ProviderModelCandidate(provider="openrouter", api_key="router-key", model="router-fallback"),
+    ]
+    attempts = []
+
+    async def fake_compatible(provider, _question, _context, candidate):
+        attempts.append((provider, candidate.model))
+        if provider == "openrouter":
+            raise _http_error(403)
+        return "Verified answer [E1].", candidate.model
+
+    async def fake_groq(_question, _context, _settings, *, model=None):
+        attempts.append(("groq", model))
+        return "Verified Groq answer [E1].", model
+
+    monkeypatch.setattr(router, "provider_model_candidates", lambda *_args, **_kwargs: candidates)
+    monkeypatch.setattr(router, "_openai_compatible_answer", fake_compatible)
+    monkeypatch.setattr(router, "_groq_answer", fake_groq)
+
+    result = asyncio.run(route_dataset_chat("Question?", "{}", settings, allow_ollama=False))
+
+    assert attempts == [
+        ("openrouter", "router-primary"),
+        ("groq", "llama-3.3-70b-versatile"),
+    ]
+    assert result["provider"] == "groq"
+    assert result["model"] == "llama-3.3-70b-versatile"
+
+
 def test_chat_attempt_timeout_fails_over_to_next_provider(monkeypatch):
     import agent.llm_router as router
 
@@ -114,7 +219,7 @@ def test_chat_attempt_timeout_fails_over_to_next_provider(monkeypatch):
         attempted.append(provider)
         return "Fallback answer [E1].", candidate.model
 
-    monkeypatch.setattr(router, "provider_model_candidates", lambda *_args: candidates)
+    monkeypatch.setattr(router, "provider_model_candidates", lambda *_args, **_kwargs: candidates)
     monkeypatch.setattr(router, "_groq_answer", slow_groq)
     monkeypatch.setattr(router, "_openai_compatible_answer", fast_compatible)
 

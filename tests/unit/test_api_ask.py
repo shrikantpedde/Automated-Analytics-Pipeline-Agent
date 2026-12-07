@@ -27,7 +27,7 @@ def _isolated_provider_cooldowns(monkeypatch):
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
-        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
     ):
         monkeypatch.setenv(variable, "")
     yield
@@ -603,6 +603,52 @@ def test_numeric_verifier_rejects_fabricated_amounts_counts_and_reports_tokens()
     assert not llm.verify_numeric_claims(
         "Revenue was 19.454M.", {"revenue": 19_454_500.0},
     )
+
+
+def test_ask_numeric_verifier_accepts_question_numbers_and_calendar_date_tokens():
+    facts = {"evidence": [{"id": "E1", "facts": {"revenue": 1500}}]}
+
+    assert llm.unverified_numeric_claims(
+        "The peak period was 2016-09 and the comparison period was 2018-07.",
+        facts,
+        question="Which complete months are being compared?",
+    ) == []
+    assert llm.unverified_numeric_claims(
+        "The requested month 09 and day 07 were used.",
+        facts,
+        question="Show the requested calendar period.",
+    ) == []
+    assert llm.unverified_numeric_claims(
+        "The question asked for 7, and the answer is 987.",
+        facts,
+        question="Show 7 records.",
+    ) == ["987"]
+
+
+def test_deterministic_fallback_turns_serialized_month_evidence_into_bullets():
+    evidence = {"evidence": [{
+        "id": "E1",
+        "label": "Verified monthly revenue with complete-period peak and cutoff flags",
+        "facts": {
+            "monthly_summary": json.dumps({
+                "complete_month_peak": {
+                    "period": "2016-09",
+                    "value": 125.0,
+                    "currency_symbol": "$",
+                },
+                "latest_complete_month": "2018-07",
+                "cutoff_periods": [{"period": "2018-08", "status": "partial"}],
+            }),
+        },
+    }]}
+
+    result = api._deterministic_chat_fallback("run-test", evidence, question="Which month peaked?")
+
+    assert "{" not in result["answer"]
+    assert '"complete_month_peak"' not in result["answer"]
+    assert "peak complete month" in result["answer"].casefold()
+    assert "2016-09" in result["answer"]
+    assert "peak month value" in result["answer"].casefold()
 
 
 def test_verify_llm_response_accepts_run_currency_prefix_cent_rounding_and_markdown_ranks():
@@ -1735,7 +1781,7 @@ def test_model_schema_starters_include_derived_final_table_metrics(tmp_path: Pat
     assert "product category" in prompts[2]
 
 
-@pytest.mark.parametrize("monetary_column", ["gmv", "total_revenue", "revenue", "payment_value", "price"])
+@pytest.mark.parametrize("monetary_column", ["gmv", "total_revenue", "revenue", "payment_value", "item_price", "price"])
 def test_rfm_sql_uses_a_monetary_column_present_in_the_active_schema(monetary_column):
     columns = [
         {"name": "customer_id", "type": "VARCHAR", "table": "active_dataset"},
@@ -1767,3 +1813,36 @@ def test_rfm_sql_uses_a_monetary_column_present_in_the_active_schema(monetary_co
 
     assert sum(row[1] for row in rows) == 4
     assert sum(row[3] for row in rows) == pytest.approx(100.0)
+
+
+@pytest.mark.parametrize("monetary_column", ["gmv", "item_price", "payment_value", "revenue", "price"])
+def test_average_price_sql_uses_a_present_active_dataset_monetary_column(monetary_column):
+    columns = [
+        {"name": "category", "type": "VARCHAR", "table": "active_dataset"},
+        {"name": monetary_column, "type": "DOUBLE", "table": "active_dataset"},
+        {"name": "price", "type": "DOUBLE", "table": "pricing_lookup"},
+    ]
+
+    plan = plan_deterministic_analytical_sql("What is the average price by category?", columns)
+
+    assert plan is not None
+    assert f'AVG("{monetary_column}")' in plan["sql"]
+    if monetary_column != "price":
+        assert 'AVG("price")' not in plan["sql"]
+
+    connection = duckdb.connect(database=":memory:")
+    try:
+        connection.execute(
+            f'CREATE TABLE active_dataset (category VARCHAR, "{monetary_column}" DOUBLE)'
+        )
+        connection.execute(
+            f'CREATE TABLE pricing_lookup ("price" DOUBLE)'
+        )
+        connection.executemany(
+            f'INSERT INTO active_dataset VALUES (?, ?)',
+            [("A", 10.0), ("A", 20.0), ("B", 30.0)],
+        )
+        connection.execute('INSERT INTO pricing_lookup VALUES (999.0)')
+        connection.execute(plan["sql"]).fetchall()
+    finally:
+        connection.close()

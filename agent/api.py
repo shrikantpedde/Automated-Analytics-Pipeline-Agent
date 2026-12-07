@@ -1301,6 +1301,94 @@ def _row_count_result_for_display(question: str, facts: dict[str, Any]) -> dict[
     return display_facts
 
 
+def _format_deterministic_evidence_bullets(facts: dict[str, Any], *, limit: int = 6) -> list[str]:
+    """Turn verified evidence into short readable bullets without exposing JSON."""
+    bullets: list[str] = []
+    hidden_keys = {"definition", "currency_code", "currency_symbol", "additional_facts_omitted"}
+
+    def label_for(path: tuple[str, ...]) -> str:
+        containers = {"monthly_summary", "summary", "facts", "evidence"}
+        words = re.sub(
+            r"[_\-]+",
+            " ",
+            " ".join(part for part in path if part.casefold() not in containers),
+        ).split()
+        return " ".join(
+            "YoY" if word.casefold() == "yoy" else "%" if word.casefold() == "pct" else word.capitalize()
+            for word in words
+        )
+
+    def add(path: tuple[str, ...], value: Any) -> None:
+        if len(bullets) >= limit or not path or value is None:
+            return
+        if isinstance(value, bool):
+            shown = "Yes" if value else "No"
+        elif isinstance(value, float):
+            shown = f"{value:,.2f}" if value % 1 else f"{value:,.0f}"
+        elif isinstance(value, (int, str)):
+            shown = str(value).replace("\r", " ").replace("\n", " ").strip()[:140]
+        else:
+            return
+        if shown:
+            bullets.append(f"- **{label_for(path)}:** {shown}")
+
+    def visit(value: Any, path: tuple[str, ...] = (), depth: int = 0) -> None:
+        if len(bullets) >= limit or depth > 5:
+            return
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(stripped)
+                except (TypeError, ValueError):
+                    return
+                if isinstance(parsed, (dict, list)):
+                    visit(parsed, path, depth + 1)
+                    return
+            add(path, stripped)
+            return
+        if isinstance(value, dict):
+            if path and path[-1].casefold() == "complete_month_peak":
+                period = value.get("period")
+                amount = value.get("value")
+                symbol = str(value.get("currency_symbol") or "")
+                if period is not None:
+                    add(("Peak complete month",), period)
+                if amount is not None:
+                    rendered_amount = f"{symbol}{amount:,.2f}" if isinstance(amount, (int, float)) else f"{symbol}{amount}"
+                    add(("Peak month value",), rendered_amount)
+                return
+            for key, child in value.items():
+                key_text = str(key)
+                if key_text.casefold() in hidden_keys:
+                    continue
+                visit(child, (*path, key_text), depth + 1)
+                if len(bullets) >= limit:
+                    break
+            return
+        if isinstance(value, list):
+            if not value:
+                return
+            key = path[-1].casefold() if path else ""
+            if key == "cutoff_periods":
+                add(("Boundary periods flagged",), f"{len(value)} incomplete or partial periods")
+                return
+            if key == "rows" and isinstance(value[0], dict):
+                visit(value[0], (*path[:-1], "Result"), depth + 1)
+                if len(value) > 1:
+                    add(("Additional returned rows",), len(value) - 1)
+                return
+            if all(isinstance(item, dict) for item in value):
+                add(path, f"{len(value)} records available")
+                return
+            add(path, ", ".join(str(item) for item in value[:4])[:140])
+            return
+        add(path, value)
+
+    visit(facts)
+    return bullets
+
+
 def _deterministic_chat_fallback(
     run_id: str,
     evidence: dict[str, Any] | None,
@@ -1404,16 +1492,13 @@ def _deterministic_chat_fallback(
                     }
             except Exception:
                 logger.exception("Senior analyst table formatter failed in fallback")
-        rows = facts.get("rows") if isinstance(facts, dict) else None
-        if isinstance(rows, list) and rows:
-            facts_text = "; ".join(
-                f"{str(key)[:48]}: {str(value)[:100]}"
-                for key, value in list(rows[0].items())[:8]
-            ) if isinstance(rows[0], dict) else str(rows[0])[:300]
-            detail = "The deterministic DuckDB result reports " + (facts_text or "a matching row") + "."
-        elif isinstance(facts, dict):
-            facts_text = json.dumps(_strict_json_value(facts), ensure_ascii=False, separators=(",", ":"), default=str, allow_nan=False)[:420]
-            detail = f"Verified run evidence ({str(selected.get('label') or 'dataset aggregate')[:100]}): {facts_text}."
+        if isinstance(facts, dict):
+            bullets = _format_deterministic_evidence_bullets(facts)
+            detail = (
+                f"Verified run evidence ({str(selected.get('label') or 'dataset aggregate')[:100]}):\n"
+                + "\n".join(bullets)
+                if bullets else "Verified run evidence is available, but it contains no displayable summary."
+            )
         else:
             detail = "No matching aggregate is available in the verified run evidence."
         answer = f"{reason} {detail}"

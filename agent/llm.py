@@ -1171,6 +1171,48 @@ def _is_verified_small_cardinality_claim(
     return bool(answer_terms and (not requested or question_terms))
 
 
+_ISO_YEAR_MONTH_DATE = re.compile(
+    r"(?<!\d)\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?(?!\d)"
+)
+
+
+def _is_question_or_calendar_date_token(
+    target: re.Match[str],
+    text: str,
+    question: str,
+    pattern: re.Pattern[str],
+) -> bool:
+    """Ignore question-supplied numbers and date components, not numeric claims."""
+    if target.group("currency") or target.group("currency_suffix") or target.group("scale") or target.group("percent"):
+        return False
+
+    for date_match in _ISO_YEAR_MONTH_DATE.finditer(text):
+        if date_match.start() <= target.start("number") and target.end("number") <= date_match.end():
+            return True
+
+    try:
+        target_value = Decimal(target.group("number").replace(",", ""))
+    except InvalidOperation:
+        return False
+    for question_match in pattern.finditer(question or ""):
+        if (
+            question_match.group("currency")
+            or question_match.group("currency_suffix")
+            or question_match.group("scale")
+            or question_match.group("percent")
+        ):
+            continue
+        try:
+            question_value = Decimal(question_match.group("number").replace(",", ""))
+        except InvalidOperation:
+            continue
+        if target_value == question_value:
+            return True
+
+    raw = target.group("number")
+    return bool(re.fullmatch(r"(?:0[1-9]|[12]\d|3[01])", raw) and int(raw) <= 31)
+
+
 def unverified_numeric_claims(
     text: str,
     facts: dict[str, Any],
@@ -1184,6 +1226,8 @@ def unverified_numeric_claims(
     matches = list(pattern.finditer(source))
     rejected: list[str] = []
     for target in matches:
+        if _is_question_or_calendar_date_token(target, source, question, pattern):
+            continue
         if _is_verified_small_cardinality_claim(target, source, facts, question):
             continue
         probe = pattern.sub(

@@ -142,6 +142,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://localhost:11434/v1"
     llm_api_key: str = "local"
     llm_provider_order: str = ""
+    ask_ai_provider_order: str = ""
 
     # Provider-specific API keys (optional, can also be set via standard env vars)
     openai_api_key: str = ""
@@ -156,13 +157,16 @@ class Settings(BaseSettings):
     openai_api_keys: str = ""
     gemini_api_keys: str = ""
     openai_models: str = ""
+    openai_model: str = ""
     gemini_models: str = ""
+    gemini_model: str = ""
     openrouter_api_key: str = ""
     openrouter_api_key_1: str = ""
     openrouter_api_key_2: str = ""
     openrouter_api_key_3: str = ""
     openrouter_api_keys: str = ""
     openrouter_models: str = ""
+    openrouter_model: str = ""
     nvidia_api_key: str = ""
     nvidia_api_key_1: str = ""
     nvidia_api_key_2: str = ""
@@ -176,6 +180,7 @@ class Settings(BaseSettings):
     cloudflare_api_key_2: str = ""
     cloudflare_api_key_3: str = ""
     cloudflare_api_keys: str = ""
+    cloudflare_model: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
@@ -234,7 +239,7 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_groq_model(cls, value: str | None) -> str:
         model = str(value or "").strip()
-        if model in {"", "llama-3.3-70b-versatile"}:
+        if not model:
             normalized = "openai/gpt-oss-20b"
             logger.info("Normalized Groq model ID %r to %r", model or "(default)", normalized)
             return normalized

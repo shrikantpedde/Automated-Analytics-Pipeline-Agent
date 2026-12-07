@@ -36,6 +36,8 @@ MODEL_UNAVAILABLE_HTTP_STATUSES = frozenset({404, 410})
 OLLAMA_CONNECT_TIMEOUT_SECONDS = 1.0
 MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 12.0
 MAX_PROVIDER_ROUTING_SECONDS = 55.0
+MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = 6.0
+MAX_ASK_AI_ROUTING_SECONDS = 15.0
 
 PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
     "groq": GROQ_CHAT_MODEL_FALLBACKS,
@@ -117,14 +119,29 @@ def _split_api_keys(value: Any) -> list[str]:
     ))
 
 
-def _provider_order(settings: Settings, environ: Mapping[str, str]) -> list[str]:
+def _provider_order(
+    settings: Settings,
+    environ: Mapping[str, str],
+    *,
+    ask_ai: bool = False,
+) -> list[str]:
     preferred = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
-    configured = str(environ.get("LLM_PROVIDER_ORDER", "") or getattr(settings, "llm_provider_order", "") or "")
+    ask_ai_configured = str(
+        environ.get("ASK_AI_PROVIDER_ORDER", "")
+        or getattr(settings, "ask_ai_provider_order", "")
+        or ""
+    ).strip()
+    global_configured = str(
+        environ.get("LLM_PROVIDER_ORDER", "")
+        or getattr(settings, "llm_provider_order", "")
+        or ""
+    )
+    configured = (ask_ai_configured or global_configured) if ask_ai else global_configured
     explicit = [item.strip().casefold() for item in re.split(r"[,\r\n]+", configured) if item.strip()]
     ordered = [provider for provider in explicit if provider in _SUPPORTED_PROVIDER_ORDER or provider == "ollama"]
     if not ordered:
         ordered = ([preferred] if preferred in _PROVIDER_KEY_FIELDS or preferred == "ollama" else [])
-    if preferred == "ollama" and "ollama" in ordered:
+    if preferred == "ollama" and "ollama" in ordered and not (ask_ai and ask_ai_configured):
         ordered = ["ollama", *(provider for provider in ordered if provider != "ollama")]
     return list(dict.fromkeys([*ordered, *(provider for provider in _PROVIDER_ORDER if provider not in ordered)]))
 
@@ -134,26 +151,39 @@ def _provider_attempt_sequence(
     candidates: list[ProviderModelCandidate],
     *,
     include_ollama: bool,
+    ask_ai: bool = False,
 ) -> list[ProviderModelCandidate | str]:
-    """Interleave the local Ollama attempt at its configured provider-order position."""
+    """Order provider candidates and interleave local Ollama where configured."""
     grouped: dict[str, list[ProviderModelCandidate]] = {}
     for candidate in candidates:
         grouped.setdefault(candidate.provider, []).append(candidate)
     sequence: list[ProviderModelCandidate | str] = []
-    for provider in _provider_order(settings, os.environ):
+    ask_ai_order_configured = bool(
+        os.environ.get("ASK_AI_PROVIDER_ORDER", "")
+        or getattr(settings, "ask_ai_provider_order", "")
+    )
+    for provider in _provider_order(settings, os.environ, ask_ai=ask_ai):
         if provider == "ollama":
             if include_ollama:
                 sequence.append("ollama")
             continue
-        sequence.extend(grouped.pop(provider, []))
+        provider_candidates = grouped.pop(provider, [])
+        if ask_ai and ask_ai_order_configured:
+            provider_candidates = provider_candidates[:1]
+        sequence.extend(provider_candidates)
     for remaining in grouped.values():
         sequence.extend(remaining)
     return sequence
 
 
-def _provider_attempt_timeout_seconds(settings: Settings, deadline: float | None = None) -> float:
+def _provider_attempt_timeout_seconds(
+    settings: Settings,
+    deadline: float | None = None,
+    *,
+    max_timeout_seconds: float = MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
+) -> float:
     configured = float(getattr(settings, "llm_timeout_seconds", MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS))
-    timeout = min(configured, MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS)
+    timeout = min(configured, max_timeout_seconds)
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
     return max(timeout, 0.0)
@@ -164,9 +194,14 @@ async def _run_provider_attempt(
     settings: Settings,
     *,
     deadline: float | None = None,
+    max_timeout_seconds: float = MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
 ) -> Any:
     """Bound the full provider attempt, including local availability probes and fallback calls."""
-    timeout = _provider_attempt_timeout_seconds(settings, deadline)
+    timeout = _provider_attempt_timeout_seconds(
+        settings,
+        deadline,
+        max_timeout_seconds=max_timeout_seconds,
+    )
     if timeout <= 0:
         raise TimeoutError("The provider routing deadline has elapsed.")
     try:
@@ -246,6 +281,7 @@ def provider_models(
     environ: Mapping[str, str] | None = None,
     *,
     credential: ProviderCredential | None = None,
+    discover_nvidia: bool = True,
 ) -> tuple[str, ...]:
     """Return a provider's active pool before any optional custom model."""
     env = os.environ if environ is None else environ
@@ -259,19 +295,18 @@ def provider_models(
     }
     fields_set = getattr(settings, "model_fields_set", set())
     preferred = str(env.get(env_names[provider], "") or "").strip()
-    if provider == "groq":
-        if "groq_model" in fields_set:
-            preferred = str(getattr(settings, "groq_model", "") or "").strip()
-    elif provider == "nvidia":
-        preferred = preferred or str(getattr(settings, "nvidia_model", "") or "").strip()
-    elif provider in {"openai", "gemini", "openrouter"} and "llm_model" in fields_set and settings.llm_provider == provider:
-        preferred = str(settings.llm_model or "").strip()
+    model_setting = f"{provider}_model"
+    configured_model = str(getattr(settings, model_setting, "") or "").strip()
+    if model_setting in fields_set and configured_model:
+        preferred = configured_model
+    else:
+        preferred = preferred or configured_model
     configured_env, configured_setting = _PROVIDER_MODEL_FIELDS.get(provider, ("", ""))
     configured = _split_api_keys(env.get(configured_env, "") or getattr(settings, configured_setting, "")) if configured_env else []
     if configured:
         return tuple(configured)
     pool = PROVIDER_MODEL_POOLS[provider]
-    if provider == "nvidia" and not preferred and credential is not None:
+    if provider == "nvidia" and not preferred and credential is not None and discover_nvidia:
         return _discover_nvidia_chat_models(credential)
     return tuple(dict.fromkeys([*([preferred] if preferred else []), *pool]))
 
@@ -339,6 +374,7 @@ def _discover_nvidia_chat_models(credential: ProviderCredential) -> tuple[str, .
 def provider_model_candidates(
     settings: Settings,
     environ: Mapping[str, str] | None = None,
+    discover_nvidia: bool = True,
 ) -> list[ProviderModelCandidate]:
     """Expand discovered credentials into deterministic provider/key/model attempts."""
     credentials = configured_provider_credentials(settings, environ)
@@ -347,7 +383,13 @@ def provider_model_candidates(
         credentials_by_provider.setdefault(credential.provider, []).append(credential)
     candidates: list[ProviderModelCandidate] = []
     for provider, provider_credentials in credentials_by_provider.items():
-        models = provider_models(provider, settings, environ, credential=provider_credentials[0])
+        models = provider_models(
+            provider,
+            settings,
+            environ,
+            credential=provider_credentials[0],
+            discover_nvidia=discover_nvidia,
+        )
         for model in models:
             for credential in provider_credentials:
                 candidates.append(ProviderModelCandidate(
@@ -421,6 +463,8 @@ def cool_provider_candidate(
     error: Exception,
     settings: Settings,
     environ: Mapping[str, str] | None = None,
+    *,
+    discover_nvidia: bool = True,
 ) -> float:
     """Mark a failed model, or all models for a key on key-wide quota/auth errors."""
     seconds, key_wide = _provider_cooldown_policy(error, settings)
@@ -432,6 +476,7 @@ def cool_provider_candidate(
         settings,
         environ,
         credential=ProviderCredential(candidate.provider, candidate.api_key, candidate.base_url),
+        discover_nvidia=discover_nvidia,
     ) if key_wide else (candidate.model,)
     if key_wide and not models:
         models = (candidate.model,)
@@ -2061,8 +2106,8 @@ async def route_dataset_chat(
     allow_ollama: bool = True,
     skip_groq: bool = False,
 ) -> dict[str, str]:
-    """Try Groq first, optionally Ollama, then local evidence as an offline fallback."""
-    deadline = time.monotonic() + MAX_PROVIDER_ROUTING_SECONDS
+    """Try Ask AI providers within a short budget, then use deterministic evidence."""
+    deadline = time.monotonic() + MAX_ASK_AI_ROUTING_SECONDS
     if context_json:
         try:
             payload = json.loads(context_json)
@@ -2078,8 +2123,13 @@ async def route_dataset_chat(
         except (TypeError, ValueError, json.JSONDecodeError):
             pass
     attempts: list[dict[str, Any]] = []
-    candidates = provider_model_candidates(settings)
-    sequence = _provider_attempt_sequence(settings, candidates, include_ollama=allow_ollama)
+    candidates = provider_model_candidates(settings, discover_nvidia=False)
+    sequence = _provider_attempt_sequence(
+        settings,
+        candidates,
+        include_ollama=allow_ollama,
+        ask_ai=True,
+    )
     for provider_attempt in sequence:
         if time.monotonic() >= deadline:
             break
@@ -2089,6 +2139,7 @@ async def route_dataset_chat(
                     lambda: _ollama_answer(question, context_json, settings),
                     settings,
                     deadline=deadline,
+                    max_timeout_seconds=MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
                 )
                 return {"answer": answer, "provider": "ollama", "model": model}
             except OllamaUnavailable as exc:
@@ -2117,12 +2168,14 @@ async def route_dataset_chat(
                     ),
                     settings,
                     deadline=deadline,
+                    max_timeout_seconds=MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
                 )
             elif candidate.provider == "gemini":
                 answer, used_model = await _run_provider_attempt(
                     lambda: _gemini_answer(question, context_json, candidate),
                     settings,
                     deadline=deadline,
+                    max_timeout_seconds=MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
                 )
             else:
                 answer, used_model = await _run_provider_attempt(
@@ -2131,6 +2184,7 @@ async def route_dataset_chat(
                     ),
                     settings,
                     deadline=deadline,
+                    max_timeout_seconds=MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
                 )
             failover_reason = attempts[-1].get("failure_reason") if attempts else None
             logger.info(
@@ -2160,7 +2214,12 @@ async def route_dataset_chat(
             }
         except Exception as exc:
             status_code = _provider_status(exc)
-            cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
+            cooldown_seconds = cool_provider_candidate(
+                candidate,
+                exc,
+                settings,
+                discover_nvidia=False,
+            )
             safe_error = redact_provider_secrets(str(exc), settings)
             failure_reason = _failover_reason(status_code, exc)
             attempts.append({
