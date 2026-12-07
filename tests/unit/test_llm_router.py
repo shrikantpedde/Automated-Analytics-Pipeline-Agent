@@ -15,13 +15,16 @@ from agent.llm_router import (
     clear_nvidia_model_cache,
     cool_provider_candidate,
     configured_provider_credentials,
+    _failover_reason,
     max_output_tokens_for_model,
+    OLLAMA_CONNECT_TIMEOUT_SECONDS,
     ProviderModelCandidate,
     provider_model_cooling,
     deterministic_local_answer,
     generate_readonly_sql,
     pipeline_reasoning_effort,
     route_dataset_chat,
+    should_failover_provider_error,
 )
 
 
@@ -248,15 +251,51 @@ def test_missing_or_retired_model_gets_configurable_short_cooldown(status_code):
     candidate = ProviderModelCandidate(
         provider="nvidia", api_key="nvidia-test-key", model="model-that-is-gone",
     )
+    error = _http_error(status_code)
     cooldown_seconds = cool_provider_candidate(
         candidate,
-        _http_error(status_code),
+        error,
         Settings(llm_provider="nvidia", nvidia_api_key="nvidia-test-key"),
         environ={},
     )
 
+    assert _failover_reason(status_code, error) == "model_unavailable"
+    assert should_failover_provider_error(error)
     assert cooldown_seconds == 300
     assert provider_model_cooling(candidate)
+
+
+def test_ollama_probe_uses_bounded_connect_timeout(monkeypatch):
+    import agent.llm_router as router
+
+    captured_timeouts = []
+
+    class TagsResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"models": [{"name": "gemma4:12b"}]}
+
+    class FakeAsyncClient:
+        def __init__(self, *, timeout):
+            captured_timeouts.append(timeout)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return TagsResponse()
+
+    monkeypatch.setattr(router.httpx, "AsyncClient", FakeAsyncClient)
+    asyncio.run(router._require_ollama_model("http://localhost:11434", "gemma4:12b"))
+
+    assert captured_timeouts
+    assert captured_timeouts[0].connect == OLLAMA_CONNECT_TIMEOUT_SECONDS
+    assert captured_timeouts[0].connect <= 2.0
 
 
 def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):

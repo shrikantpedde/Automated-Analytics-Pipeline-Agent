@@ -31,6 +31,8 @@ GROQ_CHAT_MODEL_FALLBACKS = (
 )
 GROQ_CHAT_MAX_COMPLETION_TOKENS = 800
 ASK_MAX_OUTPUT_TOKENS = 800
+MODEL_UNAVAILABLE_HTTP_STATUSES = frozenset({404, 410})
+OLLAMA_CONNECT_TIMEOUT_SECONDS = 1.0
 
 PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
     "groq": GROQ_CHAT_MODEL_FALLBACKS,
@@ -343,7 +345,7 @@ def _provider_cooldown_policy(error: Exception, settings: Settings) -> tuple[flo
         return float(seconds), quota
     if status in {401, 403}:
         return float(settings.llm_cooldown_auth_seconds), True
-    if status in {404, 410}:
+    if status in MODEL_UNAVAILABLE_HTTP_STATUSES:
         return float(settings.llm_cooldown_missing_model_seconds), False
     if (
         status in {503, 504}
@@ -792,7 +794,12 @@ async def _ollama_sql(
         "format": "json",
         "options": {"temperature": 0, "num_ctx": 8192},
     }
-    timeout = httpx.Timeout(connect=0.25, read=30.0, write=10.0, pool=0.25)
+    timeout = httpx.Timeout(
+        connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
+        read=30.0,
+        write=10.0,
+        pool=OLLAMA_CONNECT_TIMEOUT_SECONDS,
+    )
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(base_url + "/api/chat", json=payload)
     if response.is_error:
@@ -821,7 +828,12 @@ def _validated_sql_output(payload: dict[str, Any], model: str) -> _SQLGeneration
 
 async def _require_ollama_model(base_url: str, model_name: str) -> None:
     """Skip local Ollama quickly when its server or configured model is unavailable."""
-    probe_timeout = httpx.Timeout(connect=0.25, read=1.5, write=1.0, pool=0.25)
+    probe_timeout = httpx.Timeout(
+        connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
+        read=1.5,
+        write=1.0,
+        pool=OLLAMA_CONNECT_TIMEOUT_SECONDS,
+    )
     try:
         async with httpx.AsyncClient(timeout=probe_timeout) as client:
             response = await client.get(base_url.rstrip("/") + "/api/tags")
@@ -1134,7 +1146,12 @@ async def _ollama_answer(question: str, context_json: str, settings: Settings) -
     model_name = settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
     base_url = settings.ollama_chat_base_url.rstrip("/")
     await _require_ollama_model(base_url, model_name)
-    timeout = httpx.Timeout(connect=0.25, read=25.0, write=5.0, pool=0.25)
+    timeout = httpx.Timeout(
+        connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
+        read=25.0,
+        write=5.0,
+        pool=OLLAMA_CONNECT_TIMEOUT_SECONDS,
+    )
     payload = {
         "model": model_name,
         "messages": [
@@ -1885,7 +1902,7 @@ def _failover_reason(status_code: int | None, error: Exception | None = None) ->
         return "permission_denied"
     if status_code in {502, 503, 504}:
         return "provider_overloaded_or_unavailable"
-    if status_code in {404, 410}:
+    if status_code in MODEL_UNAVAILABLE_HTTP_STATUSES:
         return "model_unavailable"
     if error is not None and isinstance(error, (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError)):
         return "provider_timeout_or_connection_error"
@@ -1895,9 +1912,13 @@ def _failover_reason(status_code: int | None, error: Exception | None = None) ->
 def should_failover_provider_error(error: Exception) -> bool:
     """Whether another candidate can plausibly serve the same request immediately."""
     status_code = _provider_status(error)
-    return status_code in {401, 403, 404, 408, 410, 429, 502, 503, 504} or isinstance(
-        error,
-        (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError),
+    return (
+        status_code in MODEL_UNAVAILABLE_HTTP_STATUSES
+        or status_code in {401, 403, 408, 429, 502, 503, 504}
+        or isinstance(
+            error,
+            (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError),
+        )
     )
 
 
