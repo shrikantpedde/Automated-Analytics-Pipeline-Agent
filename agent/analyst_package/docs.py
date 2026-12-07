@@ -914,6 +914,15 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
 
     products = getattr(ctx, "product_revenue", pd.DataFrame())
     if products.empty:
+        product_revenue_path = Path(ctx.run_dir) / "product_revenue.csv"
+        if product_revenue_path.is_file():
+            try:
+                candidate = pd.read_csv(product_revenue_path, encoding="utf-8-sig")
+                if {"Description", "Total Revenue"}.issubset(candidate.columns):
+                    products = candidate
+            except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+                products = pd.DataFrame()
+    if products.empty:
         pareto_path = Path(ctx.run_dir) / "pareto_analysis.csv"
         if pareto_path.is_file():
             try:

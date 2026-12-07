@@ -9,10 +9,81 @@ import pandas as pd
 
 from agent.analyst_package import MAX_ANALYSIS_ROWS, _load_frame
 from agent.analyst_package.metrics_registry import _periods, build_metrics_registry
+from agent.analyst_package.status_schema import enforce_deterministic_sync
 from agent.chat_context import validate_read_only_analytical_sql
 from agent.governance import _write_signoff, apply_qa_result
 from agent.llm import verify_numeric_claims
-from agent.multi_pipeline import _materialize_grain_safe_join_source, register_sources
+from agent.multi_pipeline import (
+    _materialize_grain_safe_join_source,
+    _materialize_master_analytics_csv,
+    register_sources,
+    run_pipeline,
+)
+
+
+def test_run_pipeline_completes_with_utc_metadata(tmp_path: Path):
+    source = tmp_path / "input"
+    output = tmp_path / "outputs"
+    source.mkdir()
+    pd.DataFrame({
+        "order_id": [f"o{i}" for i in range(1, 7)],
+        "order_date": pd.date_range("2024-01-01", periods=6, freq="D").astype(str),
+        "amount": [10.0, 12.5, 9.0, 15.0, 11.0, 13.0],
+        "region": ["north", "south", "north", "west", "south", "west"],
+    }).to_csv(source / "orders.csv", index=False)
+
+    result = run_pipeline(source, output, use_ai=False)
+
+    run_dir = Path(result["output_dir"])
+    assert run_dir.is_dir()
+    assert (run_dir / "manifest.json").is_file()
+    assert (run_dir / "master_analytics.csv").is_file()
+
+
+def test_enforce_deterministic_sync_reads_parquet_from_sibling_work_dir(tmp_path: Path):
+    run_dir = tmp_path / "outputs" / "run_sync"
+    work_dir = tmp_path / "work" / "run_sync"
+    run_dir.mkdir(parents=True)
+    work_dir.mkdir(parents=True)
+    source = pd.DataFrame({"amount": [10.0, 20.0, 30.0]})
+    parquet_path = work_dir / "master_analytics.parquet"
+    source.to_parquet(parquet_path, index=False)
+    (run_dir / "analysis_queries.sql").write_text(
+        "SELECT SUM(amount) AS amount_sum FROM "
+        "read_csv_auto('master_analytics.csv', header = true, sample_size = -1);",
+        encoding="utf-8",
+    )
+    status = {
+        "status": "completed",
+        "run_id": "run_sync",
+        "files": ["analyst_package_status.json"],
+        "seconds": 0.0,
+        "verification": {},
+    }
+
+    validated = enforce_deterministic_sync(run_dir, status)
+
+    assert validated.sync_verification is not None
+    assert validated.sync_verification["passed"] is True
+    assert parquet_path.is_file()
+
+
+def test_pipeline_materializes_master_analytics_from_work_parquet(tmp_path: Path):
+    run_dir = tmp_path / "outputs" / "run_materialize"
+    work_dir = tmp_path / "work" / "run_materialize"
+    run_dir.mkdir(parents=True)
+    work_dir.mkdir(parents=True)
+    pd.DataFrame({"order_id": ["a", "b"], "amount": [5.0, 8.0]}).to_parquet(
+        work_dir / "master_analytics.parquet", index=False,
+    )
+
+    materialized = _materialize_master_analytics_csv(run_dir)
+
+    assert materialized == run_dir / "master_analytics.csv"
+    assert pd.read_csv(materialized).to_dict("records") == [
+        {"order_id": "a", "amount": 5.0},
+        {"order_id": "b", "amount": 8.0},
+    ]
 
 
 def test_analysis_loads_more_than_31250_rows_without_sampling(tmp_path: Path):

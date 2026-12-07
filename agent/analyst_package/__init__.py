@@ -56,7 +56,7 @@ from .excel_dashboard import build_excel_dashboard
 from .notebook import build_notebook
 from .report import build_executive_report
 from .workbook import build_workbook
-from .status_schema import enforce_deterministic_sync, validate_and_write_status
+from .status_schema import VerificationResult, enforce_deterministic_sync, validate_and_write_status
 from agent.semantic_profile import profile_dataset
 from agent.sql_utils import ql
 from src.analytics_guardrails import classify_column_role, is_internal_column
@@ -759,8 +759,6 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
 
 def _verify_package(run_dir: Path) -> VerificationResult:
     """Verify the required files and their basic format before status is finalized."""
-    from .status_schema import VerificationResult
-
     missing: list[str] = []
     empty: list[str] = []
     invalid: dict[str, str] = {}

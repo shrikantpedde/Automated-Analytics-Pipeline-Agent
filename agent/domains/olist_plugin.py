@@ -621,15 +621,40 @@ class OlistPlugin:
 
         add_pareto("category", "category", frames.get("category"))
         if items and iproduct:
+            product_status_where = (
+                f"LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR),'')) "
+                "NOT IN ('canceled','cancelled','unavailable')"
+                if status else "TRUE"
+            )
             product_rows = con.execute(
                 f"SELECT CAST(i.{qi(iproduct)} AS VARCHAR) product_id, "
-                f"SUM({item_price_expr}) gmv "
+                f"SUM({item_price_expr}) gmv, COUNT(*)::BIGINT units_sold, "
+                f"COUNT(DISTINCT CAST(i.{qi(iorder)} AS VARCHAR))::BIGINT order_count "
                 f"FROM {qi(items[1])} i JOIN {qi(orders[1])} o "
                 f"ON CAST(i.{qi(iorder)} AS VARCHAR)=CAST(o.{qi(oid)} AS VARCHAR) "
-                f"WHERE LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR),'')) NOT IN ('canceled','cancelled','unavailable') "
+                f"WHERE {product_status_where} "
+                f"AND i.{qi(iproduct)} IS NOT NULL "
+                f"AND TRIM(CAST(i.{qi(iproduct)} AS VARCHAR)) <> '' "
                 f"GROUP BY 1"
             ).fetchdf()
             add_pareto("product", "product_id", product_rows)
+            if price and not price_block_reason and not product_rows.empty:
+                product_rows["gmv"] = pd.to_numeric(product_rows["gmv"], errors="coerce")
+                product_rows = product_rows.dropna(subset=["product_id", "gmv"]).sort_values(
+                    ["gmv", "product_id"], ascending=[False, True], kind="mergesort",
+                ).reset_index(drop=True)
+                merchandise_total = float(product_rows["gmv"].sum())
+                if merchandise_total > 0:
+                    product_revenue = pd.DataFrame({
+                        "StockCode": product_rows["product_id"].astype("string"),
+                        "Description": product_rows["product_id"].astype("string"),
+                        "Total Revenue": product_rows["gmv"].round(2),
+                        "Units Sold": pd.to_numeric(product_rows["units_sold"], errors="coerce").fillna(0).astype("int64"),
+                        "Order Count": pd.to_numeric(product_rows["order_count"], errors="coerce").fillna(0).astype("int64"),
+                    })
+                    product_revenue["Revenue Share %"] = product_revenue["Total Revenue"] / merchandise_total * 100
+                    product_revenue["Cumulative Pareto %"] = product_revenue["Revenue Share %"].cumsum()
+                    product_revenue.to_csv(run_dir / "product_revenue.csv", index=False, encoding="utf-8-sig")
         frames["pareto"] = pd.concat(pareto_parts, ignore_index=True) if pareto_parts else pd.DataFrame()
         frames["pareto"].to_csv(run_dir / "pareto_analysis.csv", index=False, encoding="utf-8-sig")
         kpis["olist_top_3_category_gmv_share"] = _category_gmv_share_for(frames["pareto"], "top_3_flag")

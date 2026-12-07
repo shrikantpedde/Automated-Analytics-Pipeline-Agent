@@ -2175,6 +2175,8 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
     manifest = _read_json(run_dir / "manifest.json", {}) or {}
 
     package_status = _read_json(run_dir / "analyst_package_status.json", {}) or {}
+    analysis_summary = _read_json(run_dir / "analysis_summary.json", {}) or {}
+    model_schema = _read_json(run_dir / "model_schema.json", {}) or {}
     package_state = str(package_status.get("status") or "").casefold()
     if package_state == "failed":
         exports_status = "failed"
@@ -2190,6 +2192,27 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
     rows_in = sum(int(item.get("raw_rows", 0) or 0) for item in tables.values())
 
     rows_kept = sum(int(item.get("cleaned_rows", 0) or 0) for item in tables.values())
+
+    fact_table = model_schema.get("factTable") if isinstance(model_schema, dict) else None
+    fact_stats = tables.get(str(fact_table), {}) if fact_table else {}
+    total_rows_value = analysis_summary.get("rows_analysed")
+    if total_rows_value is None:
+        total_rows_value = fact_stats.get("cleaned_rows", rows_kept)
+    try:
+        total_rows = max(0, int(total_rows_value or 0))
+    except (TypeError, ValueError, OverflowError):
+        total_rows = rows_kept
+
+    business_columns_value = (
+        model_schema.get("cleanedColumnCount")
+        if isinstance(model_schema, dict) else None
+    )
+    if business_columns_value is None:
+        business_columns_value = analysis_summary.get("cleaned_column_count")
+    try:
+        business_columns = max(0, int(business_columns_value or 0))
+    except (TypeError, ValueError, OverflowError):
+        business_columns = 0
 
     files = []
 
@@ -2222,6 +2245,12 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
         "minimum_retention": quality.get("minimum_retention"),
 
         "table_count": len(tables),
+
+        "tables": len(tables),
+
+        "total_rows": total_rows,
+
+        "business_columns": business_columns,
 
         "rows_in": rows_in,
 

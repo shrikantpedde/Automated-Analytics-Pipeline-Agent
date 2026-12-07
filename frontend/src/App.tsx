@@ -70,6 +70,9 @@ type Run = {
   quality_warnings?: string[];
   minimum_retention?: number;
   table_count: number;
+  tables?: number;
+  total_rows?: number;
+  business_columns?: number;
   rows_in: number;
   rows_kept: number;
   retention: number;
@@ -467,12 +470,12 @@ const isGenericColumnHeader = (header: string): boolean => {
   return /^column_\d+$/i.test(header) || /^Column\s*\d+$/i.test(header);
 };
 
-function renderInsightHighlights(value: string, currencyCode?: string | null): ReactNode {
+export function renderInsightHighlights(value: string, currencyCode?: string | null): ReactNode {
   const hasCurrency = /^[A-Z]{3}$/i.test(String(currencyCode || "").trim());
   const displayValue = hasCurrency ? value : value
     .replace(/(?:R\$|C\$|A\$|MX\$|S\$|[$€£₹¥])\s*(?=-?\d)/g, "")
     .replace(/\b(?:USD|BRL|EUR|GBP|INR|JPY|CAD|AUD|CHF|CNY|MXN|SEK|NZD|ZAR)\s+(?=-?\d)/gi, "");
-  return displayValue.split(/((-?\d[\d,]*(?:\.\d+)?%?))/g).map((part, index) =>
+  return displayValue.split(/(-?\d[\d,]*(?:\.\d+)?%?)/g).map((part, index) =>
     /\d/.test(part) ? <strong key={index}>{part}</strong> : part,
   );
 }
@@ -575,19 +578,24 @@ export default function App() {
   );
   const fileRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const jobPollTimersRef = useRef<Set<number>>(new Set());
+  const jobPollTimerRef = useRef<number | null>(null);
+  const jobPollDelayRef = useRef(1500);
   const jobPollControllersRef = useRef<Set<AbortController>>(new Set());
   const analysisXhrRef = useRef<XMLHttpRequest | null>(null);
   const scheduleJobPoll = useCallback((callback: () => void) => {
+    if (jobPollTimerRef.current !== null) window.clearTimeout(jobPollTimerRef.current);
+    const delay = jobPollDelayRef.current;
+    jobPollDelayRef.current = 3000;
     const timer = window.setTimeout(() => {
-      jobPollTimersRef.current.delete(timer);
+      jobPollTimerRef.current = null;
       callback();
-    }, 1500);
-    jobPollTimersRef.current.add(timer);
+    }, delay);
+    jobPollTimerRef.current = timer;
   }, []);
   const clearJobPolls = useCallback(() => {
-    jobPollTimersRef.current.forEach((timer) => window.clearTimeout(timer));
-    jobPollTimersRef.current.clear();
+    if (jobPollTimerRef.current !== null) window.clearTimeout(jobPollTimerRef.current);
+    jobPollTimerRef.current = null;
+    jobPollDelayRef.current = 1500;
     jobPollControllersRef.current.forEach((controller) => controller.abort());
     jobPollControllersRef.current.clear();
     analysisXhrRef.current?.abort();
@@ -773,23 +781,22 @@ export default function App() {
     form.append("memory_limit", "2GB");
     form.append("use_ai", "true");
 
-    const refreshCompletedRun = async (jobId: string, runId: string) => {
-      const controller = new AbortController();
-      jobPollControllersRef.current.add(controller);
-      try {
-        const status = await api<{ exports_status?: string }>("/api/jobs/" + jobId, { signal: controller.signal }, 10000);
-        const exportState = status.exports_status === "ready" ? "completed" : status.exports_status;
-        if (exportState === "completed" || exportState === "failed") {
-          const refreshed = await api<Run>("/api/runs/" + encodeURIComponent(runId), { signal: controller.signal }, 10000);
-          setRun((current) => current?.run_id === runId ? { ...refreshed, exports_status: exportState } : current);
-        } else if (exportState === "pending" || exportState === "running" || exportState === "building") {
-          scheduleJobPoll(() => void refreshCompletedRun(jobId, runId));
-        }
-      } catch {
-        // Core analysis remains available; artifact refresh is best-effort after server restarts.
-      } finally {
-        jobPollControllersRef.current.delete(controller);
+    let publishedRunId: string | null = null;
+    const publishRun = (result: Run, exportState: string) => {
+      if (publishedRunId !== result.run_id) {
+        publishedRunId = result.run_id;
+        setPreview(null);
+        setPreviewFile("");
+        setPreviewPage(1);
+        setFiles([]);
+        setActiveFileIndex(0);
+        setShowUpload(false);
+        setView("overview");
       }
+      setRun((current) => current?.run_id === result.run_id && current.exports_status === exportState
+        ? current
+        : { ...result, exports_status: exportState as Run["exports_status"] });
+      setBusy(false);
     };
 
     const poll = async (jobId: string) => {
@@ -798,33 +805,45 @@ export default function App() {
       try {
         const job = await api<{ status: string; phase?: string; message: string; result?: Run; exports_status?: string }>("/api/jobs/" + jobId, { signal: controller.signal }, 10000);
         setRunMessage(job.message);
-        if (job.status === "completed" || job.status === "core_ready" || job.phase === "core_ready") {
-          if (!job.result) {
-            clearJobPolls();
-            setError("The analysis reached a terminal state without a completed run result.");
-            setBusy(false);
-            return;
-          }
-          clearJobPolls();
-          const exportState = job.exports_status || job.result.exports_status || "completed";
-          setRun({ ...job.result, exports_status: exportState as Run["exports_status"] });
-          setPreview(null);
-          setPreviewFile("");
-          setPreviewPage(1);
-          setFiles([]);
-          setActiveFileIndex(0);
-          setShowUpload(false);
-          setView("overview");
-          setBusy(false);
-          if (exportsArePending(exportState) || exportState === "ready" || exportState === "failed") {
-            void refreshCompletedRun(jobId, job.result.run_id);
-          }
-          return;
-        }
         if (job.status === "failed" || job.phase === "failed" || job.status === "cancelled" || job.status === "canceled") {
           clearJobPolls();
           setError(job.message);
           setBusy(false);
+          return;
+        }
+        const exportState = job.exports_status || job.result?.exports_status
+          || (job.phase === "complete" ? "completed" : "running");
+        if (job.phase === "exports_failed" || job.exports_status === "failed") {
+          if (job.result) publishRun(job.result, "failed");
+          clearJobPolls();
+          setBusy(false);
+          return;
+        }
+        const coreReady = job.status === "core_ready" || job.phase === "core_ready";
+        const exportsPending = ["pending", "running", "building"].includes(exportState);
+        if (coreReady || (job.status === "completed" && exportsPending)) {
+          if (!job.result) {
+            clearJobPolls();
+            setError("The core analysis is ready but did not include a run result.");
+            setBusy(false);
+            return;
+          }
+          publishRun(job.result, exportState);
+          scheduleJobPoll(() => void poll(jobId));
+          return;
+        }
+        if (job.status === "completed") {
+          if (!job.result) {
+            clearJobPolls();
+            setError("The completed analysis did not include a run result.");
+            setBusy(false);
+            return;
+          }
+          clearJobPolls();
+          const completedExportState = exportState === "ready"
+            ? "completed"
+            : exportState || "completed";
+          publishRun(job.result, completedExportState);
           return;
         }
         scheduleJobPoll(() => void poll(jobId));

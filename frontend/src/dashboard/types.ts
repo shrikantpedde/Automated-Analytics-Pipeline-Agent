@@ -266,14 +266,19 @@ function normalizeMetricsRegistry(value: unknown): MetricsRegistry | null {
   });
   const periodValues = periods.values.map((item) => {
     const row = asRecord(item);
-    if (!row || typeof row.period !== "string" || typeof row.label !== "string"
-      || (row.status !== "complete" && row.status !== "partial") || !numberOrNull(row.value)) {
+    const status: "complete" | "partial" | null = row?.status === "complete"
+      ? "complete"
+      : row?.status === "partial" || row?.status === "incomplete"
+        ? "partial"
+        : null;
+    if (!row || typeof row.period !== "string" || !row.period.trim() || typeof row.label !== "string"
+      || status === null || !numberOrNull(row.value)) {
       throw new Error("Dashboard model contains an invalid canonical period.");
     }
     return {
       period: row.period,
       value: row.value as number | null,
-      status: row.status as "complete" | "partial",
+      status,
       label: row.label,
     };
   });

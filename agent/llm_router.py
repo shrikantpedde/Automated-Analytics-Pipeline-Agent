@@ -1993,6 +1993,17 @@ async def route_dataset_chat(
                 "failure_reason": failure_reason,
                 "reason": safe_error[:500],
             })
+            if cooldown_seconds > 0:
+                logger.warning(
+                    "Hosted LLM provider candidate entered cooldown: provider=%s model=%s "
+                    "status_code=%s failure_reason=%s cooldown_seconds=%s reason=%s",
+                    candidate.provider,
+                    candidate.model,
+                    status_code if status_code is not None else "unknown",
+                    failure_reason,
+                    int(cooldown_seconds),
+                    safe_error[:500],
+                )
             logger.debug(
                 "Ask AI provider attempt %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
                 candidate.provider,
@@ -2005,8 +2016,16 @@ async def route_dataset_chat(
             )
 
     if candidates:
+        failure_summary = "; ".join(
+            f"{attempt['provider']}:{attempt.get('model', 'unknown')} "
+            f"status_code={attempt.get('status_code') if attempt.get('status_code') is not None else 'unknown'} "
+            f"failure_reason={attempt.get('failure_reason', 'unknown')}: {attempt.get('reason', 'no response')[:240]}"
+            for attempt in attempts
+        ) or "no new provider failures were recorded"
         logger.warning(
-            "All configured hosted provider candidates failed or were cooling down; using the configured fallback."
+            "All configured hosted provider candidates failed or were cooling down (%s); "
+            "using the configured fallback.",
+            failure_summary,
         )
 
     if not candidates:

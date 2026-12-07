@@ -234,14 +234,20 @@ def test_filtered_dashboard_summary_and_volume_share_one_cube_slice():
     assert 'derived.cards.find((c) => c.key === "volume")?.value' in component
     assert "buildKpis(model, filters, targets, money, currencySymbol)" in component
     assert "bottomLine(model, filters, money, currencySymbol)" in component
-    assert "}, 1500);" in app
-    assert 'job.status === "completed" || job.status === "core_ready" || job.phase === "core_ready"' in app
+    assert "const jobPollTimerRef = useRef<number | null>(null);" in app
+    assert "const delay = jobPollDelayRef.current;" in app
+    assert "jobPollDelayRef.current = 3000;" in app
+    assert "}, delay);" in app
+    assert "if (jobPollTimerRef.current !== null) window.clearTimeout(jobPollTimerRef.current);" in app
+    assert 'const coreReady = job.status === "core_ready" || job.phase === "core_ready";' in app
+    assert 'job.status === "completed" && exportsPending' in app
     assert "if (!job.result)" in app
-    assert "jobPollTimersRef.current.forEach((timer) => window.clearTimeout(timer))" in app
+    assert "jobPollTimersRef.current" not in app
     assert 'run.files.some((file) => file.name === "dashboard_payload.json")' in app
     assert 'status === "pending" || status === "running" || status === "building"' in app
     assert "Generating interactive dashboard, visual charts, and office deliverables in background..." in app
-    assert 'status.exports_status === "completed" || exportState === "failed"' in app or 'exportState === "completed" || exportState === "failed"' in app
+    assert 'job.phase === "exports_failed" || job.exports_status === "failed"' in app
+    assert 'const completedExportState = exportState === "ready"' in app
     assert "exportsArePending(run.exports_status)" in app
     assert 'run.exports_status || "complete"' in app
     assert '"$"' not in (source / "types.ts").read_text(encoding="utf-8")

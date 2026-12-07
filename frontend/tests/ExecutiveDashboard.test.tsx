@@ -1,11 +1,13 @@
 // Needs dev-deps: vitest jsdom @testing-library/react @testing-library/user-event
 // Run: npx vitest run --environment jsdom frontend/tests/ExecutiveDashboard.test.tsx
+import { StrictMode } from "react";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { api } from "../src/services/api";
+import { renderInsightHighlights } from "../src/App";
 import ExecutiveDashboard from "../src/dashboard/ExecutiveDashboard";
-import type { DashboardModel } from "../src/dashboard/types";
+import { normalizeDashboardModel, type DashboardModel } from "../src/dashboard/types";
 
 vi.mock("../src/services/api", () => ({ api: vi.fn(), apiUrl: (p: string) => p }));
 
@@ -25,7 +27,7 @@ function fixture(): DashboardModel {
     available: true, run_id: "run_20260101_000000",
     meta: { metric: "Revenue", agg: "sum", rows_label: "Orders", row_unit: "order", title: "Revenue Dashboard" },
     cube: {
-      periods, partial: [false, false, false, true], dims: [{ key: "country", label: "Country", values: ["UK", "DE"] }], rows, undated_rows: [],
+      periods, period_labels: periods, partial: [false, false, false, true], dims: [{ key: "country", label: "Country", values: ["UK", "DE"] }], rows, undated_rows: [],
       missing_date_rows: 0, all_time_value: rows.reduce((s, r) => s + r[2], 0), all_time_rows: rows.reduce((s, r) => s + r[3], 0),
       order_unique: true, grain: "Month", has_time: true,
     },
@@ -70,10 +72,10 @@ describe("ExecutiveDashboard", () => {
     expect(reset.textContent).toMatch(/\(1\)/);
     expect(screen.getByRole("group", { name: /active filters/i }).textContent).toMatch(/Country: DE/);
     expect(screen.getByRole("list", { name: /key performance indicators/i }).textContent).not.toBe(before);
-    expect(screen.getByText(/Drill-down: 30 matching records/)).toBeTruthy();
+    expect(screen.getByText(/Drill-down: n = 30 of 60 cleaned rows/)).toBeTruthy();
     noBadText(container);
     await user.click(reset);
-    expect(screen.getByText(/Drill-down: 60 matching records/)).toBeTruthy();
+    expect(screen.getByText(/Drill-down: n = 60 of 60 cleaned rows/)).toBeTruthy();
     expect(screen.getByRole("list", { name: /key performance indicators/i }).textContent).toBe(before);
     expect((screen.getByRole("button", { name: /reset all filters/i }) as HTMLButtonElement).disabled).toBe(true);
   });
@@ -104,13 +106,13 @@ describe("ExecutiveDashboard", () => {
     globalThis.Blob = class extends OrigBlob { constructor(parts: BlobPart[], o?: BlobPropertyBag) { super(parts, o); captured = String(parts[0]); } } as typeof Blob;
     (URL as unknown as { createObjectURL: () => string }).createObjectURL = vi.fn(() => "blob:x");
     (URL as unknown as { revokeObjectURL: () => void }).revokeObjectURL = vi.fn();
-    await user.click(screen.getByRole("button", { name: /download filtered csv \(60 rows/i }));
+    await user.click(screen.getByRole("button", { name: /download filtered csv \(n = 60 of 60 cleaned rows/i }));
     globalThis.Blob = OrigBlob;
     expect(captured.startsWith("\uFEFForder_date,country,note,revenue\r\n")).toBe(true);
     expect(captured).toContain("'=SUM(A1)");        // formula neutralised
     expect(captured.split("\r\n").length).toBe(60 + 2); // header + 60 rows + trailing newline
     await user.click(screen.getByRole("button", { name: /^DE: / }));
-    await user.click(screen.getByRole("button", { name: /download filtered csv \(30 rows/i }));
+    await user.click(screen.getByRole("button", { name: /download filtered csv \(n = 30 of 60 cleaned rows/i }));
   });
 
   it("paginates the drill-down table", async () => {
@@ -130,25 +132,23 @@ describe("ExecutiveDashboard", () => {
     expect(container.textContent).toMatch(/No dashboard for this run\./);
   });
 
-  it("falls back to the legacy view (with a note) when the model is unavailable", () => {
+  it("shows the unavailable reason when the model is unavailable", () => {
     const { container } = render(
-      <ExecutiveDashboard model={{ ...fixture(), available: false, reason: "no cube in this run" }} fallback={<div data-testid="legacy">LEGACY VIEW</div>} />,
+      <ExecutiveDashboard model={{ ...fixture(), available: false, reason: "no cube in this run" }} />,
     );
-    expect(screen.getByTestId("legacy").textContent).toBe("LEGACY VIEW");
-    expect(container.textContent).toMatch(/Interactive executive view unavailable \(no cube in this run\)/);
+    expect(container.textContent).toMatch(/no cube in this run/);
   });
 
-  it("falls back when the model request fails, and offers a retry", async () => {
+  it("shows the model request error and offers a retry", async () => {
     const user = userEvent.setup();
     const mocked = vi.mocked(api);
+    mocked.mockReset();
     mocked.mockRejectedValueOnce(new Error("HTTP 404"));
-    render(<ExecutiveDashboard runId="run_x" fallback={<div data-testid="legacy">LEGACY VIEW</div>} />);
-    expect(await screen.findByTestId("legacy")).toBeTruthy();
-    expect(screen.getByRole("status").textContent).toMatch(/HTTP 404/);
+    render(<ExecutiveDashboard runId="run_x" />);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/HTTP 404/);
     mocked.mockResolvedValueOnce(fixture());
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByTestId("executive-dashboard")).toBeTruthy();
-    expect(screen.queryByTestId("legacy")).toBeNull();
   });
 
   it("loads the model from the API for a run id", async () => {
@@ -156,5 +156,42 @@ describe("ExecutiveDashboard", () => {
     render(<ExecutiveDashboard runId="run_20260101_000000" />);
     expect(await screen.findByTestId("executive-dashboard")).toBeTruthy();
     expect(vi.mocked(api)).toHaveBeenLastCalledWith("/api/runs/run_20260101_000000/dashboard-model");
+  });
+
+  it("deduplicates the dashboard model request during StrictMode effect replay", async () => {
+    vi.mocked(api).mockReset();
+    vi.mocked(api).mockResolvedValueOnce(fixture());
+    render(<StrictMode><ExecutiveDashboard runId="run_20260101_000000" /></StrictMode>);
+
+    expect(await screen.findByTestId("executive-dashboard")).toBeTruthy();
+    expect(vi.mocked(api)).toHaveBeenCalledTimes(1);
+  });
+
+  it("normalizes an incomplete YYYY-MM canonical period to a partial period", () => {
+    const model = normalizeDashboardModel({
+      ...fixture(),
+      metrics_registry: {
+        version: 1,
+        canonical_revenue: { label: "Revenue", value: 100 },
+        country_shares: { dimension: null, denominator: 100, values: [] },
+        periods: {
+          grain: "month",
+          values: [{ period: "2018-09", value: 100, status: "incomplete", label: "2018-09 (incomplete)" }],
+        },
+        revenue_bridge: { steps: [], foots: true, difference: 0 },
+      },
+    });
+
+    expect(model.metrics_registry?.periods.values).toEqual([
+      { period: "2018-09", value: 100, status: "partial", label: "2018-09 (incomplete)" },
+    ]);
+  });
+
+  it("renders numeric insight tokens once", () => {
+    const insight = "13.49M · 98,207 · 04 Sep 2016 · 94,990 · 41% · 22 orders";
+    const { container } = render(<p>{renderInsightHighlights(insight)}</p>);
+
+    expect(container.textContent).toBe(insight);
+    expect(container.querySelectorAll("strong")).toHaveLength(7);
   });
 });

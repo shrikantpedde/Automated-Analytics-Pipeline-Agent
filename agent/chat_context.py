@@ -346,7 +346,10 @@ def execute_read_only_analytical_query(
     connection = None
 
     def check_deadline(stage: str) -> None:
-        if timed_out.is_set() or time.monotonic() >= deadline:
+        if timed_out.is_set():
+            raise TimeoutError(f"Ask AI exceeded its {timeout_seconds:g}s query deadline during {stage}.")
+        if time.monotonic() >= deadline:
+            interrupt_query()
             raise TimeoutError(f"Ask AI exceeded its {timeout_seconds:g}s query deadline during {stage}.")
 
     try:

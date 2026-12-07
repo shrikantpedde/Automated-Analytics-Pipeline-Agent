@@ -13,7 +13,7 @@ import re
 import shutil
 import tempfile
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
@@ -115,6 +115,42 @@ def write_json(path: Path, data: Any) -> None:
         json.dumps(json_safe(data), indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+
+
+def _materialize_master_analytics_csv(run_dir: Path) -> Path:
+    """Ensure analyst-package consumers can read the canonical master CSV."""
+    target = run_dir / "master_analytics.csv"
+    if target.is_file() and target.stat().st_size:
+        return target
+
+    work_run_dir = run_dir.parent.parent / "work" / run_dir.name
+    candidates = [
+        directory / f"master_analytics{suffix}"
+        for directory in (run_dir, work_run_dir)
+        for suffix in (".parquet", ".csv")
+    ]
+    source = next((path for path in candidates if path.is_file() and path.stat().st_size), None)
+    if source is None:
+        raise FileNotFoundError(
+            f"master_analytics.csv, master_analytics.parquet, or a work/{run_dir.name} master was not found"
+        )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source.suffix.casefold() == ".csv":
+        shutil.copy2(source, target)
+    else:
+        connection = duckdb.connect(database=":memory:")
+        try:
+            connection.execute(
+                f"COPY (SELECT * FROM read_parquet({ql(str(source))})) "
+                f"TO {ql(str(target))} (HEADER, DELIMITER ',')"
+            )
+        finally:
+            connection.close()
+
+    if not target.is_file() or target.stat().st_size == 0:
+        raise OSError(f"Could not materialize a non-empty master_analytics.csv in {run_dir}")
+    return target
 
 
 def write_data_dictionary(
@@ -5666,6 +5702,7 @@ def run_pipeline(
         analyst_package_status: dict[str, Any] = {"status": "skipped", "warnings": []}
         package_qa_context: dict[str, Any] = {}
         try:
+            _materialize_master_analytics_csv(run_dir)
             from .analyst_package import build_analyst_package
             analyst_package_status = build_analyst_package(
                 run_dir,
@@ -5687,7 +5724,6 @@ def run_pipeline(
                 domain="Olist" if domain_analysis.get("detected") else "",
                 extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
                 strategic_insights=business_analysis.get("strategic_insights", []),
-                chart_titles=diagnostics_payload.get("chart_titles", {}) if 'diagnostics_payload' in locals() else {},
                 cohort_rfm=cohort_rfm_payload if 'cohort_rfm_payload' in locals() else {},
                 on_core_ready=on_core_ready,
                 core_result={

@@ -134,6 +134,33 @@ def test_groq_rate_limit_rotates_without_retrying_same_model(monkeypatch):
     assert result["provider"] == "ollama"
 
 
+def test_provider_cooldown_logs_sanitized_status_and_failure_reason(monkeypatch, caplog):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("GROQ_MODELS", "test-model")
+
+    class RateLimited(Exception):
+        status_code = 429
+
+    async def rate_limited(*_args, **_kwargs):
+        raise RateLimited("HTTP 429: rejected sentinel-provider-key")
+
+    monkeypatch.setattr(router, "_groq_answer", rate_limited)
+    settings = Settings(
+        llm_provider="groq",
+        groq_api_key="sentinel-provider-key",
+        groq_model="test-model",
+        llm_rate_limit_cooldown_seconds=60,
+    )
+
+    with caplog.at_level("WARNING", logger="agent.llm_router"):
+        asyncio.run(route_dataset_chat("Question?", "{}", settings, allow_ollama=False))
+
+    assert "status_code=429" in caplog.text
+    assert "failure_reason=rate_limit_or_quota" in caplog.text
+    assert "sentinel-provider-key" not in caplog.text
+
+
 def test_multi_key_provider_waterfall_rotates_to_gemini_without_sleep(monkeypatch):
     import agent.llm_router as router
 

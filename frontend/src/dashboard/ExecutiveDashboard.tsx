@@ -27,6 +27,22 @@ interface Props {
 
 type SortState = { col: number; dir: "asc" | "desc" } | null;
 
+const dashboardModelRequests = new Map<string, Promise<DashboardModel>>();
+
+function loadDashboardModel(runId: string): Promise<DashboardModel> {
+  const inFlight = dashboardModelRequests.get(runId);
+  if (inFlight) return inFlight;
+
+  const request = api<unknown>(`/api/runs/${encodeURIComponent(runId)}/dashboard-model`)
+    .then(normalizeDashboardModel);
+  dashboardModelRequests.set(runId, request);
+  const clearRequest = () => {
+    if (dashboardModelRequests.get(runId) === request) dashboardModelRequests.delete(runId);
+  };
+  void request.then(clearRequest, clearRequest);
+  return request;
+}
+
 /* ------------------------------------------------------------------ small pieces */
 
 function StatusIcon({ icon }: { icon: KpiCard["status"]["icon"] }) {
@@ -303,9 +319,8 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
     if (!runId) { setModel(null); setFilters(null); setLoading(false); return; }
     let cancelled = false;
     setLoading(true); setError(null);
-    api<unknown>(`/api/runs/${encodeURIComponent(runId)}/dashboard-model`)
-      .then((value) => {
-        const m = normalizeDashboardModel(value);
+    loadDashboardModel(runId)
+      .then((m) => {
         if (!cancelled) { setModel(m); setFilters(m.available ? defaultFilters(m) : null); }
       })
       .catch((e: unknown) => { if (!cancelled) setError(e instanceof Error ? e.message : "The dashboard could not be loaded."); })

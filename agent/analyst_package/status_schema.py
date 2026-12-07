@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import traceback
 from datetime import datetime
 from decimal import Decimal
@@ -15,6 +16,18 @@ from ..excel_warnings import suppress_openpyxl_extension_warnings
 from agent.config import duckdb_connection_config
 
 log = logging.getLogger(__name__)
+
+
+def _resolve_master_analytics_source(run_dir: Path) -> Path:
+    """Find the canonical master in the published run or its sibling work area."""
+    run_dir = run_dir.resolve()
+    work_run_dir = run_dir.parent.parent / "work" / run_dir.name
+    candidates = [
+        directory / f"master_analytics{suffix}"
+        for directory in (run_dir, work_run_dir)
+        for suffix in (".parquet", ".csv")
+    ]
+    return next((path for path in candidates if path.is_file() and path.stat().st_size), candidates[0])
 
 
 class VerificationResult(BaseModel):
@@ -155,12 +168,17 @@ def run_deterministic_sync_check(
 
     results = {"passed": True, "mismatches": [], "details": {}}
 
-    # 1. Load source frame from master_analytics.csv
-    csv_path = (run_dir / "master_analytics.csv").resolve()
-    csv_path_sql = "'" + str(csv_path).replace("'", "''") + "'"
+    # 1. Load source frame from the run output or its sibling work directory.
+    source_path = _resolve_master_analytics_source(run_dir)
+    source_path_sql = "'" + str(source_path).replace("'", "''") + "'"
+    source_reader = (
+        f"read_parquet({source_path_sql})"
+        if source_path.suffix.casefold() == ".parquet"
+        else f"read_csv_auto({source_path_sql}, header = true, sample_size = -1)"
+    )
     try:
         conn = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-        conn.execute(f"CREATE VIEW analysis AS SELECT * FROM read_csv_auto({csv_path_sql}, header = true, sample_size = -1)")
+        conn.execute(f"CREATE VIEW analysis AS SELECT * FROM {source_reader}")
     except Exception as exc:
         results["passed"] = False
         results["mismatches"].append({"check": "source_load", "error": str(exc)})
@@ -178,7 +196,16 @@ def run_deterministic_sync_check(
     # Keep the checked-in SQL portable while executing its relative source path
     # against this run. Changing os.getcwd() is process-global and unsafe when
     # multiple API jobs execute on worker threads.
-    sql_text = sql_text.replace("'master_analytics.csv'", csv_path_sql)
+    if source_path.suffix.casefold() == ".parquet":
+        sql_text = re.sub(
+            r"read_csv_auto\(\s*'master_analytics\.csv'[^)]*\)",
+            lambda _match: f"read_parquet({source_path_sql})",
+            sql_text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    else:
+        sql_text = sql_text.replace("'master_analytics.csv'", source_path_sql)
     try:
         statement_objs = conn.extract_statements(sql_text)
     except Exception as exc:
