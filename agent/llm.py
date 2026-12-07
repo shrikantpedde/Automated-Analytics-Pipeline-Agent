@@ -146,6 +146,7 @@ class OpenAICompatibleProvider:
             "groq": settings.groq_base_url,
             "nvidia": settings.nvidia_base_url,
             "cloudflare": settings.cloudflare_base_url.format(account_id=settings.cloudflare_account_id),
+            "freellmapi": settings.freellmapi_base_url,
         }
         url = urls.get(settings.llm_provider, settings.llm_base_url)
         if settings.llm_provider == "groq":
@@ -162,6 +163,10 @@ class OpenAICompatibleProvider:
                 raise ValueError("CLOUDFLARE_ACCOUNT_ID is required when LLM_PROVIDER=cloudflare.")
             if not key:
                 raise ValueError("CLOUDFLARE_API_KEY is required when LLM_PROVIDER=cloudflare.")
+        elif settings.llm_provider == "freellmapi":
+            key = settings.freellmapi_api_key.strip()
+            if not key:
+                raise ValueError("FREELLMAPI_API_KEY is required when LLM_PROVIDER=freellmapi.")
         self.client = OpenAI(
             base_url=url if url else None,
             api_key=key,
@@ -279,7 +284,7 @@ class GeminiProvider:
 def _provider(settings: Settings) -> Provider:
     if settings.llm_provider == "openai":
         return OpenAIProvider(settings)
-    if settings.llm_provider in {"openai-compatible", "groq", "ollama", "lmstudio", "nvidia", "cloudflare"}:
+    if settings.llm_provider in {"openai-compatible", "groq", "ollama", "lmstudio", "nvidia", "cloudflare", "freellmapi"}:
         return OpenAICompatibleProvider(settings)
     if settings.llm_provider == "anthropic":
         return AnthropicProvider(settings)
@@ -302,6 +307,12 @@ def _settings_for_candidate(settings: Settings, candidate: Any) -> Settings:
         updates.update(llm_provider="gemini", gemini_api_key=candidate.api_key)
     elif candidate.provider == "openai":
         updates.update(llm_provider="openai", openai_api_key=candidate.api_key)
+    elif candidate.provider == "freellmapi":
+        updates.update(
+            llm_provider="freellmapi",
+            freellmapi_api_key=candidate.api_key,
+            freellmapi_base_url=candidate.base_url,
+        )
     else:
         # OpenRouter, NVIDIA, and Cloudflare expose OpenAI-compatible APIs.
         updates.update(
@@ -1590,7 +1601,7 @@ def summarize_facts(
         candidates = provider_model_candidates(settings)
         # Preserve explicitly configured local/custom OpenAI-compatible
         # endpoints; the automatic pools cover the named hosted providers.
-        if provider_name not in {"disabled", "groq", "gemini", "openai", "openrouter", "nvidia", "cloudflare"}:
+        if provider_name not in {"disabled", "groq", "gemini", "openai", "openrouter", "nvidia", "cloudflare", "freellmapi"}:
             candidates = []
     except Exception:
         candidates = []
@@ -1798,7 +1809,7 @@ def answer_dataset_question(
     )
 
     candidates = provider_model_candidates(settings) if provider_name in {
-        "disabled", "openai", "groq", "gemini", "openrouter", "nvidia", "cloudflare",
+        "disabled", "openai", "groq", "gemini", "openrouter", "nvidia", "cloudflare", "freellmapi",
     } else []
     if provider_name == "disabled":
         if not candidates:

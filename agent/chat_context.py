@@ -20,6 +20,7 @@ from src.analytics_guardrails import classify_column_role
 MAX_CONTEXT_TOKENS = 1400
 MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS * 4 - 64
 MAX_SAMPLE_ROWS = 10
+ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS = 3.0
 SENSITIVE_NAME_TERMS = (
     "email", "phone", "address", "first_name", "last_name", "customer_name",
     "full_name", "comment", "review_text", "password", "token",
@@ -291,7 +292,7 @@ def execute_read_only_analytical_query(
     parquet_path: str | Path | dict[str, str | Path],
     sql: str,
     *,
-    timeout_seconds: float = 12.0,
+    timeout_seconds: float = ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS,
     row_limit: int = 50,
     columns: list[dict[str, str]] | None = None,
     table_schemas: list[dict[str, Any]] | None = None,

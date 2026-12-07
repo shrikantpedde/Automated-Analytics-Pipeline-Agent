@@ -128,6 +128,7 @@ class Settings(BaseSettings):
         "openrouter",
         "nvidia",
         "cloudflare",
+        "freellmapi",
     ] = "disabled"
 
     llm_model: str = Field(default="", validate_default=True)
@@ -186,6 +187,11 @@ class Settings(BaseSettings):
     cloudflare_api_key_3: str = ""
     cloudflare_api_keys: str = ""
     cloudflare_model: str = ""
+    freellmapi_api_key: str = ""
+    freellmapi_api_keys: str = ""
+    freellmapi_models: str = ""
+    freellmapi_model: str = "auto:fastest"
+    freellmapi_base_url: str = "https://api.freellmapi.com/v1"
     openai_base_url: str = "https://api.openai.com/v1"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
@@ -265,6 +271,7 @@ class Settings(BaseSettings):
             "openrouter",
             "nvidia",
             "cloudflare",
+            "freellmapi",
         }
         if v not in supported:
             raise ValueError(

@@ -1641,7 +1641,33 @@ def _ask_live_query(
     allow_row_count_query: bool = False,
 ) -> dict[str, Any] | None:
     """Generate, validate, and run an active-run SQL query, falling back deterministically on 429/error."""
-    from agent.chat_context import plan_deterministic_analytical_sql
+    from agent.chat_context import (
+        ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS,
+        build_pipeline_audit_evidence,
+        plan_deterministic_analytical_sql,
+    )
+
+    active_path = dataset_path.get("active_dataset") if isinstance(dataset_path, dict) else dataset_path
+    if active_path is not None:
+        run_dir = Path(active_path).resolve().parent
+        persisted_registry = _read_json(run_dir / "metrics_registry.json", {})
+        if isinstance(persisted_registry, dict):
+            metrics_registry = {**persisted_registry, **(metrics_registry or {})}
+        existing_labels = {
+            str(item.get("label") or "")
+            for item in evidence.get("evidence", [])
+            if isinstance(item, dict)
+        }
+        for item in build_pipeline_audit_evidence(run_dir):
+            label = str(item.get("label") or "")
+            if not label or label in existing_labels:
+                continue
+            evidence.setdefault("evidence", []).append({
+                "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                "label": label,
+                "facts": item.get("facts", {}),
+            })
+            existing_labels.add(label)
 
     visible_columns = _ask_schema_columns(compact_context)
     query_schema = compact_context.get("query_schema", {})
@@ -1678,7 +1704,6 @@ def _ask_live_query(
     )
     if not requires_sql and not planned:
         return None
-    # Preserve static summary behavior when an enabled provider lacks query-specific detail.
     if not requires_sql and llm_sql_configured and not force_deterministic_plan:
         return None
 
@@ -1690,53 +1715,7 @@ def _ask_live_query(
     generated: dict[str, Any] | None = None
     variation_sql = build_variation_summary_sql(question, visible_columns)
 
-    try:
-        if force_deterministic_plan and planned:
-            sql = str(planned["sql"])
-            active_plan = planned
-        elif planned and planned.get("intent") == "row_lookup":
-            # Ranking queries use the deterministic semantic plan so NULL labels
-            # cannot displace a requested entity from the returned top N.
-            sql = str(planned["sql"])
-            active_plan = planned
-        elif variation_sql:
-            # This pre-verified aggregate handles named high-cardinality entities
-            # without an LLM inventing distribution logic for the same question.
-            sql = variation_sql
-            active_plan = None
-        elif llm_sql_configured:
-            canonical_metrics = _ask_full_population_metrics(
-                dataset_path,
-                query_schema,
-                metrics_registry,
-            )
-            query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
-            generated = asyncio.run(generate_readonly_sql(question, query_context, settings, ask_ai=True))
-            sql = generated.get("sql")
-            active_plan = dict(planned or {})
-            if generated.get("unit_hints"):
-                active_plan["unit_hints"] = generated["unit_hints"]
-            if generated.get("source_columns"):
-                active_plan["source_columns"] = generated["source_columns"]
-            if generated.get("summary"):
-                active_plan["answer_summary"] = generated["summary"]
-            if generated.get("primary_metric_column"):
-                active_plan["primary_metric_column"] = generated["primary_metric_column"]
-        else:
-            if planned and planned.get("sql"):
-                sql = str(planned["sql"])
-            else:
-                return {"status": "unavailable"}
-    except ChatProviderError as exc:
-        err_msg = str(exc)
-        rate_limited = "429" in err_msg or "rate" in err_msg.casefold()
-        logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, err_msg)
-        if planned and planned.get("sql"):
-            sql = str(planned["sql"])
-        else:
-            return {"status": "unavailable", "rate_limited": rate_limited}
-
-    def _run_validated(raw_sql: str) -> dict[str, Any]:
+    def _run_validated(raw_sql: str, *, timeout_seconds: float = ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS) -> dict[str, Any]:
         table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
         allowed_tables = [str(item["name"]) for item in table_schemas if isinstance(item, dict) and item.get("name")]
         validated = validate_read_only_analytical_sql(
@@ -1747,6 +1726,7 @@ def _ask_live_query(
         return execute_read_only_analytical_query(
             dataset_path,
             validated,
+            timeout_seconds=timeout_seconds,
             columns=primary_columns,
             table_schemas=table_schemas,
         )
@@ -1757,6 +1737,78 @@ def _ask_live_query(
         primary = plan.get("primary_metric_column")
         if primary and primary not in (result.get("columns") or []):
             plan.pop("primary_metric_column", None)
+
+    deterministic_candidates: list[tuple[str, dict[str, Any] | None]] = []
+    if force_deterministic_plan and planned:
+        deterministic_candidates.append((str(planned["sql"]), planned))
+    if variation_sql:
+        deterministic_candidates.append((variation_sql, None))
+    if planned and planned.get("sql") and not llm_sql_configured:
+        deterministic_candidates.append((str(planned["sql"]), planned))
+    deterministic_deadline = time.monotonic() + ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS
+    attempted_sql: set[str] = set()
+    for deterministic_sql, deterministic_plan in deterministic_candidates:
+        if deterministic_sql in attempted_sql:
+            continue
+        attempted_sql.add(deterministic_sql)
+        remaining_seconds = deterministic_deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            break
+        try:
+            result = _run_validated(deterministic_sql, timeout_seconds=remaining_seconds)
+            _retain_result_primary(result, deterministic_plan)
+            return {
+                "status": "ok",
+                "plan": deterministic_plan,
+                "canonical_metrics": canonical_metrics,
+                "rate_limited": rate_limited,
+                **result,
+            }
+        except TimeoutError:
+            logger.info("Deterministic Ask AI SQL exceeded its local budget for run %s", run_id)
+            break
+        except Exception as deterministic_error:
+            logger.debug(
+                "Deterministic Ask AI SQL was not executable for run %s (%s): %s",
+                run_id,
+                type(deterministic_error).__name__,
+                str(deterministic_error)[:300],
+            )
+
+    try:
+        if not requires_sql:
+            return None
+        if not llm_sql_configured:
+            return {"status": "unavailable"}
+        canonical_metrics = _ask_full_population_metrics(dataset_path, query_schema, metrics_registry)
+        query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
+        from agent.llm_router import MAX_ASK_AI_SQL_ROUTING_SECONDS
+
+        routing_deadline = time.monotonic() + MAX_ASK_AI_SQL_ROUTING_SECONDS
+        generated = asyncio.run(generate_readonly_sql(
+            question,
+            query_context,
+            settings,
+            ask_ai=True,
+            routing_deadline=routing_deadline,
+        ))
+        sql = generated.get("sql")
+        active_plan = dict(planned or {})
+        if generated.get("unit_hints"):
+            active_plan["unit_hints"] = generated["unit_hints"]
+        if generated.get("source_columns"):
+            active_plan["source_columns"] = generated["source_columns"]
+        if generated.get("summary"):
+            active_plan["answer_summary"] = generated["summary"]
+        if generated.get("primary_metric_column"):
+            active_plan["primary_metric_column"] = generated["primary_metric_column"]
+    except ChatProviderError as exc:
+        rate_limited = "429" in str(exc) or "rate" in str(exc).casefold()
+        logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, str(exc))
+        return {"status": "unavailable", "rate_limited": rate_limited}
+
+    if not sql:
+        return {"status": "unavailable", "rate_limited": rate_limited}
 
     if sql:
         try:
@@ -1775,7 +1827,7 @@ def _ask_live_query(
             repairable = _ask_repairable_duckdb_error(first_error)
             if isinstance(first_error, ValueError) and not repairable:
                 logger.warning("Rejected unsafe SQL for run %s (%s); trying deterministic planner", run_id, str(first_error)[:500])
-            elif llm_sql_configured and not rate_limited and repairable:
+            elif llm_sql_configured and not rate_limited and repairable and time.monotonic() < routing_deadline:
                 try:
                     if query_context is None:
                         canonical_metrics = _ask_full_population_metrics(
@@ -1791,6 +1843,7 @@ def _ask_live_query(
                         repair_error=str(first_error),
                         previous_sql=str(sql),
                         ask_ai=True,
+                        routing_deadline=routing_deadline,
                     ))
                     repaired_sql = repaired.get("sql")
                     if repaired_sql:
@@ -1820,22 +1873,6 @@ def _ask_live_query(
             else:
                 logger.warning("DuckDB SQL query failed for run %s: %s", run_id, str(first_error)[:500])
 
-    # Final safety fallback: execute the deterministic semantic plan if generated SQL failed or was rejected.
-    if planned and planned.get("sql") and planned.get("sql") != sql:
-        try:
-            result = _run_validated(str(planned["sql"]))
-            _retain_result_primary(result, planned)
-            return {
-                "status": "ok",
-                "plan": planned,
-                "canonical_metrics": canonical_metrics,
-                "rate_limited": rate_limited,
-                **result,
-            }
-        except Exception as plan_err:
-            if isinstance(plan_err, TimeoutError):
-                return {"status": "resource_limited", "message": str(plan_err), "rate_limited": rate_limited}
-            logger.warning("Deterministic SQL plan execution failed for run %s: %s", run_id, str(plan_err)[:500])
     return {"status": "failed", "rate_limited": rate_limited}
 
 
@@ -3377,6 +3414,73 @@ def _surface_partial_period_note(answer: str, question: str, notes: list[str], e
     return answer.rstrip() + f"\n\nCoverage caveat: {note}{citation}."
 
 
+def _ask_chat_timeout_fallback(request: ChatRequest) -> dict[str, Any] | JSONResponse:
+    """Build a verified local summary when request work reaches its outer deadline."""
+    requested_run_id = request.session_id or request.run_id
+    if not requested_run_id:
+        return _chat_error(409, "no_active_run", "Upload and analyze a dataset before asking a question.")
+    try:
+        run_dir = _run_directory(requested_run_id)
+    except HTTPException as exc:
+        return _chat_error(exc.status_code, "run_not_found", str(exc.detail))
+
+    evidence: dict[str, Any] = {"evidence": []}
+    try:
+        run_context = _cached_ask_run_context(
+            *_ask_cache_scope(run_dir),
+            str(run_dir),
+            _metadata_fingerprint(run_dir),
+        )
+        summary = run_context.get("analysis_summary") or {}
+        summary_kpis = _summary_kpi_facts(summary)
+        if summary_kpis:
+            evidence["evidence"].append({
+                "id": "E1",
+                "label": "Stored analysis summary KPIs",
+                "facts": {
+                    "verified_kpis": {
+                        str(item["name"]): {
+                            "value": item["value"],
+                            **({"unit": item["unit"]} if item.get("unit") else {}),
+                        }
+                        for item in summary_kpis
+                    },
+                },
+            })
+        registry = run_context.get("metrics_registry") or {}
+        if isinstance(registry, dict) and registry:
+            evidence["evidence"].append({
+                "id": f"E{len(evidence['evidence']) + 1}",
+                "label": "Persisted canonical metrics registry",
+                "facts": {
+                    key: registry[key]
+                    for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "periods")
+                    if key in registry
+                },
+            })
+        audit_items = build_pipeline_audit_evidence(
+            run_dir,
+            summary=summary,
+            quality=run_context.get("quality_report"),
+            model_schema=run_context.get("model_schema"),
+        )
+        for item in audit_items:
+            evidence["evidence"].append({
+                "id": f"E{len(evidence['evidence']) + 1}",
+                "label": item["label"],
+                "facts": item["facts"],
+            })
+    except Exception:
+        logger.exception("Could not prepare the stored Ask AI summary after timeout for run %s", run_dir.name)
+
+    return _deterministic_chat_fallback(
+        run_dir.name,
+        filter_internal_agent_columns(evidence),
+        reason="The model did not finish in time, so here is the verified run summary.",
+        question=request.question.strip(),
+    )
+
+
 ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 25.0
 
 
@@ -3387,7 +3491,22 @@ def _with_ask_chat_timeout(handler: Any) -> Any:
         try:
             return await asyncio.wait_for(handler(request), timeout=ASK_CHAT_BACKEND_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
-            return _chat_error(504, "ask_chat_timeout", "Ask AI exceeded its response time budget. Please retry.")
+            try:
+                return await asyncio.to_thread(_ask_chat_timeout_fallback, request)
+            except Exception:
+                logger.exception("Ask AI timeout fallback failed")
+                return {
+                    "answer": "I could not finish the model response. No verified run summary was available.",
+                    "provider": "deterministic DuckDB fallback",
+                    "model": None,
+                    "citations": [],
+                    "run_id": request.session_id or request.run_id,
+                    "session_id": request.session_id or request.run_id,
+                    "evidence": [],
+                    "charts": [],
+                    "insights": [],
+                    "error": None,
+                }
 
     return bounded
 
@@ -3666,60 +3785,29 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
 
     try:
         import inspect as _inspect
+        from agent.llm_router import MAX_ASK_AI_ANSWER_ROUTING_SECONDS
+
         if live_query and live_query.get("rate_limited") and "skip_groq" in _inspect.signature(route_dataset_chat).parameters:
-            result = await route_dataset_chat(question, provider_context, settings, skip_groq=True)
+            synthesis = route_dataset_chat(question, provider_context, settings, skip_groq=True)
         else:
-            result = await route_dataset_chat(question, provider_context, settings)
-    except ChatProviderError as exc:
-        attempts = exc.attempts
-        provider_result: dict[str, Any] | None = None
-        # Keep existing configured providers usable when Groq and local Ollama are unavailable.
-        if not llm_configuration_error(settings):
-            try:
-                provider_result = await asyncio.to_thread(
-                    answer_dataset_question,
-                    question,
-                    evidence,
-                    settings,
-                    provider_context,
-                )
-            except LLMUpstreamError as legacy_error:
-                attempts = [*attempts, *legacy_error.attempts]
-                logger.warning(
-                    "Configured Ask AI provider failed for run %s (%s, HTTP %s); using deterministic evidence.",
-                    run_dir.name,
-                    legacy_error.provider,
-                    legacy_error.status_code,
-                )
-                result = _deterministic_chat_fallback(
-                    run_dir.name,
-                    evidence,
-                    reason="The configured language model is rate-limited or unavailable.",
-                    question=question,
-                )
-            except NumericClaimVerificationError as legacy_error:
-                _log_rejected_numeric_tokens("Ask AI provider", run_dir.name, legacy_error.tokens)
-                result = _deterministic_chat_fallback(
-                    run_dir.name,
-                    evidence,
-                    reason="The model returned a numerical claim that could not be verified; using stored run evidence.",
-                    question=question,
-                )
-            except (LLMConfigurationError, ValueError) as legacy_error:
-                logger.warning("Ask AI answer generation failed for run %s: %s", run_dir.name, legacy_error)
-                result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
-            except Exception as legacy_error:
-                logger.exception("Configured legacy Ask AI provider failed for run %s", run_dir.name)
-                result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
-        if provider_result is None:
-            result = _deterministic_chat_fallback(
-                run_dir.name,
-                evidence,
-                reason="The configured language model is unavailable or rate-limited.",
-                question=question,
-            )
-        else:
-            result = provider_result
+            synthesis = route_dataset_chat(question, provider_context, settings)
+        result = await asyncio.wait_for(synthesis, timeout=MAX_ASK_AI_ANSWER_ROUTING_SECONDS)
+    except asyncio.TimeoutError:
+        logger.info("Ask AI answer synthesis reached its deadline for run %s; using verified evidence", run_dir.name)
+        result = _deterministic_chat_fallback(
+            run_dir.name,
+            filter_internal_agent_columns(evidence),
+            reason="The model did not finish in time, so here is the verified run summary.",
+            question=question,
+        )
+    except ChatProviderError:
+        logger.warning("Ask AI providers failed during synthesis for run %s; using verified evidence", run_dir.name)
+        result = _deterministic_chat_fallback(
+            run_dir.name,
+            filter_internal_agent_columns(evidence),
+            reason="The configured language models were unavailable, so here is the verified run summary.",
+            question=question,
+        )
     except Exception as exc:
         logger.exception("Ask AI provider request failed for run %s", run_dir.name)
         result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)

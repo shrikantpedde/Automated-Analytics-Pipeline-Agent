@@ -27,7 +27,8 @@ def _isolated_provider_cooldowns(monkeypatch):
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
-        "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
+        "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "FREELLMAPI_MODELS", "FREELLMAPI_MODEL",
+        "FREELLMAPI_BASE_URL", "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
     ):
         monkeypatch.setenv(variable, "")
     yield
@@ -842,6 +843,138 @@ def _write_ask_parquet(run_dir: Path, create_sql: str, filename: str = "master_a
     finally:
         connection.close()
     return parquet_path
+
+
+def test_ask_live_query_uses_persisted_evidence_before_external_sql(tmp_path: Path, monkeypatch):
+    from agent import chat_context
+
+    run_id = "run_20261208_103000"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    parquet_path = run_dir / "master_analytics.parquet"
+    parquet_path.write_bytes(b"local fixture")
+    (run_dir / "metrics_registry.json").write_text(json.dumps({
+        "canonical_revenue": {"value": 75.0, "source_column": "revenue"},
+        "periods": {"observation_start": "2024-01", "latest_period_label": "2024-02"},
+    }), encoding="utf-8")
+    (run_dir / "olist_analysis.json").write_text(
+        json.dumps({"kpis": {"verified_order_count": 7}}), encoding="utf-8",
+    )
+    (run_dir / "delivery_driver_analysis.json").write_text(json.dumps({
+        "statistical_tests": [{"test": "chi_square_independence", "driver": "delivery", "p_value": 0.04}],
+    }), encoding="utf-8")
+    (run_dir / "insights.csv").write_text(
+        "id,category,title,finding,so_what,evidence,confidence\n"
+        "I1,Delivery,Review delivery,Verified finding,Review timings,Local evidence,High\n",
+        encoding="utf-8",
+    )
+
+    visible_columns = [{"name": "order_id", "type": "VARCHAR", "table": "active_dataset"}]
+    captured = {}
+
+    def deterministic_plan(_question, _columns, *, evidence, **_kwargs):
+        captured["labels"] = {item["label"] for item in evidence["evidence"]}
+        captured["evidence"] = evidence
+        return {
+            "sql": "SELECT COUNT(*) AS order_count FROM active_dataset",
+            "intent": "row_count",
+        }
+
+    monkeypatch.setattr(chat_context, "plan_deterministic_analytical_sql", deterministic_plan)
+    monkeypatch.setattr(api, "_ask_schema_columns", lambda _context: visible_columns)
+    monkeypatch.setattr(api, "_ask_requires_dynamic_sql", lambda *_args: True)
+    monkeypatch.setattr(api, "build_variation_summary_sql", lambda *_args: None)
+    monkeypatch.setattr(api, "execute_read_only_analytical_query", lambda _path, _sql, **kwargs: {
+        "columns": ["order_count"], "rows": [{"order_count": 7}], "truncated": False,
+    })
+
+    async def external_sql_must_not_run(*_args, **_kwargs):
+        raise AssertionError("Deterministic SQL should run before external SQL generation")
+
+    monkeypatch.setattr(api, "generate_readonly_sql", external_sql_must_not_run)
+    result = api._ask_live_query(
+        "How many orders were recorded?",
+        run_id,
+        parquet_path,
+        {"query_schema": {"tables": [{"name": "active_dataset", "columns": visible_columns}]}},
+        {"evidence": []},
+        Settings(llm_provider="groq", groq_api_key="configured"),
+        allow_row_count_query=True,
+    )
+
+    assert captured["labels"] >= {
+        "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified delivery driver statistical and feature analyses",
+        "Stored full-run findings and recommendations",
+        "Canonical full-population observation window and period growth",
+    }
+    assert result["status"] == "ok"
+    assert result["rows"] == [{"order_count": 7}]
+
+
+def test_api_chat_timeout_returns_verified_summary_with_http_200(tmp_path: Path, monkeypatch):
+    run_id = "run_20261208_103100"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    (run_dir / "analysis_summary.json").write_text(json.dumps({
+        "kpis": [{"name": "total_orders", "value": 42}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "ASK_CHAT_BACKEND_TIMEOUT_SECONDS", 0.0)
+    api._cached_ask_run_context.cache_clear()
+
+    response = TestClient(api.app).post("/api/chat", json={
+        "question": "How many orders were recorded?", "run_id": run_id,
+    })
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["provider"] == "deterministic DuckDB fallback"
+    assert payload["answer"]
+    assert "42" in payload["answer"]
+
+
+def test_api_chat_provider_failure_returns_verified_summary_with_http_200(tmp_path: Path, monkeypatch):
+    run_id = "run_20261208_103200"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    parquet_path = run_dir / "master_analytics.parquet"
+    parquet_path.write_bytes(b"local fixture")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings())
+    monkeypatch.setattr(api, "_ask_dataset_sources", lambda *_args: {"active_dataset": parquet_path})
+    monkeypatch.setattr(api, "_metadata_fingerprint", lambda *_args: "metadata")
+    monkeypatch.setattr(api, "_parquet_fingerprint", lambda *_args: "parquet")
+    monkeypatch.setattr(api, "_cached_question_evidence", lambda *_args: {
+        "row_count": 42,
+        "evidence": [{"id": "E1", "label": "Verified total orders", "facts": {"total_orders": 42}}],
+    })
+    monkeypatch.setattr(api, "_cached_ask_dataset_context", lambda *_args: {
+        "context": {"run_id": run_id, "available_columns": [], "schema": []},
+        "query_schema": {"tables": [{"name": "active_dataset", "columns": []}]},
+    })
+    monkeypatch.setattr(api, "_cached_ask_run_context", lambda *_args: {
+        "analysis_summary": {}, "relational_analysis": {}, "model_schema": {}, "profile": {},
+        "metric_verification": {}, "metrics_registry": {}, "cohort_rfm": {}, "quality_report": {},
+    })
+    monkeypatch.setattr(api, "build_pipeline_audit_evidence", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(api, "_ask_live_query", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(api, "_partial_period_notes", lambda *_args: [])
+
+    async def all_providers_failed(*_args, **_kwargs):
+        raise llm_router.ChatProviderError("All configured providers failed", attempts=[])
+
+    monkeypatch.setattr(api, "route_dataset_chat", all_providers_failed)
+    api.CHAT_RESPONSE_CACHE.clear()
+
+    response = TestClient(api.app).post("/api/chat", json={
+        "question": "How many orders were recorded?", "run_id": run_id,
+    })
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["provider"] == "deterministic DuckDB fallback"
+    assert "42" in payload["answer"]
 
 
 def test_api_chat_verifies_active_context_and_live_query_currency_evidence(tmp_path: Path, monkeypatch):

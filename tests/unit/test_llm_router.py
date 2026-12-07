@@ -36,7 +36,8 @@ def _isolated_provider_cooldowns(monkeypatch):
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
-        "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
+        "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "FREELLMAPI_MODELS", "FREELLMAPI_MODEL",
+        "FREELLMAPI_BASE_URL", "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
     ):
         monkeypatch.setenv(variable, "")
     yield
@@ -151,11 +152,13 @@ def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
         {"OPENROUTER_MODEL": "router-specific-model", "LLM_MODEL": "global-model-must-not-win"},
     )[0] == "router-specific-model"
 
-    assert router.MAX_ASK_AI_ROUTING_SECONDS == 15
+    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 10
     assert router._provider_attempt_timeout_seconds(
         Settings(llm_timeout_seconds=12),
-        max_timeout_seconds=router.MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
-    ) == 6
+        max_timeout_seconds=router.MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+    ) == 3.5
+    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 5
+    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 2.5
 
 
 def test_openrouter_free_model_precedes_legacy_configured_pool():
@@ -279,8 +282,91 @@ def test_ask_ai_sql_uses_dedicated_provider_order_and_fast_waterfall(monkeypatch
         asyncio.run(generate_readonly_sql("Count rows", "{}", settings, ask_ai=True))
 
     assert attempted == ["openrouter", "groq", "cloudflare", "nvidia", "gemini", "ollama"]
-    assert deadlines == [115.0] * 6
-    assert timeouts == [6.0] * 6
+    assert deadlines == [105.0] * 6
+    assert timeouts == [2.5] * 6
+
+
+@pytest.mark.parametrize("model", ["auto:fastest", "auto:most-reliable", "auto:balanced"])
+def test_freellmapi_preserves_auto_models_and_routes_with_bearer_auth(monkeypatch, model):
+    import agent.llm_router as router
+
+    settings = Settings(
+        llm_provider="freellmapi",
+        freellmapi_api_keys="first-key,second-key",
+        freellmapi_model=model,
+        freellmapi_models="",
+    )
+    candidates = router.provider_model_candidates(
+        settings,
+        environ={"FREELLMAPI_BASE_URL": "https://api.freellmapi.com/v1"},
+    )
+    candidate = next(item for item in candidates if item.provider == "freellmapi")
+    assert candidate.model == model
+    assert candidate.base_url == "https://api.freellmapi.com/v1"
+
+    requests = []
+
+    class FakeResponse:
+        status_code = 200
+        is_error = False
+        text = ""
+
+        def json(self):
+            return {
+                "model": model,
+                "choices": [{"message": {"content": json.dumps({"answer": "Verified answer [E1]."})}}],
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, *, headers, json):
+            requests.append((url, headers, json))
+            return FakeResponse()
+
+    monkeypatch.setattr(router.httpx, "AsyncClient", FakeAsyncClient)
+    answer, used_model = asyncio.run(
+        router._openai_compatible_answer("freellmapi", "Question?", "{}", candidate)
+    )
+
+    assert answer == "Verified answer [E1]."
+    assert used_model == model
+    assert requests[0][0] == "https://api.freellmapi.com/v1/chat/completions"
+    assert requests[0][1]["Authorization"] == "Bearer first-key"
+    assert requests[0][2]["model"] == model
+
+
+def test_freellmapi_blank_key_skips_sql_routing_without_cooldown(monkeypatch):
+    import agent.llm_router as router
+
+    settings = Settings(
+        llm_provider="freellmapi",
+        freellmapi_api_key="",
+        freellmapi_api_keys="",
+        ask_ai_provider_order="freellmapi",
+    )
+    candidates = router.provider_model_candidates(
+        settings,
+        environ={"FREELLMAPI_API_KEY": "", "FREELLMAPI_API_KEYS": ""},
+        discover_nvidia=False,
+    )
+
+    result = asyncio.run(generate_readonly_sql("Count rows", "{}", settings, ask_ai=True))
+    chat_result = asyncio.run(route_dataset_chat(
+        "Summarize the verified data", "{}", settings, allow_ollama=False,
+    ))
+
+    assert candidates == []
+    assert result == {"sql": None, "provider": "unconfigured", "model": None}
+    assert chat_result["provider"] == "local-deterministic"
+    assert not any(key[0] == "freellmapi" for key in router._PROVIDER_MODEL_COOLDOWNS)
 
 
 def test_ask_ai_fails_over_from_openrouter_403_to_configured_groq_model(monkeypatch):

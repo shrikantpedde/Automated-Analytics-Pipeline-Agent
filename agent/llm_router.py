@@ -36,8 +36,12 @@ MODEL_UNAVAILABLE_HTTP_STATUSES = frozenset({404, 410})
 OLLAMA_CONNECT_TIMEOUT_SECONDS = 1.0
 MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 12.0
 MAX_PROVIDER_ROUTING_SECONDS = 55.0
-MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = 6.0
-MAX_ASK_AI_ROUTING_SECONDS = 15.0
+MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS = 3.5
+MAX_ASK_AI_ANSWER_ROUTING_SECONDS = 10.0
+MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS = 2.5
+MAX_ASK_AI_SQL_ROUTING_SECONDS = 5.0
+MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS
+MAX_ASK_AI_ROUTING_SECONDS = MAX_ASK_AI_ANSWER_ROUTING_SECONDS
 
 PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
     "groq": GROQ_CHAT_MODEL_FALLBACKS,
@@ -49,6 +53,7 @@ PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         "@cf/meta/llama-3.1-8b-instruct-fast",
     ),
+    "freellmapi": ("auto:fastest",),
 }
 
 NVIDIA_MODEL_CACHE_TTL_SECONDS = 24 * 60 * 60
@@ -89,6 +94,9 @@ _PROVIDER_KEY_FIELDS = {
     "openai": ("OPENAI_API_KEYS", "OPENAI_API_KEY", "openai_api_keys", "openai_api_key"),
     "nvidia": ("NVIDIA_API_KEYS", "NVIDIA_API_KEY", "nvidia_api_keys", "nvidia_api_key"),
     "cloudflare": ("CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY", "cloudflare_api_keys", "cloudflare_api_key"),
+    "freellmapi": (
+        "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "freellmapi_api_keys", "freellmapi_api_key",
+    ),
 }
 _PROVIDER_NUMBERED_KEY_ENV = {
     provider: tuple(f"{name.removesuffix('S')}_{index}" for index in range(1, 33))
@@ -101,9 +109,10 @@ _PROVIDER_MODEL_FIELDS = {
     "openrouter": ("OPENROUTER_MODELS", "openrouter_models"),
     "openai": ("OPENAI_MODELS", "openai_models"),
     "nvidia": ("NVIDIA_MODELS", "nvidia_models"),
+    "freellmapi": ("FREELLMAPI_MODELS", "freellmapi_models"),
 }
 _SUPPORTED_PROVIDER_ORDER = tuple(_PROVIDER_KEY_FIELDS)
-_PROVIDER_ORDER = ("groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai", "ollama")
+_PROVIDER_ORDER = ("freellmapi", "groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai", "ollama")
 _COOLDOWN_LOCK = threading.RLock()
 _PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
 _NVIDIA_MODEL_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
@@ -263,6 +272,11 @@ def configured_provider_credentials(
             elif provider == "cloudflare":
                 base_url = env.get("CLOUDFLARE_BASE_URL", settings.cloudflare_base_url)
                 base_url = base_url.replace("{account_id}", account_id)
+            elif provider == "freellmapi":
+                base_url = (
+                    str(env.get("FREELLMAPI_BASE_URL", "") or settings.freellmapi_base_url)
+                    or "https://api.freellmapi.com/v1"
+                )
             else:
                 base_url = env.get("GEMINI_BASE_URL", settings.gemini_base_url)
             result.append(ProviderCredential(
@@ -292,6 +306,7 @@ def provider_models(
         "openai": "OPENAI_MODEL",
         "nvidia": "NVIDIA_MODEL",
         "cloudflare": "CLOUDFLARE_MODEL",
+        "freellmapi": "FREELLMAPI_MODEL",
     }
     fields_set = getattr(settings, "model_fields_set", set())
     preferred = str(env.get(env_names[provider], "") or "").strip()
@@ -1128,13 +1143,18 @@ async def generate_readonly_sql(
     repair_error: str | None = None,
     previous_sql: str | None = None,
     ask_ai: bool = False,
+    routing_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Generate one catalog-grounded analytical query through a configured provider."""
-    routing_seconds = MAX_ASK_AI_ROUTING_SECONDS if ask_ai else MAX_PROVIDER_ROUTING_SECONDS
+    routing_seconds = MAX_ASK_AI_SQL_ROUTING_SECONDS if ask_ai else MAX_PROVIDER_ROUTING_SECONDS
     attempt_timeout_seconds = (
-        MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
+        MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
     )
-    deadline = time.monotonic() + routing_seconds
+    deadline = (
+        routing_deadline
+        if routing_deadline is not None
+        else time.monotonic() + routing_seconds
+    )
     candidates = provider_model_candidates(settings, discover_nvidia=not ask_ai)
     provider = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
     if provider in {"openai-compatible", "lmstudio"} and str(settings.llm_api_key or "").strip():
@@ -2129,7 +2149,7 @@ async def route_dataset_chat(
     skip_groq: bool = False,
 ) -> dict[str, str]:
     """Try Ask AI providers within a short budget, then use deterministic evidence."""
-    deadline = time.monotonic() + MAX_ASK_AI_ROUTING_SECONDS
+    deadline = time.monotonic() + MAX_ASK_AI_ANSWER_ROUTING_SECONDS
     if context_json:
         try:
             payload = json.loads(context_json)
@@ -2161,7 +2181,7 @@ async def route_dataset_chat(
                     lambda: _ollama_answer(question, context_json, settings),
                     settings,
                     deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
+                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
                 )
                 return {"answer": answer, "provider": "ollama", "model": model}
             except OllamaUnavailable as exc:
@@ -2190,14 +2210,14 @@ async def route_dataset_chat(
                     ),
                     settings,
                     deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
+                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
                 )
             elif candidate.provider == "gemini":
                 answer, used_model = await _run_provider_attempt(
                     lambda: _gemini_answer(question, context_json, candidate),
                     settings,
                     deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
+                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
                 )
             else:
                 answer, used_model = await _run_provider_attempt(
@@ -2206,7 +2226,7 @@ async def route_dataset_chat(
                     ),
                     settings,
                     deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS,
+                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
                 )
             failover_reason = attempts[-1].get("failure_reason") if attempts else None
             logger.info(
