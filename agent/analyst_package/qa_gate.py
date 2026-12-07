@@ -566,8 +566,14 @@ def _check_dashboard_registry_artifacts(payload: dict[str, Any], registry: dict[
             issues.append("dashboard_payload.json: period labels or values disagree with metrics_registry.json.")
     rollup = payload.get("rollup") or {}
     if expected_periods:
+        expected_partial = [
+            bool(item.get("excluded_from_growth", str(item.get("status") or "").casefold() in {
+                "partial", "incomplete", "sparse", "no_observations",
+            }))
+            for item in expected_periods
+        ]
         if rollup.get("period_labels") != [item.get("label") for item in expected_periods] \
-                or rollup.get("partial") != [item.get("status") in {"partial", "incomplete"} for item in expected_periods]:
+                or rollup.get("partial") != expected_partial:
             issues.append("dashboard_payload.json: rollup period status disagrees with metrics_registry.json.")
 
 
@@ -894,6 +900,15 @@ def _check_visuals_tables(run_dir: Path) -> list[str]:
                 df = pd.read_csv(csv_path)
                 if df.empty:
                     if csv_file == "data_issues_register.csv" and set(ISSUE_REGISTER_COLUMNS).issubset(df.columns):
+                        continue
+                    if csv_file == "recommendations.csv" and {
+                        "priority", "id", "title", "action", "rationale", "impact",
+                        "effort", "owner", "kpi_to_track", "evidence",
+                    }.issubset(df.columns):
+                        continue
+                    if csv_file == "insights.csv" and {
+                        "id", "category", "title", "finding", "so_what", "evidence", "confidence",
+                    }.issubset(df.columns):
                         continue
                     issues.append(f"Empty CSV table: {csv_file}")
                 elif df.dropna(how="all").empty:

@@ -85,7 +85,7 @@ def test_reconciliation_bridge_passes_and_qa_audit_records_failures(tmp_path: Pa
     assert "Reconciliation check failed" in " ".join(report["checks"]["reconciliation"]["details"])
 
 
-def test_empty_issues_register_is_a_valid_qa_state_with_its_schema(tmp_path: Path):
+def test_empty_optional_recommendation_and_issue_outputs_keep_valid_schemas(tmp_path: Path):
     from PIL import Image
 
     from agent.analyst_package.qa_gate import _check_visuals_tables
@@ -107,9 +107,17 @@ def test_empty_issues_register_is_a_valid_qa_state_with_its_schema(tmp_path: Pat
         "column_quality.csv", "cleaning_log.csv", "data_issues_register.csv",
         "data_dictionary.csv", "reconciliation_report.csv", "advanced_metrics.csv",
     )
+    empty_optional_schemas = {
+        "recommendations.csv": [
+            "priority", "id", "title", "action", "rationale", "impact", "effort", "owner", "kpi_to_track", "evidence",
+        ],
+        "insights.csv": ["id", "category", "title", "finding", "so_what", "evidence", "confidence"],
+    }
     for name in required_csvs:
         if name == "data_issues_register.csv":
             empty_issues.to_csv(tmp_path / name, index=False)
+        elif name in empty_optional_schemas:
+            pd.DataFrame(columns=empty_optional_schemas[name]).to_csv(tmp_path / name, index=False)
         else:
             pd.DataFrame({"value": [1]}).to_csv(tmp_path / name, index=False)
 

@@ -43,6 +43,7 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
     a, fields, df = ctx.analysis, ctx.analysis.fields, ctx.frame
     ts = a.timeseries if isinstance(a.timeseries, dict) else {}
     country = metrics_registry.get("country_shares") or {}
+    period_rows = (metrics_registry.get("periods") or {}).get("values") or []
     dims = analytical_dimensions(df, list(fields.dims))[:3]
     country_dimension = country.get("dimension")
     if country_dimension in df.columns and country_dimension not in dims:
@@ -54,7 +55,7 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
         schema = connection.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
         type_by_name = {str(row[0]): str(row[1]).upper() for row in schema}
         metric = str(fields.metric) if fields.metric and fields.metric in type_by_name else None
-        date = str(fields.date) if fields.date and fields.date in type_by_name and ts.get("available") else None
+        date = str(fields.date) if fields.date and fields.date in type_by_name and (ts.get("available") or period_rows) else None
         metric_q = qi(metric) if metric else None
         date_q = qi(date) if date else None
         metric_type = type_by_name.get(metric, "") if metric else ""
@@ -108,9 +109,13 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
         while len(dim_specs) > 0 and group_count(dim_specs, True) > MAX_CUBE_ROWS:
             dim_specs.pop()
 
-        period_rows = (metrics_registry.get("periods") or {}).get("values") or []
         labels_full = [str(item.get("period") or item.get("label") or "") for item in period_rows]
-        partial = [item.get("status") in {"partial", "incomplete"} for item in period_rows]
+        partial = [
+            bool(item.get("excluded_from_growth", str(item.get("status") or "").casefold() in {
+                "partial", "incomplete", "sparse", "no_observations",
+            }))
+            for item in period_rows
+        ]
         if not date_expr:
             labels_full, partial = [], []
         elif not labels_full:

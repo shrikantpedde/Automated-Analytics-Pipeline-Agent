@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
+import sqlite3
+import zipfile
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -14,7 +17,7 @@ from agent import api
 from agent.config import Settings
 from agent.format_ingest import preflight_csv
 from agent.ingest import detect_file_encoding, load_dataset
-from agent.multi_pipeline import column_profile, register_sources
+from agent.multi_pipeline import column_profile, discover_inputs, register_sources
 from agent.methodology import numeric_correlation_analysis
 from agent.analyst_package.dashboard_html import _build_cube_duckdb
 from agent.analyst_package.qa_gate import _check_formula_integrity
@@ -205,6 +208,61 @@ def test_register_sources_uses_repaired_csv_without_dropping_rows(tmp_path: Path
         connection.close()
 
     assert rows == [("1", 'quote "inside" value'), ("2", "plain")]
+
+
+def test_direct_pipeline_discovers_nested_zip_tables_and_ignores_os_metadata(tmp_path: Path) -> None:
+    database = tmp_path / "archive.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE shipments (shipment_id TEXT, units INTEGER)")
+        connection.executemany("INSERT INTO shipments VALUES (?, ?)", [("S1", 2), ("S2", 3)])
+
+    nested = io.BytesIO()
+    with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("events/events.jsonl", '{"event":"start"}\n{"event":"stop"}\n')
+        archive.writestr("events/.DS_Store", "metadata")
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    bundle = input_dir / "bundle.zip"
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("tables/ledger.csv", "account_code,net_balance\n001040,-10\n")
+        archive.write(database, "tables/archive.sqlite")
+        archive.writestr("nested.zip", nested.getvalue())
+        archive.writestr("__MACOSX/._junk.csv", "junk,bytes\n")
+        archive.writestr(".DS_Store", "metadata")
+
+    discovered = discover_inputs(input_dir)
+    assert discovered == [bundle]
+    connection = duckdb.connect(":memory:")
+    try:
+        registry = register_sources(connection, discovered, tmp_path / "staging")
+        assert set(registry) == {"ledger", "archive_shipments", "events"}
+        assert connection.execute(
+            f'SELECT "account_code", "net_balance" FROM "{registry["ledger"]}"'
+        ).fetchall() == [
+            ("001040", -10)
+        ]
+        assert connection.execute(f'SELECT COUNT(*) FROM "{registry["archive_shipments"]}"').fetchone()[0] == 2
+        assert connection.execute(f'SELECT COUNT(*) FROM "{registry["events"]}"').fetchone()[0] == 2
+    finally:
+        connection.close()
+
+
+def test_direct_zip_rejects_path_traversal_without_writing_outside_staging(tmp_path: Path) -> None:
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    bundle = input_dir / "unsafe.zip"
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("../escaped.csv", "id,value\n1,unsafe\n")
+
+    connection = duckdb.connect(":memory:")
+    try:
+        with pytest.raises(ValueError, match="unsafe extraction path"):
+            register_sources(connection, discover_inputs(input_dir), tmp_path / "staging")
+    finally:
+        connection.close()
+
+    assert not (tmp_path / "escaped.csv").exists()
 
 
 def test_unrecoverable_csv_reports_logical_line(tmp_path: Path) -> None:
@@ -487,6 +545,32 @@ def test_dashboard_cube_period_arrays_ignore_registry_dates_absent_from_source(t
     assert cube["periods"] == []
     assert cube["period_labels"] == []
     assert cube["partial"] == []
+
+
+def test_dashboard_cube_includes_registered_incomplete_period_when_timeseries_is_sparse(tmp_path: Path) -> None:
+    source = tmp_path / "single_period.csv"
+    source.write_text(
+        "amount,team,event_date\n10,A,2024-01-01\n20,B,2024-01-02\n",
+        encoding="utf-8",
+    )
+    frame = pd.DataFrame({
+        "amount": [10, 20], "team": ["A", "B"],
+        "event_date": pd.to_datetime(["2024-01-01", "2024-01-02"]),
+    })
+    fields = SimpleNamespace(date="event_date", metric="amount", dims=["team"], order=None, metric_agg="sum")
+    analysis = SimpleNamespace(fields=fields, timeseries={"available": False, "grain": "M"})
+    context = SimpleNamespace(data_source_path=source, analysis=analysis, frame=frame)
+    metrics = {"periods": {"values": [{
+        "period": "2024-01", "label": "2024-01 (incomplete / cutoff period)",
+        "status": "incomplete", "excluded_from_growth": True, "value": 30.0,
+    }]}, "canonical_revenue": {"value": 30.0}}
+
+    cube = _build_cube_duckdb(context, metrics)
+
+    assert cube is not None
+    assert cube["periods"] == ["2024-01"]
+    assert cube["partial"] == [True]
+    assert cube["period_labels"] == ["2024-01 (incomplete / cutoff period)"]
 
 
 def test_formula_gate_ignores_source_error_values_but_detects_generated_formula_errors(tmp_path: Path) -> None:

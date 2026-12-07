@@ -14,8 +14,10 @@ import itertools
 import os
 import re
 import sqlite3
+import stat
 import unicodedata
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Iterator
 from urllib.parse import quote
 
@@ -27,10 +29,14 @@ from .ingest import detect_file_encoding
 SUPPORTED_FORMATS = {
     ".csv", ".xlsx", ".xls", ".xlsm", ".tsv", ".json", ".jsonl",
     ".parquet", ".sqlite", ".db", ".sql", ".feather", ".orc",
-    ".h5", ".hdf5", ".sav", ".sas7bdat", ".dta", ".pkl",
+    ".h5", ".hdf5", ".sav", ".sas7bdat", ".dta", ".pkl", ".zip",
     ".pickle", ".txt", ".xml",
 }
 PICKLE_FORMATS = {".pkl", ".pickle"}
+MAX_ARCHIVE_DEPTH = 2
+MAX_ARCHIVE_FILES = 100
+MAX_ARCHIVE_FILE_BYTES = 200 * 1024 * 1024
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 
 
 def safe_name(value: str) -> str:
@@ -548,6 +554,114 @@ def _sql_dump_to_sqlite(path: Path, staging: Path) -> list[tuple[str, Path]]:
     return _sqlite_tables_to_csv(database, staging, path.stem)
 
 
+def _safe_archive_member_path(member_name: str) -> PurePosixPath:
+    """Validate a ZIP member path before writing it under staging."""
+    normalized = str(member_name).replace("\\", "/")
+    windows_path = PureWindowsPath(normalized)
+    member_path = PurePosixPath(normalized)
+    if (
+        not normalized
+        or normalized.startswith("/")
+        or windows_path.is_absolute()
+        or windows_path.drive
+        or member_path.is_absolute()
+        or any(part == ".." or ":" in part for part in member_path.parts)
+    ):
+        raise ValueError(f"ZIP member has an unsafe extraction path: {member_name!r}.")
+    parts = [part for part in member_path.parts if part not in {"", "."}]
+    if not parts:
+        raise ValueError("ZIP member has an empty extraction path.")
+    return PurePosixPath(*parts)
+
+
+def _is_archive_metadata(path: PurePosixPath) -> bool:
+    return any(
+        part == "__MACOSX"
+        or part.startswith("._")
+        or part in {".DS_Store", "Thumbs.db"}
+        for part in path.parts
+    )
+
+
+def _extract_zip_sources(path: Path, staging: Path) -> list[Path]:
+    """Safely stage supported files from a ZIP and its bounded nested archives."""
+    archive_root = staging / "archives" / f"{safe_name(path.stem)}_{_staging_token(path)}"
+    archive_root.mkdir(parents=True, exist_ok=True)
+    extracted: list[Path] = []
+    seen_paths: set[str] = set()
+    counters = {"files": 0, "bytes": 0, "nested": 0}
+
+    def copy_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, destination: Path) -> None:
+        if member.file_size > MAX_ARCHIVE_FILE_BYTES:
+            raise ValueError(f"ZIP member {member.filename!r} exceeds the {MAX_ARCHIVE_FILE_BYTES}-byte limit.")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        resolved_root = archive_root.resolve()
+        resolved_destination = destination.resolve()
+        if resolved_root not in resolved_destination.parents or destination.is_symlink():
+            raise ValueError(f"ZIP member has an unsafe extraction path: {member.filename!r}.")
+        written = 0
+        try:
+            with archive.open(member, "r") as source, destination.open("wb") as target:
+                while chunk := source.read(1024 * 1024):
+                    written += len(chunk)
+                    counters["bytes"] += len(chunk)
+                    if written > MAX_ARCHIVE_FILE_BYTES:
+                        raise ValueError(f"ZIP member {member.filename!r} exceeds the per-file size limit.")
+                    if counters["bytes"] > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                        raise ValueError("ZIP archive contents exceed the 1 GiB uncompressed size limit.")
+                    target.write(chunk)
+        except (RuntimeError, NotImplementedError, zipfile.BadZipFile, OSError) as exc:
+            destination.unlink(missing_ok=True)
+            raise ValueError(f"Could not safely extract ZIP member {member.filename!r}: {exc}.") from exc
+        if written != member.file_size:
+            destination.unlink(missing_ok=True)
+            raise ValueError(f"ZIP member {member.filename!r} has an invalid size record.")
+
+    def walk(current_archive: Path, destination_root: Path, depth: int) -> None:
+        try:
+            with zipfile.ZipFile(current_archive) as archive:
+                for member in archive.infolist():
+                    if member.is_dir():
+                        continue
+                    member_path = _safe_archive_member_path(member.filename)
+                    if _is_archive_metadata(member_path):
+                        continue
+                    if stat.S_ISLNK((member.external_attr >> 16) & 0xFFFF):
+                        raise ValueError("ZIP archives containing symbolic links are not accepted.")
+                    suffix = Path(member_path.name).suffix.casefold()
+                    if suffix == ".zip":
+                        if depth >= MAX_ARCHIVE_DEPTH:
+                            raise ValueError(f"Nested ZIP depth exceeds the maximum of {MAX_ARCHIVE_DEPTH}.")
+                        counters["nested"] += 1
+                        nested_path = archive_root / ".nested" / f"nested_{counters['nested']}.zip"
+                        copy_member(archive, member, nested_path)
+                        try:
+                            nested_root = destination_root.joinpath(*member_path.with_suffix("").parts)
+                            walk(nested_path, nested_root, depth + 1)
+                        finally:
+                            nested_path.unlink(missing_ok=True)
+                        continue
+                    if suffix not in SUPPORTED_FORMATS:
+                        continue
+                    target = destination_root.joinpath(*member_path.parts)
+                    key = target.relative_to(archive_root).as_posix().casefold()
+                    if key in seen_paths:
+                        raise ValueError(f"ZIP archive contains duplicate data paths: {member_path.as_posix()}.")
+                    if counters["files"] >= MAX_ARCHIVE_FILES:
+                        raise ValueError(f"ZIP archive contains more than {MAX_ARCHIVE_FILES} supported files.")
+                    copy_member(archive, member, target)
+                    seen_paths.add(key)
+                    counters["files"] += 1
+                    extracted.append(target)
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"{current_archive.name} is not a valid ZIP archive.") from exc
+        except OSError as exc:
+            raise ValueError(f"Could not read ZIP archive {current_archive.name}: {exc}.") from exc
+
+    walk(path, archive_root, 0)
+    return extracted
+
+
 def detect_delimiter(path: Path, candidates: tuple[str, ...] = (",", ";", "\t", "|")) -> str:
     """Pick the field delimiter of a UTF-8 text table by how consistently it splits rows.
 
@@ -785,6 +899,33 @@ def expand_sources(
     for path in files:
         suffix = path.suffix.lower()
         pickle_enabled = os.getenv("DATAPILOT_ALLOW_PICKLE", "").strip().casefold() in {"1", "true", "yes"}
+        if suffix == ".zip":
+            extracted = _extract_zip_sources(path, staging)
+            if not extracted:
+                if len(files) == 1:
+                    raise ValueError(f"ZIP archive {path.name} contains no supported data files.")
+                continue
+            archive_root = staging / "archives" / f"{safe_name(path.stem)}_{_staging_token(path)}"
+            expanded = expand_sources(
+                extracted,
+                staging / "archive_readers" / f"{safe_name(path.stem)}_{_staging_token(path)}",
+                allow_pickle=allow_pickle,
+                include_metadata=include_metadata,
+            )
+            if include_metadata:
+                for name, source_path, reader_kind, metadata in expanded:
+                    member_source = Path(str(metadata.get("source_file") or source_path))
+                    archive_member = member_source.relative_to(archive_root).as_posix()
+                    archive_metadata = {
+                        **metadata,
+                        "source_file": str(path),
+                        "source_kind": "zip_member",
+                        "archive_member": archive_member,
+                    }
+                    sources.append((name, source_path, reader_kind, archive_metadata))
+            else:
+                sources.extend(expanded)
+            continue
         if suffix in PICKLE_FORMATS and not pickle_enabled:
             raise ValueError(
                 f"{path.name} is a pickle file. Pickle can execute code while "
