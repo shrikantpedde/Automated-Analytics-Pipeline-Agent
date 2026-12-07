@@ -299,6 +299,7 @@ class OlistPlugin:
             if item.get("kind") == "hard_block"
         ) or None
         item_price_expr = f"TRY_CAST(i.{qi(price)} AS DOUBLE)" if price and not price_block_reason else "NULL::DOUBLE"
+        item_freight_expr = f"TRY_CAST(i.{qi(freight)} AS DOUBLE)" if freight else "NULL::DOUBLE"
 
         if items:
             joins = [f"JOIN orders_base ob ON CAST(i.{qi(iorder)} AS VARCHAR)=ob.order_id"]
@@ -316,7 +317,7 @@ class OlistPlugin:
                 seller = f"CAST(s.{qi(sstate)} AS VARCHAR)"
             stat_filter = "LOWER(COALESCE(ob.order_status,'')) NOT IN ('canceled','cancelled','unavailable')"
             ctes.append("items_by_order AS (SELECT ob.order_id, COUNT(*) AS item_count, "
-                        f"SUM({item_price_expr}) AS gmv, SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE)) AS freight_value, "
+                        f"SUM({item_price_expr}) AS gmv, SUM({item_freight_expr}) AS freight_value, "
                         f"string_agg(DISTINCT {category}, ', ') AS product_categories, string_agg(DISTINCT {seller}, ', ') AS seller_states "
                         f"FROM {qi(items[1])} i {' '.join(joins)} WHERE {stat_filter} GROUP BY ob.order_id)")
         else:
@@ -485,10 +486,11 @@ class OlistPlugin:
                     "SELECT MIN(order_purchase_timestamp), MAX(order_purchase_timestamp) FROM _olist_order_analytics"
                 ).fetchone()
                 partial = pd.Series(False, index=monthly.index)
+                calendar_partial = pd.Series(False, index=monthly.index)
                 reasons = pd.Series("", index=monthly.index, dtype="object")
                 flags, cutoff_reasons = detect_boundary_cutoffs(
                     monthly["revenue_month"], monthly["orders"], threshold=0.15,
-                    baseline_periods=6, baseline_median=True, trailing_only=True,
+                    baseline_periods=6, baseline_median=True, trailing_only=False,
                 )
                 for position, (flagged, reason) in enumerate(zip(flags, cutoff_reasons)):
                     if flagged:
@@ -496,12 +498,27 @@ class OlistPlugin:
                         reasons.iloc[position] = reason
                 if first_date is not None and pd.Timestamp(first_date).day > 3:
                     partial.iloc[0] = True
+                    calendar_partial.iloc[0] = True
                     reasons.iloc[0] = (str(reasons.iloc[0]) + "; " if reasons.iloc[0] else "") + "First calendar month is partial."
                 if last_date is not None and pd.Timestamp(last_date).day < pd.Timestamp(last_date).days_in_month - 2:
                     partial.iloc[-1] = True
+                    calendar_partial.iloc[-1] = True
                     reasons.iloc[-1] = (str(reasons.iloc[-1]) + "; " if reasons.iloc[-1] else "") + "Last calendar month is partial."
+                    # Low-volume periods immediately preceding a partial final
+                    # month are also cutoff periods, not completed sparse months.
+                    position = len(monthly) - 2
+                    while position >= 0 and flags[position]:
+                        partial.iloc[position] = True
+                        calendar_partial.iloc[position] = True
+                        reasons.iloc[position] = (
+                            (str(reasons.iloc[position]) + "; ") if reasons.iloc[position] else ""
+                        ) + "Low-volume tail precedes the partial final calendar month."
+                        position -= 1
                 monthly["partial"] = partial
-                monthly["period_status"] = partial.map({True: "Incomplete / Cutoff Period", False: "Complete"})
+                sparse = reasons.str.contains(r"Volume |No eligible orders", regex=True)
+                monthly["period_status"] = "Complete"
+                monthly.loc[partial, "period_status"] = "Incomplete / Cutoff Period"
+                monthly.loc[partial & sparse & ~calendar_partial, "period_status"] = "Sparse / Cutoff Period"
                 monthly["cutoff_reason"] = reasons
                 monthly["excluded_from_growth"] = partial
                 monthly["excluded_from_anomaly"] = partial
@@ -509,8 +526,9 @@ class OlistPlugin:
                 eligible = ~partial & monthly["orders"].gt(0)
                 monthly["excluded_from_growth"] = ~eligible
                 monthly["excluded_from_anomaly"] = ~eligible
-                monthly.loc[monthly["orders"].eq(0), "period_status"] = "No observations"
-                monthly.loc[monthly["orders"].eq(0), "cutoff_reason"] = "No eligible orders were recorded in this period."
+                no_observations = monthly["orders"].eq(0) & ~partial
+                monthly.loc[no_observations, "period_status"] = "No observations"
+                monthly.loc[no_observations, "cutoff_reason"] = "No eligible orders were recorded in this period."
                 monthly["mom_growth_pct"] = (monthly["gmv"].pct_change(fill_method=None) * 100).where(
                     eligible & eligible.shift(1, fill_value=False)
                 )
@@ -637,6 +655,25 @@ class OlistPlugin:
                 f"AND TRIM(CAST(i.{qi(iproduct)} AS VARCHAR)) <> '' "
                 f"GROUP BY 1"
             ).fetchdf()
+            if products and pid and pcat:
+                category_join = ""
+                category_value = f"NULLIF(CAST(p.{qi(pcat)} AS VARCHAR),'')"
+                if translation and tcat and teng:
+                    category_join = (
+                        f" LEFT JOIN (SELECT CAST({qi(tcat)} AS VARCHAR) category_key, "
+                        f"MIN(NULLIF(CAST({qi(teng)} AS VARCHAR),'')) category_english "
+                        f"FROM {qi(translation[1])} GROUP BY 1) t "
+                        f"ON CAST(p.{qi(pcat)} AS VARCHAR)=t.category_key"
+                    )
+                    category_value = f"COALESCE(NULLIF(t.category_english,''),{category_value})"
+                product_categories = con.execute(
+                    f"SELECT CAST(p.{qi(pid)} AS VARCHAR) product_id, "
+                    f"MIN(COALESCE({category_value},'Uncategorized')) product_category_name_english "
+                    f"FROM {qi(products[1])} p{category_join} "
+                    f"GROUP BY CAST(p.{qi(pid)} AS VARCHAR)"
+                ).fetchdf()
+                product_rows = product_rows.merge(product_categories, on="product_id", how="left", validate="one_to_one")
+                product_rows["product_category_name_english"] = product_rows["product_category_name_english"].fillna("Uncategorized")
             add_pareto("product", "product_id", product_rows)
             if price and not price_block_reason and not product_rows.empty:
                 product_rows["gmv"] = pd.to_numeric(product_rows["gmv"], errors="coerce")
@@ -646,14 +683,14 @@ class OlistPlugin:
                 merchandise_total = float(product_rows["gmv"].sum())
                 if merchandise_total > 0:
                     product_revenue = pd.DataFrame({
-                        "StockCode": product_rows["product_id"].astype("string"),
-                        "Description": product_rows["product_id"].astype("string"),
-                        "Total Revenue": product_rows["gmv"].round(2),
-                        "Units Sold": pd.to_numeric(product_rows["units_sold"], errors="coerce").fillna(0).astype("int64"),
-                        "Order Count": pd.to_numeric(product_rows["order_count"], errors="coerce").fillna(0).astype("int64"),
+                        "product_id": product_rows["product_id"].astype("string"),
+                        "product_category_name_english": product_rows.get("product_category_name_english", pd.Series("Uncategorized", index=product_rows.index)).astype("string"),
+                        "total_revenue": product_rows["gmv"].round(2),
+                        "units_sold": pd.to_numeric(product_rows["units_sold"], errors="coerce").fillna(0).astype("int64"),
+                        "order_count": pd.to_numeric(product_rows["order_count"], errors="coerce").fillna(0).astype("int64"),
                     })
-                    product_revenue["Revenue Share %"] = product_revenue["Total Revenue"] / merchandise_total * 100
-                    product_revenue["Cumulative Pareto %"] = product_revenue["Revenue Share %"].cumsum()
+                    product_revenue["revenue_share_pct"] = product_revenue["total_revenue"] / merchandise_total * 100
+                    product_revenue["cumulative_pareto_pct"] = product_revenue["revenue_share_pct"].cumsum()
                     product_revenue.to_csv(run_dir / "product_revenue.csv", index=False, encoding="utf-8-sig")
         frames["pareto"] = pd.concat(pareto_parts, ignore_index=True) if pareto_parts else pd.DataFrame()
         frames["pareto"].to_csv(run_dir / "pareto_analysis.csv", index=False, encoding="utf-8-sig")
@@ -815,7 +852,9 @@ class OlistPlugin:
                    details.get("raw_rows", 0), "Removed exact duplicate rows; source values otherwise retained.")
         for item in (outlier_summary or {}).get("columns", []):
             add_dq("iqr_outlier_values_flagged", item.get("table", ""), item.get("column", ""),
-                   item.get("flagged_rows", 0), item.get("rows", 0), "Flagged by Tukey 1.5×IQR; retained, not capped or dropped.")
+                   item.get("flagged_rows", 0),
+                   item.get("rows_checked", item.get("non_null_values", item.get("rows", 0))),
+                   "Flagged by Tukey 1.5×IQR; retained, not capped or dropped.")
 
         def mart_rule(rule, column, condition, action):
             count, total = con.execute(
@@ -1032,8 +1071,6 @@ class OlistPlugin:
         metric_caveats = []
         if modifier_columns:
             metric_caveats.append("Detected modifier fields were not applied to item-price GMV: " + ", ".join(modifier_columns) + ".")
-        if cancelled_orders:
-            metric_caveats.append(f"Excluded {cancelled_orders:,} cancelled/unavailable orders from eligible order totals.")
         quarantined_rows = sum(int(item.get("business_rule_quarantined", 0) or 0) for item in (quality or {}).values() if isinstance(item, dict))
         quarantine_reasons: dict[str, int] = {}
         for table_name, table_quality in (quality or {}).items():

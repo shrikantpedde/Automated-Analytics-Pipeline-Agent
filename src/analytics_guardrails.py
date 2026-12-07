@@ -222,24 +222,47 @@ def detect_boundary_cutoffs(
     if n < baseline_periods + 1:
         return flags, reasons
 
-    def walk(indices: Iterable[int], baseline_indices) -> None:
+    def below_boundary_baseline(index: int, baseline_indices) -> tuple[bool, float] | None:
+        base_ids = list(baseline_indices(index))
+        if len(base_ids) != baseline_periods or any(j < 0 or j >= n for j in base_ids):
+            return None
+        baseline_values = [counts[j] for j in base_ids]
+        baseline = (
+            float(statistics.median(baseline_values)) if baseline_median
+            else sum(baseline_values) / baseline_periods
+        )
+        return baseline > 0 and counts[index] < threshold * baseline, baseline
+
+    def walk(
+        indices: Iterable[int],
+        baseline_indices,
+        *,
+        continue_through_one_recovery: bool = False,
+    ) -> None:
         for index in indices:
-            base_ids = list(baseline_indices(index))
-            if len(base_ids) != baseline_periods:
+            score = below_boundary_baseline(index, baseline_indices)
+            if score is None:
                 break
-            baseline_values = [counts[j] for j in base_ids]
-            baseline = (
-                float(statistics.median(baseline_values)) if baseline_median
-                else sum(baseline_values) / baseline_periods
-            )
-            if baseline <= 0 or counts[index] >= threshold * baseline:
+            sparse, baseline = score
+            if not sparse:
+                next_is_sparse = (
+                    continue_through_one_recovery
+                    and index + 1 < n
+                    and (next_score := below_boundary_baseline(index + 1, baseline_indices)) is not None
+                    and next_score[0]
+                )
+                if next_is_sparse:
+                    continue
                 break
             flags[index] = True
             baseline_label = "median" if baseline_median else "average"
             reasons[index] = f"Volume {counts[index]:.0f} is below {threshold:.0%} of adjacent {baseline_periods}-period {baseline_label} ({baseline:.1f})."
 
     if not trailing_only:
-        walk(range(n), lambda i: range(i + 1, i + 1 + baseline_periods))
+        walk(
+            range(n), lambda i: range(i + 1, i + 1 + baseline_periods),
+            continue_through_one_recovery=True,
+        )
     walk(range(n - 1, -1, -1), lambda i: range(i - baseline_periods, i))
     return flags, reasons
 

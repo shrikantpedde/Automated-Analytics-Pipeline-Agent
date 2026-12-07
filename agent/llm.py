@@ -140,7 +140,7 @@ class OpenAICompatibleProvider:
         self.name = settings.llm_provider
         key = settings.llm_api_key.strip() if settings.llm_api_key else "local"
         urls = {
-            "ollama": "http://localhost:11434/v1",
+            "ollama": settings.ollama_chat_base_url.rstrip("/") + "/v1",
             "lmstudio": "http://localhost:1234/v1",
             "openai-compatible": settings.llm_base_url,
             "groq": settings.groq_base_url,
@@ -415,8 +415,15 @@ def llm_configuration_error(settings: Settings) -> str | None:
         return "Ask AI needs an LLM provider. Set LLM_PROVIDER and its API key in .env, then restart the backend."
     if provider == "cloudflare" and not settings.cloudflare_account_id.strip():
         return "Ask AI needs CLOUDFLARE_ACCOUNT_ID to call Cloudflare Workers AI. Add it to .env and restart the backend."
-    if not settings.llm_model.strip() and not (provider == "groq" and settings.groq_model.strip()):
-        return f"Set LLM_MODEL for the configured {provider} provider in .env, then restart the backend."
+    configured_model = settings.llm_model.strip()
+    if provider == "groq":
+        configured_model = settings.groq_model.strip() or configured_model
+    elif provider == "ollama":
+        configured_model = settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+    elif provider == "nvidia":
+        configured_model = settings.nvidia_model.strip() or configured_model
+    if not configured_model:
+        return f"Set a model ID for the configured {provider} provider in .env, then restart the backend."
     key_by_provider = {
         "openai": (settings.openai_api_key, "OPENAI_API_KEY"),
         "anthropic": (settings.anthropic_api_key, "ANTHROPIC_API_KEY"),
@@ -1605,7 +1612,11 @@ def summarize_facts(
     if provider_name == "disabled":
         return _fallback_response(fallback, "rules", "disabled")
 
-    model = settings.llm_model.strip()
+    model = (
+        settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+        if provider_name == "ollama"
+        else settings.llm_model.strip()
+    )
     if not model:
         return _fallback_response(fallback, provider_name, "model_not_configured")
 
@@ -1863,6 +1874,8 @@ def answer_dataset_question(
     model = (
         settings.groq_model.strip() or settings.llm_model.strip()
         if provider_name == "groq"
+        else settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+        if provider_name == "ollama"
         else settings.llm_model.strip()
     )
     if not model and not (provider_name == "groq" and settings.groq_model.strip()):

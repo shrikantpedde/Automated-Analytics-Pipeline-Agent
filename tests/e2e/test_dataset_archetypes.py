@@ -278,7 +278,7 @@ def test_churn_dashboard_model_degrades_gracefully_and_decisions_are_three(churn
 def test_churn_customer_id_is_reported_as_pseudonymous_not_hidden(churn_run):
     audit = pd.read_csv(churn_run / "Privacy_&_PII_Audit.csv")
     row = audit[audit["column"].str.lower().str.contains("customer")]
-    assert (row["action"] == "retained_unmasked").all() if len(row) else True
+    assert (row["action"] == "masked_or_hashed").all() if len(row) else True
 
 
 @pytest.mark.parametrize("run_fixture", ["retail_run", "churn_run"])

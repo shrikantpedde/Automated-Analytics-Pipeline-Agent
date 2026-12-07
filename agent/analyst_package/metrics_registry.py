@@ -8,9 +8,10 @@ from typing import Any
 
 import pandas as pd
 
-from .engine import label
+from .engine import fmt_pct, label
 from agent.config import duckdb_connection_config
 from agent.sql_utils import qi, ql
+from src.analytics_guardrails import detect_boundary_cutoffs
 
 
 def _duckdb_source(ctx: Any) -> str | None:
@@ -279,6 +280,7 @@ def _periods(ctx: Any) -> dict[str, Any]:
     date = getattr(ctx.analysis.fields, "date", None)
     metric = getattr(ctx.analysis.fields, "metric", None)
     grain = str(timeseries.get("grain") or "M")
+    aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum").casefold()
     if source and date and date in ctx.frame.columns:
         import duckdb
         date_column = qi(date)
@@ -292,7 +294,6 @@ def _periods(ctx: Any) -> dict[str, Any]:
         eligible_rows = _eligibility_filter([str(column) for column in ctx.frame.columns]) or "TRUE"
         if metric and metric in ctx.frame.columns:
             metric_expr = _full_metric_expression(ctx, metric)
-            aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum").casefold()
             finite = f"{metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))"
             aggregate_fn = "AVG" if aggregation == "mean" else "SUM"
             aggregate_value = f"{aggregate_fn}({metric_expr}) FILTER (WHERE ({eligible_rows}) AND ({finite}))"
@@ -307,50 +308,120 @@ def _periods(ctx: Any) -> dict[str, Any]:
             period_rows = connection.execute(
                 f"SELECT {period_expr} AS period_start, {aggregate} AS value, "
                 f"COUNT(*) FILTER (WHERE {eligible_rows}) AS records, COUNT(*) AS source_records, "
+                f"MIN({date_expr}) AS observed_start, MAX({date_expr}) AS observed_end, "
                 f"MAX(EXTRACT(DAY FROM {date_expr})) AS max_day "
                 f"FROM {source} WHERE {date_expr} IS NOT NULL GROUP BY 1 ORDER BY 1"
             ).fetchall()
         finally:
             connection.close()
         raw_periods: list[dict[str, Any]] = []
-        for period_start, raw_value, record_count, source_record_count, max_day in period_rows:
+        for period_start, raw_value, record_count, source_record_count, observed_start, observed_end, max_day in period_rows:
             period_text = str(pd.Period(pd.Timestamp(period_start), freq=grain))
             raw_periods.append({
                 "period": period_text,
                 "value": _cents(raw_value),
                 "records": int(record_count or 0),
                 "source_records": int(source_record_count or 0),
+                "observed_start": pd.Timestamp(observed_start).isoformat() if observed_start is not None else None,
+                "observed_end": pd.Timestamp(observed_end).isoformat() if observed_end is not None else None,
                 "max_day": int(max_day) if max_day is not None else None,
                 "status": "complete",
             })
-        trailing_incomplete: set[str] = set()
-        for index in range(len(raw_periods) - 1, -1, -1):
-            item = raw_periods[index]
-            prior_volumes = [
-                int(previous["records"])
-                for previous in raw_periods[max(0, index - 6):index]
-                if int(previous["records"]) > 0
-            ]
-            median_volume = float(pd.Series(prior_volumes).median()) if prior_volumes else None
-            short_volume = median_volume is not None and item["records"] < 0.15 * median_volume
-            cutoff = item["max_day"] is not None and item["max_day"] < 25
-            if cutoff or short_volume:
-                item["status"] = "incomplete"
-                trailing_incomplete.add(item["period"])
-            else:
-                break
+        sparse_periods: set[str] = set()
+        if raw_periods:
+            indexed = {item["period"]: item for item in raw_periods}
+            dense_periods = pd.period_range(raw_periods[0]["period"], raw_periods[-1]["period"], freq=grain)
+            raw_periods = [indexed.get(str(period), {
+                "period": str(period), "value": 0.0 if aggregation in {"sum", "count"} else None,
+                "records": 0, "source_records": 0, "observed_start": None,
+                "observed_end": None, "max_day": None, "status": "complete",
+            }) for period in dense_periods]
+            low_volume_flags, _reasons = detect_boundary_cutoffs(
+                [item["period"] for item in raw_periods], [item["records"] for item in raw_periods],
+                threshold=0.15, baseline_periods=6, baseline_median=True, trailing_only=False,
+            )
+            calendar_cutoffs: list[bool] = []
+            for index, item in enumerate(raw_periods):
+                period = pd.Period(item["period"], freq=grain)
+                calendar_cutoff = (
+                    (index == 0 and item.get("observed_start") is not None and pd.Timestamp(item["observed_start"]).day > 3)
+                    or (index == len(raw_periods) - 1 and item.get("observed_end") is not None
+                        and pd.Timestamp(item["observed_end"]).day < period.days_in_month - 2)
+                ) if grain.upper() == "M" else False
+                calendar_cutoffs.append(calendar_cutoff)
+            # A partial final calendar month makes a contiguous low-volume tail
+            # unreliable too. Extend the cutoff only across the tail flagged by
+            # the boundary detector; sparse ramp-up at the beginning remains sparse.
+            trailing_cutoffs: set[int] = set()
+            if calendar_cutoffs and calendar_cutoffs[-1]:
+                cursor = len(raw_periods) - 1
+                while cursor >= 0 and (calendar_cutoffs[cursor] or low_volume_flags[cursor]):
+                    trailing_cutoffs.add(cursor)
+                    cursor -= 1
+            for index, item in enumerate(raw_periods):
+                calendar_cutoff = index in trailing_cutoffs or calendar_cutoffs[index]
+                if calendar_cutoff:
+                    item["status"] = "incomplete"
+                elif low_volume_flags[index]:
+                    item["status"] = "sparse"
+                    sparse_periods.add(item["period"])
+                elif item["records"] == 0:
+                    item["status"] = "no_observations"
         for item in raw_periods:
-            item["label"] = f"{item['period']} ({item['status']})"
-            rows.append({key: value for key, value in item.items() if key != "max_day"})
+            item["excluded_from_growth"] = item["status"] != "complete"
+            status_label = {
+                "sparse": "Sparse / Cutoff Period",
+                "incomplete": "Incomplete / Cutoff Period",
+                "no_observations": "No observations",
+                "complete": "Complete",
+            }[item["status"]]
+            item["period_status"] = status_label
+            item["label"] = f"{item['period']} ({status_label.casefold()})"
+            rows.append(item)
+        for index, item in enumerate(rows):
+            if item["status"] != "complete":
+                item["mom_growth_pct"] = None
+                item["yoy_growth_pct"] = None
+                continue
+            period = pd.Period(item["period"], freq=grain)
+            previous = next((row for row in rows if row["period"] == str(period - 1) and row["status"] == "complete"), None)
+            year_ago = next((row for row in rows if row["period"] == str(period - {"M": 12, "W": 52, "D": 365, "Q": 4, "Y": 1, "A": 1}.get(grain.upper(), 0)) and row["status"] == "complete"), None)
+            item["mom_growth_pct"] = round((item["value"] / previous["value"] - 1) * 100, 4) if previous and previous.get("value") not in (None, 0) and item.get("value") is not None else None
+            item["yoy_growth_pct"] = round((item["value"] / year_ago["value"] - 1) * 100, 4) if year_ago and year_ago.get("value") not in (None, 0) and item.get("value") is not None else None
         latest_observed = rows[-1] if rows else None
         latest = next((item for item in reversed(rows) if item["status"] == "complete"), None)
+        mom = None
+        mom_period = None
+        if latest is not None:
+            prior_period = str(pd.Period(latest["period"], freq=grain) - 1)
+            prior = next((item for item in rows if item["period"] == prior_period and item["status"] == "complete"), None)
+            if prior is not None and prior.get("value") not in (None, 0) and latest.get("value") is not None:
+                mom = latest["value"] / prior["value"] - 1
+                mom_period = prior_period
+        yoy = None
+        yoy_period = None
+        if latest is not None:
+            shift = {"M": 12, "W": 52, "D": 365, "Q": 4, "Y": 1, "A": 1}.get(grain.upper())
+            if shift:
+                prior_period = str(pd.Period(latest["period"], freq=grain) - shift)
+                prior = next((item for item in rows if item["period"] == prior_period and item["status"] == "complete"), None)
+                if prior is not None and prior.get("value") not in (None, 0) and latest.get("value") is not None:
+                    yoy = latest["value"] / prior["value"] - 1
+                    yoy_period = prior_period
         return {
             "grain": str(timeseries.get("grain_name") or timeseries.get("grain") or ""),
             "values": rows,
             "latest_period": latest,
             "latest_period_label": latest["label"] if latest else None,
             "latest_observed_period": latest_observed,
-            "incomplete_trailing_periods": sorted(trailing_incomplete),
+            "incomplete_trailing_periods": sorted(sparse_periods | {item["period"] for item in rows if item["status"] == "incomplete"}),
+            "observation_start": next((item["observed_start"] for item in rows if item.get("observed_start")), None),
+            "observation_end": next((item["observed_end"] for item in reversed(rows) if item.get("observed_end")), None),
+            "mom_growth_pct": round(mom * 100, 4) if mom is not None else None,
+            "mom_comparison_period": mom_period,
+            "yoy_growth_pct": round(yoy * 100, 4) if yoy is not None else None,
+            "yoy_comparison_period": yoy_period,
+            "yoy_definition": f"Latest complete {grain} versus the same {grain} one year earlier" if yoy is not None else None,
         }
     if isinstance(series, pd.DataFrame) and not series.empty and "value" in series.columns:
         for period, row in series.iterrows():
@@ -360,6 +431,8 @@ def _periods(ctx: Any) -> dict[str, Any]:
                 "period": period_text,
                 "value": _cents(row.get("value")),
                 "status": "incomplete" if partial else "complete",
+                "period_status": "Incomplete / Cutoff Period" if partial else "Complete",
+                "excluded_from_growth": partial,
                 "label": f"{period_text} ({'incomplete' if partial else 'complete'})",
             })
     latest_observed = rows[-1] if rows else None
@@ -433,6 +506,62 @@ def _apply_canonical_count_kpis(ctx: Any, registry: dict[str, Any]) -> None:
             })
 
 
+def _apply_canonical_period_kpis(ctx: Any, registry: dict[str, Any]) -> None:
+    """Keep headline growth KPIs aligned with the full-population period registry."""
+    periods = registry.get("periods") or {}
+    timeseries = getattr(ctx.analysis, "timeseries", None)
+    if isinstance(timeseries, dict):
+        period_rows = periods.get("values") or []
+        if period_rows:
+            grain = str(timeseries.get("grain") or "M")
+            index = pd.PeriodIndex([str(item["period"]) for item in period_rows], freq=grain)
+            values = pd.Series([item.get("value") for item in period_rows], index=index, dtype="float64")
+            records = pd.Series([item.get("records", 0) for item in period_rows], index=index, dtype="float64")
+            excluded = pd.Series([bool(item.get("excluded_from_growth")) for item in period_rows], index=index, dtype=bool)
+            canonical_series = pd.DataFrame({
+                "value": values,
+                "records": records,
+                "avg_per_record": values.div(records.replace(0, pd.NA)),
+                "partial": excluded,
+                "cutoff_reason": [item.get("period_status", "") for item in period_rows],
+                "period_status": [item.get("period_status", "Complete") for item in period_rows],
+                "excluded_from_growth": excluded,
+                "excluded_from_anomaly": excluded,
+                "mom_pct": [float(item["mom_growth_pct"]) / 100.0 if item.get("mom_growth_pct") is not None else None for item in period_rows],
+                "yoy_pct": [float(item["yoy_growth_pct"]) / 100.0 if item.get("yoy_growth_pct") is not None else None for item in period_rows],
+            }, index=index)
+            canonical_series["ma3"] = canonical_series["value"].where(~excluded).rolling(3, min_periods=3).mean()
+            timeseries["series"] = canonical_series
+            timeseries["n_periods"] = len(canonical_series)
+            timeseries["n_complete"] = int((~excluded).sum())
+        latest = periods.get("latest_period") or {}
+        if latest.get("period"):
+            timeseries["latest_period"] = latest["period"]
+            timeseries["latest_value"] = latest.get("value")
+        for metric, registry_key in (("mom", "mom_growth_pct"), ("yoy", "yoy_growth_pct")):
+            value = periods.get(registry_key)
+            if value is not None:
+                timeseries[metric] = float(value) / 100.0
+        if periods.get("yoy_comparison_period"):
+            timeseries["yoy_comparison_period"] = periods["yoy_comparison_period"]
+    for metric, registry_key, metric_key in (
+        ("mom", "mom_growth_pct", "mom"),
+        ("yoy", "yoy_growth_pct", "yoy"),
+    ):
+        value = periods.get(registry_key)
+        if value is None:
+            continue
+        kpi = next((item for item in getattr(ctx.analysis, "kpis", []) if item.get("key") == metric_key), None)
+        if kpi is not None:
+            kpi["value"] = float(value) / 100.0
+            kpi["display"] = fmt_pct(float(value) / 100.0, signed=True)
+            kpi["definition"] = (
+                f"Latest complete period versus {periods.get('mom_comparison_period')} (MoM)."
+                if metric == "mom"
+                else f"Latest complete period versus the same period one year earlier ({periods.get('yoy_comparison_period')}); this is single-period YoY."
+            )
+
+
 def build_metrics_registry(ctx: Any) -> dict[str, Any]:
     """Create the one run-level source for headline, country, period, and bridge metrics."""
     reconciliation = (ctx.audit or {}).get("dataset_reconciliation") or {}
@@ -473,6 +602,7 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
     if canonical_customers is not None:
         registry["canonical_customers"] = canonical_customers
     _apply_canonical_count_kpis(ctx, registry)
+    _apply_canonical_period_kpis(ctx, registry)
     return registry
 
 

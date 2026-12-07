@@ -127,6 +127,8 @@ def table_scorecard(
         before, after = score(comp_before, valid_before, uniq_before, cons_before), score(comp_native, valid_after, uniq_after, 1.0)
         rows.append({
             "table": name, "rows_raw": raw, "rows_clean": clean,
+            "source_rows_available": int(q.get("source_rows_available", raw) or raw),
+            "profile_scope": str(q.get("profile_scope", "pipeline quality metadata")),
             # Canonical column count = business columns the user sees; internal lineage columns are not counted.
             "columns": len([c for c in prof.get("columns", []) if not str(c.get("name", "")).startswith(("__agent_", "_source_"))]) or n_cols,
             "analysis_column_count": int(analysis_column_count if analysis_column_count is not None else n_cols),
@@ -220,6 +222,13 @@ def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, 
         raw, clean = int(q.get("raw_rows", 0) or 0), int(q.get("cleaned_rows", 0) or 0)
         # Skip processing when no rows exist - avoids ZeroDivisionError in retention calc
         if raw == 0:
+            continue
+        if q.get("provenance_unavailable"):
+            add(
+                "Analysis", t, "(all)", "Profile supplied analysis frame",
+                "Upstream cleaning provenance was not supplied; this package profiles the analysis frame as received and makes no cleaning-operation claims.",
+                "n/a", raw, clean, "analysis_summary.json",
+            )
             continue
         add("Ingest", t, "(all)", "Load source", f"Loaded {raw:,} source rows into an isolated working copy; source files are never modified.", raw, raw, raw)
         add("Standardise", t, "(text columns)", "Trim whitespace; blank text -> NULL",

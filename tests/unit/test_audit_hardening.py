@@ -41,7 +41,8 @@ def test_pii_detection_catches_email_id_names_numeric_phones_and_value_patterns(
 
 def test_pii_detection_has_no_false_positives_on_ids_categories_and_money():
     found = set(detect_pii_columns(_frame()))
-    assert not ({"order_id", "address_type", "Description", "Country", "Customer ID", "Price"} & found)
+    assert not ({"order_id", "address_type", "Description", "Country", "Price"} & found)
+    assert "Customer ID" in found
 
 
 def test_luhn_never_raises_on_non_digit_input():
@@ -103,7 +104,8 @@ def test_apply_governance_masks_email_id_and_numeric_phone_and_discloses_pseudon
     assert masked["revenue"].tolist() == [10.5, 20.0] and masked["country"].tolist() == ["UK", "IN"]
     audit = pd.read_csv(run_dir / "Privacy_&_PII_Audit.csv")
     assert {"email_id", "phone_no"} <= set(audit["column"]) and list(audit.columns) == ["column", "detection", "kind", "action", "business_rule"]
-    assert audit.loc[audit["column"] == "customer_id", "action"].iloc[0] == "retained_unmasked"
+    assert audit.loc[audit["column"] == "customer_id", "action"].iloc[0] == "masked_or_hashed"
+    assert masked["customer_id"].astype(str).tolist() != ["101", "102"]
     signoff = pd.read_csv(run_dir / "metric_reconciliation_signoff.csv")
     assert signoff.loc[0, "reconciliation_status"] == "NOT_VERIFIED"   # never a fabricated PASS
     assert not list(run_dir.glob("*.tmp"))                               # atomic write left no temp file

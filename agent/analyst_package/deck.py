@@ -33,6 +33,30 @@ def title_case_metric(text: str) -> str:
     return " ".join(result)
 
 
+def _slide_text(value) -> str:
+    """Use stable thousands separators and two decimals without rewriting ISO dates."""
+    text = source_currency_text(value)
+    protected: dict[str, str] = {}
+
+    def protect_date(match: re.Match[str]) -> str:
+        token = f"__DATE_{len(protected)}__"
+        protected[token] = match.group(0)
+        return token
+
+    text = re.sub(r"\b(?:19|20)\d{2}(?:-\d{2}){1,2}\b", protect_date, text)
+
+    def format_decimal(match: re.Match[str]) -> str:
+        try:
+            return f"{float(match.group(0).replace(',', '')):,.2f}"
+        except (ValueError, OverflowError):
+            return match.group(0)
+
+    text = re.sub(r"(?<![A-Za-z0-9])[-+]?\d[\d,]*\.\d{3,}(?![A-Za-z0-9])", format_decimal, text)
+    for token, date in protected.items():
+        text = text.replace(token, date)
+    return text
+
+
 _NOTE_QUESTIONS = (
     ("bridge", "Does the bridge foot? Every step carries a running total and the last line equals the canonical figure; any difference is flagged in the reconciliation report, not hidden."),
     ("headline", "How is revenue defined? One canonical figure: gross merchandise sales less matched merchandise returns and unmatched merchandise credits; shipping, manual and fee lines are reported separately."),
@@ -67,7 +91,8 @@ def _write_speaker_notes(prs, ctx) -> None:
             title = f"Slide {number}"
         numbers = []
         for line in lines:
-            numbers.extend(re.findall(r"[£$€]?-?\d[\d,]*(?:\.\d+)?%?", line))
+            note_numbers = re.sub(r"\b(?:19|20)\d{2}(?:-\d{2}){1,2}\b", "", line)
+            numbers.extend(re.findall(r"[£$€]?-?\d[\d,]*(?:\.\d+)?%?", note_numbers))
         numbers = [token for token in dict.fromkeys(numbers) if len(re.sub(r"\D", "", token)) >= 2][:5]
         say = [line[:150] + ("…" if len(line) > 150 else "") for line in lines[:4]]
         question = next((q for key, q in _NOTE_QUESTIONS if key in title.casefold()), "What would change this conclusion? Point to the caveat that bounds the figure and to the reconciliation file that proves it.")
@@ -118,7 +143,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         lines = text if isinstance(text, list) else [text]
         for i, line in enumerate(lines):
             p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-            p.text = source_currency_text(line)
+            p.text = _slide_text(line)
             p.font.size, p.font.bold, p.font.color.rgb, p.font.name = Pt(size), bold, rgb(color), "Calibri"
             if align:
                 p.alignment = align
@@ -145,6 +170,9 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             ch.legend.font.size = Pt(11)
         ch.font.size = Pt(11)
         ch.font.name = "Calibri"
+        if getattr(ch, "has_value_axis", False):
+            ch.value_axis.tick_labels.number_format = "#,##0.##"
+            ch.value_axis.tick_labels.number_format_is_linked = False
 
     # 1 title
     s = prs.slides.add_slide(blank)
@@ -154,7 +182,14 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     bg.line.fill.background()
     tb(s, 0.9, 2.3, 11.5, 1.4, f"{ml} analysis", size=44, bold=True, color=(255, 255, 255))
     ts = a.timeseries
-    span = f"{ts['first']:%b %Y} – {ts['last']:%b %Y} · " if ts.get("available") else ""
+    period_registry = metrics_registry.get("periods") or {}
+    observed_start = period_registry.get("observation_start")
+    observed_end = period_registry.get("observation_end")
+    span = (
+        f"{str(observed_start)[:10]} – {str(observed_end)[:10]} · "
+        if observed_start and observed_end
+        else f"{ts['first']:%b %Y} – {ts['last']:%b %Y} · " if ts.get("available") else ""
+    )
     canonical_orders = metrics_registry.get("canonical_orders") or {}
     order_count = canonical_orders.get("value")
     population = f"{int(order_count):,} eligible orders" if order_count is not None else f"{a.n_rows:,} records"
@@ -299,7 +334,11 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
                 latest_value = fmt_num(ts["latest_value"], 2) if monetary_metric else fmt_num(ts["latest_value"])
                 bullets.append(f"Latest complete {ts['grain_name'].lower()} ({ts['latest_period']}): {latest_value}, {fmt_pct(ts['mom'], signed=True)} vs prior")
             if ts.get("yoy") is not None:
-                bullets.append(f"Year over year: {fmt_pct(ts['yoy'], signed=True)}")
+                prior_period = ts.get("yoy_comparison_period")
+                bullets.append(
+                    f"Single-period YoY ({ts.get('latest_period')} vs {prior_period}): {fmt_pct(ts['yoy'], signed=True)}"
+                    if prior_period else f"Single-period YoY: {fmt_pct(ts['yoy'], signed=True)}"
+                )
             if ts.get("t12m_growth") is not None:
                 bullets.append(f"Trailing 12 months: {fmt_pct(ts['t12m_growth'], signed=True)}")
             se = ts.get("seasonality")

@@ -172,6 +172,9 @@ def validate_read_only_analytical_sql(
     """Reject non-SELECT SQL and any relation outside the active in-memory view."""
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError("Groq did not provide an analytical SQL query.")
+    fenced = re.fullmatch(r"\s*```(?:sql)?\s*([\s\S]*?)\s*```\s*", sql, re.IGNORECASE)
+    if fenced:
+        sql = fenced.group(1)
     sql = _SQL_TOKEN.sub(
         lambda match: " " if match.lastgroup in {"line_comment", "block_comment"} else match.group(0),
         sql,
@@ -180,8 +183,15 @@ def validate_read_only_analytical_sql(
         match for match in _SQL_TOKEN.finditer(sql)
         if match.lastgroup not in {"line_comment", "block_comment"}
     ]
-    if not tokens or any(match.group(0) == ";" for match in tokens):
+    semicolons = [match for match in tokens if match.group(0) == ";"]
+    if not tokens or len(semicolons) > 1 or (semicolons and semicolons[0] is not tokens[-1]):
         raise ValueError("Only one read-only SQL statement is allowed.")
+    if semicolons:
+        sql = sql[:semicolons[0].start()]
+        tokens = [
+            match for match in _SQL_TOKEN.finditer(sql)
+            if match.lastgroup not in {"line_comment", "block_comment"}
+        ]
 
     words = [
         match.group("word").upper()
@@ -1058,6 +1068,178 @@ def _pick_dimension_for_question(
     return bounded[0] if bounded else (dims[0] if dims else None)
 
 
+def _normalize_join_value_sql(alias: str, column: str) -> str:
+    """Compare heterogeneous FK values without changing source identifiers."""
+    value = f"TRIM(CAST({alias}.{_q_ident(column)} AS VARCHAR))"
+    digits = f"regexp_full_match({value}, '[0-9]+')"
+    normalized_digits = f"COALESCE(NULLIF(regexp_replace({value}, '^0+', ''), ''), '0')"
+    return f"CASE WHEN {digits} THEN {normalized_digits} ELSE LOWER({value}) END"
+
+
+def _plan_multitable_category_revenue(
+    question: str,
+    query_schema: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Plan category revenue from a verified fact-to-lookup path, with safe lookup deduplication."""
+    if not isinstance(query_schema, dict) or not re.search(r"\b(category|categories)\b", question, re.I):
+        return None
+    if not re.search(r"\b(revenue|sales|gmv|item|units? sold|quantity|qty)\b", question, re.I):
+        return None
+    tables = [item for item in query_schema.get("tables", []) if isinstance(item, dict) and item.get("name")]
+    relationships = [item for item in query_schema.get("relationships", []) if isinstance(item, dict)]
+    if not tables or not relationships:
+        return None
+
+    def normalize_table(value: Any) -> str:
+        return re.sub(r"^(?:cleaned_|staged_|fact_|dim_)", "", str(value or ""), flags=re.I).casefold()
+
+    canonical: dict[str, dict[str, Any]] = {}
+    for table in tables:
+        key = normalize_table(table["name"])
+        previous = canonical.get(key)
+        if previous is None or str(table["name"]).casefold().startswith("cleaned_"):
+            canonical[key] = table
+
+    safe_edges: list[tuple[str, str, str, str]] = []
+    for relationship in relationships:
+        cardinality = str(relationship.get("cardinality") or "").casefold()
+        mode = str(relationship.get("preaggregationMode") or "").casefold()
+        verified = (
+            relationship.get("join_allowed") is True
+            or relationship.get("usedInMasterTable") is True
+            or (cardinality in {"many-to-one", "one-to-one"} and mode in {"", "deduplicate"})
+        )
+        left_table = normalize_table(relationship.get("fromTable"))
+        right_table = normalize_table(relationship.get("toTable"))
+        left_column = str(relationship.get("fromColumn") or "")
+        right_column = str(relationship.get("toColumn") or "")
+        if verified and left_table in canonical and right_table in canonical and left_column and right_column:
+            safe_edges.append((left_table, left_column, right_table, right_column))
+
+    columns_by_table: dict[str, list[dict[str, Any]]] = {}
+    for table in canonical.values():
+        columns_by_table[normalize_table(table["name"])] = [
+            item for item in table.get("columns", []) if isinstance(item, dict) and item.get("name")
+        ]
+
+    wants_english = bool(re.search(r"\benglish\b", question, re.I))
+    dimensions: list[tuple[str, dict[str, Any]]] = []
+    for table_key, table_columns in columns_by_table.items():
+        for column in table_columns:
+            name = str(column.get("name") or "")
+            folded = name.casefold()
+            if "categor" in folded and (not wants_english or "english" in folded):
+                dimensions.append((table_key, column))
+    if not dimensions:
+        return None
+    dimensions.sort(key=lambda item: (0 if wants_english and "english" in str(item[1]["name"]).casefold() else 1, str(item[1]["name"]).casefold()))
+    dimension_table, dimension_column = dimensions[0]
+
+    requested_path: list[tuple[str, str, str, str]] | None = None
+    source_table: str | None = None
+    price_column: dict[str, Any] | None = None
+    quantity_column: dict[str, Any] | None = None
+    order_column: str | None = None
+    for candidate_key, candidate_columns in columns_by_table.items():
+        names = [str(item.get("name") or "") for item in candidate_columns]
+        item_key = next((name for name in names if re.search(r"(?:product|item|sku|stock).*(?:id|key|code)|(?:^|_)product_id$", name, re.I)), None)
+        candidate_price = next((item for item in candidate_columns if re.search(r"(?:^|_)(?:item_)?price$|(?:item|product)_revenue$", str(item.get("name") or ""), re.I)), None)
+        if not item_key or not candidate_price:
+            continue
+        pending: list[tuple[str, list[tuple[str, str, str, str]]]] = [(candidate_key, [])]
+        visited = {candidate_key}
+        path = None
+        while pending:
+            current, current_path = pending.pop(0)
+            if current == dimension_table:
+                path = current_path
+                break
+            if len(current_path) >= 3:
+                continue
+            for edge in safe_edges:
+                left, left_col, right, right_col = edge
+                if left == current and right not in visited:
+                    visited.add(right)
+                    pending.append((right, [*current_path, edge]))
+                elif right == current and left not in visited:
+                    visited.add(left)
+                    pending.append((left, [*current_path, (right, right_col, left, left_col)]))
+        if path:
+            source_table, price_column, requested_path = candidate_key, candidate_price, path
+            quantity_column = next((item for item in candidate_columns if re.fullmatch(r"(?:quantity|qty|units|units_sold)", str(item.get("name") or ""), re.I)), None)
+            order_column = next((name for name in names if re.search(r"(?:^|_)order_(?:id|key|number)$", name, re.I)), None)
+            break
+    if source_table is None or price_column is None or requested_path is None:
+        return None
+
+    source = canonical[source_table]
+    joins: list[str] = []
+    aliases = {source_table: "f"}
+    path_keys = [source_table]
+    for index, (left_table, left_key, right_table, right_key) in enumerate(requested_path, start=1):
+        if left_table not in aliases:
+            return None
+        right = right_table
+        target_alias = f"d{index}"
+        target = canonical[right]
+        aliases[right] = target_alias
+        path_keys.append(right)
+        needed = {right_key}
+        for later in requested_path[index:]:
+            if later[0] == right:
+                needed.add(later[1])
+            elif later[2] == right:
+                needed.add(later[3])
+        if right == dimension_table:
+            needed.add(str(dimension_column["name"]))
+        target_names = {str(item.get("name")) for item in columns_by_table[right]}
+        if not needed.issubset(target_names):
+            return None
+        projection = ", ".join(_q_ident(name) for name in sorted(needed))
+        stable_order = ", ".join(_q_ident(name) for name in sorted(needed))
+        left_alias = aliases[left_table]
+        left_expr = _normalize_join_value_sql(left_alias, left_key)
+        right_expr = _normalize_join_value_sql(target_alias, right_key)
+        deduped = (
+            f"(SELECT {projection} FROM {_q_ident(str(target['name']))} src "
+            f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {_normalize_join_value_sql('src', right_key)} "
+            f"ORDER BY {stable_order}) = 1)"
+        )
+        joins.append(f"LEFT JOIN {deduped} {target_alias} ON {left_expr} = {right_expr}")
+
+    dim_alias = aliases.get(dimension_table)
+    if not dim_alias:
+        return None
+    dim_name = str(dimension_column["name"])
+    dim_expr = f"COALESCE(NULLIF(TRIM(CAST({dim_alias}.{_q_ident(dim_name)} AS VARCHAR)), ''), 'Uncategorized')"
+    metric_expr = f"TRY_CAST(f.{_q_ident(str(price_column['name']))} AS DOUBLE)"
+    units_expr = f"SUM(TRY_CAST(f.{_q_ident(str(quantity_column['name']))} AS DOUBLE))" if quantity_column else "COUNT(*)::BIGINT"
+    order_expr = f", COUNT(DISTINCT CAST(f.{_q_ident(order_column)} AS VARCHAR)) AS \"Order Count\"" if order_column else ""
+    limit_match = re.search(r"\btop\s+(\d{1,2})\b", question, re.I)
+    limit = max(1, min(25, int(limit_match.group(1)))) if limit_match else 10
+    sql = (
+        f"SELECT {dim_expr} AS \"{_humanize_sql_header(dim_name)}\", "
+        f"ROUND(COALESCE(SUM({metric_expr}), 0), 2) AS \"Total Item Revenue\", "
+        f"{units_expr} AS \"Units Sold\"{order_expr} "
+        f"FROM {_q_ident(str(source['name']))} f {' '.join(joins)} "
+        f"WHERE {metric_expr} IS NOT NULL GROUP BY 1 "
+        f"ORDER BY SUM({metric_expr}) DESC NULLS LAST LIMIT {limit}"
+    )
+    return {
+        "intent": "top_n",
+        "sql": sql,
+        "title": f"Top {limit} {('English ' if wants_english else '')}Product Categories by Item Revenue",
+        "metric": str(price_column["name"]),
+        "dimension": dim_name,
+        "time_col": None,
+        "grain": "category",
+        "top_n": limit,
+        "unit_hint": "",
+        "source_columns": {"revenue": str(price_column["name"]), "units": str(quantity_column["name"]) if quantity_column else "item rows"},
+        "primary_metric_column": "Total Item Revenue",
+    }
+
+
 def plan_deterministic_analytical_sql(
     question: str,
     columns: list[dict[str, Any]],
@@ -1086,6 +1268,10 @@ def plan_deterministic_analytical_sql(
             "refusal": f"The active dataset is missing {missing}, so I cannot compute this request.",
             "missing": missing,
         }
+
+    multitable_plan = _plan_multitable_category_revenue(q_clean, query_schema)
+    if multitable_plan:
+        return multitable_plan
 
     if re.search(
         r"\b(?:how many|number of|count of)\s+(?:the\s+)?(?:rows?|records?|entries|observations)\b|"
@@ -2472,6 +2658,7 @@ def build_pipeline_audit_evidence(
 ) -> list[dict[str, Any]]:
     """Build structured evidence items for cleaning, retention, imputation, joins, and summary metrics."""
     dir_path = Path(run_dir) if run_dir else None
+    evidence_items: list[dict[str, Any]] = []
 
     # 1. Quality report
     q_data = quality or {}
@@ -2560,6 +2747,119 @@ def build_pipeline_audit_evidence(
         except Exception:
             pass
 
+    # Preserve the full-population Olist facts and period contract as explicit
+    # evidence so Ask AI does not have to reconstruct them from sampled summaries.
+    if dir_path:
+        try:
+            olist = json.loads((dir_path / "olist_analysis.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            olist = {}
+        olist_kpis = olist.get("kpis") if isinstance(olist, dict) else None
+        if isinstance(olist_kpis, dict) and olist_kpis:
+            evidence_items.append({
+                "label": "Verified Olist order, customer, cancellation, and delivery KPIs",
+                "facts": {
+                    key: value for key, value in olist_kpis.items()
+                    if isinstance(value, (str, int, bool)) or (isinstance(value, float) and math.isfinite(value))
+                },
+            })
+
+        try:
+            registry = json.loads((dir_path / "metrics_registry.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            registry = {}
+        registry_periods = registry.get("periods") if isinstance(registry, dict) else None
+        if isinstance(registry_periods, dict):
+            evidence_items.append({
+                "label": "Canonical full-population observation window and period growth",
+                "facts": {
+                    key: registry_periods.get(key)
+                    for key in (
+                        "observation_start", "observation_end", "latest_period_label",
+                        "mom_growth_pct", "mom_comparison_period", "yoy_growth_pct",
+                        "yoy_comparison_period", "yoy_definition",
+                    )
+                    if registry_periods.get(key) is not None
+                },
+            })
+
+        monthly_path = dir_path / "monthly_revenue.csv"
+        if monthly_path.is_file():
+            try:
+                with monthly_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                    monthly_rows = list(csv.DictReader(stream))
+                def monthly_number(row: dict[str, Any]) -> float | None:
+                    raw = row.get("gmv") or row.get("revenue") or row.get("value")
+                    try:
+                        value = float(raw)
+                    except (TypeError, ValueError, OverflowError):
+                        return None
+                    return value if math.isfinite(value) else None
+                complete_rows = [
+                    row for row in monthly_rows
+                    if str(row.get("period_status") or row.get("status") or "complete").casefold() == "complete"
+                    and str(row.get("excluded_from_growth") or "false").casefold() not in {"true", "1", "yes"}
+                    and monthly_number(row) is not None
+                ]
+                if complete_rows:
+                    peak = max(complete_rows, key=lambda row: (monthly_number(row) or 0.0, str(row.get("revenue_month") or row.get("period") or "")))
+                    partial_rows = [
+                        {
+                            "period": row.get("revenue_month") or row.get("period"),
+                            "status": row.get("period_status") or row.get("status"),
+                            "orders": row.get("orders") or row.get("records"),
+                            "reason": row.get("cutoff_reason") or row.get("reason"),
+                        }
+                        for row in monthly_rows
+                        if str(row.get("period_status") or row.get("status") or "").casefold() != "complete"
+                    ]
+                    evidence_items.append({
+                        "label": "Verified monthly revenue with complete-period peak and cutoff flags",
+                        "facts": {
+                            "complete_month_peak": {
+                                "period": peak.get("revenue_month") or peak.get("period"),
+                                "value": round(monthly_number(peak) or 0.0, 2),
+                                "currency_code": (registry.get("canonical_revenue") or {}).get("currency_code") if isinstance(registry, dict) else None,
+                                "currency_symbol": (registry.get("canonical_revenue") or {}).get("currency_symbol") if isinstance(registry, dict) else None,
+                            },
+                            "latest_complete_month": (registry_periods.get("latest_period") or {}).get("period") if isinstance(registry_periods, dict) else None,
+                            "latest_complete_month_yoy_pct": registry_periods.get("yoy_growth_pct") if isinstance(registry_periods, dict) else None,
+                            "yoy_comparison_period": registry_periods.get("yoy_comparison_period") if isinstance(registry_periods, dict) else None,
+                            "cutoff_periods": partial_rows[:12],
+                            "definition": "Peak ranks only periods with Complete status and excluded_from_growth=false; sparse ramp-up and partial cutoff periods are excluded.",
+                        },
+                    })
+            except (OSError, csv.Error, UnicodeError):
+                pass
+
+        category_path = dir_path / "category_performance.csv"
+        if category_path.is_file():
+            try:
+                with category_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                    category_rows = list(csv.DictReader(stream))
+                category_rows = sorted(
+                    (row for row in category_rows if row.get("category")),
+                    key=lambda row: float(row.get("gmv") or 0.0) if math.isfinite(float(row.get("gmv") or 0.0)) else 0.0,
+                    reverse=True,
+                )
+                evidence_items.append({
+                    "label": "Verified product category revenue and units sold",
+                    "facts": {
+                        "grain": "product category; item-level revenue aggregated after product and translation lookup joins",
+                        "top_categories": [
+                            {
+                                "category_english": row.get("category"),
+                                "total_item_revenue": round(float(row.get("gmv") or 0.0), 2),
+                                "units_sold": int(float(row.get("order_items") or 0)),
+                                "order_count": int(float(row.get("order_volume") or 0)),
+                            }
+                            for row in category_rows[:10]
+                        ],
+                    },
+                })
+            except (OSError, csv.Error, UnicodeError, TypeError, ValueError, OverflowError):
+                pass
+
     # 5. Payment breakdown & category performance
     top_payments: list[str] = []
     payment_numeric_facts: dict[str, float] = {}   # e.g. {"credit_card": 12542084.0}
@@ -2594,8 +2894,6 @@ def build_pipeline_audit_evidence(
     retention_pct = round(tot_clean / tot_raw * 100, 1) if tot_raw else 100.0
     exemptions = q_data.get("retention_gate_exemptions", [])
     exempt_reason = exemptions[0].get("reason", "") if exemptions else ""
-
-    evidence_items: list[dict[str, Any]] = []
 
     # Audit item 1: Pipeline cleaning and row retention
     if tot_raw > 0:
@@ -2734,6 +3032,10 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         "Validated join relationships and star schema",
         "Executive summary findings, top categories, and payment breakdowns",
         "Monthly revenue time-series with peak and trough periods",
+        "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Canonical full-population observation window and period growth",
+        "Verified monthly revenue with complete-period peak and cutoff flags",
+        "Verified product category revenue and units sold",
         "RFM customer segmentation summary",
         "Metric verification and reportability",
         "Cohort and RFM analysis",
@@ -2821,6 +3123,31 @@ def build_compact_dataset_context(
             include_internal_columns=include_internal_columns,
         )
         primary_root = Path(primary).resolve().parent
+        schema_data = model_schema or {}
+        model_tables = [item for item in schema_data.get("tables", []) if isinstance(item, dict)]
+        model_relationships = [item for item in schema_data.get("relationships", []) if isinstance(item, dict)]
+
+        def normalized_table_name(value: Any) -> str:
+            return re.sub(r"^(?:cleaned_|staged_|fact_|dim_)", "", str(value or ""), flags=re.IGNORECASE).casefold()
+
+        def table_metadata(name: str) -> dict[str, Any]:
+            match = next((item for item in model_tables if normalized_table_name(item.get("name")) == normalized_table_name(name)), {})
+            join_keys = sorted({
+                str(edge.get("fromColumn") or "")
+                for edge in model_relationships
+                if normalized_table_name(edge.get("fromTable")) == normalized_table_name(name) and edge.get("fromColumn")
+            } | {
+                str(edge.get("toColumn") or "")
+                for edge in model_relationships
+                if normalized_table_name(edge.get("toTable")) == normalized_table_name(name) and edge.get("toColumn")
+            })
+            return {
+                "role": str(match.get("role") or ""),
+                "grain": match.get("grain"),
+                "row_count": match.get("rows"),
+                "join_keys": join_keys,
+            }
+
         catalog: list[dict[str, Any]] = [{
             "name": "active_dataset",
             "columns": [{**column, "table": "active_dataset"} for column in context["query_schema"]["columns"]],
@@ -2850,12 +3177,23 @@ def build_compact_dataset_context(
                 ]
                 if not table_columns:
                     continue
-                catalog.append({"name": str(table_name), "columns": table_columns})
+                catalog.append({"name": str(table_name), **table_metadata(str(table_name)), "columns": table_columns})
                 all_columns.extend(table_columns)
         finally:
             connection.close()
         context["query_schema"]["columns"] = all_columns
         context["query_schema"]["tables"] = catalog
+        context["query_schema"]["relationships"] = [
+            {
+                key: item.get(key)
+                for key in (
+                    "fromTable", "fromColumn", "toTable", "toColumn", "cardinality",
+                    "preaggregationMode", "join_allowed", "usedInMasterTable",
+                )
+                if item.get(key) is not None
+            }
+            for item in model_relationships
+        ]
         return context
 
     source_path = Path(parquet_path)
@@ -3010,8 +3348,13 @@ def build_compact_dataset_context(
             "model_name": schema_data.get("modelName") or schema_data.get("model_name"),
             "fact_table": schema_data.get("factTable") or schema_data.get("fact_table"),
             "tables": [
-                {"name": str(table.get("name") or ""), "role": str(table.get("role") or ""), "row_count": table.get("rows")}
-                for table in (schema_data.get("tables", []) or [])[:16]
+                {
+                    "name": str(table.get("name") or ""),
+                    "role": str(table.get("role") or ""),
+                    "row_count": table.get("rows"),
+                    "grain": table.get("grain"),
+                }
+                for table in (schema_data.get("tables", []) or [])
                 if isinstance(table, dict)
             ],
             "relationships": [
@@ -3021,6 +3364,7 @@ def build_compact_dataset_context(
                         "from", "to", "left", "right", "source", "target",
                         "fromTable", "fromColumn", "toTable", "toColumn",
                         "factTable", "factColumn", "dimensionTable", "dimensionColumn",
+                        "cardinality", "preaggregationMode",
                     )
                     if item.get(key) is not None
                 } | {
@@ -3028,7 +3372,7 @@ def build_compact_dataset_context(
                     for key in ("join_allowed", "usedInMasterTable")
                     if key in item
                 }
-                for item in (schema_data.get("relationships", []) or [])[:16]
+                for item in (schema_data.get("relationships", []) or [])
                 if isinstance(item, dict)
             ],
         }

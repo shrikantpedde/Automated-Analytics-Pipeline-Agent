@@ -58,7 +58,7 @@ from .report import build_executive_report
 from .workbook import build_workbook
 from .status_schema import VerificationResult, enforce_deterministic_sync, validate_and_write_status
 from agent.semantic_profile import profile_dataset
-from agent.sql_utils import ql
+from agent.sql_utils import qi, ql
 from src.analytics_guardrails import classify_column_role, is_internal_column
 from agent.insights import build_insights as build_strategic_insights
 from agent.config import Settings, duckdb_connection_config
@@ -188,6 +188,114 @@ def _read_json(path: Path) -> dict[str, Any]:
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError, TypeError):
         return {}
+
+
+def _analysis_frame_profile(frame: pd.DataFrame, table_name: str, source_rows: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build truthful fallback governance metadata for standalone package calls.
+
+    This describes the exact analysis frame. It deliberately does not infer cleaning
+    actions or represent sample statistics as full-population statistics.
+    """
+    row_count = int(len(frame))
+    null_counts: dict[str, int] = {}
+    column_profiles: list[dict[str, Any]] = []
+    for name in frame.columns:
+        series = frame[name]
+        null_count = int(series.isna().sum())
+        null_counts[str(name)] = null_count
+        non_null = series.dropna()
+        distinct = int(non_null.nunique(dropna=True))
+        if pd.api.types.is_datetime64_any_dtype(series):
+            profile_type = "TIMESTAMP"
+            minimum = non_null.min().isoformat() if not non_null.empty else None
+            maximum = non_null.max().isoformat() if not non_null.empty else None
+            mean = median = None
+        elif pd.api.types.is_numeric_dtype(series):
+            profile_type = "DOUBLE" if pd.api.types.is_float_dtype(series) else "BIGINT"
+            numeric = pd.to_numeric(non_null, errors="coerce")
+            minimum = float(numeric.min()) if numeric.notna().any() else None
+            maximum = float(numeric.max()) if numeric.notna().any() else None
+            mean = float(numeric.mean()) if numeric.notna().any() else None
+            median = float(numeric.median()) if numeric.notna().any() else None
+        else:
+            profile_type = "VARCHAR"
+            minimum = maximum = mean = median = None
+        column_profiles.append({
+            "name": str(name), "type": profile_type, "rows": row_count,
+            "null_count": null_count,
+            "null_percent": (null_count / row_count * 100) if row_count else 0.0,
+            "distinct_count": distinct, "min": minimum, "max": maximum,
+            "mean": mean, "median": median,
+        })
+    scope = "analysis_frame; upstream cleaning provenance unavailable"
+    profile = {
+        "rows": row_count, "source_rows_available": int(source_rows),
+        "profile_scope": scope, "columns": column_profiles,
+    }
+    quality = {
+        "raw_rows": row_count, "cleaned_rows": row_count,
+        "source_rows_available": int(source_rows), "profile_scope": scope,
+        "provenance_unavailable": True,
+        "data_columns": [str(name) for name in frame.columns],
+        "before_null_counts": null_counts, "after_null_counts": null_counts,
+    }
+    return profile, quality
+
+
+def _raw_source_status_counts(
+    run_dir: Path,
+    status_column: str,
+    order_key_column: str | None = None,
+) -> dict[str, int] | None:
+    """Count lifecycle outcomes from the best matching original source table."""
+    raw_root = run_dir / "raw"
+    if not raw_root.is_dir():
+        return None
+
+    import duckdb
+
+    def normalize(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(name).casefold())
+
+    wanted_status = normalize(status_column)
+    wanted_key = normalize(order_key_column or "")
+    candidates: list[tuple[int, int, str, dict[str, int]]] = []
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+    try:
+        for path in sorted(raw_root.rglob("*"), key=lambda item: item.as_posix().casefold()):
+            if path.is_symlink() or not path.is_file() or path.suffix.casefold() not in {".csv", ".parquet"}:
+                continue
+            reader = (
+                f"read_parquet({ql(str(path))})" if path.suffix.casefold() == ".parquet"
+                else f"read_csv_auto({ql(str(path))}, header=true, sample_size=20480)"
+            )
+            try:
+                schema = connection.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
+            except duckdb.Error as exc:
+                log.debug("Skipping unreadable raw status source %s (%s)", path.name, type(exc).__name__)
+                continue
+            names = [str(item[0]) for item in schema]
+            source_status = next((name for name in names if normalize(name) == wanted_status), None)
+            if source_status is None:
+                continue
+            source_key = next((name for name in names if wanted_key and normalize(name) == wanted_key), None)
+            try:
+                total, cancelled = connection.execute(
+                    f"SELECT COUNT(*), COUNT(*) FILTER (WHERE LOWER(TRIM(CAST({qi(source_status)} AS VARCHAR))) "
+                    f"IN ('canceled','cancelled','unavailable')) FROM {reader}"
+                ).fetchone()
+            except duckdb.Error as exc:
+                log.debug("Could not count raw status source %s (%s)", path.name, type(exc).__name__)
+                continue
+            row_count = int(total or 0)
+            result = {"total": row_count, "cancelled_or_unavailable": int(cancelled or 0)}
+            candidates.append((int(source_key is not None), row_count, path.as_posix().casefold(), result))
+    finally:
+        connection.close()
+
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: (item[0], item[1], item[2]))[3]
 
 
 def _build_audit_context(
@@ -675,8 +783,20 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
     a, frame = ctx.analysis, ctx.frame
     written: list[str] = []
 
-    # Always write product_revenue.csv if product data is available
-    if hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
+    # Preserve the Olist domain export, which carries translated category labels
+    # and a different, explicitly documented column contract from generic SKU tables.
+    product_path = run_dir / "product_revenue.csv"
+    olist_product_file = False
+    if str(getattr(ctx, "domain", "")).casefold() == "olist" and product_path.is_file():
+        try:
+            existing_columns = set(pd.read_csv(product_path, nrows=0, encoding="utf-8-sig").columns)
+            olist_product_file = {
+                "product_id", "product_category_name_english", "total_revenue", "units_sold",
+                "order_count", "revenue_share_pct", "cumulative_pareto_pct",
+            }.issubset(existing_columns)
+        except (OSError, pd.errors.ParserError, UnicodeError):
+            olist_product_file = False
+    if not olist_product_file and hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
         prod_path = run_dir / "product_revenue.csv"
         prod_cols = ["StockCode", "Description", "Total Revenue", "Units Sold", "Order Count", "Revenue Share %", "Cumulative Pareto %"]
         prod_data = ctx.product_revenue[[c for c in prod_cols if c in ctx.product_revenue.columns]]
@@ -912,6 +1032,7 @@ def build_analyst_package(
     min_retention: float = 0.8,
     gate_status: str = "",
     quality_status: str = "",
+    use_ai: bool = True,
     domain: str = "",
     extra_insights: list[str] | None = None,
     strategic_insights: list[dict[str, Any]] | None = None,
@@ -925,7 +1046,7 @@ def build_analyst_package(
     """Build every analyst deliverable into ``run_dir``. Never raises; returns a status dict."""
     run_dir = Path(run_dir)
     started = time.time()
-    quality, profiles = quality or {}, profiles or {}
+    quality, profiles = dict(quality or {}), dict(profiles or {})
     status: dict[str, Any] = {"status": "ok", "files": [], "warnings": [], "failed": {}}
 
     src = run_dir / analysis_csv
@@ -936,10 +1057,44 @@ def build_analyst_package(
         # Load sampled data for visualizations
         df, sampled = _load_frame(src)
         source_row_count = int(df.attrs.get("source_row_count", len(df)))
+        if not profiles or not quality:
+            profile_name = fact_table or src.stem
+            fallback_profile, fallback_quality = _analysis_frame_profile(df, profile_name, source_row_count)
+            profiles.setdefault(profile_name, fallback_profile)
+            quality.setdefault(profile_name, fallback_quality)
+        parquet_path = run_dir / (src.stem + ".parquet")
         order_status_column = next((
             str(column) for column in df.columns
             if re.sub(r"[^a-z0-9]", "", str(column).casefold()) == "orderstatus"
         ), None)
+        raw_status_counts: dict[str, int] = {}
+        if order_status_column:
+            order_key_column = next((
+                str(column) for column in df.columns
+                if re.search(r"(?:^|[^a-z0-9])orders?(?:[^a-z0-9]|$)", str(column), re.I)
+                and re.search(r"(?:^|[^a-z0-9])(?:id|key|number)(?:$|[^a-z0-9])", str(column), re.I)
+            ), None)
+            counted = _raw_source_status_counts(run_dir, order_status_column, order_key_column)
+            if counted is None:
+                population_source = parquet_path if parquet_path.is_file() else src
+                import duckdb
+                source_sql = (
+                    f"read_parquet({ql(str(population_source))})"
+                    if population_source.suffix.casefold() == ".parquet"
+                    else f"read_csv_auto({ql(str(population_source))}, header=true, sample_size=-1)"
+                )
+                connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+                try:
+                    raw_total, cancelled_total = connection.execute(
+                        f"SELECT COUNT(*), COUNT(*) FILTER (WHERE LOWER(TRIM(CAST({qi(order_status_column)} AS VARCHAR))) IN ('canceled','cancelled','unavailable')) FROM {source_sql}"
+                    ).fetchone()
+                    counted = {
+                        "total": int(raw_total or 0),
+                        "cancelled_or_unavailable": int(cancelled_total or 0),
+                    }
+                finally:
+                    connection.close()
+            raw_status_counts = counted
         if order_status_column:
             eligible_status = ~df[order_status_column].astype("string").str.strip().str.casefold().isin(
                 {"canceled", "cancelled", "unavailable"}
@@ -948,8 +1103,6 @@ def build_analyst_package(
         df.attrs["source_row_count"] = source_row_count
         df.attrs["eligible_row_count"] = int(len(df))
         df.attrs["sampled"] = sampled
-
-        parquet_path = run_dir / (src.stem + ".parquet")
 
         semantic_profile, audit_context = _build_audit_context(run_dir, df, quality, fact_table)
         try:  # currency detected by the pipeline (relational_analysis.json); absent -> currency-neutral units
@@ -966,6 +1119,7 @@ def build_analyst_package(
         analysis: Analysis = analyze(
             df, hints, sampled=sampled, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
+            raw_status_counts=raw_status_counts,
         )
         frame = detect_fields(
             df, hints, semantic_profile=semantic_for_engine,
@@ -1095,6 +1249,7 @@ def build_analyst_package(
                 business_context=business_context,
                 semantic_profile=semantic_profile,
                 metric_verification=metric_verification,
+                use_ai=use_ai,
             )
             ctx.strategic_insights = insights_result.get("strategic_insights", [])
             ctx.chart_titles = insights_result.get("chart_titles", ctx.chart_titles)

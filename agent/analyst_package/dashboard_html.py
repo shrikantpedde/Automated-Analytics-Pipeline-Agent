@@ -938,7 +938,9 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     a = ctx.analysis
     f = a.fields
     structured_payload = create_dashboard_payload(ctx)
-    cube = build_cube(ctx)
+    # create_dashboard_payload already computes the full-data cube; reuse it so
+    # the HTML export does not repeat several source-table aggregation scans.
+    cube = structured_payload["rollup"]
     static = _static_sections(ctx)
     titles = ctx.chart_titles or {}
     metric_label = str((metrics_registry.get("canonical_revenue") or {}).get("label") or (label(f.metric) if f.metric else "Records"))

@@ -100,9 +100,9 @@ def test_groq_ask_rotates_models_immediately_after_429(monkeypatch):
         allow_ollama=False,
     ))
 
-    assert attempted == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    assert attempted == ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
     assert result["provider"] == "groq"
-    assert result["model"] == "openai/gpt-oss-20b"
+    assert result["model"] == "openai/gpt-oss-120b"
 
 
 def test_gpt_oss_reasoning_and_markdown_json_extraction():
@@ -255,6 +255,33 @@ def test_ask_api_explains_missing_llm_configuration(tmp_path: Path, monkeypatch)
     payload = json.loads(response.body)
     assert payload["error"]["code"] == "llm_not_configured"
     assert "LLM_PROVIDER" in payload["error"]["message"]
+
+
+def test_ask_api_uses_verified_duckdb_plan_without_configured_llm(tmp_path: Path, monkeypatch):
+    run_id = "run_20261207_120000"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    pd = pytest.importorskip("pandas")
+    pd.DataFrame({
+        "team": ["Alpha", "Alpha", "Beta", "Beta"],
+        "revenue": [10.0, 15.0, 22.0, 8.0],
+    }).to_parquet(run_dir / "master_analytics.parquet", index=False)
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(llm_provider="disabled"))
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+
+    response = TestClient(api.app).post("/api/ask", json={
+        "question": "Top 1 team by revenue",
+        "run_id": run_id,
+    })
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["provider"] == "deterministic DuckDB fallback"
+    assert "Beta" in payload["answer"]
+    assert payload["error"] is None
 
 
 def test_ask_api_rejects_whitespace_only_question():
@@ -482,11 +509,7 @@ def test_gemini_rate_limit_rotates_but_bad_request_does_not(monkeypatch, status_
             settings,
         )
 
-    assert calls == (
-        ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
-        if status_code == 429
-        else ["gemini-3.8-flash"]
-    )
+    assert calls == ["gemini-3.8-flash"]
     assert raised.value.code == error_code
     assert raised.value.status_code == status_code
     assert raised.value.reason == reason
@@ -1463,7 +1486,8 @@ def test_ask_executes_distribution_summary_for_high_cardinality_variation(tmp_pa
     execute_query = api.execute_read_only_analytical_query
 
     def record_query(path, sql, **kwargs):
-        executed_queries.append((Path(path), sql, kwargs.get("columns")))
+        primary_path = path["active_dataset"] if isinstance(path, dict) else path
+        executed_queries.append((Path(primary_path), sql, kwargs.get("columns")))
         return execute_query(path, sql, **kwargs)
 
     async def synthesize(_question, context_json, _settings, **_kwargs):

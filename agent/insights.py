@@ -343,6 +343,7 @@ def build_insights(
     business_context: str = "",
     semantic_profile: dict[str, Any] | None = None,
     metric_verification: dict[str, Any] | None = None,
+    use_ai: bool = True,
 ) -> dict[str, Any]:
     proofs = calculate_statistical_proofs(frame)
     semantic_profile = semantic_profile or {}
@@ -371,11 +372,17 @@ def build_insights(
 
     if metric_blocked:
         # Do not ask a narrative model to reinterpret a hard-blocked metric.
-        result = type("BlockedSummary", (), {"structured_insights": [], "provider": "rules", "status": "metric_blocked"})()
+        summary_provider, summary_status = "rules", "metric_blocked"
         structured = []
+    elif not use_ai:
+        # Honor the pipeline's explicit AI opt-out for every narrative stage.
+        # Deterministic findings remain available without opening provider connections.
+        summary_provider, summary_status = "rules", "disabled"
+        structured = fallback_insights
     else:
         result = summarize_facts(facts, settings, fallback_insights, business_context)
         structured = list(result.structured_insights)
+        summary_provider, summary_status = result.provider, result.status
         # Preserve the deterministic interpretation of a modeled sensitivity scenario
         # even when an LLM paraphrases the surrounding narrative.
         verified_risk = next((item for item in fallback_insights if "RFM quantile segmentation" in item.get("statistical_proof", "")), None)
@@ -427,8 +434,8 @@ def build_insights(
         "findings": [item["executive_headline"] for item in structured],
         "executive_summary": structured[0]["executive_headline"] if structured else "No strategic insights generated.",
         "strategic_insights": structured,
-        "summary_provider": result.provider,
-        "summary_status": result.status,
+        "summary_provider": summary_provider,
+        "summary_status": summary_status,
         "statistical_proofs": proofs,
         "diagnostics": diagnostics,
         "cohort_rfm": cohort_rfm,

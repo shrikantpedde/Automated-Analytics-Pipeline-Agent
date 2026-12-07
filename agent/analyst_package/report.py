@@ -380,9 +380,16 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         return f"## {next(_section_no)}. {title}"
 
     _ts = getattr(a, "timeseries", None) or {}
-    _period = (f"{_ts['first']:%d %b %Y} - {_ts['last']:%d %b %Y}"
-               if _ts.get("available") and _ts.get("first") is not None and _ts.get("last") is not None
-               else "period not determinable (no usable date column)")
+    _period_registry = ((getattr(ctx, "metrics_registry", {}) or {}).get("periods") or {})
+    _period_start = _period_registry.get("observation_start")
+    _period_end = _period_registry.get("observation_end")
+    _period = (
+        f"{str(_period_start)[:10]} - {str(_period_end)[:10]}"
+        if _period_start and _period_end
+        else f"{_ts['first']:%d %b %Y} - {_ts['last']:%d %b %Y}"
+        if _ts.get("available") and _ts.get("first") is not None and _ts.get("last") is not None
+        else "period not determinable (no usable date column)"
+    )
     _rc = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("row_counts") or {}
     _src_rows = int(_rc.get("raw_ingested_rows") or ctx.source_row_count or a.n_rows)
     lines = [
@@ -391,7 +398,8 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         f"{_headline(ctx)}\n",
         _sec("Scope, period and coverage"),
         f"Period: {_period}. Source rows ingested: {_src_rows:,}. Rows analysed: {int(a.n_rows):,}. "
-        "Row-level tie-out (duplicates, quarantines, eligible rows) is in the metric verification section below and in reconciliation_report.csv.\n",
+        "Growth reports compare complete periods only; single-period YoY is the latest complete period versus the same period one year earlier. "
+        "Row-level tie-out (duplicates, quarantines, eligible rows) is in the metric verification section below and in reconciliation_report.csv; final metric signoff is in metric_reconciliation_signoff.csv.\n",
         _sec("Core Performance Metrics"),
     ]
     audit_lines = ctx.audit_lines()

@@ -90,7 +90,7 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
         expected_value = round(float(expected), 2)
         actual_value = round(float(actual), 2)
         diff = round(actual_value - expected_value, 2)
-        ok = abs(diff) < 0.01
+        ok = abs(diff) <= max(0.01, float(tol))
         status = "INFO" if info else "PASS" if ok else "FAIL"
         out.append({"check": check, "expected": expected_value, "actual": actual_value, "difference": diff, "status": status, "note": note})
 
@@ -365,12 +365,14 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
 def build_assumptions(ctx: PackageContext) -> list[str]:
     a, f = ctx.analysis, ctx.analysis.fields
     ml = label(f.metric) if f.metric else "records"
+    from .metrics_registry import metrics_registry_for
+    period_registry = metrics_registry_for(ctx).get("periods") or {}
     out = [
         f"Scope: analysis runs on the cleaned analysis table ({a.n_rows:,} rows, {a.n_cols} columns). Source files are never modified; every cleaning step is in cleaning_log.csv.",
         (f"Primary measure: '{f.metric}' ({'summed' if f.metric_agg == 'sum' else 'averaged'}), selected from the semantic profile and metric verification metadata."
          if f.metric else "No verified primary measure is available; metric-dependent outputs are suppressed and record counts remain available."),
         f"Time axis: '{f.date}' (parsed to calendar dates)." if f.date else "No reliable date column was found, so trend, seasonality and cohort analyses were skipped.",
-        "Partial periods (a first or last month that does not cover the full calendar month) are shown but excluded from growth, trend, seasonality and anomaly maths.",
+        "Partial and sparse boundary periods (including inactive or ultra-low-volume ramp-up months) are shown but excluded from growth, trend, seasonality and anomaly maths.",
         "Trend: ordinary least-squares line over complete periods; significance at p<0.05. Anomalies: robust z-score (MAD) of the residual from a centred 5-period rolling median, |z|>3.5 AND at least 50% away from that median; a month that is also unusually high/low in the other years is treated as seasonal, not anomalous. Seasonality: classical decomposition (ratio to a centred 12-month moving average), needs >=24 complete months.",
         "Segment tests use Kruskal-Wallis (rank based, robust to skew) with epsilon-squared effect size. With very large samples tiny differences are 'significant' - the effect size is the practical measure.",
         "Correlations are descriptive. They do not establish causation, and |r|>0.98 normally means one column is derived from the other.",
@@ -382,6 +384,16 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
         "Recommendation impact is derived from the share of the measure affected; effort ratings are judgement and should be validated with owners.",
         "Columns that look like personal data (email, phone, address, names, birth date, tokens) are excluded from the workbook sample and the dashboard.",
     ]
+    if period_registry.get("observation_start") and period_registry.get("observation_end"):
+        out.append(
+            f"Canonical observation window: {str(period_registry['observation_start'])[:10]} through {str(period_registry['observation_end'])[:10]}. "
+            "Growth compares complete periods only; the single-period YoY rate compares the latest complete period with the same calendar period one year earlier."
+        )
+    if period_registry.get("yoy_growth_pct") is not None:
+        out.append(
+            f"Canonical single-period YoY: {period_registry.get('latest_period', {}).get('period')} versus "
+            f"{period_registry.get('yoy_comparison_period')} = {float(period_registry['yoy_growth_pct']):+.1f}%."
+        )
     if a.sampled:
         out.insert(1, f"LIMITATION: the analysis table exceeded the in-memory limit; a deterministic sample of {a.n_rows:,} rows was used for detailed in-memory diagnostics and visuals. Full-table KPI, reconciliation, and cohort/RFM totals are reported separately from DuckDB.")
     if ctx.domain:

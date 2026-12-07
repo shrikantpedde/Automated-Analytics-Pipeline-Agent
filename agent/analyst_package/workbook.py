@@ -546,7 +546,11 @@ def _trend(wb: Workbook, ctx: PackageContext) -> None:
             if item is not None:
                 s.loc[period, "value"] = item.get("value")
                 if "partial" in s.columns:
-                    s.loc[period, "partial"] = item.get("status") in {"partial", "incomplete"}
+                    s.loc[period, "partial"] = item.get("status") in {"partial", "incomplete", "sparse", "no_observations"}
+                if "mom_pct" in s.columns and item.get("mom_growth_pct") is not None:
+                    s.loc[period, "mom_pct"] = float(item["mom_growth_pct"]) / 100.0
+                if "yoy_pct" in s.columns and item.get("yoy_growth_pct") is not None:
+                    s.loc[period, "yoy_pct"] = float(item["yoy_growth_pct"]) / 100.0
     s.index = [str(p) for p in s.index]
     s.index.name = "period"
     s = s.rename(columns={"value": f"{label(f.metric)}", "records": "records", "avg_per_record": "avg_per_record", "mom_pct": "change_vs_prior", "yoy_pct": "change_vs_year_ago", "ma3": "moving_avg_3"})

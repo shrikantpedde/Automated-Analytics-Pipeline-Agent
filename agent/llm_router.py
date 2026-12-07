@@ -23,15 +23,11 @@ GROQ_MODEL_FALLBACKS = (
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
     "qwen/qwen3.8-27b",
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
 )
 GROQ_CHAT_MODEL_FALLBACKS = (
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
     "qwen/qwen3.8-27b",
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
 )
 GROQ_CHAT_MAX_COMPLETION_TOKENS = 800
 ASK_MAX_OUTPUT_TOKENS = 800
@@ -39,13 +35,9 @@ ASK_MAX_OUTPUT_TOKENS = 800
 PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
     "groq": GROQ_CHAT_MODEL_FALLBACKS,
     "gemini": ("gemini-3.8-flash", "gemini-3.5-flash-lite"),
-    "openrouter": (
-        "meta-llama/llama-3.3-70b-instruct:free",
-        "google/gemini-2.0-flash-exp:free",
-        "qwen/qwen-2.5-72b-instruct:free",
-    ),
+    "openrouter": ("openrouter/free",),
     "openai": ("gpt-4o-mini",),
-    "nvidia": (),  # Populated from NVIDIA's currently available model catalog.
+    "nvidia": ("nvidia/llama-3.3-nemotron-super-49b-v1",),
     "cloudflare": (
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         "@cf/meta/llama-3.1-8b-instruct-fast",
@@ -101,6 +93,7 @@ _PROVIDER_MODEL_FIELDS = {
     "gemini": ("GEMINI_MODELS", "gemini_models"),
     "openrouter": ("OPENROUTER_MODELS", "openrouter_models"),
     "openai": ("OPENAI_MODELS", "openai_models"),
+    "nvidia": ("NVIDIA_MODELS", "nvidia_models"),
 }
 _SUPPORTED_PROVIDER_ORDER = tuple(_PROVIDER_KEY_FIELDS)
 _PROVIDER_ORDER = ("groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai")
@@ -194,10 +187,6 @@ def provider_models(
     credential: ProviderCredential | None = None,
 ) -> tuple[str, ...]:
     """Return a provider's active pool before any optional custom model."""
-    if provider == "nvidia":
-        if credential is None:
-            return ()
-        return _discover_nvidia_chat_models(credential)
     env = os.environ if environ is None else environ
     env_names = {
         "groq": "GROQ_MODEL",
@@ -212,6 +201,8 @@ def provider_models(
     if provider == "groq":
         if "groq_model" in fields_set:
             preferred = str(getattr(settings, "groq_model", "") or "").strip()
+    elif provider == "nvidia":
+        preferred = preferred or str(getattr(settings, "nvidia_model", "") or "").strip()
     elif provider in {"openai", "gemini", "openrouter"} and "llm_model" in fields_set and settings.llm_provider == provider:
         preferred = str(settings.llm_model or "").strip()
     configured_env, configured_setting = _PROVIDER_MODEL_FIELDS.get(provider, ("", ""))
@@ -219,7 +210,9 @@ def provider_models(
     if configured:
         return tuple(configured)
     pool = PROVIDER_MODEL_POOLS[provider]
-    return tuple(dict.fromkeys([*pool, *([preferred] if preferred else [])]))
+    if provider == "nvidia" and not preferred and credential is not None:
+        return _discover_nvidia_chat_models(credential)
+    return tuple(dict.fromkeys([*([preferred] if preferred else []), *pool]))
 
 
 def _discover_nvidia_chat_models(credential: ProviderCredential) -> tuple[str, ...]:
@@ -334,16 +327,20 @@ def _provider_cooldown_policy(error: Exception, settings: Settings) -> tuple[flo
     status = _provider_status(error)
     message = str(error).casefold()
     if status == 429:
-        quota = any(term in message for term in ("tokens per day", "tpd", "daily", "quota", "resource exhausted"))
+        quota = any(term in message for term in (
+            "tokens per day", "tpd", "daily", "quota", "resource exhausted",
+            "insufficient_quota", "insufficient quota", "billing", "credit balance",
+            "payment required", "account limit", "hard limit",
+        ))
         configured_rate_cooldown = getattr(settings, "llm_rate_limit_cooldown_seconds", None)
         seconds = (
             settings.llm_cooldown_quota_seconds
-            if quota and any(term in message for term in ("tokens per day", "tpd", "daily", "quota"))
+            if quota
             else configured_rate_cooldown
             if configured_rate_cooldown is not None
             else settings.llm_cooldown_rate_limit_seconds
         )
-        return float(seconds), False
+        return float(seconds), quota
     if status in {401, 403}:
         return float(settings.llm_cooldown_auth_seconds), True
     if status in {404, 410}:
@@ -523,9 +520,20 @@ def _answer_text(raw: str) -> str:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError:
         return cleaned[:12000]
-    if isinstance(parsed, dict) and isinstance(parsed.get("answer"), str):
-        return parsed["answer"].strip()[:12000]
-    raise ValueError("The provider response JSON must contain a string `answer` field.")
+    if isinstance(parsed, dict):
+        for key in ("answer", "content", "text", "response", "output"):
+            value = parsed.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:12000]
+        choices = parsed.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            message = choices[0].get("message")
+            if isinstance(message, dict) and isinstance(message.get("content"), str):
+                return message["content"].strip()[:12000]
+        return cleaned[:12000]
+    if isinstance(parsed, str) and parsed.strip():
+        return parsed.strip()[:12000]
+    return cleaned[:12000]
 
 
 async def _groq_answer(
@@ -771,7 +779,9 @@ async def _ollama_sql(
     user_payload: dict[str, Any] = {"question": question, "query_context": query_context}
     if repair_error is not None:
         user_payload["repair"] = {"previous_sql": previous_sql, "exact_duckdb_error": repair_error}
-    model = settings.ollama_chat_model.strip() or "qwen2.5-coder"
+    model = settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+    base_url = settings.ollama_chat_base_url.rstrip("/")
+    await _require_ollama_model(base_url, model)
     payload = {
         "model": model,
         "messages": [
@@ -782,9 +792,9 @@ async def _ollama_sql(
         "format": "json",
         "options": {"temperature": 0, "num_ctx": 8192},
     }
-    timeout = httpx.Timeout(connect=2.0, read=30.0, write=10.0, pool=3.0)
+    timeout = httpx.Timeout(connect=0.25, read=30.0, write=10.0, pool=0.25)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(settings.ollama_chat_base_url.rstrip("/") + "/api/chat", json=payload)
+        response = await client.post(base_url + "/api/chat", json=payload)
     if response.is_error:
         raise httpx.HTTPStatusError(
             f"Ollama HTTP {response.status_code}: {response.reason_phrase}",
@@ -807,6 +817,26 @@ def _validated_sql_output(payload: dict[str, Any], model: str) -> _SQLGeneration
     if sql is not None and (not isinstance(sql, str) or not sql.strip()):
         raise ValueError("SQL-generation JSON must contain a SQL string or null.")
     return _SQLGenerationOutput(sql, model, _sql_generation_metadata(payload))
+
+
+async def _require_ollama_model(base_url: str, model_name: str) -> None:
+    """Skip local Ollama quickly when its server or configured model is unavailable."""
+    probe_timeout = httpx.Timeout(connect=0.25, read=1.5, write=1.0, pool=0.25)
+    try:
+        async with httpx.AsyncClient(timeout=probe_timeout) as client:
+            response = await client.get(base_url.rstrip("/") + "/api/tags")
+        response.raise_for_status()
+        body = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise OllamaUnavailable("Ollama is offline or its model list is unavailable.") from exc
+    if not isinstance(body, dict) or not isinstance(body.get("models"), list):
+        raise OllamaUnavailable("Ollama returned an invalid model list.")
+    available = {
+        str(item.get("name") or item.get("model") or "").strip().casefold()
+        for item in body["models"] if isinstance(item, dict)
+    }
+    if model_name.strip().casefold() not in available:
+        raise OllamaUnavailable(f"Configured Ollama model {model_name!r} is not installed.")
 
 
 def _http_provider_error(provider: str, response: httpx.Response) -> httpx.HTTPStatusError:
@@ -938,6 +968,11 @@ def _extract_sql_json(content: str) -> dict[str, Any]:
             continue
         if isinstance(parsed, dict) and "sql" in parsed:
             return parsed
+    direct_sql = re.search(r"(?im)^\s*(SELECT|WITH)\b", cleaned)
+    if direct_sql:
+        sql = cleaned[direct_sql.start():].strip()
+        if sql:
+            return {"sql": sql}
     raise ValueError("No valid SQL JSON object was found in the provider response.")
 
 
@@ -1096,24 +1131,10 @@ async def _generate_ollama_sql(
 
 
 async def _ollama_answer(question: str, context_json: str, settings: Settings) -> tuple[str, str]:
-    model_name = settings.ollama_chat_model.strip() or "qwen2.5-coder"
+    model_name = settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
     base_url = settings.ollama_chat_base_url.rstrip("/")
-    timeout = httpx.Timeout(connect=1.5, read=25.0, write=10.0, pool=3.0)
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            tags_response = await client.get(base_url + "/api/tags")
-            tags_response.raise_for_status()
-            tags_body = tags_response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise OllamaUnavailable("Ollama is offline or its model list is unavailable.") from exc
-    installed = {
-        str(item.get("name") or item.get("model") or "").strip()
-        for item in (tags_body.get("models", []) if isinstance(tags_body, dict) else [])
-        if isinstance(item, dict)
-    }
-    configured_base = model_name.split(":", 1)[0]
-    if not any(name == model_name or name.split(":", 1)[0] == configured_base for name in installed):
-        raise OllamaUnavailable(f"Ollama model {model_name!r} is not installed.")
+    await _require_ollama_model(base_url, model_name)
+    timeout = httpx.Timeout(connect=0.25, read=25.0, write=5.0, pool=0.25)
     payload = {
         "model": model_name,
         "messages": [
@@ -1935,6 +1956,16 @@ async def route_dataset_chat(
         except (TypeError, ValueError, json.JSONDecodeError):
             pass
     attempts: list[dict[str, Any]] = []
+    ollama_attempted = False
+    if allow_ollama and str(getattr(settings, "llm_provider", "")).casefold() == "ollama":
+        ollama_attempted = True
+        try:
+            answer, model = await _ollama_answer(question, context_json, settings)
+            return {"answer": answer, "provider": "ollama", "model": model}
+        except OllamaUnavailable as exc:
+            attempts.append({"provider": "ollama", "status_code": None, "reason": str(exc)[:200]})
+        except Exception as exc:
+            attempts.append({"provider": "ollama", "status_code": _provider_status(exc), "reason": str(exc)[:500]})
     candidates = provider_model_candidates(settings)
     for candidate in candidates:
         if skip_groq and candidate.provider == "groq":
@@ -2035,7 +2066,7 @@ async def route_dataset_chat(
             "reason": "No supported provider API keys are configured.",
         })
 
-    if allow_ollama:
+    if allow_ollama and not ollama_attempted:
         try:
             answer, model = await _ollama_answer(question, context_json, settings)
             return {"answer": answer, "provider": "ollama", "model": model}

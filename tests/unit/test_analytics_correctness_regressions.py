@@ -143,6 +143,34 @@ def test_csv_ingest_handles_quoted_newlines_and_ragged_rows(tmp_path: Path):
         ragged_connection.close()
 
 
+def test_html_dashboard_reuses_cube_embedded_in_structured_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from agent.analyst_package import dashboard_html
+
+    frame = pd.DataFrame({
+        "event_date": pd.date_range("2024-01-01", periods=6, freq="D"),
+        "team": ["A", "B"] * 3,
+        "revenue": [10.0, 20.0, 12.0, 22.0, 14.0, 24.0],
+    })
+    analysis = analyze(frame, hints={"metric": "revenue", "date": "event_date"})
+    context = PackageContext(
+        run_dir=tmp_path, run_id="cube-reuse", generated_at="2026-12-07T00:00:00Z",
+        input_files=["events.csv"], analysis=analysis, frame=frame,
+        safe_columns=list(frame.columns), source_row_count=len(frame),
+    )
+    original = dashboard_html.build_cube
+    calls = 0
+
+    def counted(current_context):
+        nonlocal calls
+        calls += 1
+        return original(current_context)
+
+    monkeypatch.setattr(dashboard_html, "build_cube", counted)
+    dashboard_html.build_dashboard_html(tmp_path / "dashboard.html", context)
+
+    assert calls == 1
+
+
 def _clean(con: duckdb.DuckDBPyConnection, raw: str = "raw") -> dict:
     return make_clean_table(con, raw, "clean")
 

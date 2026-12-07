@@ -4209,8 +4209,9 @@ def run_pipeline(
     LLM_CALLS = 0
     started = time.time()
 
-    from dotenv import load_dotenv
-    load_dotenv()
+    if os.environ.get("PYTHON_DOTENV_DISABLED") != "1":
+        from dotenv import load_dotenv
+        load_dotenv()
 
     input_dir = Path(input_dir).resolve()
     output_dir = Path(output_dir).resolve()
@@ -5725,6 +5726,7 @@ def run_pipeline(
                 min_retention=min_retention,
                 gate_status=analysis_status,
                 quality_status=quality_check_status,
+                use_ai=use_ai,
                 domain="Olist" if domain_analysis.get("detected") else "",
                 extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
                 strategic_insights=business_analysis.get("strategic_insights", []),

@@ -18,7 +18,12 @@ from agent.multi_pipeline import column_profile, register_sources
 from agent.methodology import numeric_correlation_analysis
 from agent.analyst_package.dashboard_html import _build_cube_duckdb
 from agent.analyst_package.qa_gate import _check_formula_integrity
-from agent.governance import enforce_iso_formats
+from agent.governance import detect_pii_columns, enforce_iso_formats, is_pii_column_name, pii_column_report
+from agent.analyst_package.engine import is_sensitive
+from agent.chat_context import build_pipeline_audit_evidence, execute_read_only_analytical_query, plan_deterministic_analytical_sql, validate_read_only_analytical_sql
+from agent.llm_router import _answer_text, _extract_sql_json
+from agent.analyst_package import _raw_source_status_counts
+from src.analytics_guardrails import detect_boundary_cutoffs
 
 
 def _strict_constant(value: str) -> None:
@@ -266,9 +271,202 @@ def test_disabled_dotenv_prevents_repository_env_file_loading(monkeypatch: pytes
     assert calls == [{"_env_file": None}]
 
 
+def test_pipeline_respects_disabled_dotenv_before_input_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.multi_pipeline import run_pipeline
+
+    def reject_dotenv(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("load_dotenv must not run when PYTHON_DOTENV_DISABLED=1")
+
+    monkeypatch.setattr("dotenv.load_dotenv", reject_dotenv)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    empty_input = tmp_path / "empty"
+    empty_input.mkdir()
+
+    with pytest.raises(ValueError, match="No supported data files"):
+        run_pipeline(empty_input, tmp_path / "output", use_ai=False)
+
+
 def test_strict_json_constant_guard_rejects_nonfinite_output() -> None:
     with pytest.raises(AssertionError, match="Non-standard JSON constant"):
         json.loads('{"value": NaN}', parse_constant=_strict_constant)
+
+
+def test_read_only_validator_accepts_fenced_cte_and_rejects_mutations() -> None:
+    statement = validate_read_only_analytical_sql(
+        "```sql\n-- a harmless preface\nWITH base AS (SELECT 2 AS n FROM active_dataset) SELECT n FROM base;\n```",
+        allowed_tables={"active_dataset"},
+    )
+    assert statement.strip().casefold().startswith("with base")
+    assert not statement.rstrip().endswith(";")
+
+    for unsafe in (
+        "SELECT 1; DROP TABLE active_dataset",
+        "WITH base AS (SELECT 1) DELETE FROM active_dataset",
+        "SELECT 1; -- second statement\nUPDATE active_dataset SET x=1",
+    ):
+        with pytest.raises(ValueError):
+            validate_read_only_analytical_sql(unsafe, allowed_tables={"active_dataset"})
+
+
+def test_provider_json_wrappers_preserve_valid_answer_and_plain_sql() -> None:
+    assert _answer_text('{"content":"Grounded response [E1]."}') == "Grounded response [E1]."
+    assert _answer_text("A normal text response [E1].") == "A normal text response [E1]."
+    assert _extract_sql_json("WITH base AS (SELECT 1 AS n) SELECT n FROM base") == {
+        "sql": "WITH base AS (SELECT 1 AS n) SELECT n FROM base",
+    }
+
+
+def test_monthly_artifact_audit_evidence_initializes_before_optional_facts(tmp_path: Path) -> None:
+    (tmp_path / "monthly_revenue.csv").write_text(
+        "revenue_month,gmv,orders,period_status,excluded_from_growth\n"
+        "2024-01,10,1,Complete,False\n",
+        encoding="utf-8",
+    )
+
+    evidence = build_pipeline_audit_evidence(tmp_path)
+
+    assert any(item["label"] == "Verified monthly revenue with complete-period peak and cutoff flags" for item in evidence)
+
+
+def test_ollama_env_aliases_and_openai_compatible_base_url() -> None:
+    settings = Settings(
+        _env_file=None,
+        OLLAMA_BASE_URL="http://127.0.0.1:11435",
+        OLLAMA_MODEL="qwen2.5-coder:7b",
+    )
+
+    assert settings.ollama_chat_base_url == "http://127.0.0.1:11435"
+    assert settings.ollama_chat_model == "qwen2.5-coder:7b"
+
+    from agent.llm import OpenAICompatibleProvider
+
+    provider = OpenAICompatibleProvider(settings.model_copy(update={"llm_provider": "ollama"}))
+    assert str(provider.client.base_url).rstrip("/") == "http://127.0.0.1:11435/v1"
+
+
+def test_raw_cancel_rate_counts_original_status_population(tmp_path: Path) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "events.csv").write_text(
+        "order_id,order_status\n001,canceled\n002,delivered\n003,unavailable\n",
+        encoding="utf-8",
+        newline="",
+    )
+    (raw / "status_without_key.csv").write_text(
+        "order_status,amount\ncanceled,1\ndelivered,2\nunavailable,3\n",
+        encoding="utf-8",
+        newline="",
+    )
+
+    counts = _raw_source_status_counts(tmp_path, "order_status", "order_id")
+
+    assert counts == {"total": 3, "cancelled_or_unavailable": 2}
+
+
+def test_privacy_classifies_customer_identifiers_but_keeps_join_keys_and_geography() -> None:
+    frame = pd.DataFrame({
+        "order_id": ["order-a"],
+        "seller_id": ["seller-a"],
+        "customer_id": ["customer-a"],
+        "customer_unique_id": ["customer-b"],
+        "customer_city": ["Recife"],
+        "geolocation_city": ["Recife"],
+    })
+
+    found = {item["column"] for item in pii_column_report(frame)}
+
+    assert is_pii_column_name("customer_id")
+    assert is_pii_column_name("customer_unique_id")
+    assert not is_pii_column_name("order_id")
+    assert not is_pii_column_name("seller_id")
+    assert not is_pii_column_name("customer_city")
+    assert not is_pii_column_name("geolocation_city")
+    assert found == {"customer_id", "customer_unique_id"}
+
+
+def test_sparse_ramp_up_flags_low_months_after_a_single_recovery_month() -> None:
+    periods = [f"2016-{month:02d}" for month in range(9, 13)] + [f"2017-{month:02d}" for month in range(1, 7)]
+    volumes = [2, 290, 0, 1, 787, 1718, 2617, 2377, 4000, 5000]
+
+    flags, reasons = detect_boundary_cutoffs(
+        periods, volumes, threshold=0.15, baseline_periods=6,
+        baseline_median=True, trailing_only=False,
+    )
+
+    assert flags[:4] == [True, False, True, True]
+    assert "Volume 0" in reasons[2]
+    assert "Volume 1" in reasons[3]
+
+
+def test_multitable_category_plan_normalizes_keys_and_prevents_lookup_fanout(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    sources = {
+        "active_dataset": run_dir / "master_analytics.parquet",
+        "master_analytics": run_dir / "master_analytics.parquet",
+        "olist_order_items_dataset": run_dir / "cleaned_olist_order_items_dataset.parquet",
+        "olist_products_dataset": run_dir / "cleaned_olist_products_dataset.parquet",
+        "product_category_name_translation": run_dir / "cleaned_product_category_name_translation.parquet",
+    }
+    connection = duckdb.connect()
+    try:
+        connection.execute(
+            "CREATE TABLE items (product_id INTEGER, price DOUBLE, order_item_id INTEGER, order_id VARCHAR)"
+        )
+        connection.execute("INSERT INTO items VALUES (123,10,1,'o1'),(123,15,2,'o2'),(456,8,1,'o3')")
+        connection.execute(
+            "CREATE TABLE products (product_id VARCHAR, product_category_name VARCHAR, product_photos_qty INTEGER)"
+        )
+        connection.execute("INSERT INTO products VALUES ('00123','cat-a',1),('123','cat-a',2),('00456','cat-b',1)")
+        connection.execute(
+            "CREATE TABLE translations (product_category_name VARCHAR, product_category_name_english VARCHAR)"
+        )
+        connection.execute(
+            "INSERT INTO translations VALUES ('cat-a','Category A'),('cat-a','Category A duplicate'),('cat-b','Category B')"
+        )
+        for table, path in (("items", sources["active_dataset"]), ("items", sources["olist_order_items_dataset"]),
+                            ("products", sources["olist_products_dataset"]), ("translations", sources["product_category_name_translation"])):
+            connection.execute(f"COPY {table} TO '{path.as_posix()}' (FORMAT PARQUET)")
+        connection.execute("CREATE TABLE master AS SELECT product_id, price AS gmv FROM items")
+        connection.execute(f"COPY master TO '{sources['master_analytics'].as_posix()}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+
+    tables = [
+        {"name": "active_dataset", "columns": [{"name": "gmv", "type": "DOUBLE"}]},
+        {"name": "olist_order_items_dataset", "role": "fact", "grain": "order item", "columns": [
+            {"name": "product_id", "type": "INTEGER"}, {"name": "price", "type": "DOUBLE"},
+            {"name": "order_item_id", "type": "INTEGER"}, {"name": "order_id", "type": "VARCHAR"},
+        ]},
+        {"name": "olist_products_dataset", "role": "dimension", "columns": [
+            {"name": "product_id", "type": "VARCHAR"}, {"name": "product_category_name", "type": "VARCHAR"},
+            {"name": "product_photos_qty", "type": "INTEGER"},
+        ]},
+        {"name": "product_category_name_translation", "role": "dimension", "columns": [
+            {"name": "product_category_name", "type": "VARCHAR"},
+            {"name": "product_category_name_english", "type": "VARCHAR"},
+        ]},
+    ]
+    relationships = [
+        {"fromTable": "olist_order_items_dataset", "fromColumn": "product_id", "toTable": "olist_products_dataset", "toColumn": "product_id", "cardinality": "many-to-one", "preaggregationMode": "deduplicate", "join_allowed": True},
+        {"fromTable": "olist_products_dataset", "fromColumn": "product_category_name", "toTable": "product_category_name_translation", "toColumn": "product_category_name", "cardinality": "many-to-one", "preaggregationMode": "deduplicate", "join_allowed": True},
+    ]
+    compact = {"query_schema": {"tables": tables, "relationships": relationships}}
+    plan = plan_deterministic_analytical_sql(
+        "What are the top 10 product categories in English by total item revenue and units sold?",
+        [column | {"table": table["name"]} for table in tables for column in table["columns"]],
+        compact_context=compact,
+    )
+
+    assert plan is not None and plan["intent"] == "top_n"
+    assert 'FROM "olist_order_items_dataset" f' in plan["sql"]
+    assert 'f."price"' in plan["sql"]
+    assert 'f."product_photos_qty"' not in plan["sql"]
+    validated = validate_read_only_analytical_sql(plan["sql"], allowed_tables=set(sources))
+    result = execute_read_only_analytical_query(sources, validated, table_schemas=tables)
+    assert result["rows"][0]["Total Item Revenue"] == 25.0
+    assert result["rows"][0]["Units Sold"] == 2
+    assert result["rows"][0]["Product Category Name English"] == "Category A"
 
 
 def test_dashboard_cube_period_arrays_ignore_registry_dates_absent_from_source(tmp_path: Path) -> None:
@@ -327,3 +525,22 @@ def test_temporal_normalization_handles_mixed_epochs_and_keeps_ambiguous_dates()
         "2024-12-31T00:00:00Z", "2024-12-31T00:00:00Z",
     ]
     assert result["event_timestamp"].iloc[6] == "01/02/2025"
+
+
+def test_presentation_rounds_metrics_and_does_not_extract_iso_date_fragments() -> None:
+    from pptx import Presentation
+    from agent.analyst_package.deck import _slide_text, _write_speaker_notes
+
+    assert _slide_text("Revenue 121689.5067 (2018-08)") == "Revenue 121,689.51 (2018-08)"
+
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    slide.shapes.add_textbox(0, 0, 100, 100).text = "Trend 2018-08"
+    slide.shapes.add_textbox(0, 100, 100, 100).text = "2018-08 revenue was 121,689.51; through 2026-12-07."
+    _write_speaker_notes(presentation, SimpleNamespace(audit_lines=lambda: []))
+
+    notes = slide.notes_slide.notes_text_frame.text
+    quoted = notes.split("Numbers to quote: ", 1)[-1].split(".\n", 1)[0]
+    assert "2018" not in quoted and "2026" not in quoted
+    assert "-08" not in quoted and "-12" not in quoted
+    assert "121,689.51" in quoted

@@ -70,7 +70,7 @@ def test_groq_advances_through_configured_model_fallbacks_on_404(monkeypatch):
 
     assert attempted == list(GROQ_CHAT_MODEL_FALLBACKS)
     assert result["provider"] == "groq"
-    assert result["model"] == "llama-3.1-8b-instant"
+    assert result["model"] == GROQ_CHAT_MODEL_FALLBACKS[-1]
 
 
 @pytest.mark.parametrize("question", [
@@ -266,17 +266,6 @@ def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
     monkeypatch.setenv("CLOUDFLARE_API_KEYS", "cloudflare-key-one")
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "cf-account-one")
 
-    class ModelResponse:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"data": [
-                {"id": "nvidia/chat-model-one", "capabilities": ["chat"]},
-                {"id": "nvidia/chat-model-two", "capabilities": ["chat"]},
-                {"id": "nvidia/embed-model", "capabilities": ["embedding"]},
-            ]}
-
     model_requests = []
 
     def discover_models(url, **kwargs):
@@ -291,18 +280,15 @@ def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
         nvidia_api_key="", cloudflare_api_key="", cloudflare_account_id="",
     )
     candidates = router.provider_model_candidates(settings)
-    assert [(item.provider, item.model) for item in candidates[:3]] == [
-        ("nvidia", "nvidia/chat-model-one"),
-        ("nvidia", "nvidia/chat-model-two"),
+    assert [(item.provider, item.model) for item in candidates[:2]] == [
+        ("nvidia", "nvidia/llama-3.3-nemotron-super-49b-v1"),
         ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
     ]
-    assert candidates[2].base_url == (
+    assert candidates[1].base_url == (
         "https://api.cloudflare.com/client/v4/accounts/cf-account-one/ai/v1"
     )
     router.provider_model_candidates(settings)
-    assert model_requests == [
-        ("https://integrate.api.nvidia.com/v1/models", "Bearer nvidia-key-one"),
-    ]
+    assert model_requests == []
 
     attempted: list[tuple[str, str]] = []
 
@@ -319,8 +305,7 @@ def test_nvidia_and_cloudflare_candidates_rotate_after_429(monkeypatch):
     ))
 
     assert attempted == [
-        ("nvidia", "nvidia/chat-model-one"),
-        ("nvidia", "nvidia/chat-model-two"),
+        ("nvidia", "nvidia/llama-3.3-nemotron-super-49b-v1"),
         ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
     ]
     assert result["provider"] == "cloudflare"
@@ -433,14 +418,13 @@ def test_provider_pools_use_requested_current_model_order():
     assert PROVIDER_MODEL_POOLS["gemini"] == ("gemini-3.8-flash", "gemini-3.5-flash-lite")
     assert PROVIDER_MODEL_POOLS["groq"] == (
         "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b",
-        "llama-3.3-70b-versatile", "llama-3.1-8b-instant",
     )
     assert PROVIDER_MODEL_POOLS["cloudflare"] == (
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast",
     )
 
 
-def test_nvidia_model_discovery_failure_is_silent_and_temporarily_cached(monkeypatch, caplog):
+def test_nvidia_default_model_avoids_catalog_request(monkeypatch, caplog):
     import agent.llm_router as router
 
     monkeypatch.setenv("NVIDIA_API_KEYS", "nvidia-key-one")
@@ -460,8 +444,9 @@ def test_nvidia_model_discovery_failure_is_silent_and_temporarily_cached(monkeyp
         first = router.provider_model_candidates(settings)
         second = router.provider_model_candidates(settings)
 
-    assert first == second == []
-    assert calls == [True]
+    assert first == second
+    assert first[0].model == "nvidia/llama-3.3-nemotron-super-49b-v1"
+    assert calls == []
     assert not caplog.records
 
 

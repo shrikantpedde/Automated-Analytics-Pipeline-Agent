@@ -50,4 +50,4 @@ def test_pii_detection_requires_explicit_identity_name_or_at_sign():
         "age": [42],
     })
 
-    assert detect_pii_columns(frame) == ["email_address", "telephone"]
+    assert detect_pii_columns(frame) == ["email_address", "telephone", "customer_id"]

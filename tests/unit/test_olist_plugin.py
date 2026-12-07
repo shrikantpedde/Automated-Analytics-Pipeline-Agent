@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+import duckdb
+from pathlib import Path
 
-from agent.domains.olist_plugin import _top20_category_gmv_share
+from agent.domains.olist_plugin import OlistPlugin, _top20_category_gmv_share
 
 
 def test_top20_category_share_uses_category_rows_only():
@@ -61,3 +63,62 @@ def test_domain_kpi_cards_have_dataset_values_and_clear_units():
     assert by_key["olist_delivery_sla_breach_rate"]["display"] == "8.1%"
     assert by_key["olist_average_delivery_days"]["display"] == "12.5 days"
     assert by_key["olist_top_20pct_category_gmv_share"]["display"] == "76.3%"
+
+
+def test_olist_monthly_sparse_ramp_up_and_missing_freight_are_safe(tmp_path: Path):
+    import csv
+
+    volumes = [2, 290, 0, 1, 787, 1718, 2617, 2377, 4000, 5000, 4500, 5200, 4700, 5600, 6200, 7000]
+    months = [pd.Period("2016-09", "M") + index for index in range(len(volumes))]
+    orders, items, customers = [], [], []
+    order_number = 0
+    for month, count in zip(months, volumes):
+        for _ in range(count):
+            order_number += 1
+            order_id = f"o{order_number}"
+            customer_id = f"c{order_number}"
+            orders.append({
+                "order_id": order_id,
+                "customer_id": customer_id,
+                "order_status": "delivered",
+                "order_purchase_timestamp": month.start_time + pd.Timedelta(days=9),
+                "order_delivered_customer_date": month.start_time + pd.Timedelta(days=14),
+                "order_estimated_delivery_date": month.start_time + pd.Timedelta(days=14),
+            })
+            # A missing optional freight column must not make otherwise valid item data fail.
+            items.append({"order_id": order_id, "price": 10.90, "product_id": "p1"})
+            customers.append({"customer_id": customer_id, "customer_unique_id": customer_id})
+
+    connection = duckdb.connect(":memory:")
+    try:
+        for table_name, records in (("orders", orders), ("items", items), ("customers", customers)):
+            connection.register("incoming_frame", pd.DataFrame(records))
+            connection.execute(f"CREATE TABLE {table_name} AS SELECT * FROM incoming_frame")
+            connection.unregister("incoming_frame")
+        clean_tables = {
+            "olist_orders_dataset": "orders",
+            "olist_order_items_dataset": "items",
+            "olist_customers_dataset": "customers",
+        }
+        profiles = {
+            logical_name: {"columns": [{"name": row[0], "type": row[1]} for row in connection.execute(f"DESCRIBE {table_name}").fetchall()]}
+            for logical_name, table_name in clean_tables.items()
+        }
+        semantic_profiles = {"olist_order_items_dataset": {"columns": [
+            {"name": "price", "unit": "currency:BRL", "numeric_parse_rate": 1.0},
+        ]}}
+
+        result = OlistPlugin().analyze(
+            connection, clean_tables, profiles, tmp_path, semantic_profiles=semantic_profiles,
+        )
+    finally:
+        connection.close()
+
+    assert result["detected"] is True
+    with (tmp_path / "monthly_revenue.csv").open(encoding="utf-8-sig", newline="") as handle:
+        monthly = {row["revenue_month"]: row for row in csv.DictReader(handle)}
+    assert monthly["2016-11"]["period_status"] == "Sparse / Cutoff Period"
+    assert monthly["2016-12"]["period_status"] == "Sparse / Cutoff Period"
+    assert monthly["2016-12"]["excluded_from_growth"] == "True"
+    assert monthly["2017-01"]["mom_growth_pct"] == ""
+    assert monthly["2017-12"]["yoy_growth_pct"] == ""

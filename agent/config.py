@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import AliasChoices, Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -168,6 +168,8 @@ class Settings(BaseSettings):
     nvidia_api_key_2: str = ""
     nvidia_api_key_3: str = ""
     nvidia_api_keys: str = ""
+    nvidia_models: str = ""
+    nvidia_model: str = "nvidia/llama-3.3-nemotron-super-49b-v1"
     cloudflare_account_id: str = ""
     cloudflare_api_key: str = ""
     cloudflare_api_key_1: str = ""
@@ -189,8 +191,14 @@ class Settings(BaseSettings):
     groq_models: str = ""
     groq_model: str = Field(default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), validate_default=True)
     groq_base_url: str = "https://api.groq.com/openai/v1"
-    ollama_chat_base_url: str = "http://127.0.0.1:11434"
-    ollama_chat_model: str = "qwen2.5-coder"
+    ollama_chat_base_url: str = Field(
+        default="http://localhost:11434",
+        validation_alias=AliasChoices("OLLAMA_BASE_URL", "OLLAMA_CHAT_BASE_URL"),
+    )
+    ollama_chat_model: str = Field(
+        default="qwen2.5-coder:7b",
+        validation_alias=AliasChoices("OLLAMA_MODEL", "OLLAMA_CHAT_MODEL"),
+    )
 
     # File Processing
     large_file_threshold_mb: int = Field(default=64, ge=1)

@@ -271,7 +271,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     latest_period: str | None = None
     complete_periods = [
         period for period in registered_periods
-        if str(period.get("status") or "complete").casefold() not in {"partial", "incomplete"}
+        if str(period.get("status") or "complete").casefold() not in {"partial", "incomplete", "sparse", "no_observations"}
     ]
     if complete_periods:
         latest = complete_periods[-1]

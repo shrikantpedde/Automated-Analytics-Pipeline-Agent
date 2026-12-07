@@ -668,7 +668,7 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             continue
         difference = row.get("difference")
         status = str(row.get("status", "")).upper()
-        if status == "FAIL" or (status != "INFO" and
+        if status == "FAIL" or (status not in {"INFO", "PASS"} and
             isinstance(difference, (int, float)) and abs(float(difference)) >= 0.01
         ):
             issues.append(
@@ -683,7 +683,7 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             for row in recon.to_dict(orient="records"):
                 difference = pd.to_numeric(row.get("difference"), errors="coerce")
                 status = str(row.get("status", "")).upper()
-                if status == "FAIL" or (status != "INFO" and
+                if status == "FAIL" or (status not in {"INFO", "PASS"} and
                     pd.notna(difference) and abs(float(difference)) >= 0.01
                 ):
                     message = (

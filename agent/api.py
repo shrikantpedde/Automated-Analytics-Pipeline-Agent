@@ -803,7 +803,7 @@ def _ask_dataset_sources(run_dir: Path) -> dict[str, Path]:
     if primary is None:
         return {}
     root = run_dir.resolve()
-    sources: dict[str, Path] = {"active_dataset": primary}
+    sources: dict[str, Path] = {"active_dataset": primary, "master_analytics": primary}
     used = {str(primary).casefold()}
     candidates = sorted(
         (
@@ -817,25 +817,28 @@ def _ask_dataset_sources(run_dir: Path) -> dict[str, Path]:
         ),
         key=lambda path: path.as_posix().casefold(),
     )
-    aliases: set[str] = {"active_dataset"}
+    aliases: set[str] = {"active_dataset", "master_analytics"}
     for path in candidates:
         resolved = path.resolve()
         if root not in resolved.parents or str(resolved).casefold() in used:
             continue
-        stem = path.stem.casefold()
+        original_stem = path.stem
+        stem = original_stem.casefold()
         for prefix in ("cleaned_", "staged_", "fact_", "dim_"):
             if stem.startswith(prefix):
                 stem = stem[len(prefix):]
                 break
-        alias = re.sub(r"[^A-Za-z0-9_]+", "_", stem).strip("_") or "table"
-        if not alias[0].isalpha() and alias[0] != "_":
-            alias = "table_" + alias
-        base, suffix = alias, 2
-        while alias.casefold() in aliases:
-            alias = f"{base}_{suffix}"
-            suffix += 1
-        aliases.add(alias.casefold())
-        sources[alias] = resolved
+        exact_alias = re.sub(r"[^A-Za-z0-9_]+", "_", original_stem).strip("_") or "table"
+        normalized_alias = re.sub(r"[^A-Za-z0-9_]+", "_", stem).strip("_") or "table"
+        for alias in dict.fromkeys((exact_alias, normalized_alias)):
+            if not alias[0].isalpha() and alias[0] != "_":
+                alias = "table_" + alias
+            base, suffix = alias, 2
+            while alias.casefold() in aliases:
+                alias = f"{base}_{suffix}"
+                suffix += 1
+            aliases.add(alias.casefold())
+            sources[alias] = resolved
         used.add(str(resolved).casefold())
     return sources
 
@@ -1039,6 +1042,20 @@ def _ask_missing_metric(question: str, columns: list[dict[str, str]]) -> str | N
         )
         if not supported:
             return "marketing spend"
+    acquisition_intent = bool(re.search(
+        r"\b(?:cac|customer acquisition cost|marketing roi|return on (?:ad spend|marketing investment)|roas|ad impressions?|impressions?)\b",
+        folded,
+    ))
+    if acquisition_intent:
+        has_acquisition_spend = any(
+            re.search(r"\b(?:marketing|advertising|ads?|acquisition)\b", name)
+            and re.search(r"\b(?:spend|cost|expense|budget|investment)\b", name)
+            for name in names
+        )
+        if not has_acquisition_spend:
+            return "marketing or customer-acquisition spend"
+        if re.search(r"\b(?:impressions?)\b", folded) and not any("impression" in name for name in names):
+            return "ad impressions"
     return None
 
 
@@ -1048,6 +1065,12 @@ def _ask_out_of_schema_answer(metric: str, columns: list[dict[str, str]]) -> str
         available += f", and {len(columns) - 20} more"
     if not available:
         available = "no user-visible columns"
+    if re.search(r"marketing|acquisition|\bcac\b|\broas\b|impressions?", metric, re.I):
+        return (
+            "This dataset does not contain marketing or customer-acquisition spend data, so CAC, marketing ROI, and ROAS "
+            "cannot be calculated from it. Payment method fields describe tender type, not marketing channel or spend. "
+            f"Available columns include {available}."
+        )
     return (
         f"The active dataset is missing {metric}, so I cannot calculate this request. "
         f"Available columns include {available}."
@@ -1084,13 +1107,29 @@ def _ask_query_context(
                     "type": str(column.get("type") or "UNKNOWN"),
                     "unit": _column_unit_class(str(column["name"]), str(column.get("type") or "")),
                 })
-        tables.append({"name": str(table.get("name") or ""), "columns": table_columns})
+        tables.append({
+            "name": str(table.get("name") or ""),
+            "role": str(table.get("role") or ""),
+            "grain": table.get("grain"),
+            "row_count": table.get("row_count"),
+            "join_keys": table.get("join_keys", []),
+            "columns": table_columns,
+        })
     model_schema = context_data.get("model_schema", {}) if isinstance(context_data, dict) else {}
     relationships = model_schema.get("relationships", []) if isinstance(model_schema, dict) else []
+    if isinstance(query_schema.get("relationships"), list):
+        relationships = query_schema["relationships"]
     verified_joins = [
         relationship for relationship in relationships
         if isinstance(relationship, dict)
-        and (relationship.get("join_allowed") is True or relationship.get("usedInMasterTable") is True)
+        and (
+            relationship.get("join_allowed") is True
+            or relationship.get("usedInMasterTable") is True
+            or (
+                str(relationship.get("cardinality") or "").casefold() in {"many-to-one", "one-to-one"}
+                and str(relationship.get("preaggregationMode") or "").casefold() in {"", "deduplicate"}
+            )
+        )
     ][:24]
     payload = {
         "run_id": run_id,
@@ -3620,10 +3659,11 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
     settings = load_settings(PROJECT_ROOT / ".env")
     configuration_error = llm_configuration_error(settings)
     groq_offline_fallback = settings.llm_provider == "groq" and not settings.groq_api_key.strip()
-    if configuration_error and not groq_offline_fallback:
-        return _ask_error(503, "llm_not_configured", configuration_error)
+    offline_deterministic_fallback = bool(configuration_error and not groq_offline_fallback)
     dataset_path = _ask_dataset_path(run_dir)
     if dataset_path is None:
+        if offline_deterministic_fallback:
+            return _ask_error(503, "llm_not_configured", configuration_error)
         return _ask_error(409, "analytics_data_missing", "This run has no cleaned Parquet or CSV analytics table. Start a new analysis before using Ask AI.")
     dataset_sources = _ask_dataset_sources(run_dir)
     try:
@@ -3657,6 +3697,83 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             "label": "Observed partial-period coverage",
             "facts": {"coverage_notes": coverage_notes},
         })
+
+    if offline_deterministic_fallback:
+        metadata_fingerprint = _metadata_fingerprint(run_dir)
+        compact_context = _cached_ask_dataset_context(
+            *_ask_cache_scope(run_dir),
+            str(run_dir),
+            str(dataset_path),
+            _parquet_fingerprint(dataset_path),
+            metadata_fingerprint,
+            "_agent_" in question.casefold(),
+            tuple(
+                (name, str(path), _parquet_fingerprint(path))
+                for name, path in dataset_sources.items()
+                if name != "active_dataset"
+            ),
+        )
+        compact_context = copy.deepcopy(compact_context)
+        compact_context.setdefault("context", {})["run_id"] = run_dir.name
+        columns = _ask_schema_columns(compact_context)
+        unsupported_metric = _ask_missing_metric(question, columns)
+        if unsupported_metric:
+            return {
+                "answer": _ask_out_of_schema_answer(unsupported_metric, columns),
+                "provider": "schema-validation", "model": None, "citations": [],
+                "run_id": run_dir.name, "session_id": run_dir.name,
+                "evidence": evidence.get("evidence", []), "charts": [], "insights": [], "error": None,
+            }
+        query_result = _enrich_entity_labels(
+            run_dir,
+            _ask_live_query(
+                question,
+                run_dir.name,
+                dataset_sources if len(dataset_sources) > 1 else dataset_path,
+                compact_context,
+                evidence,
+                settings,
+            ),
+        )
+        query_result = _prepare_top_n_query_result(question, query_result)
+        if query_result and query_result.get("status") == "ok":
+            query_result = filter_internal_agent_columns(
+                query_result,
+                include_internal="_agent_" in question.casefold(),
+            )
+            plan_meta = query_result.get("plan") if isinstance(query_result.get("plan"), dict) else {}
+            live_facts: dict[str, Any] = {
+                "columns": query_result.get("columns", []),
+                "rows": query_result.get("rows", []),
+                "truncated": query_result.get("truncated", False),
+            }
+            if plan_meta:
+                live_facts.update({
+                    "intent": plan_meta.get("intent"), "title": plan_meta.get("title"),
+                    "unit_hint": plan_meta.get("unit_hint"),
+                    "unit_hints": plan_meta.get("unit_hints"),
+                    "source_columns": plan_meta.get("source_columns"),
+                    "primary_metric_column": plan_meta.get("primary_metric_column"),
+                })
+            if query_result.get("top_n_summary"):
+                live_facts["top_n_summary"] = query_result["top_n_summary"]
+            evidence_id = f"E{len(evidence.get('evidence', [])) + 1}"
+            evidence.setdefault("evidence", []).append({
+                "id": evidence_id,
+                "label": "Live DuckDB analytical query result",
+                "facts": live_facts,
+            })
+            fallback = _deterministic_chat_fallback(
+                run_dir.name,
+                evidence,
+                reason="No language model is configured; using a verified live DuckDB result.",
+                question=question,
+            )
+            fallback["answer"] = _ask_result_fallback(query_result, evidence_id)
+            fallback["citations"] = [evidence_id]
+            fallback["evidence"] = evidence["evidence"]
+            return fallback
+        return _ask_error(503, "llm_not_configured", configuration_error)
 
     if settings.llm_provider == "groq":
         query_result: dict[str, Any] | None = None

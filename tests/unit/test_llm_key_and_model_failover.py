@@ -139,7 +139,7 @@ def test_provider_error_text_maps_to_failover_status(message: str, expected_stat
     assert _provider_status(RuntimeError(message)) == expected_status
 
 
-def test_sql_quota_failure_cools_only_key_model_and_tries_next_model(monkeypatch: pytest.MonkeyPatch):
+def test_sql_quota_failure_cools_provider_key_and_fails_over_without_same_key_retry(monkeypatch: pytest.MonkeyPatch):
     import agent.llm_router as router
 
     settings = Settings(
@@ -156,13 +156,13 @@ def test_sql_quota_failure_cools_only_key_model_and_tries_next_model(monkeypatch
         return "SELECT COUNT(*) AS record_count FROM active_dataset", str(model)
 
     monkeypatch.setattr(router, "_groq_sql", fake_sql)
-    result = asyncio.run(router.generate_readonly_sql("Count rows", "{}", settings))
+    with pytest.raises(router.ChatProviderError):
+        asyncio.run(router.generate_readonly_sql("Count rows", "{}", settings))
     candidates = provider_model_candidates(settings, environ={})
 
-    assert attempted_models == ["primary", "secondary"]
-    assert result["model"] == "secondary"
+    assert attempted_models == ["primary"]
     assert provider_model_cooling(candidates[0])
-    assert not provider_model_cooling(candidates[1])
+    assert provider_model_cooling(candidates[1])
 
 
 @pytest.mark.parametrize("status_code", [401, 403])

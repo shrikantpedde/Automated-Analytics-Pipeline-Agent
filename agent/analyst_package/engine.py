@@ -54,6 +54,13 @@ def compact(name: str) -> str:
 
 def is_sensitive(name: str) -> bool:
     c = compact(name)
+    normalized = snake(name)
+    if normalized in {"customer_city", "geolocation_city"}:
+        return False
+    if normalized in {"customer_id", "customer_unique_id"}:
+        return True
+    if normalized == "city":
+        return True
     return any(token in c for token in SENSITIVE_TOKENS)
 
 
@@ -442,14 +449,17 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     ts.index.name = "period"
     # partial first / last period: compare observed day coverage with the calendar period
     ts["partial"] = False
+    ts["calendar_partial"] = False
     ts["cutoff_reason"] = ""
     if grain == "M":
         last = ts.index[-1]
         if hi.day < last.days_in_month - 2:
             ts.loc[last, "partial"] = True
+            ts.loc[last, "calendar_partial"] = True
             ts.loc[last, "cutoff_reason"] = "Last calendar month does not cover the full month."
         if lo.day > 3 and len(ts) > 1:
             ts.loc[ts.index[0], "partial"] = True
+            ts.loc[ts.index[0], "calendar_partial"] = True
             ts.loc[ts.index[0], "cutoff_reason"] = "First calendar month does not cover the full month."
     elif grain == "W":
         if (hi - ts.index[-1].start_time).days < 5:
@@ -457,7 +467,7 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
             ts.loc[ts.index[-1], "cutoff_reason"] = "Last observed week is incomplete."
     volume_flags, volume_reasons = detect_boundary_cutoffs(
         ts.index.astype(str), ts["records"].tolist(), threshold=0.15,
-        baseline_periods=6, baseline_median=True, trailing_only=True,
+        baseline_periods=6, baseline_median=True, trailing_only=False,
     )
     for period, flagged, reason in zip(ts.index, volume_flags, volume_reasons):
         if flagged:
@@ -470,7 +480,12 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     ts.loc[no_observations, "cutoff_reason"] = ts.loc[no_observations, "cutoff_reason"].astype(str).where(
         ts.loc[no_observations, "cutoff_reason"].astype(str).str.len().gt(0), "No source rows were recorded in this period."
     )
-    ts["period_status"] = np.where(ts["partial"], "Incomplete / Cutoff Period", np.where(no_observations, "No observations", "Complete"))
+    sparse = ts["cutoff_reason"].astype(str).str.contains(r"Volume |No source rows", regex=True)
+    ts["period_status"] = np.where(
+        ts["partial"] & sparse & ~ts["calendar_partial"],
+        "Sparse / Cutoff Period",
+        np.where(ts["partial"], "Incomplete / Cutoff Period", np.where(no_observations, "No observations", "Complete")),
+    )
     ts["excluded_from_growth"] = ts["partial"] | no_observations
     ts["excluded_from_anomaly"] = ts["partial"] | no_observations
     eligible = ~ts["excluded_from_growth"]
@@ -1686,6 +1701,7 @@ def analyze(
     sampled: bool = False,
     semantic_profile: dict[str, Any] | None = None,
     metric_verification: dict[str, Any] | None = None,
+    raw_status_counts: dict[str, int] | None = None,
 ) -> Analysis:
     f, df = detect_fields(df, hints, semantic_profile=semantic_profile, metric_verification=metric_verification)
     n = len(df)
@@ -1833,10 +1849,18 @@ def analyze(
         status_cols = [c for c in df.columns if "status" in str(c).casefold() or "state" in str(c).casefold()]
         if status_cols:
             status_col = status_cols[0]
-            canceled = df[status_col].astype(str).str.casefold().isin(["canceled", "cancelled", "unavailable", "returned", "refunded"])
-            cancel_rate = float(canceled.mean()) if len(df) else 0.0
+            raw_counts = raw_status_counts or {}
+            canceled_count = int(raw_counts.get("cancelled_or_unavailable", -1))
+            raw_total = int(raw_counts.get("total", -1))
+            if canceled_count >= 0 and raw_total > 0:
+                cancel_rate = canceled_count / raw_total
+                cancel_formula = f"COUNT(*) FILTER (WHERE {status_col} IN ('canceled','cancelled','unavailable')) / COUNT(*) on raw source population ({canceled_count:,}/{raw_total:,})"
+            else:
+                canceled = df[status_col].astype("string").str.strip().str.casefold().isin(["canceled", "cancelled", "unavailable"])
+                cancel_rate = float(canceled.mean()) if len(df) else 0.0
+                cancel_formula = f"COUNT(*) FILTER (WHERE {status_col} IN ('canceled','cancelled','unavailable')) / COUNT(*)"
             kpis.append(_kpi("cancel_rate", "Cancel/Unavailable Rate", cancel_rate, fmt_pct(cancel_rate),
-                             f"Proportion of {f.order} marked as canceled/unavailable.", f"COUNT(*) FILTER (WHERE {status_col} IN ('canceled','cancelled','unavailable')) / COUNT(*)",
+                             f"Proportion of raw {f.order} records marked as canceled/unavailable.", cancel_formula,
                              status_col, "ratio"))
 
     if ts.get("available"):

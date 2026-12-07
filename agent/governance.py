@@ -162,8 +162,10 @@ _PII_STRONG_NAME = re.compile(
     r"ip_address|street|surname|forename|given_name|family_name|dob|date_of_birth|birth_?date|"
     r"contact_(?:no|number|num)|pan_(?:no|number|card)|pan)(?:_|$)"
     r"|(?:^|_)(?:first|middle|last|full|customer|cust|client|person|employee|patient|student|contact|user|member|guest|passenger)_?name(?:_|$)"
-    r"|(?:^|_)address(?:_line_?\d?|_1|_2)?$|^address(?:_|$)|(?:^|_)city(?:_|$)"
+    r"|(?:^|_)(?:customer|cust|client|person|employee|patient|student|user|member)_?(?:unique_)?id(?:_|$)"
+    r"|(?:^|_)address(?:_line_?\d?|_1|_2)?$|^address(?:_|$)"
 )
+_MACRO_GEOGRAPHY_COLUMNS = {"customer_city", "geolocation_city"}
 # Descriptors of a PII-ish word are not PII themselves (address_type, email_domain, phone_flag ...).
 _PII_NAME_EXEMPT = re.compile(r"(?:_type|_flag|_count|_status|_category|_domain|_valid|_verified|_present|_length|_hash|_masked|_kind)$")
 _PHONE_STRICT = re.compile(r"^\s*(?:(?:\+\d{1,3}[ .-]?)?(?:\(?\d{2,4}\)?[ .-]?)\d{3,4}[ .-]?\d{3,4}|\+?\d{1,3}[ .-]?\d{5}[ .-]?\d{5})\s*$")
@@ -217,7 +219,12 @@ def pii_column_report(frame: pd.DataFrame) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
     for column in frame.columns:
         name = snake_case(column).lower()
+        if name in _MACRO_GEOGRAPHY_COLUMNS:
+            continue
         if _PII_NAME_EXEMPT.search(name):
+            continue
+        if name == "city":
+            found.append({"column": str(column), "detection": "column-name", "kind": "quasi-identifier"})
             continue
         if _PII_STRONG_NAME.search(name):
             found.append({"column": str(column), "detection": "column-name", "kind": "name-pattern"})
@@ -245,7 +252,7 @@ def detect_pii_columns(frame: pd.DataFrame) -> list[str]:
 
 def _retained_unmasked_identifier_columns(frame: pd.DataFrame, pii: list[str]) -> list[str]:
     """Identify entity keys retained verbatim so the manifest can disclose that handling."""
-    pattern = re.compile(r"(?:^|_)(?:customer|cust|client|user|member|patient|employee|account|subscriber)_?(?:id|key|no|number)(?:_|$)")
+    pattern = re.compile(r"(?:^|_)(?:customer(?:_unique)?|cust|client|user|member|patient|employee|account|subscriber)_?(?:id|key|no|number)(?:_|$)")
     return [str(c) for c in frame.columns if str(c) not in pii and pattern.search(snake_case(c))]
 
 
@@ -699,12 +706,14 @@ def pii_salt(run_id: str) -> tuple[str, str]:
 
 def is_pii_column_name(name: object) -> bool:
     key = snake_case(name)
-    return bool(_PII_STRONG_NAME.search(key)) and not _PII_NAME_EXEMPT.search(key)
+    if key in _MACRO_GEOGRAPHY_COLUMNS:
+        return False
+    return (key == "city" or bool(_PII_STRONG_NAME.search(key))) and not _PII_NAME_EXEMPT.search(key)
 
 
 # Phone numbers inside free text: international (+CC ...), grouped Indian (99999 88888), US (555-123-4567), bare 10-digit mobiles.
 _FREE_TEXT_PHONE = re.compile(
-    r"(?<![\d.])(?:\+\d{1,3}[ -]?\d[\d -]{7,12}\d|\d{5}[ -]\d{5}|\d{3}[ -]\d{3}[ -]\d{4}|[6-9]\d{9})(?![\d.])"
+    r"(?<![A-Za-z0-9.])(?:\+\d{1,3}[ -]?\d[\d -]{7,12}\d|\d{5}[ -]\d{5}|\d{3}[ -]\d{3}[ -]\d{4}|[6-9]\d{9})(?![A-Za-z0-9.])"
 )
 
 
