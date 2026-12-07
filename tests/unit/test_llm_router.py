@@ -158,6 +158,23 @@ def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
     ) == 6
 
 
+def test_openrouter_free_model_precedes_legacy_configured_pool():
+    import agent.llm_router as router
+
+    settings = Settings(
+        openrouter_model="meta-llama/llama-3.3-70b-instruct:free",
+        openrouter_models="legacy/router-model,backup/router-model",
+    )
+
+    models = router.provider_models("openrouter", settings, {})
+
+    assert models == (
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "legacy/router-model",
+        "backup/router-model",
+    )
+
+
 def test_ask_ai_fails_over_from_openrouter_403_to_configured_groq_model(monkeypatch):
     import agent.llm_router as router
 

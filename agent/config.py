@@ -166,7 +166,12 @@ class Settings(BaseSettings):
     openrouter_api_key_3: str = ""
     openrouter_api_keys: str = ""
     openrouter_models: str = ""
-    openrouter_model: str = ""
+    openrouter_model: str = Field(
+        default_factory=lambda: os.getenv(
+            "OPENROUTER_MODEL",
+            "meta-llama/llama-3.3-70b-instruct:free",
+        )
+    )
     nvidia_api_key: str = ""
     nvidia_api_key_1: str = ""
     nvidia_api_key_2: str = ""

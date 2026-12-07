@@ -38,7 +38,7 @@ import zipfile
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from functools import lru_cache
+from functools import lru_cache, wraps
 
 from pathlib import Path, PurePosixPath
 
@@ -470,7 +470,11 @@ def _read_json(path: Path, default: Any = None) -> Any:
 
 
 def _metadata_fingerprint(run_dir: Path) -> str:
-    names = ("analysis_summary.json", "relational_analysis.json", "model_schema.json", "profile.json", "metric_verification.json", "metrics_registry.json", "cohort_rfm.json", "quality_report.json", "data_quality_scorecard.csv")
+    names = (
+        "analysis_summary.json", "relational_analysis.json", "model_schema.json", "profile.json",
+        "metric_verification.json", "metrics_registry.json", "cohort_rfm.json", "quality_report.json",
+        "data_quality_scorecard.csv", "olist_analysis.json", "delivery_driver_analysis.json", "insights.csv",
+    )
     identity = []
     for name in names:
         path = run_dir / name
@@ -812,6 +816,7 @@ def _ask_dataset_sources(run_dir: Path) -> dict[str, Path]:
             and path.suffix.casefold() in {".csv", ".parquet"}
             and (
                 path.name.casefold().startswith(("cleaned_", "staged_", "fact_", "dim_"))
+                or path.stem.casefold().endswith("_dataset")
                 or any(part.casefold() in {"cleaned", "staged", "tables"} for part in path.relative_to(run_dir).parts[:-1])
             )
         ),
@@ -1159,6 +1164,10 @@ def _ask_query_context(
     return encoded
 
 
+_ASK_POPULATION_METRICS_LOCK = threading.RLock()
+_ASK_POPULATION_METRICS_CACHE: dict[tuple[str, str], tuple[str, str, dict[str, Any]]] = {}
+
+
 def _ask_full_population_metrics(
     dataset_path: Path | dict[str, Path],
     query_schema: dict[str, Any],
@@ -1166,6 +1175,70 @@ def _ask_full_population_metrics(
 ) -> dict[str, Any]:
     """Recompute canonical totals against the full active relation, never sampled KPI summaries."""
     from agent.chat_context import NUMERIC_TYPES, _column_unit_class
+
+    active_path = dataset_path.get("active_dataset") if isinstance(dataset_path, dict) else dataset_path
+    if not isinstance(active_path, Path):
+        active_path = Path(active_path) if active_path else None
+    if active_path is None:
+        return {}
+    run_dir = active_path.resolve().parent
+    run_id = run_dir.name
+    metadata_fingerprint = _metadata_fingerprint(run_dir)
+    data_fingerprint = _parquet_fingerprint(active_path.resolve())
+    cache_key = (str(run_dir), run_id)
+    with _ASK_POPULATION_METRICS_LOCK:
+        cached = _ASK_POPULATION_METRICS_CACHE.get(cache_key)
+        if cached and cached[0] == metadata_fingerprint and cached[1] == data_fingerprint:
+            return copy.deepcopy(cached[2])
+
+    persisted_registry = _read_json(run_dir / "metrics_registry.json", {})
+    if not isinstance(persisted_registry, dict):
+        persisted_registry = {}
+    verification_doc = _read_json(run_dir / "metric_verification.json", {})
+    if not isinstance(verification_doc, dict):
+        verification_doc = {}
+    verification_record = verification_doc.get("master_metric") or verification_doc.get("verification") or {}
+    if not isinstance(verification_record, dict):
+        verification_record = {}
+    if not verification_record and len(verification_doc) == 1:
+        only_record = next(iter(verification_doc.values()))
+        verification_record = only_record if isinstance(only_record, dict) else {}
+    verification_summary = {
+        key: value for key, value in verification_record.items()
+        if key in {"metric_name", "source_column", "aggregation", "status", "verified", "reportable", "definition"}
+        and isinstance(value, (str, int, float, bool))
+    }
+    persisted_revenue = persisted_registry.get("canonical_revenue")
+    persisted_orders = persisted_registry.get("canonical_orders")
+    persisted_customers = persisted_registry.get("canonical_customers")
+    persisted_values: dict[str, Any] = {}
+    if isinstance(persisted_revenue, dict) and persisted_revenue.get("value") is not None:
+        persisted_values["canonical_revenue"] = copy.deepcopy(persisted_revenue)
+        persisted_values["monetary_totals"] = [{
+            "source_column": persisted_revenue.get("source_column"),
+            "aggregation": persisted_revenue.get("aggregation") or "sum",
+            "value": persisted_revenue.get("value"),
+            "unit": "currency",
+        }]
+    if isinstance(persisted_orders, dict) and persisted_orders.get("value") is not None:
+        persisted_values["canonical_orders"] = copy.deepcopy(persisted_orders)
+        persisted_values["distinct_orders"] = persisted_orders["value"]
+        persisted_values["distinct_orders_source_column"] = persisted_orders.get("source_column")
+    if isinstance(persisted_customers, dict) and persisted_customers.get("value") is not None:
+        persisted_values["canonical_customers"] = copy.deepcopy(persisted_customers)
+    if persisted_values:
+        if verification_summary:
+            persisted_values["metric_verification"] = verification_summary
+        persisted_values["population_scope"] = "Full population metrics loaded from verified run artifacts."
+        with _ASK_POPULATION_METRICS_LOCK:
+            _ASK_POPULATION_METRICS_CACHE[cache_key] = (
+                metadata_fingerprint,
+                data_fingerprint,
+                copy.deepcopy(persisted_values),
+            )
+            if len(_ASK_POPULATION_METRICS_CACHE) > 64:
+                _ASK_POPULATION_METRICS_CACHE.pop(next(iter(_ASK_POPULATION_METRICS_CACHE)))
+        return persisted_values
 
     tables = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
     active_table = next(
@@ -1245,6 +1318,16 @@ def _ask_full_population_metrics(
             }
     values["monetary_totals"] = totals
     values["population_scope"] = "Full active_dataset relation; recomputed at query time. Stored sampled summaries are not canonical."
+    if verification_summary:
+        values["metric_verification"] = verification_summary
+    with _ASK_POPULATION_METRICS_LOCK:
+        _ASK_POPULATION_METRICS_CACHE[cache_key] = (
+            metadata_fingerprint,
+            data_fingerprint,
+            copy.deepcopy(values),
+        )
+        if len(_ASK_POPULATION_METRICS_CACHE) > 64:
+            _ASK_POPULATION_METRICS_CACHE.pop(next(iter(_ASK_POPULATION_METRICS_CACHE)))
     return values
 
 
@@ -1583,7 +1666,9 @@ def _ask_live_query(
         planned
         and planned.get("sql")
         and (
-            planned.get("intent") in {"row_lookup", "row_count"}
+            planned.get("intent") in {
+                "row_lookup", "row_count", "payment_method_breakdown", "delivery_review_comparison"
+            }
             or (
                 planned.get("intent") == "kpi_summary"
                 and not is_complex_query
@@ -3291,7 +3376,23 @@ def _surface_partial_period_note(answer: str, question: str, notes: list[str], e
     return answer.rstrip() + f"\n\nCoverage caveat: {note}{citation}."
 
 
+ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 25.0
+
+
+def _with_ask_chat_timeout(handler: Any) -> Any:
+    """Keep the HTTP response within the backend budget even on cold-run work."""
+    @wraps(handler)
+    async def bounded(request: ChatRequest) -> dict[str, Any] | JSONResponse:
+        try:
+            return await asyncio.wait_for(handler(request), timeout=ASK_CHAT_BACKEND_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            return _chat_error(504, "ask_chat_timeout", "Ask AI exceeded its response time budget. Please retry.")
+
+    return bounded
+
+
 @app.post("/api/chat", response_model=ChatResponse)
+@_with_ask_chat_timeout
 async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     """Answer using cached run metadata and bounded DuckDB evidence."""
     question = request.question.strip()
@@ -3454,29 +3555,6 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
             return {
                 "answer": str(live_query.get("message") or "The active dataset does not support this request."),
                 "provider": "schema-validation",
-                "model": None,
-                "citations": [],
-                "run_id": run_dir.name,
-                "session_id": run_dir.name,
-                "evidence": evidence.get("evidence", []),
-                "charts": [],
-                "insights": [],
-                "error": None,
-            }
-        if (
-            live_query
-            and live_query.get("status") in {"failed", "unavailable", "resource_limited"}
-            and _ASK_COMPLEX_QUERY_INTENT.search(question)
-            and _ask_requires_dynamic_sql(
-                question,
-                _ask_schema_columns(compact_context),
-                compact_context.get("query_schema", {}).get("categorical_samples", {}),
-                evidence,
-            )
-        ):
-            return {
-                "answer": "I could not compute a verified live result for this query. Please simplify the requested comparison or try again.",
-                "provider": "duckdb-query-unavailable",
                 "model": None,
                 "citations": [],
                 "run_id": run_dir.name,

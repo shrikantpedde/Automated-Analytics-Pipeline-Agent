@@ -1846,3 +1846,129 @@ def test_average_price_sql_uses_a_present_active_dataset_monetary_column(monetar
         connection.execute(plan["sql"]).fetchall()
     finally:
         connection.close()
+
+
+def test_ask_full_population_metrics_uses_persisted_artifacts_and_caches(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / "run_cached_metrics"
+    run_dir.mkdir()
+    parquet = run_dir / "master_analytics.parquet"
+    parquet.write_bytes(b"fingerprint-only")
+    (run_dir / "metrics_registry.json").write_text(json.dumps({
+        "canonical_revenue": {
+            "label": "Full Revenue", "value": 140.0, "source_column": "gmv", "aggregation": "sum",
+        },
+        "canonical_orders": {
+            "label": "Eligible Orders", "value": 12, "source_column": "order_id", "aggregation": "count_distinct",
+        },
+    }), encoding="utf-8")
+    (run_dir / "metric_verification.json").write_text(json.dumps({
+        "master_metric": {"metric_name": "gmv", "status": "verified", "verified": True},
+    }), encoding="utf-8")
+    api._ASK_POPULATION_METRICS_CACHE.clear()
+    monkeypatch.setattr(
+        api,
+        "execute_read_only_analytical_query",
+        lambda *_args, **_kwargs: pytest.fail("Persisted metrics should avoid a population scan"),
+    )
+
+    first = api._ask_full_population_metrics(
+        parquet,
+        {"tables": [{"name": "active_dataset", "columns": [{"name": "gmv", "type": "DOUBLE"}]}]},
+        {"canonical_revenue": {"value": 12.5}},
+    )
+    first["canonical_revenue"]["value"] = -1
+    second = api._ask_full_population_metrics(
+        parquet,
+        {"tables": [{"name": "active_dataset", "columns": [{"name": "gmv", "type": "DOUBLE"}]}]},
+    )
+
+    assert second["canonical_revenue"]["value"] == 140.0
+    assert second["canonical_orders"]["value"] == 12
+    assert second["metric_verification"]["status"] == "verified"
+
+
+def test_olist_payment_and_delivery_plans_use_registered_source_tables(tmp_path: Path):
+    run_dir = tmp_path / "run_olist_tables"
+    run_dir.mkdir()
+    (run_dir / "master_analytics.csv").write_text("order_id\norder-1\norder-2\n", encoding="utf-8")
+    (run_dir / "olist_order_payments_dataset.csv").write_text(
+        "order_id,payment_type,payment_value\norder-1,credit_card,10\norder-2,voucher,25\n",
+        encoding="utf-8",
+    )
+    (run_dir / "olist_order_reviews_dataset.csv").write_text(
+        "order_id,review_score\norder-1,5\norder-2,2\n", encoding="utf-8"
+    )
+    (run_dir / "olist_orders_dataset.csv").write_text(
+        "order_id,order_delivered_customer_date,order_estimated_delivery_date\n"
+        "order-1,2020-01-01,2020-01-02\norder-2,2020-01-05,2020-01-03\n",
+        encoding="utf-8",
+    )
+    sources = api._ask_dataset_sources(run_dir)
+    assert "olist_order_payments_dataset" in sources
+    assert "olist_order_reviews_dataset" in sources
+    assert "olist_orders_dataset" in sources
+
+    tables = [
+        {"name": "active_dataset", "columns": [{"name": "order_id", "type": "VARCHAR"}]},
+        {"name": "master_analytics", "columns": [{"name": "order_id", "type": "VARCHAR"}]},
+        {"name": "olist_order_payments_dataset", "columns": [
+            {"name": "order_id", "type": "VARCHAR"},
+            {"name": "payment_type", "type": "VARCHAR"},
+            {"name": "payment_value", "type": "DOUBLE"},
+        ]},
+        {"name": "olist_order_reviews_dataset", "columns": [
+            {"name": "order_id", "type": "VARCHAR"}, {"name": "review_score", "type": "DOUBLE"},
+        ]},
+        {"name": "olist_orders_dataset", "columns": [
+            {"name": "order_id", "type": "VARCHAR"},
+            {"name": "order_delivered_customer_date", "type": "TIMESTAMP"},
+            {"name": "order_estimated_delivery_date", "type": "TIMESTAMP"},
+        ]},
+    ]
+    context = {"query_schema": {"tables": tables}}
+    active_columns = tables[0]["columns"]
+
+    payment_plan = plan_deterministic_analytical_sql(
+        "Show payment methods and payment value", active_columns, compact_context=context
+    )
+    assert payment_plan["intent"] == "payment_method_breakdown"
+    payment_result = api.execute_read_only_analytical_query(
+        sources, payment_plan["sql"], columns=active_columns, table_schemas=tables
+    )
+    assert {row["Payment Type"]: row["Total Payment Value"] for row in payment_result["rows"]} == {
+        "credit_card": 10.0, "voucher": 25.0,
+    }
+
+    review_plan = plan_deterministic_analytical_sql(
+        "Compare review scores for late versus on-time deliveries", active_columns, compact_context=context
+    )
+    assert review_plan["intent"] == "delivery_review_comparison"
+    review_result = api.execute_read_only_analytical_query(
+        sources, review_plan["sql"], columns=active_columns, table_schemas=tables
+    )
+    assert {row["Delivery Status"]: row["Average Review Score"] for row in review_result["rows"]} == {
+        "Late": 2.0, "On time": 5.0,
+    }
+
+
+def test_pipeline_audit_passes_delivery_and_insight_artifacts_as_bounded_evidence(tmp_path: Path):
+    (tmp_path / "delivery_driver_analysis.json").write_text(json.dumps({
+        "sample_rows": 42,
+        "statistical_tests": [{"test": "chi_square_independence", "driver": "payment_methods", "p_value": 0.03}],
+        "feature_importance": [{"feature": "freight_value", "mean_roc_auc_drop": 0.12}],
+        "warnings": ["Association is not causation."],
+    }), encoding="utf-8")
+    (tmp_path / "insights.csv").write_text(
+        "id,category,title,finding,so_what,evidence,confidence\n"
+        "I1,Delivery,Improve delivery,Delayed orders score lower,Review carrier SLAs,Verified comparison,High\n",
+        encoding="utf-8",
+    )
+
+    evidence = api.build_pipeline_audit_evidence(tmp_path)
+
+    delivery = next(item for item in evidence if item["label"] == "Verified delivery driver statistical and feature analyses")
+    insight = next(item for item in evidence if item["label"] == "Stored full-run findings and recommendations")
+    assert delivery["facts"]["sample_rows"] == 42
+    assert delivery["facts"]["statistical_tests"][0]["p_value"] == 0.03
+    assert delivery["facts"]["feature_importance"][0]["feature"] == "freight_value"
+    assert insight["facts"]["insights"][0]["finding"] == "Delayed orders score lower"

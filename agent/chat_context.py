@@ -291,7 +291,7 @@ def execute_read_only_analytical_query(
     parquet_path: str | Path | dict[str, str | Path],
     sql: str,
     *,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = 12.0,
     row_limit: int = 50,
     columns: list[dict[str, str]] | None = None,
     table_schemas: list[dict[str, Any]] | None = None,
@@ -368,7 +368,8 @@ def execute_read_only_analytical_query(
         connection = duckdb.connect(database=str(database_path))
         connection_holder.append(connection)
         check_deadline("session startup")
-        connection.execute(f"SET memory_limit='{effective_duckdb_memory_limit('512MB')}'")
+        connection.execute("SET threads=4")
+        connection.execute("SET memory_limit='2GB'")
         spill_directory = Path(temp_root.name) / "spill"
         spill_directory.mkdir(parents=True, exist_ok=True)
         connection.execute(f"SET temp_directory={_ql(spill_directory.as_posix())}")
@@ -380,23 +381,30 @@ def execute_read_only_analytical_query(
             )
             for name in resolved_sources
         }
-        for table_name, source_path in resolved_sources.items():
+        for source_index, (table_name, source_path) in enumerate(resolved_sources.items()):
             check_deadline("schema setup")
             reader = (
                 f"read_parquet({_ql(source_path.as_posix())})"
                 if source_path.suffix.casefold() == ".parquet"
                 else f"read_csv_auto({_ql(source_path.as_posix())}, sample_size=-1)"
             )
-            verified = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in connection.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()]
-            check_deadline("schema setup")
+            if table_name.casefold() not in relation_names:
+                connection.execute(f"CREATE TEMP VIEW {_qi(table_name)} AS SELECT * FROM {reader}")
+                continue
             allowed = schema_lookup.get(table_name.casefold())
             if allowed is not None:
-                allowed_names = {str(column.get("name")) for column in allowed if isinstance(column, dict)}
-                verified = [column for column in verified if column["name"] in allowed_names]
+                verified = [
+                    {"name": str(column["name"]), "type": str(column.get("type") or "UNKNOWN").upper()}
+                    for column in allowed
+                    if isinstance(column, dict) and column.get("name")
+                ]
+            else:
+                verified = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in connection.execute(
+                    f"DESCRIBE SELECT * FROM {reader}"
+                ).fetchall()]
+                check_deadline("schema setup")
             if not verified:
                 raise ValueError(f"The analytical query schema for {table_name} has no user-visible columns.")
-            if table_name.casefold() not in relation_names:
-                continue
             if star_projection:
                 selected = verified
             else:
@@ -404,10 +412,19 @@ def execute_read_only_analytical_query(
                 if not selected:
                     selected = verified[:1]
             projection = ", ".join(_qi(column["name"]) for column in selected)
-            connection.execute(f"CREATE TEMP TABLE {_qi(table_name)} AS SELECT {projection} FROM {reader}")
+            connection.execute(f"CREATE TEMP VIEW {_qi(table_name)} AS SELECT * FROM {reader}")
+            snapshot_name = f"_ask_snapshot_{source_index}"
+            connection.execute(
+                f"CREATE TEMP TABLE {_qi(snapshot_name)} AS SELECT {projection} FROM {_qi(table_name)}"
+            )
+            connection.execute(f"DROP VIEW {_qi(table_name)}")
+            connection.execute(
+                f"CREATE TEMP VIEW {_qi(table_name)} AS SELECT * FROM {_qi(snapshot_name)}"
+            )
             check_deadline("table snapshot setup")
         connection.execute("SET enable_external_access=false")
-        connection.execute(f"SET memory_limit='{effective_duckdb_memory_limit('512MB')}'")
+        connection.execute("SET memory_limit='2GB'")
+        connection.execute("SET threads=4")
         connection.execute("SET lock_configuration=true")
         check_deadline("session setup")
         cursor = connection.execute(
@@ -1279,6 +1296,139 @@ def _plan_multitable_category_revenue(
     }
 
 
+def _plan_olist_payment_method(
+    question: str,
+    table_schemas: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Plan payment-method totals only when the run catalog verifies both source columns."""
+    if not re.search(r"\bpayment(?:[_ ]method|[_ ]type|s?\s+method|s?\s+type)|how\s+.*pay\b", question, re.I):
+        return None
+    tables = [table for table in (table_schemas or []) if isinstance(table, dict) and table.get("name")]
+    candidates = []
+    for table in tables:
+        columns = {
+            str(column.get("name") or "").casefold(): str(column.get("name") or "")
+            for column in table.get("columns", []) if isinstance(column, dict) and column.get("name")
+        }
+        if "payment_type" in columns and "payment_value" in columns:
+            candidates.append((table, columns))
+    if not candidates:
+        return None
+    table, columns = next(
+        (candidate for candidate in candidates if "payment" in str(candidate[0]["name"]).casefold()),
+        candidates[0],
+    )
+    table_name = _q_ident(str(table["name"]))
+    payment_type = _q_ident(columns["payment_type"])
+    payment_value = _q_ident(columns["payment_value"])
+    order_id = columns.get("order_id")
+    orders = f", COUNT(DISTINCT CAST({_q_ident(order_id)} AS VARCHAR)) AS \"Order Count\"" if order_id else ""
+    sql = (
+        f"SELECT COALESCE(NULLIF(TRIM(CAST({payment_type} AS VARCHAR)), ''), 'Unknown') AS \"Payment Type\", "
+        f"COUNT(*) AS \"Payment Records\"{orders}, "
+        f"ROUND(COALESCE(SUM(TRY_CAST({payment_value} AS DOUBLE)), 0), 2) AS \"Total Payment Value\", "
+        f"ROUND(AVG(TRY_CAST({payment_value} AS DOUBLE)), 2) AS \"Average Payment Value\" "
+        f"FROM {table_name} WHERE {payment_type} IS NOT NULL GROUP BY 1 "
+        f"ORDER BY SUM(TRY_CAST({payment_value} AS DOUBLE)) DESC NULLS LAST LIMIT 20"
+    )
+    return {
+        "intent": "payment_method_breakdown",
+        "sql": sql,
+        "title": "Payment Methods",
+        "metric": columns["payment_value"],
+        "dimension": columns["payment_type"],
+        "time_col": None,
+        "grain": None,
+        "top_n": 20,
+        "unit_hint": "",
+        "unit_hints": {"Total Payment Value": "currency", "Average Payment Value": "currency"},
+        "source_columns": {"Payment Type": columns["payment_type"], "Payment Value": columns["payment_value"]},
+        "primary_metric_column": columns["payment_value"],
+    }
+
+
+def _plan_olist_delivery_review(
+    question: str,
+    table_schemas: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Compare verified review scores by delivery status using the run's order dates."""
+    if not re.search(r"\b(review|rating)\b", question, re.I) or not re.search(
+        r"\b(deliver(?:y|ies|ed)?|late|delayed|on[- ]?time)\b", question, re.I
+    ):
+        return None
+    tables = [table for table in (table_schemas or []) if isinstance(table, dict) and table.get("name")]
+
+    def columns_for(table: dict[str, Any]) -> dict[str, str]:
+        return {
+            str(column.get("name") or "").casefold(): str(column.get("name") or "")
+            for column in table.get("columns", []) if isinstance(column, dict) and column.get("name")
+        }
+
+    review_candidates = [
+        (table, columns_for(table)) for table in tables
+        if {"review_score", "order_id"}.issubset(columns_for(table))
+    ]
+    order_candidates = []
+    for table in tables:
+        columns = columns_for(table)
+        delivered = next((columns[key] for key in (
+            "order_delivered_customer_date", "order_delivered_date", "delivered_at"
+        ) if key in columns), None)
+        estimated = next((columns[key] for key in (
+            "order_estimated_delivery_date", "estimated_delivery_date", "estimated_delivery_at"
+        ) if key in columns), None)
+        if "order_id" in columns and delivered and estimated:
+            order_candidates.append((table, columns, delivered, estimated))
+    if not review_candidates or not order_candidates:
+        return None
+    review_table, review_columns = next(
+        (candidate for candidate in review_candidates if "review" in str(candidate[0]["name"]).casefold()),
+        review_candidates[0],
+    )
+    order_table, order_columns, delivered_name, estimated_name = next(
+        (candidate for candidate in order_candidates if "order" in str(candidate[0]["name"]).casefold()),
+        order_candidates[0],
+    )
+    review_ref = _q_ident(str(review_table["name"]))
+    order_ref = _q_ident(str(order_table["name"]))
+    review_key = _q_ident(review_columns["order_id"])
+    order_key = _q_ident(order_columns["order_id"])
+    review_score = _q_ident(review_columns["review_score"])
+    delivered = f"TRY_CAST(o.{_q_ident(delivered_name)} AS TIMESTAMP)"
+    estimated = f"TRY_CAST(o.{_q_ident(estimated_name)} AS TIMESTAMP)"
+    sql = (
+        f"WITH joined AS (SELECT r.{review_score} AS review_score, "
+        f"CAST(o.{order_key} AS VARCHAR) AS order_id, {delivered} AS delivered_at, "
+        f"{estimated} AS estimated_at FROM {review_ref} r JOIN {order_ref} o "
+        f"ON TRIM(CAST(r.{review_key} AS VARCHAR)) = TRIM(CAST(o.{order_key} AS VARCHAR))) "
+        f"SELECT CASE WHEN delivered_at IS NULL OR estimated_at IS NULL THEN 'Unknown' "
+        f"WHEN delivered_at <= estimated_at THEN 'On time' ELSE 'Late' END AS \"Delivery Status\", "
+        f"COUNT(DISTINCT order_id) AS \"Order Count\", "
+        f"ROUND(AVG(TRY_CAST(review_score AS DOUBLE)), 2) AS \"Average Review Score\", "
+        f"ROUND(AVG(CASE WHEN delivered_at > estimated_at "
+        f"THEN DATE_DIFF('day', CAST(estimated_at AS DATE), CAST(delivered_at AS DATE)) END), 2) AS \"Average Delay Days\" "
+        f"FROM joined GROUP BY 1 ORDER BY 1"
+    )
+    return {
+        "intent": "delivery_review_comparison",
+        "sql": sql,
+        "title": "Review Scores by Delivery Status",
+        "metric": review_columns["review_score"],
+        "dimension": "Delivery Status",
+        "time_col": delivered_name,
+        "grain": None,
+        "top_n": 3,
+        "unit_hint": "",
+        "unit_hints": {"Average Review Score": "score", "Average Delay Days": "days"},
+        "source_columns": {
+            "Review Score": review_columns["review_score"],
+            "Delivered Date": delivered_name,
+            "Estimated Delivery Date": estimated_name,
+        },
+        "primary_metric_column": review_columns["review_score"],
+    }
+
+
 def plan_deterministic_analytical_sql(
     question: str,
     columns: list[dict[str, Any]],
@@ -1300,6 +1450,12 @@ def plan_deterministic_analytical_sql(
 
     query_schema = compact_context.get("query_schema") if isinstance(compact_context, dict) else None
     table_schemas = query_schema.get("tables") if isinstance(query_schema, dict) else None
+    specialized = _plan_olist_payment_method(q_clean, table_schemas)
+    if specialized:
+        return specialized
+    specialized = _plan_olist_delivery_review(q_clean, table_schemas)
+    if specialized:
+        return specialized
     missing = missing_schema_capability(q_clean, columns, table_schemas=table_schemas)
     if missing:
         return {
@@ -2072,7 +2228,7 @@ def execute_planned_analytical_query(
     categorical_samples: dict[str, Any] | None = None,
     evidence: dict[str, Any] | None = None,
     columns: list[dict[str, Any]] | None = None,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = 12.0,
     row_limit: int = 30,
 ) -> dict[str, Any] | None:
     """Plan and run deterministic DuckDB analytical SQL for any dataset question."""
@@ -2814,6 +2970,82 @@ def build_pipeline_audit_evidence(
                     if isinstance(value, (str, int, bool)) or (isinstance(value, float) and math.isfinite(value))
                 },
             })
+
+        try:
+            delivery = json.loads((dir_path / "delivery_driver_analysis.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+            delivery = {}
+        if isinstance(delivery, dict):
+            statistical_tests = delivery.get("statistical_tests")
+            feature_importance = delivery.get("feature_importance")
+            delivery_warnings = delivery.get("warnings")
+            statistical_tests = statistical_tests if isinstance(statistical_tests, list) else []
+            feature_importance = feature_importance if isinstance(feature_importance, list) else []
+            delivery_warnings = delivery_warnings if isinstance(delivery_warnings, list) else []
+            scalar_keys = {"sample_rows", "validation_auc", "importance_method"}
+            test_keys = {
+                "test", "driver", "target", "statistic", "p_value", "degrees_of_freedom",
+                "cramers_v", "breach_mean", "no_breach_mean", "group_count", "rows", "interpretation",
+            }
+            importance_keys = {"feature", "mean_roc_auc_drop", "std_roc_auc_drop", "model_validation_auc"}
+            driver_facts = {
+                key: value[:400] if isinstance(value, str) else value
+                for key, value in delivery.items()
+                if key in scalar_keys and isinstance(value, (str, int, float, bool))
+                and (not isinstance(value, float) or math.isfinite(value))
+            }
+            driver_facts["statistical_tests"] = [
+                {
+                    key: value[:400] if isinstance(value, str) else value
+                    for key, value in item.items()
+                    if key in test_keys and isinstance(value, (str, int, float, bool))
+                    and (not isinstance(value, float) or math.isfinite(value))
+                }
+                for item in statistical_tests[:10]
+                if isinstance(item, dict)
+            ]
+            driver_facts["feature_importance"] = [
+                {
+                    key: value[:200] if isinstance(value, str) else value
+                    for key, value in item.items()
+                    if key in importance_keys and isinstance(value, (str, int, float, bool))
+                    and (not isinstance(value, float) or math.isfinite(value))
+                }
+                for item in feature_importance[:10]
+                if isinstance(item, dict)
+            ]
+            driver_facts["warnings"] = [
+                str(value)[:300] for value in delivery_warnings[:5]
+                if isinstance(value, str)
+            ]
+            if any(driver_facts.values()):
+                evidence_items.append({
+                    "label": "Verified delivery driver statistical and feature analyses",
+                    "facts": driver_facts,
+                })
+
+        insights_path = dir_path / "insights.csv"
+        if insights_path.is_file():
+            try:
+                with insights_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                    insights = []
+                    for row in csv.DictReader(stream):
+                        insight = {
+                            key: str(row.get(key) or "")[:500]
+                            for key in ("id", "category", "title", "finding", "so_what", "evidence", "confidence")
+                            if row.get(key)
+                        }
+                        if insight:
+                            insights.append(insight)
+                        if len(insights) >= 12:
+                            break
+            except (OSError, csv.Error, UnicodeError):
+                insights = []
+            if insights:
+                evidence_items.append({
+                    "label": "Stored full-run findings and recommendations",
+                    "facts": {"insights": insights},
+                })
 
         try:
             registry = json.loads((dir_path / "metrics_registry.json").read_text(encoding="utf-8"))

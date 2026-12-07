@@ -304,7 +304,7 @@ def provider_models(
     configured_env, configured_setting = _PROVIDER_MODEL_FIELDS.get(provider, ("", ""))
     configured = _split_api_keys(env.get(configured_env, "") or getattr(settings, configured_setting, "")) if configured_env else []
     if configured:
-        return tuple(configured)
+        return tuple(dict.fromkeys([*([preferred] if preferred else []), *configured]))
     pool = PROVIDER_MODEL_POOLS[provider]
     if provider == "nvidia" and not preferred and credential is not None and discover_nvidia:
         return _discover_nvidia_chat_models(credential)
