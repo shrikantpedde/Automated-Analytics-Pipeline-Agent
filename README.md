@@ -1,4 +1,5 @@
 ---
+---
 title: DataPilot AI
 emoji: 📊
 colorFrom: blue
@@ -6,7 +7,7 @@ colorTo: indigo
 sdk: docker
 app_port: 7860
 ---
-
+---
 # Automated Analytics Pipeline Agent (DataPilot AI)
 
 [![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
