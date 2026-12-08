@@ -11,9 +11,7 @@
 [![Pytest Verified](https://img.shields.io/github/actions/workflow/status/shrikantpedde/Automated-Analytics-Pipeline-Agent/tests.yml?branch=main&label=Pytest%20Verified)](https://github.com/shrikantpedde/Automated-Analytics-Pipeline-Agent/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](./LICENSE)
 
-[Overview](#overview) · [Architecture](#architecture) · [Benchmark](#olist-benchmark-snapshot) · [Deliverables](#deliverables) · [Quickstart](#quickstart) · [Configuration](#configuration) · [Contributing](#contributing)
-
-![DataPilot AI analytics workspace preview](./docs/assets/analytics-preview.png)
+[Overview](#overview) · [Architecture](#architecture) · [Workflow](#end-to-end-application-workflow) · [Benchmark](#olist-benchmark-snapshot) · [Deliverables](#deliverables) · [Quickstart](#quickstart) · [Configuration](#configuration) · [Contributing](#contributing)
 
 </div>
 
@@ -106,6 +104,27 @@ Ask AI answers questions about the active run. Hosted model output is only a que
 | Numeric verification | Checks numeric and currency claims against executed query evidence with decimal-safe comparisons. |
 
 Batch mode does not need provider credentials. Ask AI provider use is optional and depends on the configured order and available credentials.
+
+<a id="end-to-end-application-workflow"></a>
+## 🖥️ End-to-End Application Workflow
+
+1. **Upload the source tables.** Select a supported file, folder, or ZIP archive in the workspace. Review the queued inputs and start the run; the API stores uploads locally for analysis.
+
+   ![Step 1: DataPilot AI workspace with the Olist multi-table archive selected for ingestion](./docs/assets/workflow-01-upload.png)
+
+2. **Review the completed pipeline.** The overview reports each finished stage, the quality gate, row retention, validated joins, business KPIs, and the available workspace tabs.
+
+   ![Step 2: Completed Olist analysis with pipeline stages, quality status, KPIs, and navigation tabs](./docs/assets/workflow-02-pipeline-overview.png)
+
+3. **Inspect the model and generated SQL.** Use **Data Model** to review table grain and validated relationships. In **Insights & SQL**, inspect deterministic query results and expand a result to see the executed DuckDB SQL.
+
+   ![Step 3: DataPilot AI Insights and SQL view with verified query results and executed SQL](./docs/assets/workflow-03-insights-model.png)
+
+4. **Open deliverables and Ask AI.** The download center groups the analyst dashboard, reports, workbook, and audit artifacts. Ask AI is scoped to the active run and presents answers with dataset evidence; this local demo uses the deterministic SQL path.
+
+   ![Step 4: Deliverables center with the Ask AI drawer showing a local answer and cited dataset evidence](./docs/assets/workflow-04-deliverables-ask-ai.png)
+
+*Screenshots show a local run of the public Brazilian Olist dataset. Dataset files and generated run outputs are not committed.*
 
 ## Olist benchmark snapshot
 
