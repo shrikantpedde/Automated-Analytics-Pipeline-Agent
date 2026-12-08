@@ -20,31 +20,22 @@ from .config import Settings
 
 logger = logging.getLogger(__name__)
 
-GROQ_MODEL_FALLBACKS = (
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
-    "qwen/qwen3.8-27b",
-)
-GROQ_CHAT_MODEL_FALLBACKS = (
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
-    "qwen/qwen3.8-27b",
-)
 GROQ_CHAT_MAX_COMPLETION_TOKENS = 800
 ASK_MAX_OUTPUT_TOKENS = 800
 MODEL_UNAVAILABLE_HTTP_STATUSES = frozenset({404, 410})
 OLLAMA_CONNECT_TIMEOUT_SECONDS = 0.25
 MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 12.0
 MAX_PROVIDER_ROUTING_SECONDS = 55.0
-MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS = 8.0
-MAX_ASK_AI_ANSWER_ROUTING_SECONDS = 18.0
-MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS = 4.0
-MAX_ASK_AI_SQL_ROUTING_SECONDS = 6.0
+MIN_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = 20.0
+MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS = 25.0
+MAX_ASK_AI_ANSWER_ROUTING_SECONDS = 60.0
+MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS = 25.0
+MAX_ASK_AI_SQL_ROUTING_SECONDS = 60.0
 MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS
 MAX_ASK_AI_ROUTING_SECONDS = MAX_ASK_AI_ANSWER_ROUTING_SECONDS
 
 PROVIDER_MODEL_POOLS: dict[str, tuple[str, ...]] = {
-    "groq": GROQ_CHAT_MODEL_FALLBACKS,
+    "groq": (),
     "gemini": ("gemini-3.8-flash", "gemini-3.5-flash-lite"),
     "openrouter": ("openrouter/free",),
     "openai": ("gpt-4o-mini",),
@@ -113,6 +104,7 @@ _PROVIDER_MODEL_FIELDS = {
 }
 _SUPPORTED_PROVIDER_ORDER = tuple(_PROVIDER_KEY_FIELDS)
 _PROVIDER_ORDER = ("freellmapi", "groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai", "ollama")
+_ASK_AI_PROVIDER_ORDER = ("freellmapi", "gemini", "nvidia", "groq", "openrouter", "openai", "cloudflare", "ollama")
 _COOLDOWN_LOCK = threading.RLock()
 _PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
 _NVIDIA_MODEL_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
@@ -148,11 +140,12 @@ def _provider_order(
     configured = (ask_ai_configured or global_configured) if ask_ai else global_configured
     explicit = [item.strip().casefold() for item in re.split(r"[,\r\n]+", configured) if item.strip()]
     ordered = [provider for provider in explicit if provider in _SUPPORTED_PROVIDER_ORDER or provider == "ollama"]
-    if not ordered:
+    if not ordered and not ask_ai:
         ordered = ([preferred] if preferred in _PROVIDER_KEY_FIELDS or preferred == "ollama" else [])
     if preferred == "ollama" and "ollama" in ordered and not (ask_ai and ask_ai_configured):
         ordered = ["ollama", *(provider for provider in ordered if provider != "ollama")]
-    return list(dict.fromkeys([*ordered, *(provider for provider in _PROVIDER_ORDER if provider not in ordered)]))
+    fallback_order = _ASK_AI_PROVIDER_ORDER if ask_ai else _PROVIDER_ORDER
+    return list(dict.fromkeys([*ordered, *(provider for provider in fallback_order if provider not in ordered)]))
 
 
 def _provider_attempt_sequence(
@@ -167,18 +160,12 @@ def _provider_attempt_sequence(
     for candidate in candidates:
         grouped.setdefault(candidate.provider, []).append(candidate)
     sequence: list[ProviderModelCandidate | str] = []
-    ask_ai_order_configured = bool(
-        os.environ.get("ASK_AI_PROVIDER_ORDER", "")
-        or getattr(settings, "ask_ai_provider_order", "")
-    )
     for provider in _provider_order(settings, os.environ, ask_ai=ask_ai):
         if provider == "ollama":
             if include_ollama:
                 sequence.append("ollama")
             continue
         provider_candidates = grouped.pop(provider, [])
-        if ask_ai and ask_ai_order_configured:
-            provider_candidates = provider_candidates[:1]
         sequence.extend(provider_candidates)
     for remaining in grouped.values():
         sequence.extend(remaining)
@@ -190,8 +177,11 @@ def _provider_attempt_timeout_seconds(
     deadline: float | None = None,
     *,
     max_timeout_seconds: float = MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
+    ask_ai: bool = False,
 ) -> float:
     configured = float(getattr(settings, "llm_timeout_seconds", MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS))
+    if ask_ai:
+        configured = max(configured, MIN_ASK_AI_ATTEMPT_TIMEOUT_SECONDS)
     timeout = min(configured, max_timeout_seconds)
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
@@ -204,12 +194,14 @@ async def _run_provider_attempt(
     *,
     deadline: float | None = None,
     max_timeout_seconds: float = MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
+    ask_ai: bool = False,
 ) -> Any:
     """Bound the full provider attempt, including local availability probes and fallback calls."""
     timeout = _provider_attempt_timeout_seconds(
         settings,
         deadline,
         max_timeout_seconds=max_timeout_seconds,
+        ask_ai=ask_ai,
     )
     if timeout <= 0:
         raise TimeoutError("The provider routing deadline has elapsed.")
@@ -233,8 +225,17 @@ def _provider_http_timeout(
     *,
     connect_seconds: float = 3.0,
     base_url: str = "",
+    ask_ai: bool = False,
 ) -> httpx.Timeout:
-    timeout = _provider_attempt_timeout_seconds(settings) if settings is not None else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
+    timeout = (
+        _provider_attempt_timeout_seconds(
+            settings,
+            max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
+            ask_ai=ask_ai,
+        )
+        if settings is not None
+        else MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
+    )
     effective_connect = min(connect_seconds, 0.25) if _is_local_provider_url(base_url) else connect_seconds
     connect_timeout = min(timeout, effective_connect)
     return httpx.Timeout(connect=connect_timeout, read=timeout, write=timeout, pool=connect_timeout)
@@ -336,6 +337,8 @@ def provider_models(
     configured = _split_api_keys(env.get(configured_env, "") or getattr(settings, configured_setting, "")) if configured_env else []
     if configured:
         return tuple(dict.fromkeys([*([explicit_preferred] if explicit_preferred else []), *configured]))
+    if provider == "groq":
+        return (preferred,) if preferred else ()
     if provider == "openrouter" and preferred.startswith("@preset/"):
         return (preferred,)
     pool = PROVIDER_MODEL_POOLS[provider]
@@ -590,7 +593,17 @@ SQL_SYSTEM_PROMPT = (
     "Use only the exact column names and table names in query_context.tables; quote identifiers with double quotes when needed. "
     "Use only query_context.verified_join_keys for joins, and join on the exact table and column pairs shown there. "
     "Treat query_context.canonical_full_population_metrics as authoritative for canonical totals; sampled summaries are not canonical. "
+    "Treat query_context.metrics_registry as the authoritative source for canonical populations, eligibility rules, and period completeness. "
     "Choose aggregation and ranking from the primary requested metric; include secondary requested measures as separate outputs. "
+    "For eligible-order and repeat-customer-rate questions, use the registry's canonical_orders eligibility column and excluded statuses, "
+    "count distinct events and distinct customers over the full population, and compute repeat rate in SQL from customers with more than one eligible event. "
+    "Do not substitute RFM, cohort, or customer-segment output for a requested repeat-customer rate. "
+    "For complete-month questions, use the registered canonical_revenue source column and registered period date grain when present; "
+    "aggregate the full population with GROUP BY year-month, rank only registry periods marked Complete and excluded_from_growth=false, "
+    "and explain incomplete periods from their status, observed_start, observed_end, records, and source_records; incomplete periods are observed boundary coverage, not null data. "
+    "For English product-category item-revenue rankings, use the verified order-items to products to translation join path, "
+    "return the translated category name and total item revenue; sum the quantity column when present, otherwise count item rows as units sold. "
+    "Only add an orders eligibility join when the question explicitly requests an eligible or status-filtered population. "
     "Never sum a score, duration, count, rate, or ratio when the question requests a different monetary metric. "
     "For a question asking how a numeric metric varies by a high-cardinality entity, first aggregate SUM(metric) "
     "per entity, then return COUNT(DISTINCT entity), MIN, PERCENTILE_CONT(0.25), MEDIAN, AVG, "
@@ -686,26 +699,45 @@ def _parse_answer(body: dict[str, Any]) -> str:
     return _answer_text(content)
 
 
+def unwrap_answer_text(value: Any) -> str:
+    """Recursively extract readable answer text from wrapped provider JSON."""
+    current: Any = value
+    for _ in range(8):
+        if isinstance(current, dict):
+            wrapped = next(
+                (current[key] for key in ("answer", "response", "text", "content", "output")
+                 if isinstance(current.get(key), (str, dict))),
+                None,
+            )
+            if wrapped is not None:
+                current = wrapped
+                continue
+            choices = current.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                message = choices[0].get("message")
+                if isinstance(message, dict) and isinstance(message.get("content"), (str, dict)):
+                    current = message["content"]
+                    continue
+            break
+        if not isinstance(current, str):
+            break
+        cleaned = current.strip()
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.IGNORECASE | re.DOTALL)
+        if fenced:
+            cleaned = fenced.group(1).strip()
+        try:
+            decoded = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return cleaned[:12000]
+        if isinstance(decoded, (str, dict)):
+            current = decoded
+            continue
+        return cleaned[:12000]
+    return str(current or "").strip()[:12000]
+
+
 def _answer_text(raw: str) -> str:
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        return cleaned[:12000]
-    if isinstance(parsed, dict):
-        for key in ("answer", "content", "text", "response", "output"):
-            value = parsed.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()[:12000]
-        choices = parsed.get("choices")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            message = choices[0].get("message")
-            if isinstance(message, dict) and isinstance(message.get("content"), str):
-                return message["content"].strip()[:12000]
-        return cleaned[:12000]
-    if isinstance(parsed, str) and parsed.strip():
-        return parsed.strip()[:12000]
-    return cleaned[:12000]
+    return unwrap_answer_text(raw)
 
 
 async def _groq_answer(
@@ -744,7 +776,7 @@ async def _groq_answer(
         "max_completion_tokens": max_output_tokens_for_model(selected_model, ask_ai=True),
         "response_format": {"type": "json_object"},
     }
-    timeout = _provider_http_timeout()
+    timeout = _provider_http_timeout(settings, base_url=base_url or settings.groq_base_url, ask_ai=True)
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post((base_url or settings.groq_base_url).rstrip("/") + "/chat/completions", headers=headers, json=payload)
         # Some Groq model families reject JSON mode despite accepting the same
@@ -791,7 +823,7 @@ async def _openai_compatible_answer(
         "max_tokens": max_output_tokens_for_model(candidate.model, ask_ai=True),
         "response_format": {"type": "json_object"},
     }
-    timeout = _provider_http_timeout(base_url=candidate.base_url)
+    timeout = _provider_http_timeout(base_url=candidate.base_url, ask_ai=True)
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
@@ -827,7 +859,7 @@ async def _gemini_answer(
         },
     }
     url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
-    timeout = _provider_http_timeout()
+    timeout = _provider_http_timeout(ask_ai=True)
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
@@ -851,6 +883,7 @@ async def _openai_compatible_sql(
     *,
     repair_error: str | None = None,
     previous_sql: str | None = None,
+    ask_ai: bool = False,
 ) -> _SQLGenerationOutput:
     try:
         query_context = json.loads(query_context_json)
@@ -873,7 +906,7 @@ async def _openai_compatible_sql(
         "max_tokens": 768,
         "response_format": {"type": "json_object"},
     }
-    timeout = _provider_http_timeout(base_url=candidate.base_url)
+    timeout = _provider_http_timeout(base_url=candidate.base_url, ask_ai=ask_ai)
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
@@ -900,6 +933,7 @@ async def _gemini_sql(
     *,
     repair_error: str | None = None,
     previous_sql: str | None = None,
+    ask_ai: bool = False,
 ) -> _SQLGenerationOutput:
     try:
         query_context = json.loads(query_context_json)
@@ -919,7 +953,7 @@ async def _gemini_sql(
     }
     headers = {"x-goog-api-key": candidate.api_key, "Content-Type": "application/json"}
     url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
-    timeout = _provider_http_timeout()
+    timeout = _provider_http_timeout(ask_ai=ask_ai)
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
@@ -944,6 +978,7 @@ async def _ollama_sql(
     *,
     repair_error: str | None = None,
     previous_sql: str | None = None,
+    ask_ai: bool = False,
 ) -> _SQLGenerationOutput:
     try:
         query_context = json.loads(query_context_json)
@@ -966,7 +1001,7 @@ async def _ollama_sql(
         "keep_alive": "10m",
         "options": {"temperature": 0, "num_ctx": 8192},
     }
-    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url)
+    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url, ask_ai=ask_ai)
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(base_url + "/api/chat", json=payload)
     if response.is_error:
@@ -1018,6 +1053,33 @@ async def _require_ollama_model(base_url: str, model_name: str) -> None:
         raise OllamaUnavailable(f"Configured Ollama model {model_name!r} is not installed.")
 
 
+async def _ollama_candidate_available(settings: Settings) -> bool:
+    """Include Ollama only when its server and configured model respond within 0.5 seconds."""
+    base_url = settings.ollama_chat_base_url.rstrip("/")
+    model_name = settings.ollama_chat_model.strip() or "qwen2.5:3b"
+    timeout = httpx.Timeout(connect=0.2, read=0.2, write=0.2, pool=0.2)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await asyncio.wait_for(
+                client.get(base_url + "/api/tags"),
+                timeout=0.5,
+            )
+        response.raise_for_status()
+        body = response.json()
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
+        logger.debug("Skipping Ollama candidate because the local health check did not respond.")
+        return False
+    models = body.get("models") if isinstance(body, dict) else None
+    available = {
+        str(item.get("name") or item.get("model") or "").strip().casefold()
+        for item in models if isinstance(item, dict)
+    } if isinstance(models, list) else set()
+    if model_name.casefold() not in available:
+        logger.debug("Skipping Ollama candidate because its configured model is not installed.")
+        return False
+    return True
+
+
 def _http_provider_error(provider: str, response: httpx.Response) -> httpx.HTTPStatusError:
     try:
         data = response.json()
@@ -1040,6 +1102,7 @@ async def _groq_sql(
     model: str,
     repair_error: str | None = None,
     previous_sql: str | None = None,
+    ask_ai: bool = False,
 ) -> tuple[str | None, str]:
     try:
         query_context = json.loads(query_context_json)
@@ -1065,7 +1128,7 @@ async def _groq_sql(
     # strict JSON mode. The system prompt still explicitly requires JSON.
     if "gpt-oss" not in model.casefold():
         payload["response_format"] = {"type": "json_object"}
-    timeout = _provider_http_timeout()
+    timeout = _provider_http_timeout(settings, ask_ai=ask_ai)
     headers = {"Authorization": f"Bearer {settings.groq_api_key.strip()}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(
@@ -1197,7 +1260,10 @@ async def generate_readonly_sql(
     routing_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Generate one catalog-grounded analytical query through a configured provider."""
-    routing_seconds = MAX_ASK_AI_SQL_ROUTING_SECONDS if ask_ai else MAX_PROVIDER_ROUTING_SECONDS
+    routing_seconds = (
+        float(getattr(settings, "ask_ai_total_budget_seconds", MAX_ASK_AI_SQL_ROUTING_SECONDS))
+        if ask_ai else MAX_PROVIDER_ROUTING_SECONDS
+    )
     attempt_timeout_seconds = (
         MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
     )
@@ -1208,13 +1274,17 @@ async def generate_readonly_sql(
     )
     candidates = provider_model_candidates(settings, discover_nvidia=not ask_ai)
     provider = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
-    if provider in {"openai-compatible", "lmstudio"} and str(settings.llm_api_key or "").strip():
-        candidates.insert(0, ProviderModelCandidate(
-            provider="openai-compatible",
-            api_key=settings.llm_api_key,
-            model=settings.llm_model.strip() or "gpt-4o-mini",
-            base_url=settings.llm_base_url,
-        ))
+    if provider in {"openai-compatible", "lmstudio"}:
+        api_key = str(settings.llm_api_key or "").strip()
+        if provider == "lmstudio" and not api_key:
+            api_key = "lm-studio-local"
+        if api_key:
+            candidates.insert(0, ProviderModelCandidate(
+                provider="openai-compatible",
+                api_key=api_key,
+                model=settings.llm_model.strip() or ("local-model" if provider == "lmstudio" else "gpt-4o-mini"),
+                base_url=settings.llm_base_url,
+            ))
     if provider == "ollama" and not ask_ai:
         return await _run_provider_attempt(
             lambda: _generate_ollama_sql(
@@ -1234,7 +1304,11 @@ async def generate_readonly_sql(
             or settings.ask_ai_provider_order
             or configured_order
         )
-    include_ollama = any(item.strip().casefold() == "ollama" for item in re.split(r"[,\r\n]+", configured_order))
+    include_ollama = ask_ai or provider == "ollama" or any(
+        item.strip().casefold() == "ollama" for item in re.split(r"[,\r\n]+", configured_order)
+    )
+    if ask_ai and include_ollama:
+        include_ollama = await _ollama_candidate_available(settings)
     sequence = _provider_attempt_sequence(
         settings,
         candidates,
@@ -1265,11 +1339,22 @@ async def generate_readonly_sql(
                         settings,
                         repair_error=repair_error,
                         previous_sql=previous_sql,
+                        ask_ai=ask_ai,
                     ),
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=attempt_timeout_seconds,
+                    ask_ai=ask_ai,
                 )
+                if ask_ai and generated.get("sql") is None:
+                    attempts.append({
+                        "provider": "ollama",
+                        "model": settings.ollama_chat_model.strip() or "qwen2.5:3b",
+                        "status_code": None,
+                        "failure_reason": "no_sql_for_required_live_query",
+                        "reason": "Ollama returned no SQL for a request requiring a live query.",
+                    })
+                    continue
                 generated["routing_diagnostics"] = {
                     "failover_count": len(attempts),
                     "failover_reason": attempts[-1].get("failure_reason") if attempts else None,
@@ -1303,32 +1388,56 @@ async def generate_readonly_sql(
                         model=candidate.model,
                         repair_error=repair_error,
                         previous_sql=previous_sql,
+                        ask_ai=ask_ai,
                     ),
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=attempt_timeout_seconds,
+                    ask_ai=ask_ai,
                 )
             elif candidate.provider == "gemini":
                 generated = await _run_provider_attempt(
                     lambda: _gemini_sql(
                         question, query_context_json, candidate,
                         repair_error=repair_error, previous_sql=previous_sql,
+                        ask_ai=ask_ai,
                     ),
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=attempt_timeout_seconds,
+                    ask_ai=ask_ai,
                 )
             else:
                 generated = await _run_provider_attempt(
                     lambda: _openai_compatible_sql(
                         question, query_context_json, candidate,
                         repair_error=repair_error, previous_sql=previous_sql,
+                        ask_ai=ask_ai,
                     ),
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=attempt_timeout_seconds,
+                    ask_ai=ask_ai,
                 )
             sql, used_model = generated
+            if ask_ai and sql is None:
+                attempts.append({
+                    "provider": candidate.provider,
+                    "model": candidate.model,
+                    "key_index": candidate.key_index,
+                    "key_count": candidate.key_count,
+                    "status_code": None,
+                    "failure_reason": "no_sql_for_required_live_query",
+                    "reason": "Provider returned no SQL for a request requiring a live query.",
+                })
+                logger.debug(
+                    "SQL-generation attempt %s:%s key #%s/%s returned no query for a live Ask AI request",
+                    candidate.provider,
+                    candidate.model,
+                    candidate.key_index,
+                    candidate.key_count,
+                )
+                continue
             metadata = getattr(generated, "metadata", {})
             return {
                 "sql": sql,
@@ -1345,7 +1454,7 @@ async def generate_readonly_sql(
         except Exception as exc:
             status_code = _provider_status(exc)
             cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
-            safe_reason = redact_provider_secrets(str(exc), settings)
+            safe_reason = " ".join(redact_provider_secrets(str(exc), settings).split())
             failure_reason = _failover_reason(status_code, exc)
             attempts.append({
                 "provider": candidate.provider,
@@ -1376,6 +1485,7 @@ async def _generate_ollama_sql(
     *,
     repair_error: str | None,
     previous_sql: str | None,
+    ask_ai: bool = False,
 ) -> dict[str, str | None]:
     try:
         generated = await _ollama_sql(
@@ -1384,6 +1494,7 @@ async def _generate_ollama_sql(
             settings,
             repair_error=repair_error,
             previous_sql=previous_sql,
+            ask_ai=ask_ai,
         )
     except Exception as exc:
         raise ChatProviderError("Ollama could not generate a valid analytical query.", [{
@@ -1398,7 +1509,7 @@ async def _ollama_answer(question: str, context_json: str, settings: Settings) -
     model_name = settings.ollama_chat_model.strip() or "qwen2.5:3b"
     base_url = settings.ollama_chat_base_url.rstrip("/")
     await _require_ollama_model(base_url, model_name)
-    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url)
+    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url, ask_ai=True)
     payload = {
         "model": model_name,
         "messages": [
@@ -2353,9 +2464,12 @@ async def route_dataset_chat(
     *,
     allow_ollama: bool = True,
     skip_groq: bool = False,
+    routing_deadline: float | None = None,
 ) -> dict[str, str]:
-    """Try Ask AI providers within a short budget, then use deterministic evidence."""
-    deadline = time.monotonic() + MAX_ASK_AI_ANSWER_ROUTING_SECONDS
+    """Try Ask AI providers within the shared request budget, then use deterministic evidence."""
+    deadline = routing_deadline if routing_deadline is not None else (
+        time.monotonic() + float(getattr(settings, "ask_ai_total_budget_seconds", MAX_ASK_AI_ANSWER_ROUTING_SECONDS))
+    )
     if context_json:
         try:
             payload = json.loads(context_json)
@@ -2372,10 +2486,23 @@ async def route_dataset_chat(
             pass
     attempts: list[dict[str, Any]] = []
     candidates = provider_model_candidates(settings, discover_nvidia=False)
+    provider = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
+    if provider in {"openai-compatible", "lmstudio"}:
+        api_key = str(settings.llm_api_key or "").strip()
+        if provider == "lmstudio" and not api_key:
+            api_key = "lm-studio-local"
+        if api_key:
+            candidates.insert(0, ProviderModelCandidate(
+                provider="openai-compatible",
+                api_key=api_key,
+                model=settings.llm_model.strip() or ("local-model" if provider == "lmstudio" else "gpt-4o-mini"),
+                base_url=settings.llm_base_url,
+            ))
+    ollama_available = await _ollama_candidate_available(settings) if allow_ollama else False
     sequence = _provider_attempt_sequence(
         settings,
         candidates,
-        include_ollama=allow_ollama,
+        include_ollama=ollama_available,
         ask_ai=True,
     )
     for provider_attempt in sequence:
@@ -2396,6 +2523,7 @@ async def route_dataset_chat(
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                    ask_ai=True,
                 )
                 return {"answer": answer, "provider": "ollama", "model": model}
             except OllamaUnavailable as exc:
@@ -2427,6 +2555,7 @@ async def route_dataset_chat(
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                    ask_ai=True,
                 )
             elif candidate.provider == "gemini":
                 answer, used_model = await _run_provider_attempt(
@@ -2434,6 +2563,7 @@ async def route_dataset_chat(
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                    ask_ai=True,
                 )
             else:
                 answer, used_model = await _run_provider_attempt(
@@ -2443,6 +2573,7 @@ async def route_dataset_chat(
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                    ask_ai=True,
                 )
             failover_reason = attempts[-1].get("failure_reason") if attempts else None
             logger.info(
@@ -2478,7 +2609,7 @@ async def route_dataset_chat(
                 settings,
                 discover_nvidia=False,
             )
-            safe_error = redact_provider_secrets(str(exc), settings)
+            safe_error = " ".join(redact_provider_secrets(str(exc), settings).split())
             failure_reason = _failover_reason(status_code, exc)
             attempts.append({
                 "provider": candidate.provider,
@@ -2489,17 +2620,6 @@ async def route_dataset_chat(
                 "failure_reason": failure_reason,
                 "reason": safe_error[:500],
             })
-            if cooldown_seconds > 0:
-                logger.warning(
-                    "Hosted LLM provider candidate entered cooldown: provider=%s model=%s "
-                    "status_code=%s failure_reason=%s cooldown_seconds=%s reason=%s",
-                    candidate.provider,
-                    candidate.model,
-                    status_code if status_code is not None else "unknown",
-                    failure_reason,
-                    int(cooldown_seconds),
-                    safe_error[:500],
-                )
             logger.debug(
                 "Ask AI provider attempt %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
                 candidate.provider,
@@ -2511,20 +2631,21 @@ async def route_dataset_chat(
                 safe_error[:500],
             )
 
-    if candidates:
+    if attempts:
         failure_summary = "; ".join(
             f"{attempt['provider']}:{attempt.get('model', 'unknown')} "
             f"status_code={attempt.get('status_code') if attempt.get('status_code') is not None else 'unknown'} "
             f"failure_reason={attempt.get('failure_reason', 'unknown')}: {attempt.get('reason', 'no response')[:240]}"
             for attempt in attempts
-        ) or "no new provider failures were recorded"
+        )
+        failure_summary = " ".join(failure_summary.split())[:1400]
         logger.warning(
-            "All configured hosted provider candidates failed or were cooling down (%s); "
-            "using the configured fallback.",
+            "Ask AI provider routing failed after %s attempt(s); using deterministic evidence fallback: %s",
+            len(attempts),
             failure_summary,
         )
 
-    if not candidates:
+    if not sequence:
         attempts.append({
             "provider": "configured providers",
             "status_code": None,

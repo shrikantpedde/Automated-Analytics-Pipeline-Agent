@@ -10,7 +10,6 @@ from agent.config import Settings
 from agent.llm import verify_numeric_claims
 from agent.llm_router import (
     ChatProviderError,
-    GROQ_CHAT_MODEL_FALLBACKS,
     clear_provider_cooldowns,
     clear_nvidia_model_cache,
     cool_provider_candidate,
@@ -25,6 +24,7 @@ from agent.llm_router import (
     pipeline_reasoning_effort,
     route_dataset_chat,
     should_failover_provider_error,
+    unwrap_answer_text,
 )
 
 
@@ -54,27 +54,33 @@ def _http_error(status_code: int) -> httpx.HTTPStatusError:
 def test_pipeline_reasoning_effort_is_low_only_for_gpt_oss_models():
     assert pipeline_reasoning_effort("openai/gpt-oss-20b") == "low"
     assert pipeline_reasoning_effort("openai/gpt-oss-120b") == "low"
-    assert pipeline_reasoning_effort("llama-3.3-70b-versatile") is None
+    assert pipeline_reasoning_effort("qwen/qwen3.8-27b") is None
 
 
 def test_groq_advances_through_configured_model_fallbacks_on_404(monkeypatch):
     import agent.llm_router as router
 
-    settings = Settings(groq_api_key="configured", groq_model=GROQ_CHAT_MODEL_FALLBACKS[0])
+    configured_models = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="configured",
+        groq_model=configured_models[0],
+        groq_models=",".join(configured_models),
+    )
     attempted: list[str] = []
 
     async def fake_groq(_question, _context, _settings, model=None):
         attempted.append(model)
-        if len(attempted) < len(GROQ_CHAT_MODEL_FALLBACKS):
+        if len(attempted) < len(configured_models):
             raise _http_error(404)
         return "A concise answer [E1].", model
 
     monkeypatch.setattr(router, "_groq_answer", fake_groq)
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings))
 
-    assert attempted == list(GROQ_CHAT_MODEL_FALLBACKS)
+    assert attempted == list(configured_models)
     assert result["provider"] == "groq"
-    assert result["model"] == GROQ_CHAT_MODEL_FALLBACKS[-1]
+    assert result["model"] == configured_models[-1]
 
 
 def test_provider_order_retains_ollama_at_its_configured_position():
@@ -96,7 +102,7 @@ def test_provider_order_retains_ollama_at_its_configured_position():
     ]
 
 
-def test_ask_ai_provider_order_is_dedicated_and_limits_each_provider_to_primary_model():
+def test_ask_ai_provider_order_is_dedicated_and_keeps_configured_model_failovers():
     import agent.llm_router as router
 
     settings = Settings(
@@ -118,12 +124,50 @@ def test_ask_ai_provider_order_is_dedicated_and_limits_each_provider_to_primary_
 
     assert [item if isinstance(item, str) else f"{item.provider}:{item.model}" for item in sequence] == [
         "openrouter:router-primary",
+        "openrouter:router-fallback",
         "groq:groq-primary",
+        "groq:groq-fallback",
         "cloudflare:cf-primary",
         "nvidia:nvidia-primary",
         "gemini:gemini-primary",
         "ollama",
     ]
+
+
+def test_ask_ai_sql_null_response_fails_over_to_next_configured_provider(monkeypatch):
+    import agent.llm_router as router
+
+    settings = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        groq_api_key="groq-key",
+        gemini_api_key="gemini-key",
+        ask_ai_provider_order="groq,gemini",
+    )
+    candidates = [
+        ProviderModelCandidate(provider="groq", api_key="groq-key", model="configured-groq"),
+        ProviderModelCandidate(provider="gemini", api_key="gemini-key", model="configured-gemini"),
+    ]
+    attempted = []
+
+    async def no_query(_question, _context, _settings, *, model, **_kwargs):
+        attempted.append(("groq", model))
+        return None, model
+
+    async def query(_question, _context, candidate, **_kwargs):
+        attempted.append((candidate.provider, candidate.model))
+        return "SELECT COUNT(*) FROM active_dataset", candidate.model
+
+    monkeypatch.setattr(router, "provider_model_candidates", lambda *_args, **_kwargs: candidates)
+    monkeypatch.setattr(router, "_groq_sql", no_query)
+    monkeypatch.setattr(router, "_gemini_sql", query)
+
+    result = asyncio.run(generate_readonly_sql("How many rows?", "{}", settings, ask_ai=True))
+
+    assert attempted == [("groq", "configured-groq"), ("gemini", "configured-gemini")]
+    assert result["provider"] == "gemini"
+    assert result["sql"] == "SELECT COUNT(*) FROM active_dataset"
+    assert result["routing_diagnostics"]["failover_count"] == 1
 
 
 def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
@@ -132,13 +176,13 @@ def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
     groq_settings = Settings(
         llm_provider="groq",
         llm_model="global-model-must-not-win",
-        groq_model="llama-3.3-70b-versatile",
+        groq_model="openai/gpt-oss-20b",
     )
     assert router.provider_models(
         "groq",
         groq_settings,
-        {"GROQ_MODEL": "llama-3.3-70b-versatile", "LLM_MODEL": "global-model-must-not-win"},
-    )[0] == "llama-3.3-70b-versatile"
+        {"GROQ_MODEL": "openai/gpt-oss-20b", "LLM_MODEL": "global-model-must-not-win"},
+    )[0] == "openai/gpt-oss-20b"
 
     router_settings = Settings(
         llm_provider="openrouter",
@@ -152,13 +196,19 @@ def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
         {"OPENROUTER_MODEL": "router-specific-model", "LLM_MODEL": "global-model-must-not-win"},
     )[0] == "router-specific-model"
 
-    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 18.0
+    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 60.0
     assert router._provider_attempt_timeout_seconds(
         Settings(llm_timeout_seconds=12),
         max_timeout_seconds=router.MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
-    ) == 8.0
-    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 6.0
-    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 4.0
+        ask_ai=True,
+    ) == 20.0
+    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 60.0
+    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 25.0
+    assert router._provider_attempt_timeout_seconds(
+        Settings(_env_file=None, llm_timeout_seconds=90),
+        max_timeout_seconds=router.MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+        ask_ai=True,
+    ) == 25.0
 
 
 def test_openrouter_free_model_precedes_legacy_configured_pool():
@@ -253,12 +303,13 @@ def test_ask_ai_sql_uses_dedicated_provider_order_and_fast_waterfall(monkeypatch
         attempted.append(provider)
         raise RuntimeError("provider unavailable")
 
-    async def run_attempt(operation, _settings, *, deadline=None, max_timeout_seconds=None):
+    async def run_attempt(operation, _settings, *, deadline=None, max_timeout_seconds=None, ask_ai=False):
         deadlines.append(deadline)
         timeouts.append(max_timeout_seconds)
         return await operation()
 
     monkeypatch.setattr(router, "provider_model_candidates", fake_candidates)
+    monkeypatch.setattr(router, "_ollama_candidate_available", lambda _settings: asyncio.sleep(0, result=True))
 
     async def fake_compatible(_question, _context_json, candidate, **_kwargs):
         return await unavailable(candidate.provider)
@@ -282,8 +333,8 @@ def test_ask_ai_sql_uses_dedicated_provider_order_and_fast_waterfall(monkeypatch
         asyncio.run(generate_readonly_sql("Count rows", "{}", settings, ask_ai=True))
 
     assert attempted == ["openrouter", "groq", "cloudflare", "nvidia", "gemini", "ollama"]
-    assert deadlines == [106.0] * 6
-    assert timeouts == [4.0] * 6
+    assert deadlines == [160.0] * 6
+    assert timeouts == [25.0] * 6
 
 
 @pytest.mark.parametrize("model", ["auto:fastest", "auto:most-reliable", "auto:balanced"])
@@ -375,12 +426,12 @@ def test_ask_ai_fails_over_from_openrouter_403_to_configured_groq_model(monkeypa
     settings = Settings(
         llm_provider="groq",
         groq_api_key="groq-key",
-        groq_model="llama-3.3-70b-versatile",
+        groq_model="openai/gpt-oss-20b",
         openrouter_api_key="router-key",
         ask_ai_provider_order="openrouter,groq,cloudflare,nvidia,gemini,ollama",
     )
     candidates = [
-        ProviderModelCandidate(provider="groq", api_key="groq-key", model="llama-3.3-70b-versatile"),
+        ProviderModelCandidate(provider="groq", api_key="groq-key", model="openai/gpt-oss-20b"),
         ProviderModelCandidate(provider="groq", api_key="groq-key", model="groq-fallback"),
         ProviderModelCandidate(provider="openrouter", api_key="router-key", model="router-primary"),
         ProviderModelCandidate(provider="openrouter", api_key="router-key", model="router-fallback"),
@@ -405,16 +456,23 @@ def test_ask_ai_fails_over_from_openrouter_403_to_configured_groq_model(monkeypa
 
     assert attempts == [
         ("openrouter", "router-primary"),
-        ("groq", "llama-3.3-70b-versatile"),
+        ("openrouter", "router-fallback"),
+        ("groq", "openai/gpt-oss-20b"),
     ]
     assert result["provider"] == "groq"
-    assert result["model"] == "llama-3.3-70b-versatile"
+    assert result["model"] == "openai/gpt-oss-20b"
 
 
 def test_chat_attempt_timeout_fails_over_to_next_provider(monkeypatch):
     import agent.llm_router as router
 
-    settings = Settings(llm_provider="groq", llm_timeout_seconds=1, groq_api_key="configured")
+    settings = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        llm_timeout_seconds=1,
+        groq_api_key="configured",
+        ask_ai_provider_order="groq,nvidia",
+    )
     candidates = [
         ProviderModelCandidate(provider="groq", api_key="groq-key", model="slow-model"),
         ProviderModelCandidate(provider="nvidia", api_key="nvidia-key", model="fast-model"),
@@ -433,12 +491,55 @@ def test_chat_attempt_timeout_fails_over_to_next_provider(monkeypatch):
     monkeypatch.setattr(router, "provider_model_candidates", lambda *_args, **_kwargs: candidates)
     monkeypatch.setattr(router, "_groq_answer", slow_groq)
     monkeypatch.setattr(router, "_openai_compatible_answer", fast_compatible)
+    monkeypatch.setattr(router, "_provider_attempt_timeout_seconds", lambda *_args, **_kwargs: 0.01)
 
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings, allow_ollama=False))
 
     assert attempted == ["groq", "nvidia"]
     assert result["provider"] == "nvidia"
     assert result["routing_diagnostics"]["failover_count"] == 1
+
+
+@pytest.mark.parametrize("wrapper", ["answer", "response", "text"])
+def test_answer_unwrapper_recursively_handles_fenced_and_double_encoded_json(wrapper):
+    wrapped = json.dumps({wrapper: json.dumps({"answer": "Verified total: R$ 120.67 [E1]."})})
+    fenced = f"```json\n{wrapped}\n```"
+
+    assert unwrap_answer_text(fenced) == "Verified total: R$ 120.67 [E1]."
+
+
+def test_ask_ai_default_order_prioritizes_configured_live_providers():
+    import agent.llm_router as router
+
+    settings = Settings(_env_file=None, llm_provider="groq")
+    order = router._provider_order(settings, {}, ask_ai=True)
+
+    assert order[:5] == ["freellmapi", "gemini", "nvidia", "groq", "openrouter"]
+
+
+def test_offline_ollama_candidate_probe_skips_quietly(monkeypatch, caplog):
+    import agent.llm_router as router
+
+    class OfflineAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(router.httpx, "AsyncClient", OfflineAsyncClient)
+    settings = Settings(_env_file=None)
+    with caplog.at_level("WARNING", logger="agent.llm_router"):
+        available = asyncio.run(router._ollama_candidate_available(settings))
+
+    assert not available
+    assert not caplog.records
 
 
 @pytest.mark.parametrize("question", [
@@ -481,7 +582,13 @@ def test_groq_answers_dataset_questions_with_full_context(monkeypatch, question)
 def test_groq_rate_limit_rotates_without_retrying_same_model(monkeypatch):
     import agent.llm_router as router
 
-    settings = Settings(groq_api_key="configured", groq_model=GROQ_CHAT_MODEL_FALLBACKS[0])
+    configured_models = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="configured",
+        groq_model=configured_models[0],
+        groq_models=",".join(configured_models),
+    )
     groq_attempts: list[str] = []
     ollama_calls: list[bool] = []
 
@@ -495,9 +602,10 @@ def test_groq_rate_limit_rotates_without_retrying_same_model(monkeypatch):
 
     monkeypatch.setattr(router, "_groq_answer", rate_limited)
     monkeypatch.setattr(router, "_ollama_answer", ollama)
+    monkeypatch.setattr(router, "_ollama_candidate_available", lambda _settings: asyncio.sleep(0, result=True))
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings))
 
-    assert groq_attempts == list(GROQ_CHAT_MODEL_FALLBACKS)
+    assert groq_attempts == list(configured_models)
     assert ollama_calls == [True]
     assert result["provider"] == "ollama"
 
@@ -555,7 +663,12 @@ def test_multi_key_provider_waterfall_rotates_to_gemini_without_sleep(monkeypatc
     monkeypatch.setattr(asyncio, "sleep", lambda *_args: pytest.fail("provider rotation must not sleep"))
 
     result = asyncio.run(route_dataset_chat(
-        "Question?", "{}", Settings(llm_provider="groq", groq_api_key=""), allow_ollama=False,
+        "Question?", "{}", Settings(
+            _env_file=None,
+            llm_provider="groq",
+            groq_api_key="",
+            ask_ai_provider_order="groq,gemini",
+        ), allow_ollama=False,
     ))
 
     assert attempted[:2] == [("groq", "groq-key-one"), ("groq", "groq-key-two")]
@@ -740,7 +853,7 @@ def test_readonly_sql_generation_passes_schema_and_repair_error_to_groq(monkeypa
 
     calls = []
 
-    async def fake_sql(_question, context_json, _settings, *, model, repair_error=None, previous_sql=None):
+    async def fake_sql(_question, context_json, _settings, *, model, repair_error=None, previous_sql=None, ask_ai=False):
         calls.append((json.loads(context_json), repair_error, previous_sql, model))
         return "SELECT COUNT(*) FROM active_dataset", model
 
@@ -820,9 +933,7 @@ def test_provider_pools_use_requested_current_model_order():
     from agent.llm_router import PROVIDER_MODEL_POOLS
 
     assert PROVIDER_MODEL_POOLS["gemini"] == ("gemini-3.8-flash", "gemini-3.5-flash-lite")
-    assert PROVIDER_MODEL_POOLS["groq"] == (
-        "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b",
-    )
+    assert PROVIDER_MODEL_POOLS["groq"] == ()
     assert PROVIDER_MODEL_POOLS["cloudflare"] == (
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast",
     )

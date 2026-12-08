@@ -453,7 +453,7 @@ def llm_configuration_error(settings: Settings) -> str | None:
 
 _NUMBER_CLAIM_BODY = (
     r"(?<![\w])(?P<currency>{currency})?\s*"
-    r"(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|,\d|\.\d)"
     r"\s*(?P<scale>[kmb]|thousand|million|billion)?"
     r"(?P<percent>%|percent\b|pct\b)?\s*"
     r"(?P<currency_suffix>{currency})?(?![\w])"

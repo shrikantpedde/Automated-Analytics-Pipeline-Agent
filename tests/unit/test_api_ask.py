@@ -36,7 +36,7 @@ def _isolated_provider_cooldowns(monkeypatch):
     llm_router.clear_nvidia_model_cache()
 
 
-@pytest.mark.parametrize("model", ["llama-3.3-70b-versatile", "qwen/qwen3.8-27b"])
+@pytest.mark.parametrize("model", ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"])
 def test_groq_ask_payload_caps_completion_tokens_at_800(monkeypatch, model):
     requests = []
 
@@ -82,6 +82,7 @@ def test_groq_ask_payload_caps_completion_tokens_at_800(monkeypatch, model):
 
 
 def test_groq_ask_rotates_models_immediately_after_429(monkeypatch):
+    configured_models = ("qwen/qwen3.8-27b", "openai/gpt-oss-120b")
     attempted = []
 
     class RateLimited(Exception):
@@ -98,13 +99,18 @@ def test_groq_ask_rotates_models_immediately_after_429(monkeypatch):
     result = asyncio.run(llm_router.route_dataset_chat(
         "What does the evidence show?",
         "{}",
-        Settings(groq_api_key="configured", groq_model="qwen/qwen3.8-27b"),
+        Settings(
+            _env_file=None,
+            groq_api_key="configured",
+            groq_model=configured_models[0],
+            groq_models=",".join(configured_models),
+        ),
         allow_ollama=False,
     ))
 
-    assert attempted == ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+    assert attempted == list(configured_models)
     assert result["provider"] == "groq"
-    assert result["model"] == "openai/gpt-oss-120b"
+    assert result["model"] == configured_models[-1]
 
 
 def test_gpt_oss_reasoning_and_markdown_json_extraction():
@@ -415,7 +421,7 @@ def test_ask_api_logs_rejected_numeric_tokens_and_uses_evidence_fallback(tmp_pat
 
 
 def test_legacy_gemini_model_normalizes_to_current_stable_model(monkeypatch):
-    settings = Settings(llm_provider="gemini", llm_model="gemini-2.5-flash", gemini_api_key="configured")
+    settings = Settings(_env_file=None, llm_provider="gemini", llm_model="gemini-3.8-flash", gemini_api_key="configured")
     monkeypatch.setattr(llm, "_provider", lambda _settings: SimpleNamespace(name="gemini"))
     attempted_models = []
 
@@ -436,7 +442,7 @@ def test_legacy_gemini_model_normalizes_to_current_stable_model(monkeypatch):
 
 @pytest.mark.parametrize("status_code", [400, 429])
 def test_gemini_rotates_on_rate_limit_but_stops_on_bad_request(monkeypatch, status_code):
-    settings = Settings(llm_provider="gemini", llm_model="gemini-2.5-flash", gemini_api_key="configured")
+    settings = Settings(_env_file=None, llm_provider="gemini", llm_model="gemini-3.8-flash", gemini_api_key="configured")
     monkeypatch.setattr(llm, "_provider", lambda _settings: SimpleNamespace(name="gemini"))
     attempted_models = []
 
@@ -518,7 +524,7 @@ def test_gemini_rate_limit_rotates_but_bad_request_does_not(monkeypatch, status_
             self.message = reason
             super().__init__(reason)
 
-    settings = Settings(llm_provider="gemini", llm_model="gemini-2.5-flash", gemini_api_key="configured")
+    settings = Settings(_env_file=None, llm_provider="gemini", llm_model="gemini-3.8-flash", gemini_api_key="configured")
     calls: list[str] = []
 
     class RateLimitedGemini:
@@ -626,6 +632,17 @@ def test_ask_numeric_verifier_accepts_question_numbers_and_calendar_date_tokens(
     ) == ["987"]
 
 
+def test_numeric_verifier_keeps_decimal_currency_amount_as_one_claim():
+    facts = {
+        "currency": {"code": "BRL", "symbol": "R$"},
+        "revenue_total": "120.67",
+    }
+
+    assert llm.unverified_numeric_claims("Revenue was R$ 120.67.", facts) == []
+    assert llm.unverified_numeric_claims("Revenue was R$ 121.67.", facts) == ["R$ 121.67"]
+    assert api._unwrap_chat_answer(json.dumps({"answer": json.dumps({"response": "Revenue was R$ 120.67."})})) == "Revenue was R$ 120.67."
+
+
 def test_deterministic_fallback_turns_serialized_month_evidence_into_bullets():
     evidence = {"evidence": [{
         "id": "E1",
@@ -721,7 +738,7 @@ def test_ask_api_preserves_raw_client_error_status_and_reason(tmp_path: Path, mo
     connection.close()
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
     monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
-        llm_provider="gemini", llm_model="gemini-2.5-flash", gemini_api_key="configured",
+        _env_file=None, llm_provider="gemini", llm_model="gemini-3.8-flash", gemini_api_key="configured",
     ))
 
     def fail_with_client_error(*_args, **_kwargs):
@@ -845,14 +862,13 @@ def _write_ask_parquet(run_dir: Path, create_sql: str, filename: str = "master_a
     return parquet_path
 
 
-def test_ask_live_query_uses_persisted_evidence_before_external_sql(tmp_path: Path, monkeypatch):
+def test_ask_live_query_generates_live_sql_before_duckdb_execution(tmp_path: Path, monkeypatch):
     from agent import chat_context
 
     run_id = "run_20261208_103000"
     run_dir = tmp_path / run_id
     run_dir.mkdir()
-    parquet_path = run_dir / "master_analytics.parquet"
-    parquet_path.write_bytes(b"local fixture")
+    parquet_path = _write_ask_parquet(run_dir, "CREATE TABLE ask_source AS SELECT 7 AS order_id")
     (run_dir / "metrics_registry.json").write_text(json.dumps({
         "canonical_revenue": {"value": 75.0, "source_column": "revenue"},
         "periods": {"observation_start": "2024-01", "latest_period_label": "2024-02"},
@@ -871,8 +887,10 @@ def test_ask_live_query_uses_persisted_evidence_before_external_sql(tmp_path: Pa
 
     visible_columns = [{"name": "order_id", "type": "VARCHAR", "table": "active_dataset"}]
     captured = {}
+    events = []
 
     def deterministic_plan(_question, _columns, *, evidence, **_kwargs):
+        events.append("plan_context")
         captured["labels"] = {item["label"] for item in evidence["evidence"]}
         captured["evidence"] = evidence
         return {
@@ -884,21 +902,26 @@ def test_ask_live_query_uses_persisted_evidence_before_external_sql(tmp_path: Pa
     monkeypatch.setattr(api, "_ask_schema_columns", lambda _context: visible_columns)
     monkeypatch.setattr(api, "_ask_requires_dynamic_sql", lambda *_args: True)
     monkeypatch.setattr(api, "build_variation_summary_sql", lambda *_args: None)
-    monkeypatch.setattr(api, "execute_read_only_analytical_query", lambda _path, _sql, **kwargs: {
-        "columns": ["order_count"], "rows": [{"order_count": 7}], "truncated": False,
-    })
+    monkeypatch.setattr(api, "_ask_full_population_metrics", lambda *_args: {})
 
-    async def external_sql_must_not_run(*_args, **_kwargs):
-        raise AssertionError("Deterministic SQL should run before external SQL generation")
+    async def generate_live_sql(_question, _context, _settings, **_kwargs):
+        events.append("generate_live_sql")
+        return {"sql": "SELECT COUNT(*) AS order_count FROM active_dataset", "provider": "groq", "model": "configured"}
 
-    monkeypatch.setattr(api, "generate_readonly_sql", external_sql_must_not_run)
+    def execute_live_sql(*_args, **_kwargs):
+        events.append("execute_duckdb")
+        return {"columns": ["order_count"], "rows": [{"order_count": 7}], "truncated": False}
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_live_sql)
+    monkeypatch.setattr(api, "execute_read_only_analytical_query", execute_live_sql)
+
     result = api._ask_live_query(
         "How many orders were recorded?",
         run_id,
         parquet_path,
         {"query_schema": {"tables": [{"name": "active_dataset", "columns": visible_columns}]}},
         {"evidence": []},
-        Settings(llm_provider="groq", groq_api_key="configured"),
+        Settings(_env_file=None, llm_provider="groq", groq_api_key="configured"),
         allow_row_count_query=True,
     )
 
@@ -910,6 +933,7 @@ def test_ask_live_query_uses_persisted_evidence_before_external_sql(tmp_path: Pa
     }
     assert result["status"] == "ok"
     assert result["rows"] == [{"order_count": 7}]
+    assert events.index("generate_live_sql") < events.index("execute_duckdb")
 
 
 def test_api_chat_timeout_returns_verified_summary_with_http_200(tmp_path: Path, monkeypatch):
@@ -1685,9 +1709,18 @@ def test_ask_executes_distribution_summary_for_high_cardinality_variation(tmp_pa
     monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
         "row_count": 8, "columns": [], "evidence": [],
     })
-    monkeypatch.setattr(api, "generate_readonly_sql", lambda *_args, **_kwargs: pytest.fail(
-        "A named-entity variation query should use the verified distribution query",
-    ))
+    generated_sql = []
+
+    async def generate_live_distribution_sql(question, query_context, _settings, **_kwargs):
+        sql = api.build_variation_summary_sql(question, [
+            {"name": "Invoice", "type": "VARCHAR"},
+            {"name": "revenue", "type": "DOUBLE"},
+        ])
+        assert sql is not None
+        generated_sql.append(sql)
+        return {"sql": sql, "provider": "groq", "model": "test"}
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_live_distribution_sql)
     api._cached_question_evidence.cache_clear()
     api._cached_ask_run_context.cache_clear()
     api._cached_ask_dataset_context.cache_clear()
@@ -1724,6 +1757,7 @@ def test_ask_executes_distribution_summary_for_high_cardinality_variation(tmp_pa
     ))
 
     assert response["provider"] == "groq"
+    assert generated_sql
     assert response["answer"].startswith("Revenue varies by Invoice")
     assert len(executed_queries) == 1
     source_path, sql, columns = executed_queries[0]
@@ -2213,7 +2247,7 @@ def test_ask_ai_multitable_olist_5_canonical_questions_return_http_200_with_veri
             assert token in ans, f"{question}: expected {token!r} in {ans!r}"
 
 
-def test_ask_routes_gemini_and_ollama_with_deterministic_sql_evidence(tmp_path: Path, monkeypatch):
+def test_ask_routes_gemini_and_ollama_with_live_sql_evidence(tmp_path: Path, monkeypatch):
     import pandas as pd
 
     run_id = "run_20261208_150000"
@@ -2242,12 +2276,24 @@ def test_ask_routes_gemini_and_ollama_with_deterministic_sql_evidence(tmp_path: 
         )
         return f"SP leads with 800.00 [{live['id']}].", "gemini-3.8-flash"
 
+    async def generate_gemini_sql(question, context_json, _settings, **_kwargs):
+        query_context = json.loads(context_json)
+        plan = plan_deterministic_analytical_sql(question, query_context["columns"])
+        assert plan is not None
+        return {"sql": plan["sql"], "provider": "gemini", "model": "gemini-3.8-flash"}
+
     monkeypatch.setattr(
         api,
         "load_settings",
         lambda *_args, **_kwargs: Settings(llm_provider="gemini", gemini_api_key="configured"),
     )
     monkeypatch.setattr(llm_router, "_gemini_answer", fake_gemini)
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_gemini_sql)
+    monkeypatch.setattr(
+        llm_router,
+        "_ollama_candidate_available",
+        lambda _settings: asyncio.sleep(0, result=True),
+    )
 
     response = api.ask_dataset(api.AskRequest(
         question="Which customer states generate the most GMV?",
@@ -2316,4 +2362,145 @@ def test_deterministic_planner_returns_none_for_unmapped_domain_concepts():
     )
     assert mapped_plan is not None
     assert mapped_plan["dimension"] == "channel"
+
+
+def test_repeat_customer_rate_plan_uses_full_population_not_rfm_segments():
+    columns = [
+        {"name": "order_id", "type": "VARCHAR", "table": "active_dataset"},
+        {"name": "customer_unique_id", "type": "VARCHAR", "table": "active_dataset"},
+        {"name": "order_status", "type": "VARCHAR", "table": "active_dataset"},
+    ]
+    compact_context = {"metrics_registry": {
+        "canonical_orders": {
+            "source_column": "order_id",
+            "eligibility_column": "order_status",
+            "excluded_statuses": ["canceled", "cancelled", "unavailable"],
+        },
+        "canonical_customers": {"source_column": "customer_unique_id"},
+    }}
+
+    plan = plan_deterministic_analytical_sql(
+        "How many eligible orders, unique customers, and what is the repeat customer rate?",
+        columns,
+        compact_context=compact_context,
+    )
+
+    assert plan is not None
+    assert plan["intent"] == "repeat_rate"
+    assert '"order_status"' in plan["sql"]
+    assert '"Eligible Orders"' in plan["sql"]
+    assert '"Unique Customers"' in plan["sql"]
+    assert '"Repeat Customer Rate (%)"' in plan["sql"]
+    assert "RFM" not in plan["sql"]
+
+
+def test_complete_month_plan_uses_registered_metric_and_cutoff_metadata():
+    columns = [
+        {"name": "order_purchase_timestamp", "type": "TIMESTAMP", "table": "active_dataset"},
+        {"name": "order_approved_at", "type": "TIMESTAMP", "table": "active_dataset"},
+        {"name": "order_delivered_customer_date", "type": "TIMESTAMP", "table": "active_dataset"},
+        {"name": "gmv", "type": "DOUBLE", "table": "active_dataset"},
+    ]
+    complete_periods = [
+        {"period": "2017-11", "status": "complete", "excluded_from_growth": False},
+        {
+            "period": "2018-09", "status": "incomplete", "period_status": "Incomplete / Cutoff Period",
+            "excluded_from_growth": True, "observed_start": "2018-09-03T09:06:57",
+            "observed_end": "2018-09-29T09:13:03", "records": 1, "source_records": 16,
+        },
+        {
+            "period": "2018-10", "status": "incomplete", "period_status": "Incomplete / Cutoff Period",
+            "excluded_from_growth": True, "observed_start": "2018-10-01T15:30:09",
+            "observed_end": "2018-10-17T17:30:18", "records": 0, "source_records": 4,
+        },
+    ]
+    plan = plan_deterministic_analytical_sql(
+        "What is the highest revenue among complete months, and why are September and October 2018 flagged?",
+        columns,
+        compact_context={"metrics_registry": {
+            "canonical_revenue": {"source_column": "gmv", "label": "Net Merchandise Revenue"},
+            "periods": {"grain": "Month", "values": complete_periods},
+        }},
+    )
+
+    assert plan is not None
+    assert plan["intent"] == "complete_period_ranking"
+    assert plan["time_col"] == "order_purchase_timestamp"
+    assert '"gmv"' in plan["sql"]
+    assert "2017-11" in plan["sql"]
+    assert "2018-09" not in plan["sql"] and "2018-10" not in plan["sql"]
+    assert {row["period"] for row in plan["period_completeness"]["cutoff_periods"]} == {"2018-09", "2018-10"}
+    formatted = __import__("agent.chat_context", fromlist=["format_deterministic_analyst_response"]).format_deterministic_analyst_response(
+        "What is the highest revenue among complete months, and why are September and October 2018 flagged?",
+        query_result={"columns": ["Year Month", "Total Revenue"], "rows": [["2017-11", 1003862.14]]},
+        query_plan=plan,
+        evidence_id="E1",
+        context_data={"currency": {"symbol": "R$"}},
+    )
+    assert "2018-09" in formatted and "2018-10" in formatted
+    assert "2018-09-03" in formatted
+    assert "not treated as a null month" in formatted
+
+    annual_context = {"metrics_registry": {
+        "canonical_revenue": {"source_column": "gmv", "label": "Net Merchandise Revenue"},
+        "periods": {"grain": "Year", "values": complete_periods},
+    }}
+    assert plan_deterministic_analytical_sql(
+        "What is the highest revenue among complete months?",
+        columns,
+        compact_context=annual_context,
+    ) is None
+
+
+def test_english_category_plan_uses_three_table_join_and_returns_revenue_and_units():
+    item_table = {"name": "cleaned_olist_order_items_dataset", "columns": [
+        {"name": "order_id", "type": "VARCHAR"}, {"name": "product_id", "type": "VARCHAR"},
+        {"name": "price", "type": "DOUBLE"}, {"name": "quantity", "type": "INTEGER"},
+    ]}
+    product_table = {"name": "cleaned_olist_products_dataset", "columns": [
+        {"name": "product_id", "type": "VARCHAR"}, {"name": "product_category_name", "type": "VARCHAR"},
+    ]}
+    translation_table = {"name": "cleaned_product_category_name_translation", "columns": [
+        {"name": "product_category_name", "type": "VARCHAR"},
+        {"name": "product_category_name_english", "type": "VARCHAR"},
+    ]}
+    query_schema = {"tables": [item_table, product_table, translation_table], "relationships": [
+        {"fromTable": item_table["name"], "fromColumn": "product_id", "toTable": product_table["name"],
+         "toColumn": "product_id", "cardinality": "many-to-one", "preaggregationMode": "deduplicate"},
+        {"fromTable": product_table["name"], "fromColumn": "product_category_name", "toTable": translation_table["name"],
+         "toColumn": "product_category_name", "cardinality": "many-to-one", "preaggregationMode": "deduplicate"},
+    ]}
+    columns = [
+        {"name": name, "type": dtype, "table": "active_dataset"}
+        for name, dtype in (("order_purchase_timestamp", "TIMESTAMP"), ("gmv", "DOUBLE"))
+    ]
+
+    plan = plan_deterministic_analytical_sql(
+        "Top 10 product categories in English by total item revenue and units sold",
+        columns,
+        compact_context={"query_schema": query_schema},
+    )
+
+    assert plan is not None
+    assert plan["multitable_category"] is True
+    assert "cleaned_olist_order_items_dataset" in plan["sql"]
+    assert "cleaned_olist_products_dataset" in plan["sql"]
+    assert "cleaned_product_category_name_translation" in plan["sql"]
+    assert "cleaned_olist_orders_dataset" not in plan["sql"]
+    assert '"Total Item Revenue"' in plan["sql"]
+    assert '"Units Sold"' in plan["sql"]
+    assert '"Order Count"' not in plan["sql"]
+    assert "SUM(TRY_CAST(f.\"quantity\" AS DOUBLE))" in plan["sql"]
+
+
+def test_dynamic_fallback_title_uses_actual_requested_metrics():
+    from agent.chat_context import _dynamic_query_title
+
+    title = _dynamic_query_title(
+        "What are the average item price and product photos count?",
+        {"title": "Top 10 Product Categories by Gmv", "dimension": "product_category"},
+        ["Average Item Price", "Product Photos Count"],
+    )
+
+    assert title == "Average Item Price and Product Photos Count"
 

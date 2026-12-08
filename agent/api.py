@@ -87,7 +87,13 @@ from agent.chat_context import (
     missing_schema_capability,
     validate_read_only_analytical_sql,
 )
-from agent.llm_router import CHAT_RESPONSE_CACHE, ChatProviderError, generate_readonly_sql, route_dataset_chat
+from agent.llm_router import (
+    CHAT_RESPONSE_CACHE,
+    ChatProviderError,
+    generate_readonly_sql,
+    route_dataset_chat,
+    unwrap_answer_text,
+)
 
 from agent.multi_pipeline import run_pipeline
 
@@ -1078,6 +1084,7 @@ def _ask_query_context(
     compact_context: dict[str, Any],
     evidence: dict[str, Any],
     canonical_metrics: dict[str, Any] | None = None,
+    metrics_registry: dict[str, Any] | None = None,
 ) -> str:
     context_data = compact_context.get("context", {})
     query_schema = compact_context.get("query_schema")
@@ -1141,6 +1148,7 @@ def _ask_query_context(
         "verified_run_summary": context_data.get("summary", {}),
         "verified_audit_and_kpi_evidence": evidence.get("evidence", [])[:10],
         "canonical_full_population_metrics": canonical_metrics or {},
+        "metrics_registry": metrics_registry or compact_context.get("metrics_registry", {}),
         "question": question,
     }
     payload = filter_internal_agent_columns(payload, include_internal="_agent_" in question.casefold())
@@ -1885,6 +1893,7 @@ def _ask_live_query(
     metrics_registry: dict[str, Any] | None = None,
     *,
     allow_row_count_query: bool = False,
+    routing_deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Generate, validate, and run an active-run SQL query, falling back deterministically on 429/error."""
     from agent.chat_context import (
@@ -1916,6 +1925,8 @@ def _ask_live_query(
             })
             existing_labels.add(label)
 
+    compact_context = {**compact_context, "metrics_registry": metrics_registry or {}}
+
     visible_columns = _ask_schema_columns(compact_context)
     query_schema = compact_context.get("query_schema", {})
     categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
@@ -1928,6 +1939,8 @@ def _ask_live_query(
         categorical_samples=categorical_samples,
         evidence=evidence,
     )
+    if not requires_sql and llm_sql_configured and planned:
+        requires_sql = True
     if planned and planned.get("intent") == "row_count" and not allow_row_count_query:
         planned = None
     if planned and planned.get("intent") == "schema_refusal":
@@ -1958,9 +1971,7 @@ def _ask_live_query(
             )
         )
     )
-    if not requires_sql and not planned:
-        return None
-    if not requires_sql and llm_sql_configured and not force_deterministic_plan:
+    if not requires_sql and not (llm_sql_configured and planned):
         return None
 
     canonical_metrics: dict[str, Any] = {}
@@ -1995,12 +2006,13 @@ def _ask_live_query(
             plan.pop("primary_metric_column", None)
 
     deterministic_candidates: list[tuple[str, dict[str, Any] | None]] = []
-    if force_deterministic_plan and planned:
-        deterministic_candidates.append((str(planned["sql"]), planned))
-    if variation_sql:
-        deterministic_candidates.append((variation_sql, None))
-    if planned and planned.get("sql") and not llm_sql_configured:
-        deterministic_candidates.append((str(planned["sql"]), planned))
+    if not llm_sql_configured:
+        if force_deterministic_plan and planned:
+            deterministic_candidates.append((str(planned["sql"]), planned))
+        if variation_sql:
+            deterministic_candidates.append((variation_sql, None))
+        if planned and planned.get("sql"):
+            deterministic_candidates.append((str(planned["sql"]), planned))
     deterministic_deadline = time.monotonic() + ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS
     attempted_sql: set[str] = set()
     for deterministic_sql, deterministic_plan in deterministic_candidates:
@@ -2081,11 +2093,24 @@ def _ask_live_query(
             if fallback_res is not None:
                 return fallback_res
             return {"status": "unavailable"}
-        canonical_metrics = _ask_full_population_metrics(dataset_path, query_schema, metrics_registry)
-        query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
+        needs_canonical_metrics = bool(re.search(
+            r"\b(?:eligible|unique\s+customers?|repeat\s+customers?|raw\s+orders?|full\s+population|"
+            r"all\s+orders?|total\s+(?:orders?|revenue|sales|gmv))\b",
+            question,
+            re.I,
+        ))
+        canonical_metrics = (
+            _ask_full_population_metrics(dataset_path, query_schema, metrics_registry)
+            if needs_canonical_metrics else {}
+        )
+        query_context = _ask_query_context(
+            run_id, question, compact_context, evidence, canonical_metrics, metrics_registry,
+        )
         from agent.llm_router import MAX_ASK_AI_SQL_ROUTING_SECONDS
 
-        routing_deadline = time.monotonic() + MAX_ASK_AI_SQL_ROUTING_SECONDS
+        routing_deadline = routing_deadline or (
+            time.monotonic() + float(getattr(settings, "ask_ai_total_budget_seconds", MAX_ASK_AI_SQL_ROUTING_SECONDS))
+        )
         generated = _call_generate_readonly_sql(
             ask_ai=True,
             routing_deadline=routing_deadline,
@@ -2102,16 +2127,13 @@ def _ask_live_query(
             active_plan["primary_metric_column"] = generated["primary_metric_column"]
     except ChatProviderError as exc:
         rate_limited = "429" in str(exc) or "rate" in str(exc).casefold()
-        logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, str(exc))
+        logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, " ".join(str(exc).split())[:500])
         fallback_res = _fallback_planned_or_artifact()
         if fallback_res is not None:
             return fallback_res
         return {"status": "unavailable", "rate_limited": rate_limited}
 
     if not sql:
-        fallback_res = _fallback_planned_or_artifact()
-        if fallback_res is not None:
-            return fallback_res
         return {"status": "unavailable", "rate_limited": rate_limited}
 
     if sql:
@@ -2127,13 +2149,10 @@ def _ask_live_query(
             }
         except Exception as first_error:
             if isinstance(first_error, TimeoutError):
-                fallback_res = _fallback_planned_or_artifact()
-                if fallback_res is not None:
-                    return fallback_res
                 return {"status": "resource_limited", "message": str(first_error), "rate_limited": rate_limited}
-            repairable = _ask_repairable_duckdb_error(first_error)
+            repairable = _ask_repairable_duckdb_error(first_error) or isinstance(first_error, ValueError)
             if isinstance(first_error, ValueError) and not repairable:
-                logger.warning("Rejected unsafe SQL for run %s (%s); trying deterministic planner", run_id, str(first_error)[:500])
+                logger.warning("Rejected unsafe SQL for run %s (%s)", run_id, " ".join(str(first_error).split())[:500])
             elif llm_sql_configured and not rate_limited and repairable and time.monotonic() < routing_deadline:
                 try:
                     if query_context is None:
@@ -2142,7 +2161,9 @@ def _ask_live_query(
                             query_schema,
                             metrics_registry,
                         )
-                        query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
+                        query_context = _ask_query_context(
+                            run_id, question, compact_context, evidence, canonical_metrics, metrics_registry,
+                        )
                     repaired = _call_generate_readonly_sql(
                         repair_error=str(first_error),
                         previous_sql=str(sql),
@@ -2173,9 +2194,9 @@ def _ask_live_query(
                 except ChatProviderError as exc:
                     rate_limited = rate_limited or ("429" in str(exc) or "rate" in str(exc).casefold())
                 except Exception as repair_error:
-                    logger.warning("DuckDB SQL repair failed for run %s: %s", run_id, str(repair_error)[:500])
+                    logger.warning("DuckDB SQL repair failed for run %s: %s", run_id, " ".join(str(repair_error).split())[:500])
             else:
-                logger.warning("DuckDB SQL query failed for run %s: %s", run_id, str(first_error)[:500])
+                logger.warning("DuckDB SQL query failed for run %s: %s", run_id, " ".join(str(first_error).split())[:500])
 
     fallback_res = _fallback_planned_or_artifact()
     if fallback_res is not None:
@@ -3650,32 +3671,7 @@ def get_dashboard_model(run_id: str) -> JSONResponse:
 
 def _unwrap_chat_answer(value: Any) -> str:
     """Extract readable answer text from JSON-wrapped provider responses."""
-    current: Any = value
-    for _ in range(3):
-        if isinstance(current, dict):
-            nested = current.get("answer")
-            if not isinstance(nested, (str, dict)):
-                break
-            current = nested
-            continue
-        if not isinstance(current, str):
-            break
-        text = current.strip()
-        candidate = text
-        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, flags=re.IGNORECASE | re.DOTALL)
-        if fenced:
-            candidate = fenced.group(1).strip()
-        if candidate.startswith("{") and candidate.endswith("}"):
-            try:
-                decoded = json.loads(candidate)
-            except (TypeError, ValueError):
-                decoded = None
-            if isinstance(decoded, dict) and isinstance(decoded.get("answer"), (str, dict)):
-                current = decoded
-                continue
-        current = text
-        break
-    answer = current if isinstance(current, str) else str(current or "")
+    answer = unwrap_answer_text(value)
     # Some compatible providers double-escape newlines inside an otherwise valid JSON string.
     return answer.replace("\\r\\n", "\r\n").replace("\\n", "\n").replace("\\r", "\r").strip()
 
@@ -3755,7 +3751,11 @@ def _ask_chat_timeout_fallback(request: ChatRequest) -> dict[str, Any] | JSONRes
                 },
             })
         registry = run_context.get("metrics_registry") or {}
-        if isinstance(registry, dict) and registry:
+        if isinstance(registry, dict) and registry and not any(
+            item.get("label") == "Persisted canonical metrics registry"
+            for item in evidence.get("evidence", [])
+            if isinstance(item, dict)
+        ):
             evidence["evidence"].append({
                 "id": f"E{len(evidence['evidence']) + 1}",
                 "label": "Persisted canonical metrics registry",
@@ -3788,7 +3788,7 @@ def _ask_chat_timeout_fallback(request: ChatRequest) -> dict[str, Any] | JSONRes
     )
 
 
-ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 30.0
+ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 75.0
 
 
 def _with_ask_chat_timeout(handler: Any) -> Any:
@@ -3913,6 +3913,17 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 "label": item["label"],
                 "facts": item["facts"],
             })
+        registry = run_context.get("metrics_registry") or {}
+        if isinstance(registry, dict) and registry:
+            evidence.setdefault("evidence", []).append({
+                "id": f"E{len(evidence.get('evidence', [])) + 1}",
+                "label": "Persisted canonical metrics registry",
+                "facts": {
+                    key: registry[key]
+                    for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "periods")
+                    if key in registry
+                },
+            })
         metric_verification = run_context.get("metric_verification") or {}
         if metric_verification:
             verification_items: list[dict[str, Any]] = []
@@ -3963,6 +3974,9 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 "label": "Observed partial-period coverage",
                 "facts": {"coverage_notes": coverage_notes},
             })
+        routing_deadline = time.monotonic() + float(
+            getattr(settings, "ask_ai_total_budget_seconds", 60.0)
+        )
         try:
             live_query = await asyncio.to_thread(
                 _ask_live_query,
@@ -3974,6 +3988,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 settings,
                 run_context.get("metrics_registry"),
                 allow_row_count_query=True,
+                routing_deadline=routing_deadline,
             )
         except Exception:
             logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)
@@ -4004,7 +4019,9 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 live_facts["intent"] = plan_meta.get("intent")
                 live_facts["title"] = plan_meta.get("title")
                 live_facts["unit_hint"] = plan_meta.get("unit_hint")
-                for metadata_key in ("unit_hints", "source_columns", "primary_metric_column"):
+                for metadata_key in (
+                    "unit_hints", "source_columns", "primary_metric_column", "period_completeness",
+                ):
                     if plan_meta.get(metadata_key) is not None:
                         live_facts[metadata_key] = plan_meta[metadata_key]
             if live_query.get("top_n_summary"):
@@ -4092,13 +4109,23 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
 
     try:
         import inspect as _inspect
-        from agent.llm_router import MAX_ASK_AI_ANSWER_ROUTING_SECONDS
-
-        if live_query and live_query.get("rate_limited") and "skip_groq" in _inspect.signature(route_dataset_chat).parameters:
-            synthesis = route_dataset_chat(question, provider_context, settings, skip_groq=True)
-        else:
-            synthesis = route_dataset_chat(question, provider_context, settings)
-        result = await asyncio.wait_for(synthesis, timeout=MAX_ASK_AI_ANSWER_ROUTING_SECONDS + 2.0)
+        route_parameters = _inspect.signature(route_dataset_chat).parameters
+        accepts_route_kwargs = any(
+            parameter.kind == _inspect.Parameter.VAR_KEYWORD
+            for parameter in route_parameters.values()
+        )
+        route_kwargs: dict[str, Any] = {}
+        if (
+            live_query
+            and live_query.get("rate_limited")
+            and (accepts_route_kwargs or "skip_groq" in route_parameters)
+        ):
+            route_kwargs["skip_groq"] = True
+        if accepts_route_kwargs or "routing_deadline" in route_parameters:
+            route_kwargs["routing_deadline"] = routing_deadline
+        synthesis = route_dataset_chat(question, provider_context, settings, **route_kwargs)
+        remaining_budget = max(0.01, routing_deadline - time.monotonic())
+        result = await asyncio.wait_for(synthesis, timeout=remaining_budget)
         if result.get("provider") == "local-deterministic":
             from agent.llm_router import deterministic_local_answer
 

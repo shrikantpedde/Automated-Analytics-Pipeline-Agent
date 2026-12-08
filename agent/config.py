@@ -133,6 +133,11 @@ class Settings(BaseSettings):
 
     llm_model: str = Field(default="", validate_default=True)
     llm_timeout_seconds: int = Field(default=12, ge=1)
+    ask_ai_total_budget_seconds: float = Field(
+        default=60.0,
+        ge=1.0,
+        validation_alias=AliasChoices("ASK_AI_TOTAL_BUDGET_SECONDS", "ask_ai_total_budget_seconds"),
+    )
     llm_max_retries: int = Field(default=1, ge=0)
     llm_cooldown_rate_limit_seconds: int = Field(default=60, ge=0, le=3600)
     llm_rate_limit_cooldown_seconds: int | None = Field(default=None, ge=0, le=3600)
@@ -240,7 +245,7 @@ class Settings(BaseSettings):
     def normalize_gemini_model(cls, value: str | None, info: ValidationInfo) -> str:
         model = str(value or "").strip()
         if info.data.get("llm_provider") == "gemini" and model in {
-            "", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.0-flash",
+            "", "gemini-2.0-flash", "gemini-3.0-flash",
         }:
             normalized = "gemini-3.8-flash"
             logger.info("Normalized Gemini model ID %r to %r", model or "(default)", normalized)

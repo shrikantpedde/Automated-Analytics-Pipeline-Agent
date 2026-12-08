@@ -1450,7 +1450,7 @@ def _plan_multitable_category_revenue(
         dim_expr = f"COALESCE(NULLIF(TRIM(CAST({dim_alias}.{_q_ident(dim_name)} AS VARCHAR)), ''), 'Uncategorized')"
     eligibility_join = ""
     eligibility_where = ""
-    if order_column:
+    if order_column and re.search(r"\b(?:eligible|excluding|exclude|delivered|non[- ]cancelled|non[- ]canceled)\b", question, re.I):
         orders_key = next(
             (
                 key for key, cols in columns_by_table.items()
@@ -1473,7 +1473,11 @@ def _plan_multitable_category_revenue(
             )
     metric_expr = f"TRY_CAST(f.{_q_ident(str(price_column['name']))} AS DOUBLE)"
     units_expr = f"SUM(TRY_CAST(f.{_q_ident(str(quantity_column['name']))} AS DOUBLE))" if quantity_column else "COUNT(*)::BIGINT"
-    order_expr = f", COUNT(DISTINCT CAST(f.{_q_ident(order_column)} AS VARCHAR)) AS \"Order Count\"" if order_column else ""
+    asks_order_count = bool(re.search(r"\b(?:orders?|transactions?)\b", question, re.I))
+    order_expr = (
+        f", COUNT(DISTINCT CAST(f.{_q_ident(order_column)} AS VARCHAR)) AS \"Order Count\""
+        if order_column and asks_order_count else ""
+    )
     limit_match = re.search(r"\btop\s+(\d{1,2})\b", question, re.I)
     limit = max(1, min(25, int(limit_match.group(1)))) if limit_match else 10
     sql = (
@@ -1495,9 +1499,244 @@ def _plan_multitable_category_revenue(
         "grain": "category",
         "top_n": limit,
         "unit_hint": "",
-        "unit_hints": {"Total Item Revenue": "currency", "Units Sold": "count", **({"Order Count": "count"} if order_column else {})},
-        "source_columns": {"revenue": str(price_column["name"]), "units": str(quantity_column["name"]) if quantity_column else "item rows"},
+        "unit_hints": {"Total Item Revenue": "currency", "Units Sold": "count", **({"Order Count": "count"} if order_column and asks_order_count else {})},
+        "source_columns": {
+            "revenue": str(price_column["name"]),
+            "units": str(quantity_column["name"]) if quantity_column else "item rows",
+            **({"Order Count": order_column} if order_column and asks_order_count else {}),
+        },
         "primary_metric_column": "Total Item Revenue",
+    }
+
+
+def _plan_repeat_customer_rate(
+    question: str,
+    columns: list[dict[str, Any]],
+    compact_context: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Compute repeat-entity rate from the registry-defined event and entity keys."""
+    if not re.search(r"\brepeat(?:ing)?\s+(?:customer|client|account|user|patient|member)s?\b", question, re.I):
+        return None
+    visible = [
+        item for item in columns
+        if isinstance(item, dict) and item.get("name")
+        and (not item.get("table") or str(item.get("table")).casefold() == "active_dataset")
+    ]
+    names = {str(item["name"]).casefold(): str(item["name"]) for item in visible}
+    context = compact_context if isinstance(compact_context, dict) else {}
+    registry = context.get("metrics_registry") if isinstance(context.get("metrics_registry"), dict) else {}
+    order_metric = registry.get("canonical_orders") if isinstance(registry.get("canonical_orders"), dict) else {}
+    customer_metric = registry.get("canonical_customers") if isinstance(registry.get("canonical_customers"), dict) else {}
+
+    def resolve_registry_column(record: dict[str, Any], fallbacks: tuple[str, ...]) -> str | None:
+        registered = str(record.get("source_column") or "")
+        if registered.casefold() in names:
+            return names[registered.casefold()]
+        for item in visible:
+            name = str(item["name"])
+            tokens = set(re.findall(r"[a-z0-9]+", name.casefold()))
+            if tokens.intersection(fallbacks) and tokens.intersection({"id", "key", "uuid", "guid", "number"}):
+                return name
+        return None
+
+    event_column = resolve_registry_column(order_metric, ("order", "transaction", "event", "purchase"))
+    if event_column:
+        event_tokens = set(re.findall(r"[a-z0-9]+", event_column.casefold()))
+        if "item" in event_tokens or "line" in event_tokens:
+            event_column = None
+    if not event_column:
+        event_column = next((
+            str(item["name"]) for item in visible
+            if set(re.findall(r"[a-z0-9]+", str(item["name"]).casefold())).intersection(
+                {"order", "transaction", "event", "purchase"}
+            )
+            and set(re.findall(r"[a-z0-9]+", str(item["name"]).casefold())).intersection(
+                {"id", "key", "uuid", "guid", "number"}
+            )
+            and not set(re.findall(r"[a-z0-9]+", str(item["name"]).casefold())).intersection({"item", "line"})
+        ), None)
+    customer_column = resolve_registry_column(
+        customer_metric,
+        ("customer", "client", "account", "user", "patient", "member"),
+    )
+    if not event_column or not customer_column:
+        return None
+
+    eligibility_column = str(order_metric.get("eligibility_column") or "")
+    excluded_statuses = order_metric.get("excluded_statuses")
+    eligibility_filter = ""
+    if eligibility_column.casefold() in names and isinstance(excluded_statuses, list) and excluded_statuses:
+        statuses = ", ".join(_q_lit(str(status).strip().casefold()) for status in excluded_statuses if str(status).strip())
+        if statuses:
+            eligibility_filter = (
+                f" AND LOWER(TRIM(CAST({_q_ident(names[eligibility_column.casefold()])} AS VARCHAR))) "
+                f"NOT IN ({statuses})"
+            )
+
+    event_sql = _q_ident(event_column)
+    customer_sql = _q_ident(customer_column)
+    sql = (
+        "WITH raw_events AS ("
+        f"SELECT DISTINCT {event_sql} AS event_id FROM active_dataset WHERE {event_sql} IS NOT NULL"
+        "), eligible_events AS ("
+        f"SELECT DISTINCT {event_sql} AS event_id FROM active_dataset "
+        f"WHERE {event_sql} IS NOT NULL{eligibility_filter}"
+        "), eligible_customer_events AS ("
+        f"SELECT DISTINCT {event_sql} AS event_id, {customer_sql} AS customer_id FROM active_dataset "
+        f"WHERE {event_sql} IS NOT NULL AND {customer_sql} IS NOT NULL{eligibility_filter}"
+        "), customer_event_counts AS ("
+        "SELECT customer_id, COUNT(DISTINCT event_id) AS event_count "
+        "FROM eligible_customer_events GROUP BY customer_id"
+        ") SELECT "
+        "(SELECT COUNT(*) FROM raw_events)::BIGINT AS \"Raw Orders\", "
+        "(SELECT COUNT(*) FROM eligible_events)::BIGINT AS \"Eligible Orders\", "
+        "(SELECT COUNT(*) FROM customer_event_counts)::BIGINT AS \"Unique Customers\", "
+        "(SELECT COUNT(*) FROM customer_event_counts WHERE event_count > 1)::BIGINT AS \"Repeat Customers\", "
+        "ROUND(100.0 * (SELECT COUNT(*) FROM customer_event_counts WHERE event_count > 1) / "
+        "NULLIF((SELECT COUNT(*) FROM customer_event_counts), 0), 2) AS \"Repeat Customer Rate (%)\""
+    )
+    return {
+        "intent": "repeat_rate",
+        "sql": sql,
+        "title": "Eligible Orders, Unique Customers, and Repeat Customer Rate",
+        "metric": customer_column,
+        "dimension": customer_column,
+        "time_col": None,
+        "grain": "event and customer",
+        "top_n": 1,
+        "unit_hint": "",
+        "unit_hints": {
+            "Raw Orders": "count",
+            "Eligible Orders": "count",
+            "Unique Customers": "count",
+            "Repeat Customers": "count",
+            "Repeat Customer Rate (%)": "percent",
+        },
+        "source_columns": {
+            "Raw Orders": event_column,
+            "Eligible Orders": event_column,
+            "Unique Customers": customer_column,
+            "Repeat Customers": customer_column,
+            "Repeat Customer Rate (%)": customer_column,
+        },
+        "primary_metric_column": "Repeat Customer Rate (%)",
+    }
+
+
+def _plan_complete_period_ranking(
+    question: str,
+    columns: list[dict[str, Any]],
+    compact_context: dict[str, Any] | None,
+    schema: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Aggregate all registry-confirmed complete months and retain cutoff metadata."""
+    if not re.search(r"\b(?:complete|completed)\s+months?\b", question, re.I):
+        return None
+    if not re.search(r"\b(?:highest|peak|maximum|max|revenue|sales|gmv|total)\b", question, re.I):
+        return None
+    context = compact_context if isinstance(compact_context, dict) else {}
+    registry = context.get("metrics_registry") if isinstance(context.get("metrics_registry"), dict) else {}
+    canonical_revenue = registry.get("canonical_revenue") if isinstance(registry.get("canonical_revenue"), dict) else {}
+    period_registry = registry.get("periods") if isinstance(registry.get("periods"), dict) else {}
+    registered_grain = str(period_registry.get("grain") or "").strip().casefold()
+    if registered_grain and registered_grain not in {"m", "month", "monthly", "months"}:
+        return None
+    period_values = period_registry.get("values")
+    if not isinstance(period_values, list):
+        return None
+    complete_periods: list[str] = []
+    cutoff_periods: list[dict[str, Any]] = []
+    for item in period_values:
+        if not isinstance(item, dict):
+            continue
+        period = str(item.get("period") or item.get("label") or "").strip()[:7]
+        status = str(item.get("status") or item.get("period_status") or "").casefold()
+        excluded = bool(item.get("excluded_from_growth"))
+        if not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", period):
+            continue
+        if status == "complete" and not excluded:
+            complete_periods.append(period)
+        else:
+            cutoff_periods.append({
+                "period": period,
+                "status": item.get("period_status") or item.get("status"),
+                "cutoff_reason": item.get("cutoff_reason") or item.get("reason") or item.get("period_status"),
+                "observed_start": item.get("observed_start"),
+                "observed_end": item.get("observed_end"),
+                "records": item.get("records"),
+                "source_records": item.get("source_records"),
+                "max_day": item.get("max_day"),
+                "excluded_from_growth": excluded,
+            })
+    complete_periods = list(dict.fromkeys(complete_periods))
+    if not complete_periods:
+        return None
+
+    active_columns = [
+        item for item in columns
+        if isinstance(item, dict) and item.get("name")
+        and (not item.get("table") or str(item.get("table")).casefold() == "active_dataset")
+    ]
+    active_names = {str(item["name"]).casefold(): str(item["name"]) for item in active_columns}
+    timestamps = [
+        item for item in (schema.get("timestamps") or [])
+        if str(item.get("name") or "").casefold() in active_names
+        and (not item.get("table") or str(item.get("table")).casefold() == "active_dataset")
+    ]
+
+    def event_date_score(item: dict[str, Any]) -> int:
+        tokens = set(re.findall(r"[a-z0-9]+", str(item.get("name") or "").casefold()))
+        score = 0
+        score += 8 if tokens.intersection({"purchase", "transaction", "sale", "event", "activity", "created", "occurred"}) else 0
+        score += 3 if tokens.intersection({"order", "invoice", "recorded"}) else 0
+        score += 1 if tokens.intersection({"date", "time", "timestamp", "at"}) else 0
+        score -= 6 if tokens.intersection({"approval", "approved", "delivery", "delivered", "shipment", "shipped", "estimated", "due", "review", "answer", "updated", "modified"}) else 0
+        return score
+
+    timestamps.sort(key=lambda item: (-event_date_score(item), str(item.get("name") or "").casefold()))
+    time_column = str(timestamps[0].get("name") or "") if timestamps else ""
+    metric_column, _metric_sql, metric_label, _score = _pick_metric_spec_with_score(
+        question,
+        _norm_tokens(question.casefold()),
+        schema,
+    )
+    registered_metric_column = str(canonical_revenue.get("source_column") or "")
+    if registered_metric_column.casefold() in active_names:
+        metric_column = registered_metric_column
+        metric_label = str(canonical_revenue.get("label") or "Revenue")
+    visible_names = active_names
+    if not time_column or metric_column is None or time_column.casefold() not in visible_names or metric_column.casefold() not in visible_names:
+        return None
+    time_column = visible_names[time_column.casefold()]
+    metric_column = visible_names[metric_column.casefold()]
+    month_expr = f"strftime(TRY_CAST({_q_ident(time_column)} AS TIMESTAMP), '%Y-%m')"
+    complete_values = ", ".join(_q_lit(period) for period in complete_periods)
+    revenue_alias = "Total Revenue"
+    sql = (
+        f"SELECT {month_expr} AS \"Year Month\", "
+        f"ROUND(COALESCE(SUM(TRY_CAST({_q_ident(metric_column)} AS DOUBLE)), 0), 2) AS \"{revenue_alias}\" "
+        f"FROM active_dataset WHERE {month_expr} IN ({complete_values}) "
+        f"GROUP BY 1 ORDER BY SUM(TRY_CAST({_q_ident(metric_column)} AS DOUBLE)) DESC NULLS LAST "
+        f"LIMIT {len(complete_periods)}"
+    )
+    return {
+        "intent": "complete_period_ranking",
+        "sql": sql,
+        "title": "Revenue by Complete Month",
+        "metric": metric_column,
+        "dimension": time_column,
+        "time_col": time_column,
+        "grain": "month",
+        "top_n": len(complete_periods),
+        "unit_hint": schema.get("currency_symbol") or "",
+        "unit_hints": {"Total Revenue": "currency", "Year Month": "text"},
+        "source_columns": {"Total Revenue": metric_column},
+        "primary_metric_column": "Total Revenue",
+        "period_completeness": {
+            "complete_periods": complete_periods,
+            "cutoff_periods": cutoff_periods,
+            "definition": "Complete status and excluded_from_growth=false, as recorded in metrics_registry.periods.",
+        },
     }
 
 
@@ -1668,6 +1907,19 @@ def plan_deterministic_analytical_sql(
         }
     if has_unmapped_requested_concepts(q_clean, columns, table_schemas=table_schemas):
         return None
+    repeat_rate_plan = _plan_repeat_customer_rate(q_clean, columns, compact_context)
+    if repeat_rate_plan:
+        return repeat_rate_plan
+    complete_period_plan = _plan_complete_period_ranking(q_clean, columns, compact_context, schema)
+    if complete_period_plan:
+        return complete_period_plan
+    if re.search(r"\b(?:complete|completed)\s+months?\b", q_clean, re.I):
+        registry = compact_context.get("metrics_registry") if isinstance(compact_context, dict) else None
+        periods = registry.get("periods") if isinstance(registry, dict) else None
+        if isinstance(periods, dict) and isinstance(periods.get("values"), list):
+            grain = str(periods.get("grain") or "").strip().casefold()
+            if grain and grain not in {"m", "month", "monthly", "months"}:
+                return None
     specialized = _plan_olist_payment_method(q_clean, table_schemas)
     if specialized:
         return specialized
@@ -1727,7 +1979,7 @@ def plan_deterministic_analytical_sql(
         qm = _q_ident(metric)
         metric_label = re.sub(r"[_\-]+", " ", metric).strip().title()
     rfm_intent = bool(
-        re.search(r"\b(rfm|cohort|loyal|loyalty|champion|hibernat|repeat|retention|at[- ]?risk)\b", q_lower)
+        re.search(r"\b(rfm|cohort|loyal|loyalty|champion|hibernat|retention|at[- ]?risk)\b", q_lower)
         or re.search(r"\b(customer|client|account|user|patient|member)s?\s+(segment|segments|tier|tiers|value|distribution)\b", q_lower)
     )
     price_intent = bool(re.search(r"\b(?:price|unit\s+price|item\s+price|product\s+price)\b", q_lower))
@@ -2578,6 +2830,25 @@ def _humanize_sql_header(name: str) -> str:
     )
 
 
+def _dynamic_query_title(question: str, plan: dict[str, Any], columns: list[str]) -> str:
+    """Use plan titles only when their intent matches the requested analysis."""
+    title = str(plan.get("title") or "").strip()
+    question_lower = str(question or "").casefold()
+    dimension = str(plan.get("dimension") or "").casefold()
+    if "categor" in dimension and not re.search(r"\bcategor(?:y|ies)\b", question_lower):
+        title = ""
+    if title.casefold().startswith("top ") and not re.search(
+        r"\b(top|highest|largest|most|rank|ranking|best)\b", question_lower,
+    ):
+        title = ""
+    if "gmv" in title.casefold() and not re.search(r"\b(gmv|revenue|sales)\b", question_lower):
+        title = ""
+    if title:
+        return title
+    labels = [column for column in columns[:3] if column and column.casefold() not in {"value", "result"}]
+    return " and ".join(labels) if labels else "Verified Query Result"
+
+
 def format_deterministic_analyst_response(
     question: str,
     *,
@@ -2616,6 +2887,7 @@ def format_deterministic_analyst_response(
         return None
 
     cols = [_humanize_sql_header(c) for c in raw_cols]
+    response_title = _dynamic_query_title(question, plan, cols)
 
     def format_cell(index: int, value: Any) -> str:
         raw_name = raw_cols[index]
@@ -2653,13 +2925,13 @@ def format_deterministic_analyst_response(
             for idx in range(len(cols))
             if rows[0][idx] is not None
         ]
-        headline = f"**Query Summary**{cite}" if not plan.get("title") else f"**{plan.get('title')}**{cite}"
+        headline = f"**{response_title}**{cite}"
         if summary_pairs:
             takeaways = [" · ".join(summary_pairs[:4]) + f"{cite}."]
         else:
             takeaways = []
     else:
-        headline = f"**{plan.get('title') or 'Analytical Summary'}**{cite}"
+        headline = f"**{response_title}**{cite}"
         takeaways = []
 
     col_idx = {c: i for i, c in enumerate(cols)}
@@ -2667,7 +2939,7 @@ def format_deterministic_analyst_response(
 
     def add_verified_result_summary() -> None:
         nonlocal headline
-        headline = f"**Verified Query Result**{cite}"
+        headline = f"**{response_title}**{cite}"
         pairs = [
             f"**{cols[index]}:** {format_cell(index, first_row[index])}"
             for index in range(min(len(cols), len(first_row)))
@@ -2705,7 +2977,7 @@ def format_deterministic_analyst_response(
         for idx, name in enumerate(cols):
             shown = format_cell(idx, first_row[idx]) if first_row[idx] is not None else "none recorded (NULL)"
             pairs.append(f"**{name}:** {shown}")
-        headline = f"**{plan.get('title') or 'Row lookup'}**{cite}"
+        headline = f"**{response_title}**{cite}"
         takeaways.append(" · ".join(pairs) + f"{cite}.")
         flagged = [str(v) for v in first_row if isinstance(v, str) and (v.strip().upper() in _NON_MERCHANDISE_CODES or _NON_MERCHANDISE_LABEL.search(v))]
         if flagged:
@@ -2741,6 +3013,64 @@ def format_deterministic_analyst_response(
             if len(scored_rows) >= 2 and float(scored_rows[0][col_idx[val_col]]) > 0:
                 net_chg = 100.0 * (float(latest_r[col_idx[val_col]]) - float(scored_rows[0][col_idx[val_col]])) / abs(float(scored_rows[0][col_idx[val_col]]))
                 takeaways.append(f"End-to-end change from {scored_rows[0][0]} to {latest_r[0]} is **{net_chg:+.1f}%**{cite}.")
+
+    elif intent == "complete_period_ranking":
+        period_col = next((c for c in cols if c.casefold() in {"year month", "period", "month"}), cols[0])
+        value_col = _humanize_sql_header(str(plan.get("primary_metric_column") or "Total Revenue"))
+        if value_col not in col_idx:
+            value_col = next((c for c in cols if c.startswith("Total ")), cols[-1])
+        peak = max(
+            (row for row in rows if isinstance(row[col_idx[value_col]], (int, float))),
+            key=lambda row: float(row[col_idx[value_col]]),
+            default=None,
+        )
+        if peak is not None:
+            headline = (
+                f"**Highest complete month was {peak[col_idx[period_col]]} at "
+                f"{_fmt_cell(peak[col_idx[value_col]], value_col, unit_hint, column_units=unit_hints)}.**{cite}"
+            )
+        completeness = plan.get("period_completeness") if isinstance(plan.get("period_completeness"), dict) else {}
+        cutoff_periods = completeness.get("cutoff_periods")
+        if isinstance(cutoff_periods, list):
+            for cutoff in cutoff_periods[:4]:
+                if not isinstance(cutoff, dict):
+                    continue
+                period = str(cutoff.get("period") or "").strip()
+                status = str(cutoff.get("status") or "incomplete").strip()
+                reason = str(cutoff.get("cutoff_reason") or "excluded by period completeness metadata").strip()
+                if period:
+                    coverage = ""
+                    observed_start = str(cutoff.get("observed_start") or "")[:10]
+                    observed_end = str(cutoff.get("observed_end") or "")[:10]
+                    records = cutoff.get("records")
+                    source_records = cutoff.get("source_records")
+                    if observed_start or observed_end:
+                        coverage = f" Observed dates: {observed_start or 'unknown'} to {observed_end or 'unknown'};"
+                    if records is not None or source_records is not None:
+                        coverage += (
+                            f" {records if records is not None else 'unknown'} eligible records from "
+                            f"{source_records if source_records is not None else 'unknown'} source records."
+                        )
+                    takeaways.append(
+                        f"{period} is flagged {status}: {reason}.{coverage} "
+                        f"It is excluded as an incomplete boundary period, not treated as a null month{cite}."
+                    )
+
+    elif intent == "repeat_rate":
+        def claim(column: str) -> str:
+            index = col_idx.get(column)
+            return _fmt_cell(first_row[index], column, column_units=unit_hints) if index is not None else "unavailable"
+
+        rate_col = next((column for column in cols if "rate (%)" in column.casefold()), "Repeat Customer Rate (%)")
+        unique_col = next((column for column in cols if "unique customer" in column.casefold()), "Unique Customers")
+        eligible_col = next((column for column in cols if "eligible order" in column.casefold()), "Eligible Orders")
+        raw_col = next((column for column in cols if "raw order" in column.casefold()), "Raw Orders")
+        repeat_col = next((column for column in cols if "repeat customer" in column.casefold()), "Repeat Customers")
+        headline = f"**Repeat customer rate was {claim(rate_col)} across {claim(unique_col)} unique customers.**{cite}"
+        takeaways.append(
+            f"The full population contains {claim(eligible_col)} eligible orders from {claim(raw_col)} raw orders; "
+            f"{claim(repeat_col)} customers had more than one eligible order{cite}."
+        )
 
     elif intent == "return_cancel_rate":
         rate_col = next((c for c in cols if "Rate (%)" in c or "Share (%)" in c), None)
@@ -3607,6 +3937,7 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         if not (isinstance(item, dict) and item.get("label") == "Live DuckDB analytical query result")
     ]
     verified_summary_labels = {
+        "Persisted canonical metrics registry",
         "Stored analysis summary KPIs",
         "Pipeline cleaning, deduplication, and row retention audit",
         "Data quality, missing values, and imputation checks",
