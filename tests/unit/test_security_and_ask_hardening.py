@@ -104,7 +104,8 @@ def test_revenue_line_item_uses_quantity_times_price_without_grouping():
     assert "SUM(" not in plan["sql"]
 
 
-def test_ask_live_query_uses_verified_line_item_plan_before_llm_sql(tmp_path, monkeypatch):
+@pytest.mark.parametrize("generation_outcome", ["none", "empty_sql", "provider_error"])
+def test_ask_live_query_uses_verified_line_item_plan_before_llm_sql(tmp_path, monkeypatch, generation_outcome):
     parquet_path = tmp_path / "retail.parquet"
     connection = duckdb.connect(database=":memory:")
     try:
@@ -112,12 +113,29 @@ def test_ask_live_query_uses_verified_line_item_plan_before_llm_sql(tmp_path, mo
         connection.execute(f"COPY retail TO '{parquet_path.as_posix()}' (FORMAT PARQUET)")
     finally:
         connection.close()
-    monkeypatch.setattr(api, "generate_readonly_sql", lambda *_args, **_kwargs: pytest.fail("The deterministic row plan should be used."))
     columns = [
         {"name": "StockCode", "type": "VARCHAR"},
         {"name": "Quantity", "type": "INTEGER"},
         {"name": "Price", "type": "DOUBLE"},
     ]
+    events: list[str] = []
+
+    async def generate_sql(*_args, **_kwargs):
+        events.append("generate")
+        if generation_outcome == "provider_error":
+            raise api.ChatProviderError("Configured SQL generation failed.", [])
+        if generation_outcome == "none":
+            return None
+        return {"sql": None, "provider": "mocked", "model": "mocked"}
+
+    original_validator = api.validate_read_only_analytical_sql
+
+    def validate_sql(sql, **kwargs):
+        events.append("validate")
+        return original_validator(sql, **kwargs)
+
+    monkeypatch.setattr(api, "generate_readonly_sql", generate_sql)
+    monkeypatch.setattr(api, "validate_read_only_analytical_sql", validate_sql)
 
     result = api._ask_live_query(
         "single highest revenue line item",
@@ -128,9 +146,59 @@ def test_ask_live_query_uses_verified_line_item_plan_before_llm_sql(tmp_path, mo
         Settings(llm_provider="groq", groq_api_key="configured"),
     )
 
+    assert events == ["generate", "validate"]
     assert result["status"] == "ok"
     assert result["plan"]["intent"] == "row_lookup"
     assert result["rows"][0]["StockCode"] == "B"
+
+
+def test_offline_row_lookup_projects_all_expected_columns(tmp_path, monkeypatch):
+    parquet_path = tmp_path / "retail.parquet"
+    connection = duckdb.connect(database=":memory:")
+    try:
+        connection.execute(
+            'CREATE TABLE retail AS SELECT '
+            "'L1' AS line_id, 'O1' AS order_id, 'C1' AS customer_id, 'P1' AS product_id, "
+            "DATE '2026-01-01' AS order_date, 'Tools' AS category, 'US' AS country, 'complete' AS status, "
+            '2 AS quantity, 5.0::DOUBLE AS unit_price, 10.0::DOUBLE AS sales_amount, '
+            "'paid' AS \"order\""
+        )
+        connection.execute(f"COPY retail TO '{parquet_path.as_posix()}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+
+    expected_columns = [
+        "line_id", "order_id", "customer_id", "product_id", "order_date", "category",
+        "country", "status", "quantity", "unit_price", "sales_amount", "order",
+    ]
+    columns = []
+    for name in expected_columns:
+        column_type = "INTEGER" if name == "quantity" else "DOUBLE" if name in {"unit_price", "sales_amount"} else "VARCHAR"
+        columns.append({"name": name, "type": column_type})
+    columns[4]["type"] = "DATE"
+    monkeypatch.setattr(
+        api,
+        "generate_readonly_sql",
+        lambda *_args, **_kwargs: pytest.fail("Offline Ask AI must not call the SQL provider."),
+    )
+
+    result = api._ask_live_query(
+        "Which single line item has the highest revenue?",
+        "run_test",
+        parquet_path,
+        {"query_schema": {"columns": columns, "categorical_samples": {}}},
+        {"evidence": []},
+        Settings(llm_provider="disabled"),
+    )
+
+    assert result["status"] == "ok"
+    assert result["plan"]["intent"] == "row_lookup"
+    assert result["columns"] == expected_columns
+    assert result["rows"][0] == {
+        "line_id": "L1", "order_id": "O1", "customer_id": "C1", "product_id": "P1",
+        "order_date": "2026-01-01", "category": "Tools", "country": "US", "status": "complete",
+        "quantity": 2, "unit_price": 5.0, "sales_amount": 10.0, "order": "paid",
+    }
 
 
 def test_least_revenue_query_applies_ascending_order_and_year_filter():

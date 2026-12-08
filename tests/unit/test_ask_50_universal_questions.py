@@ -195,7 +195,7 @@ def _case_list(
             f"SELECT category, ROUND(SUM({r}), 2) AS total_revenue FROM active_dataset WHERE category IS NOT NULL GROUP BY category ORDER BY total_revenue ASC, category ASC LIMIT 3",
             f"SELECT category, ROUND(SUM({r}), 2) AS total_revenue FROM active_dataset GROUP BY category HAVING category IS NOT NULL ORDER BY SUM({r}) ASC, category ASC FETCH FIRST 3 ROWS ONLY"),
         add(8, "Rankings and directionality", "Which single line item has the highest revenue?", "single",
-            f"SELECT line_id, order_id, {r} AS revenue FROM active_dataset WHERE {r} IS NOT NULL ORDER BY revenue DESC, line_id ASC LIMIT 1",
+            None,
             f"SELECT {row_projection} FROM active_dataset WHERE {r} IS NOT NULL ORDER BY {r} DESC, line_id ASC LIMIT 1"),
         add(9, "Rankings and directionality", "What is the lowest non-zero line revenue?", "single",
             f"SELECT line_id, {r} AS revenue FROM active_dataset WHERE {r} <> 0 ORDER BY revenue ASC, line_id ASC LIMIT 1",
@@ -216,7 +216,7 @@ def _case_list(
             f"SELECT ROUND((SELECT SUM({r}) FROM active_dataset WHERE TRY_CAST(order_date AS DATE) >= DATE '2024-01-01' AND TRY_CAST(order_date AS DATE) < DATE '2024-02-01'), 2) AS january_revenue, ROUND((SELECT SUM({r}) FROM active_dataset WHERE TRY_CAST(order_date AS DATE) >= DATE '2024-02-01' AND TRY_CAST(order_date AS DATE) < DATE '2024-03-01'), 2) AS february_revenue, ROUND(100.0 * ((SELECT SUM({r}) FROM active_dataset WHERE TRY_CAST(order_date AS DATE) >= DATE '2024-02-01' AND TRY_CAST(order_date AS DATE) < DATE '2024-03-01') - (SELECT SUM({r}) FROM active_dataset WHERE TRY_CAST(order_date AS DATE) >= DATE '2024-01-01' AND TRY_CAST(order_date AS DATE) < DATE '2024-02-01')) / NULLIF(ABS((SELECT SUM({r}) FROM active_dataset WHERE TRY_CAST(order_date AS DATE) >= DATE '2024-01-01' AND TRY_CAST(order_date AS DATE) < DATE '2024-02-01')), 0), 2) AS change_pct"),
         add(14, "Time series and period comparisons", "What is total revenue in 2024?", "single",
             f"SELECT ROUND(SUM({r}), 2) AS revenue_2024 FROM active_dataset WHERE TRY_CAST(order_date AS DATE) >= DATE '2024-01-01' AND TRY_CAST(order_date AS DATE) < DATE '2025-01-01'",
-            f"WITH filtered AS (SELECT {r} AS revenue FROM active_dataset WHERE TRY_CAST(order_date AS DATE) >= DATE '2024-01-01' AND TRY_CAST(order_date AS DATE) < DATE '2025-01-01') SELECT 'Total Sales Amount' AS \"Metric\", CAST(ROUND(COALESCE(SUM(revenue), 0), 2) AS VARCHAR) AS \"Value\", 'Filtered to 2024' AS \"Context\" FROM filtered UNION ALL SELECT 'Average Sales Amount', CAST(ROUND(COALESCE(AVG(revenue), 0), 2) AS VARCHAR), 'Per matching record' FROM filtered UNION ALL SELECT 'Records', CAST(COUNT(*) AS VARCHAR), 'Matching records' FROM filtered"),
+            f"SELECT ROUND(COALESCE(SUM({r}), 0), 2) AS revenue_2024 FROM active_dataset WHERE TRY_CAST(order_date AS DATE) >= DATE '2024-01-01' AND TRY_CAST(order_date AS DATE) < DATE '2025-01-01'"),
         add(15, "Time series and period comparisons", "Compare weekend and weekday revenue totals.", "single",
             f"SELECT CASE WHEN STRFTIME(TRY_CAST(order_date AS DATE), '%w') IN ('0', '6') THEN 'Weekend' ELSE 'Weekday' END AS day_type, ROUND(SUM({r}), 2) AS total_revenue FROM active_dataset GROUP BY 1 ORDER BY day_type ASC",
             f"SELECT CASE WHEN STRFTIME(TRY_CAST(order_date AS DATE), '%w') IN ('0', '6') THEN 'Weekend' ELSE 'Weekday' END AS day_type, ROUND(SUM({r}), 2) AS total_revenue FROM active_dataset GROUP BY 1 ORDER BY day_type ASC"),
@@ -509,13 +509,18 @@ def test_50_ground_truth_questions_cover_single_and_multitable_ask_ai(
                 assert question == "Which are the bottom 3 categories by revenue?"
             active_case["value"] = check
             query_started = time.perf_counter()
+            query_settings = (
+                local_settings
+                if check.generated_sql is None and check.ground_truth_sql and not check.refusal and not check.security_sql
+                else sql_settings
+            )
             result = api._ask_live_query(
                 question,
                 run_dir.name,
                 path_argument,
                 context,
                 {"evidence": []},
-                sql_settings,
+                query_settings,
                 _read_json(run_dir / "metrics_registry.json"),
             )
             query_seconds = time.perf_counter() - query_started

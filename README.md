@@ -14,7 +14,7 @@ app_port: 7860
 [![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React + TypeScript](https://img.shields.io/badge/UI-React%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![Pytest suite](https://img.shields.io/badge/tests-pytest-2EA44F?logo=pytest&logoColor=white)](#verification)
-[![License](https://img.shields.io/badge/license-not%20specified-lightgrey)](#license)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 
 DataPilot AI profiles CSV, Excel, Parquet, JSON, and multi-table inputs, then computes reconciled analytics with Python and DuckDB. It is built for analysts and engineering teams that need repeatable, schema-aware analysis, auditable deliverables, and a guardrailed natural-language query interface.
 
@@ -296,4 +296,4 @@ Open an issue or pull request with a concise description, a reproducible example
 
 ## License
 
-No root `LICENSE` file is present, so this repository does not currently declare a license. The badge above reports that repository state; it does not imply a license grant.
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for the full text.

@@ -1133,6 +1133,12 @@ def _ask_query_context(
             )
         )
     ][:24]
+    full_population_metrics = copy.deepcopy(canonical_metrics) if isinstance(canonical_metrics, dict) else {}
+    canonical_orders = full_population_metrics.get("canonical_orders")
+    distinct_orders = full_population_metrics.get("distinct_orders")
+    if isinstance(canonical_orders, dict) and canonical_orders.get("value") is not None:
+        distinct_orders = canonical_orders["value"]
+    full_population_metrics["distinct_orders"] = distinct_orders
     payload = {
         "run_id": run_id,
         "table_name": query_schema.get("table_name", "active_dataset"),
@@ -1147,7 +1153,7 @@ def _ask_query_context(
         "categorical_samples": query_schema.get("categorical_samples", {}),
         "verified_run_summary": context_data.get("summary", {}),
         "verified_audit_and_kpi_evidence": evidence.get("evidence", [])[:10],
-        "canonical_full_population_metrics": canonical_metrics or {},
+        "canonical_full_population_metrics": full_population_metrics,
         "metrics_registry": metrics_registry or compact_context.get("metrics_registry", {}),
         "question": question,
     }
@@ -2094,8 +2100,8 @@ def _ask_live_query(
                 return fallback_res
             return {"status": "unavailable"}
         needs_canonical_metrics = bool(re.search(
-            r"\b(?:eligible|unique\s+customers?|repeat\s+customers?|raw\s+orders?|full\s+population|"
-            r"all\s+orders?|total\s+(?:orders?|revenue|sales|gmv))\b",
+            r"\b(?:how\s+many|number\s+of|counts?|eligible|unique\s+customers?|repeat\s+customers?|raw\s+orders?|"
+            r"full\s+population|all\s+orders?|total\s+(?:orders?|revenue|sales|gmv))\b",
             question,
             re.I,
         ))
@@ -2115,6 +2121,8 @@ def _ask_live_query(
             ask_ai=True,
             routing_deadline=routing_deadline,
         )
+        if not isinstance(generated, dict):
+            generated = {}
         sql = generated.get("sql")
         active_plan = dict(planned or {})
         if generated.get("unit_hints"):
@@ -2134,6 +2142,9 @@ def _ask_live_query(
         return {"status": "unavailable", "rate_limited": rate_limited}
 
     if not sql:
+        fallback_res = _fallback_planned_or_artifact()
+        if fallback_res is not None:
+            return fallback_res
         return {"status": "unavailable", "rate_limited": rate_limited}
 
     if sql:

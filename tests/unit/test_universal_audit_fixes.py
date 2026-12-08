@@ -848,6 +848,31 @@ def test_hinglish_ranking_uses_revenue_and_keeps_delivery_days_secondary(tmp_pat
     assert result["rows"][0]["Avg Delivery Days"] == 2.0
 
 
+def test_ask_query_context_aliases_canonical_order_count():
+    from agent import api
+
+    context_json = api._ask_query_context(
+        "run_test",
+        "How many orders are recorded?",
+        {"query_schema": {"columns": [], "tables": []}},
+        {"evidence": []},
+        {"canonical_orders": {"value": 37, "source_column": "order_id"}},
+    )
+
+    context = json.loads(context_json)
+    population_metrics = context["canonical_full_population_metrics"]
+    assert population_metrics["canonical_orders"]["value"] == 37
+    assert population_metrics["distinct_orders"] == 37
+
+    empty_context_json = api._ask_query_context(
+        "run_test",
+        "Show revenue variation by category.",
+        {"query_schema": {"columns": [], "tables": []}},
+        {"evidence": []},
+    )
+    assert json.loads(empty_context_json)["canonical_full_population_metrics"]["distinct_orders"] is None
+
+
 def test_chat_text_to_sql_runs_repairs_once_and_blocks_drop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from fastapi.testclient import TestClient
 
