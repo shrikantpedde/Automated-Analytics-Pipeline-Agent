@@ -270,8 +270,8 @@ def test_ingestion_metadata_paths_are_sanitized_and_retail_rules_are_scoped():
     from agent.multi_pipeline import _business_rule_plan, _sanitize_ingestion_paths
 
     cleaned = _sanitize_ingestion_paths({
-        "source_path": r"C:\Users\Private Person\Downloads\source.csv",
-        "nested": {"local_path": "/home/private/source.xlsx"},
+        "source_path": r"D:\fixtures\source.csv",
+        "nested": {"local_path": "/fixtures/source.xlsx"},
     })
     assert cleaned == {"source_path": "source.csv", "nested": {"local_path": "source.xlsx"}}
 

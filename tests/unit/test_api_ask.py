@@ -1874,6 +1874,7 @@ def test_ask_repairs_duckdb_column_error_once(tmp_path: Path, monkeypatch):
 
 @pytest.mark.parametrize("question", [
     "What is the profit margin?",
+    "What is the 38.4% net profit margin?",
     "How much was marketing spend?",
 ])
 def test_ask_refuses_metrics_absent_from_active_schema(tmp_path: Path, monkeypatch, question):

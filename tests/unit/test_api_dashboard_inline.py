@@ -12,12 +12,20 @@ from agent import api
 from fastapi.testclient import TestClient
 
 
+def _write_approved_package(run_dir: Path) -> None:
+    (run_dir / "analyst_package_status.json").write_text(json.dumps({
+        "status": "completed",
+        "qa_audit": {"overall": "PASS", "checks": {"reconciliation": {"status": "PASS"}}},
+    }), encoding="utf-8")
+
+
 def test_html_dashboard_can_be_embedded_inline(tmp_path: Path, monkeypatch):
     run_id = "run_20261112_174713"
     run_dir = tmp_path / run_id
     run_dir.mkdir()
     dashboard = run_dir / "interactive_dashboard.html"
     dashboard.write_text("<!doctype html><title>Dashboard</title>", encoding="utf-8")
+    _write_approved_package(run_dir)
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
 
     response = api.download_file(run_id, dashboard.name, inline=True)
@@ -32,6 +40,7 @@ def test_inline_pdf_allows_same_origin_framing(tmp_path: Path, monkeypatch):
     run_dir.mkdir()
     report = run_dir / "business_report.pdf"
     report.write_bytes(b"%PDF-test")
+    _write_approved_package(run_dir)
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
 
     response = TestClient(api.app).get(f"/api/runs/{run_id}/files/{report.name}?inline=true")
@@ -117,6 +126,7 @@ def test_download_archive_includes_nested_reports_and_regenerates(tmp_path: Path
     (run_dir / "analysis_summary.json").write_text("{}", encoding="utf-8")
     (reports_dir / "executive_report.pdf").write_bytes(b"%PDF-test")
     (reports_dir / "executive_report.docx").write_bytes(b"PK-test")
+    _write_approved_package(run_dir)
     (run_dir / ".private-token").write_text("must not ship", encoding="utf-8")
     (run_dir / "stale.zip").write_bytes(b"do not nest the previous archive")
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
@@ -148,6 +158,7 @@ def test_download_archive_is_cached_until_run_artifacts_change(tmp_path: Path, m
     run_dir.mkdir()
     report = run_dir / "business_report.pdf"
     report.write_bytes(b"report-one")
+    _write_approved_package(run_dir)
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
     client = TestClient(api.app)
 
@@ -172,6 +183,25 @@ def test_download_archive_is_cached_until_run_artifacts_change(tmp_path: Path, m
     assert refreshed_caches[0].stat().st_mtime_ns >= first_cache_mtime
     with zipfile.ZipFile(BytesIO(refreshed.content)) as archive:
         assert archive.read("business_report.pdf") == b"report-two-updated"
+
+
+def test_file_download_refuses_unverified_partial_run_even_with_override(tmp_path: Path, monkeypatch):
+    run_id = "run_20261116_020203"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    report = run_dir / "business_report.pdf"
+    report.write_bytes(b"report")
+    (run_dir / "analyst_package_status.json").write_text(json.dumps({
+        "status": "partial",
+        "qa_audit": {"overall": "PASS", "checks": {"reconciliation": {"status": "PASS"}}},
+    }), encoding="utf-8")
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("DATAPILOT_ALLOW_UNVERIFIED_DELIVERY", "1")
+
+    response = TestClient(api.app).get(f"/api/runs/{run_id}/files/{report.name}")
+
+    assert response.status_code == 409
+    assert "not completed" in response.json()["detail"]
 
 
 def test_download_archive_refuses_a_failed_verified_package(tmp_path: Path, monkeypatch):

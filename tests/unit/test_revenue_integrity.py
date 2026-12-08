@@ -94,8 +94,9 @@ def test_qa_failure_is_written_to_signoff_and_manifest(tmp_path: Path):
     assert pd.read_csv(tmp_path / "metric_reconciliation_signoff.csv").iloc[0]["qa_status"] == "FAIL"
 
 
-def test_delivery_gate_blocks_failed_qa(tmp_path: Path):
+def test_delivery_gate_blocks_failed_qa(tmp_path: Path, monkeypatch):
     from agent.api import _delivery_gate
+    monkeypatch.setenv("DATAPILOT_ALLOW_UNVERIFIED_DELIVERY", "true")
     (tmp_path / "analyst_package_status.json").write_text(json.dumps(
         {"status": "partial", "delivery_blocked": True, "qa_audit": {"overall": "FAIL", "checks": {"reconciliation": {"status": "FAIL"}}}}))
     assert "blocked" in (_delivery_gate(tmp_path) or "").lower()

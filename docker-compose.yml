@@ -7,13 +7,13 @@ services:
         VITE_API_URL: ${VITE_API_URL:-}
     image: datapilot-ai:local
     ports:
-      - "${DATAPILOT_PORT:-8000}:8000"
+      - "127.0.0.1:${DATAPILOT_PORT:-8000}:8000"
     environment:
       PORT: ${PORT:-8000}
       LLM_PROVIDER: ${LLM_PROVIDER:-disabled}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
-      LLM_API_KEY: ${LLM_API_KEY:-local}
+      LLM_API_KEY: ${LLM_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -24,9 +24,13 @@ services:
       OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-qwen2.5-coder}
       DUCKDB_MEMORY_LIMIT: ${DUCKDB_MEMORY_LIMIT:-2GB}
       DUCKDB_TEMP_DIRECTORY: /app/work/duckdb_tmp
-      DATAPILOT_CORS_ORIGINS: ${DATAPILOT_CORS_ORIGINS:-*}
+      DATAPILOT_CORS_ORIGINS: ${DATAPILOT_CORS_ORIGINS:-http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:4173,http://localhost:4173}
       DATAPILOT_MAX_STORED_RUNS: ${DATAPILOT_MAX_STORED_RUNS:-}
       DATAPILOT_EXCEL_CACHE_DIR: /app/work/excel_cache
+      DATAPILOT_EXCEL_CACHE_MAX_BYTES: ${DATAPILOT_EXCEL_CACHE_MAX_BYTES:-134217728}
+      DATAPILOT_REQUIRE_WEB_AUTH: ${DATAPILOT_REQUIRE_WEB_AUTH:-1}
+      DATAPILOT_WEB_AUTH_USER: ${DATAPILOT_WEB_AUTH_USER:-}
+      DATAPILOT_WEB_AUTH_PASSWORD_HASH: ${DATAPILOT_WEB_AUTH_PASSWORD_HASH:-}
     volumes:
       - datapilot-outputs:/app/outputs
       - datapilot-work:/app/work

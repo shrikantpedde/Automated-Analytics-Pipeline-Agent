@@ -236,7 +236,7 @@ def test_openrouter_preset_model_is_passed_to_api_verbatim(monkeypatch):
     assert router.provider_models("openrouter", settings, {}) == (preset,)
     candidate = ProviderModelCandidate(
         provider="openrouter",
-        api_key="router-key",
+        api_key="test-key",
         model=router.provider_models(
             "openrouter",
             settings,
@@ -1281,7 +1281,7 @@ def test_restricted_org_400_and_auth_codes_cool_down_for_15_minutes(status_code:
 
     candidate = ProviderModelCandidate(
         provider="openrouter",
-        api_key="or-restricted-key",
+        api_key="test-key",
         model="meta-llama/llama-3.3-70b-instruct:free",
         base_url="https://openrouter.ai/api/v1",
     )

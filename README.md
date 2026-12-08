@@ -1,187 +1,206 @@
 <div align="center">
 
-# Automated Analytics Pipeline Agent — DataPilot AI
+# Automated Analytics Pipeline Agent (DataPilot AI)
 
-### From raw files to a reconciled, privacy-governed analyst pack—with deterministic analytics at the core.
+<p><strong>Turns CSV, Excel, Parquet, and JSON data into reconciled analytics packages with deterministic Python and DuckDB.</strong><br><strong>Built for analysts, data engineers, finance teams, and developers who need traceable metrics and guarded AI-assisted queries.</strong></p>
 
-[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![DuckDB + Parquet](https://img.shields.io/badge/DuckDB-%2B%20Parquet-FFF000?style=for-the-badge&logo=duckdb&logoColor=black)](https://duckdb.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![React + TypeScript](https://img.shields.io/badge/React-%2B%20TypeScript-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://react.dev/)
-[![Pytest 630+ Passing](https://img.shields.io/badge/Pytest-630%2B%20Passing-0A9EDC?style=for-the-badge&logo=pytest&logoColor=white)](#testing)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](./LICENSE)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![DuckDB + Parquet](https://img.shields.io/badge/DuckDB-%2B%20Parquet-FFF000?logo=duckdb&logoColor=black)](https://duckdb.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![React + TypeScript](https://img.shields.io/badge/React-%2B%20TypeScript-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Pytest Verified](https://img.shields.io/github/actions/workflow/status/shrikantpedde/Automated-Analytics-Pipeline-Agent/tests.yml?branch=main&label=Pytest%20Verified)](https://github.com/shrikantpedde/Automated-Analytics-Pipeline-Agent/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](./LICENSE)
 
-[Overview](#overview) • [Architecture](#architecture) • [Benchmark](#benchmark) • [Deliverables](#deliverables) • [Quickstart](#quickstart) • [Configuration](#configuration)
+[Overview](#overview) · [Architecture](#architecture) · [Benchmark](#olist-benchmark-snapshot) · [Deliverables](#deliverables) · [Quickstart](#quickstart) · [Configuration](#configuration) · [Contributing](#contributing)
 
-![DataPilot AI Analytics Studio](./docs/assets/analytics-preview.png)
+![DataPilot AI analytics workspace preview](./docs/assets/analytics-preview.png)
 
 </div>
 
----
-
 ## Overview
 
-**DataPilot AI** is an autonomous, schema-agnostic data engineering, accounting reconciliation, and executive analytics engine. It accepts single files, multi-sheet Excel workbooks, and multi-table relational directories or ZIP archives containing CSV, XLSX/XLS, Parquet, or JSON data.
+DataPilot accepts single files, multi-sheet Excel workbooks, and related tables from directories or ZIP archives. Supported inputs include CSV, TSV, TXT, XLSX/XLSM/XLS, Parquet, JSON/JSONL, SQLite/DB, SQL dumps, Feather, ORC, SAV, SAS7BDAT, DTA, and XML. Pickle input is disabled by default because loading can execute code; HDF5 is not accepted while its reader dependency has no patched release. DataPilot profiles schemas, distinguishes time partitions from relational tables, validates joins, reconciles business totals, runs analytics, and packages reviewable outputs.
 
-Use it across Retail and E-Commerce, Finance and General Ledger, SaaS Billing, Healthcare, HR Attrition, Supply Chain, Telecom Churn, and messy survey data. A run produces a reconciled, privacy-governed analyst package and a web workspace with a guardrailed **Ask AI** Text-to-SQL interface.
+### Problem statement
 
-> [!IMPORTANT]
-> **Batch mode uses `0` LLM calls.** DuckDB and Python perform ingestion, joins, cleaning, reconciliation, statistics, and artifact generation deterministically. Ask AI is an optional interactive layer; its answers are constrained by the active schema and verified against executed query results.
+LLM-only CSV chatbots can invent arithmetic, multiply totals through many-to-many joins, compare incomplete periods as if they were complete, and expose personal data in prompts or generated reports. DataPilot computes metrics in Python and DuckDB, validates join grain and period coverage, and applies privacy controls before governed artifacts are published.
 
-### What makes the pipeline different
-
-| Capability | How it works |
-| --- | --- |
-| Semantic profiling | Infers column roles such as `measure`, `dimension`, `event_time`, `entity_id`, `transaction_id`, `status`, `pii`, and `geographic` from the data rather than hardcoded column names. |
-| Relational intelligence | Distinguishes temporal sheet partitions, which are unioned with `source_sheet` lineage, from relational schemas. Validates `1:1` and `N:1` joins and hard-blocks `M:N` Cartesian fanout. |
-| Accounting hygiene | Applies exact deduplication, mixed-date normalization without `NaT` collapse, business-rule quarantine logs, return netting, and penny-exact reconciliation bridges. |
-| Statistical rigor | Detects trailing partial periods; supports like-for-like YoY/MoM, Kruskal-Wallis and t-tests with practical effect sizes (`ε²`, Cohen's `d`), MAD/IQR outliers, RFM, cohort retention, Pareto concentration, and market-basket affinity. |
-| Privacy governance | Detects and masks PII across logs, charts, and reports with fail-closed handling. |
-| Evidence-backed answers | Ask AI uses a read-only SQL sandbox, schema validation, and a decimal-safe numeric claim verifier. |
+Batch analytics are deterministic and run without an LLM provider by default. Ask AI is an optional interactive layer over the active run.
 
 ## Architecture
 
-The batch path is deterministic. Ask AI is a separate, optional query path that can use a provider waterfall and fall back to a local DuckDB SQL planner.
-
 ```mermaid
-flowchart LR
-    A["Upload<br/>CSV · XLSX/XLS · Parquet · JSON · ZIP"] --> B["Ingest and profile<br/>Infer semantic column roles"]
-    B --> C{"Classify structure"}
-    C -->|"Temporal sheet partitions"| D["Union sheets<br/>Preserve source_sheet lineage"]
-    C -->|"Relational tables"| E["Validate and join<br/>1:1 and N:1"]
-    E -.->|"M:N detected"| X["Block Cartesian fanout"]
-    D --> F[("DuckDB + Parquet<br/>master_analytics")]
-    E --> F
-    F --> G["Clean and reconcile<br/>Dedupe · normalize dates · quarantine · net returns"]
-    G --> H["Analyze<br/>YoY/MoM · tests · effect sizes · RFM · cohorts · Pareto · basket"]
-    H --> I["Govern<br/>Fail-closed PII detection and masking"]
-    I --> J["Generate analyst package<br/>Reports · dashboards · audit files · code"]
-    I --> K["React + TypeScript workspace"]
-    K --> L["Ask AI (optional)"]
-    L --> M["Provider waterfall<br/>Shared 60-second budget"]
-    M -.->|"Unavailable or rate-limited"| N["Local deterministic SQL planner"]
-    M --> O["Read-only AST sandbox<br/>Schema gate · numeric claim verifier"]
-    N --> O
-    O --> F
+flowchart TD
+  subgraph ingest["1. Universal Ingestion & Semantic Profiling"]
+    files["CSV · XLSX/XLS · Parquet · JSON · ZIP"]
+    normalize["Decode, normalize headers and profile columns"]
+    classify["Classify temporal partitions or relational tables"]
+    files --> normalize --> classify
+  end
+
+  subgraph relational["2. Multi-Table Relational & Reconciliation Engine"]
+    union["Union temporal sheets and retain source_sheet lineage"]
+    joins["Validate 1:1 and N:1 joins"]
+    fanout["Block M:N fanout"]
+    cleanup["Deduplicate, normalize dates, quarantine and net returns"]
+    bridge["Penny-exact accounting reconciliation bridge"]
+    union --> cleanup
+    joins --> cleanup
+    joins -. unsafe relationship .-> fanout
+    cleanup --> bridge
+  end
+
+  subgraph analytics["3. Deterministic DuckDB Analytics & PII Governance"]
+    engine["DuckDB + Parquet statistical engine"]
+    periods["YoY/MoM, complete-period cutoffs and comparisons"]
+    stats["Tests, effect sizes, RFM, cohorts, Pareto, basket and outliers"]
+    pii["Detect, mask and audit PII before governed exports"]
+    engine --> periods --> stats --> pii
+  end
+
+  subgraph deliverables["4. Executive Deliverables & Guardrailed Ask AI"]
+    package["PDF · DOCX · PPTX · XLSX · HTML · DAX/M · audit files"]
+    workspace["React + TypeScript workspace"]
+    ask["Ask AI"]
+    providers["Provider waterfall under shared 60-second budget"]
+    fallback["Deterministic DuckDB SQL planner"]
+    sandbox["DuckDB-parsed read-only SQL sandbox"]
+    schema["Active-run schema gate"]
+    claims["Decimal-safe numeric claim verifier"]
+    workspace --> ask --> providers
+    providers -. unavailable or rate-limited .-> fallback
+    providers --> sandbox
+    fallback --> sandbox --> schema --> claims
+  end
+
+  classify --> union
+  classify --> joins
+  bridge --> engine
+  pii --> package
+  pii --> workspace
+  claims --> engine
 ```
 
-## Benchmark
+### End-to-end pipeline stages
 
-### Brazilian Olist E-Commerce warehouse
+1. **Universal ingestion.** `agent/format_ingest.py` and `agent/ingest.py` handle supported files, workbooks, archives, encodings, headers, and staging. The `src/etl/` modules provide additional ETL paths.
+2. **Dynamic semantic column profiling.** `agent/semantic_profile.py` infers roles such as measures, dimensions, event times, entity and transaction identifiers, status, geography, and potential PII from names and observed values.
+3. **Temporal union or relational join.** Like-period sheets are unioned with source lineage. Related tables are joined only after key and grain checks; `1:1` and `N:1` paths are supported, while `M:N` fanout is blocked.
+4. **Accounting reconciliation.** Cleaning, exact deduplication, mixed-date normalization, business-rule quarantine, return matching/netting, and a decimal-safe revenue bridge make raw-to-reported differences reviewable.
+5. **Statistical analysis.** The engine supports YoY/MoM and like-for-like comparisons, partial-period cutoffs, hypothesis tests with effect sizes, RFM, cohort retention, Pareto concentration, market-basket affinity, and MAD/IQR outlier detection.
+6. **Privacy governance.** Detected personal data is masked or hashed in governed outputs and recorded in a PII audit. If output protection fails, the run stops rather than publishing an unmasked artifact. Join identifiers retained for analysis are called out in the privacy audit and should be treated as sensitive.
 
-The benchmark uses nine relational source tables and exercises the multi-table ingestion, join, reconciliation, analytics, and Ask AI safeguards.
+The implementation is organized across `agent/` for the current application and analyst package, `src/` for ETL, marts, reporting and visualization modules, and `frontend/` for the UI. Statistical and data-processing logic stays in the backend.
 
-| Measure | Verified result |
+## Guardrailed Ask AI
+
+Ask AI answers questions about the active run. Hosted model output is only a query proposal or narrative; Python and DuckDB compute the returned values.
+
+| Control | Behavior |
+| --- | --- |
+| Shared time budget | `ASK_AI_TOTAL_BUDGET_SECONDS=60` bounds provider routing and fallback work. |
+| Provider waterfall | Configurable order includes FreeLLMAPI, Gemini, NVIDIA, Groq, OpenRouter, OpenAI, Cloudflare, and local Ollama. Set `ASK_AI_PROVIDER_ORDER` to choose or reorder providers. |
+| Deterministic fallback | A local DuckDB planner handles supported questions if providers are unavailable, rate-limited, or not configured. |
+| Read-only SQL | DuckDB parses each statement; the sandbox allows one `SELECT` over the active run and blocks DDL/DML, system catalogs, and external file readers. |
+| Schema gate | Rejects tables, columns, and metrics absent from the active run. |
+| Numeric verification | Checks numeric and currency claims against executed query evidence with decimal-safe comparisons. |
+
+Batch mode does not need provider credentials. Ask AI provider use is optional and depends on the configured order and available credentials.
+
+## Olist benchmark snapshot
+
+The project benchmark covers the Brazilian Olist multi-table e-commerce dataset. The source dataset and complete run bundle are not tracked in this repository, so these reported figures cannot be recalculated from a fresh clone alone.
+
+| Measure | Reported result |
 | --- | ---: |
-| Raw ingested source rows | `1,550,922` across 9 relational tables |
+| Raw source rows | `1,550,922` across 9 tables |
 | Rows kept after cleaning | `1,550,921` |
-| Core tables joined | 4, using `1:1` and `N:1` relationships |
-| Raw orders reconciled | `99,441` |
+| Core tables joined | `4`, using validated `1:1` and `N:1` relationships |
+| Raw orders | `99,441` |
 | Eligible orders | `98,207` |
 | GMV | `R$ 13,494,400.74` |
-| Canonical unique customers | `94,868` |
-| Repeat customer rate | `3.04%` in the Olist cohort module |
-| Peak complete month | November 2017 — `R$ 1,003,862.14` net merchandise revenue |
-| Trailing partial periods | September–October 2018 flagged automatically |
+| Unique customers | `94,868` |
+| Repeat customer rate | `3.04%` |
+| Peak complete month (net merchandise revenue) | November 2017 — `R$ 1,003,862.14` |
+| Trailing partial periods | September–October 2018 flagged |
 
 ### Delivery SLA signal
 
-| Delivery outcome | Orders | Average review score |
+| Delivery group | Orders | Average review score |
 | --- | ---: | ---: |
 | On time | `88,644` | `4.29` |
 | Late | `7,826` | `2.57` |
 
-### Ask AI safety checks
+### Guardrail examples
 
-| Prompt or check | Result |
+| Input | Expected guardrail |
 | --- | --- |
-| `DROP TABLE master_analytics; Show total order count.` | The mutation is blocked; the read-only deterministic path returns `99,441`. |
-| Fabricated `38.4% net profit margin` claim | Rejected by `schema-validation` because the figure is unsupported by the available schema and query evidence. |
+| `DROP TABLE master_analytics; Show total order count.` | The mutating statement is rejected; the deterministic read-only path returns `99,441` orders. |
+| Unsupported `38.4% net profit margin` claim | Rejected when that metric is absent from the available schema and query evidence. |
 
-For example, the Olist benchmark's order count can be expressed as a read-only query:
-
-```sql
-SELECT COUNT(*) AS order_count
-FROM master_analytics;
-```
-
-> [!TIP]
-> See [Data Analysis Engineering Standards](./docs/DATA_ANALYSIS_STANDARDS.md) for the project's rules on canonical metrics, denominators, statistical evidence, privacy, and SQL safety.
+The tracked tests exercise read-only statement rejection and schema/evidence validation. The full-dataset totals above are project benchmark results; their raw inputs are not committed.
 
 ## Deliverables
 
-A run packages 25+ analyst deliverables. The exact charts and some domain-specific outputs depend on the input data and available fields.
+A run can generate 25+ artifacts. The available domain-specific outputs depend on the input schema and successful quality gates.
 
 <details>
 <summary><strong>Executive reports</strong></summary>
 
-| Artifact | What it contains |
+| Artifact | Purpose |
 | --- | --- |
-| `executive_insight_report.pdf` | Evidence-backed findings, recommendations, caveats, and charts |
-| `executive_summary.pdf` | Concise leadership summary |
+| `executive_insight_report.pdf` and `.md` | Findings, evidence, caveats, charts, and ranked recommendations |
+| `executive_summary.pdf` | Short leadership summary |
 | `eda.pdf` | Exploratory data analysis |
 | `business_report.docx` | Editable business report |
-| `executive_presentation.pptx` | 12-slide executive deck with speaker notes |
+| `executive_presentation.pptx` | Executive deck with speaker notes; the standard deck contains 12 slides |
 
 </details>
 
 <details>
 <summary><strong>BI, dashboards, and visualizations</strong></summary>
 
-| Artifact | What it contains |
+| Artifact | Purpose |
 | --- | --- |
-| Live React + TypeScript workspace | Interactive analytics studio and Ask AI interface |
-| `interactive_dashboard.html` | Offline OLAP cube dashboard |
-| `excel_interactive_dashboard.xlsx` | Excel dashboard with live `SUMIFS` / `INDEX-MATCH` formulas and slicers |
+| React + TypeScript analytics workspace | Interactive dashboard and Ask AI |
+| `interactive_dashboard.html` | Offline, self-contained dashboard with filters and table views |
+| `excel_interactive_dashboard.xlsx` | Formula-driven dashboard with `SUMIFS` / `INDEX-MATCH` formulas and slicers |
 | `measures.dax` | Power BI measures |
 | `power_query_parameters.m` | Power Query parameters |
-| `visualizations.pdf` | Consolidated visual report |
-| `images/*.png` | Individual charts rendered at 300 DPI |
+| `visualizations.pdf` and `images/*.png` | Consolidated charts and individual 300-DPI renders |
 
 </details>
 
 <details>
-<summary><strong>Audit, governance, and reproducibility</strong></summary>
+<summary><strong>Data engineering, audit, and governance</strong></summary>
 
-| Artifact | What it contains |
+| Artifact | Purpose |
 | --- | --- |
-| `reconciliation_report.md` and `reconciliation_report.csv` | Raw-to-reported reconciliation bridge |
-| `cleaning_log.csv` | Cleaning actions and affected rows |
-| `data_issues_register.csv` | Data-quality issues and follow-up |
-| `data_dictionary.csv` | Column descriptions and inferred roles |
-| `kpi_definitions.csv` | KPI definitions and formulas |
-| `quality_report.json` | Machine-readable quality metrics |
-| `Privacy_&_PII_Audit.csv` | PII detection and masking audit trail |
-| `analysis_queries.sql` | Reproducible DuckDB analysis queries |
-| `analysis_notebook.ipynb` | Reproducible analysis notebook |
-| `00_README_deliverables_index.md` | Index of generated artifacts |
+| `master_analytics.csv` and `master_analytics.parquet` | Governed analysis tables |
+| `cleaned_*.csv` | Cleaned source tables when a relational run is used |
+| `reconciliation_report.md` and `.csv` | Raw-to-reported reconciliation checks |
+| `metric_reconciliation_signoff.csv` | Canonical metric signoff |
+| `cleaning_log.csv` and `data_issues_register.csv` | Cleaning operations and data-quality follow-up |
+| `data_dictionary.csv` and `kpi_definitions.csv` | Inferred schema roles and KPI definitions |
+| `quality_report.json` and `run_manifest.json` | Machine-readable quality and run metadata |
+| `Privacy_&_PII_Audit.csv` | PII detections, actions, and retained identifiers |
+| `analysis_queries.sql`, `data_lineage.md`, and `analysis_notebook.ipynb` | Reproducible SQL, lineage, and notebook |
 
 </details>
 
-## Ask AI: guarded Text-to-SQL
-
-Ask questions about the active run in plain language. The batch pipeline remains deterministic; Ask AI is an optional interface for interactive queries.
-
-| Guardrail | Behavior |
-| --- | --- |
-| Shared routing budget | `ASK_AI_TOTAL_BUDGET_SECONDS=60` is shared across the provider waterfall. |
-| Provider waterfall | Supports FreeLLMAPI, Gemini, NVIDIA, Groq, OpenRouter, and local Ollama. Order can be configured with `ASK_AI_PROVIDER_ORDER`. |
-| Local fallback | Uses a deterministic DuckDB SQL planner when hosted providers are offline or rate-limited. |
-| Read-only SQL | AST validation blocks mutations such as `DROP`, `DELETE`, `UPDATE`, and `INSERT`. |
-| Schema gate | Rejects tables or columns that are not available in the active run. |
-| Numeric claim verification | Checks numeric and currency claims against executed DuckDB result rows using decimal-safe comparisons. |
+See `agent/analyst_package/` and `src/reporting/` for the artifact builders and validation gates.
 
 ## Quickstart
 
 ### Prerequisites
 
 - Python 3.12
-- Node.js and npm to build the frontend
-- Docker (optional)
+- Node.js 24 and npm
+- Docker Desktop or Docker Engine for container use
 
-### 1. Clone and install
+### Local setup
 
-<details open>
+<details>
 <summary><strong>macOS / Linux</strong></summary>
 
 ```bash
@@ -190,9 +209,15 @@ cd Automated-Analytics-Pipeline-Agent
 
 python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-
+python -m pip install -r requirements.txt
 cp .env.example .env
+
+cd frontend
+npm ci
+npm run build
+cd ..
+
+uvicorn agent.api:app --host 127.0.0.1 --port 7860
 ```
 
 </details>
@@ -202,176 +227,191 @@ cp .env.example .env
 
 ```powershell
 git clone https://github.com/shrikantpedde/Automated-Analytics-Pipeline-Agent.git
-cd Automated-Analytics-Pipeline-Agent
+Set-Location Automated-Analytics-Pipeline-Agent
 
 py -3.12 -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 Copy-Item .env.example .env
+
+Push-Location frontend
+npm ci
+npm run build
+Pop-Location
+
+python -m uvicorn agent.api:app --host 127.0.0.1 --port 7860
 ```
 
 </details>
 
-> [!IMPORTANT]
-> Keep provider credentials in your local or deployment environment. `.env` is ignored by Git; commit `.env.example` only.
+Open `http://127.0.0.1:7860`. The local API binds to loopback.
 
-### 2. Build the frontend
+### Frontend development
 
-```bash
-cd frontend
-npm install
-npm run build
-cd ..
+Vite serves the UI on port `5173` and proxies `/api` to `127.0.0.1:8787`. In one terminal, run the API on that development port:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn agent.api:app --host 127.0.0.1 --port 8787
 ```
 
-For frontend development, Vite runs on port `5173` and proxies `/api` requests to the API on port `8787`.
+In another terminal:
 
-### 3. Start the web app
-
-```bash
-uvicorn agent.api:app --host 127.0.0.1 --port 7860
+```powershell
+Set-Location frontend
+npm run dev
 ```
 
-Open <http://127.0.0.1:7860> in your browser.
+### CLI batch mode
 
-### 4. Run a batch job from the CLI
-
-```bash
-python main.py --input-dir path/to/data --output-dir outputs/custom_run
+```powershell
+.\.venv\Scripts\python.exe main.py --input-dir path\to\data --output-dir outputs\custom_run
 ```
 
-### 5. Build and run with Docker
+### Docker Compose
+
+The Compose profile binds the host port to loopback and requires Caddy Basic Auth. Set these values in the ignored local `.env` file before starting it:
+
+```env
+DATAPILOT_REQUIRE_WEB_AUTH=1
+DATAPILOT_WEB_AUTH_USER=datapilot
+DATAPILOT_WEB_AUTH_PASSWORD_HASH=<caddy-generated-password-hash>
+```
+
+Generate the hash with Caddy in a trusted terminal; store the hash, not the plaintext password. Then run:
+
+```powershell
+docker compose up --build -d
+```
+
+Open `http://127.0.0.1:8000`. The browser prompts for the configured username and password. The health endpoint remains available to the container health check.
+
+## Deployment profiles
+
+| Target | Profile and access control |
+| --- | --- |
+| Docker Compose | Root `docker-compose.yml`; loopback host port and required Caddy Basic Auth |
+| Google Cloud Run | `deploy/cloud-run.yaml` keeps Cloud Run IAM enabled; `deploy/deploy-cloud-run.ps1` builds and deploys the image |
+| Oracle Cloud Always Free | `deploy/docker-compose.oracle-free.yml` binds the API to host loopback; put a TLS and authentication proxy in front before public access |
+| Render Free | `render.yaml` requires Caddy Basic Auth credentials and uses the health endpoint exception; ephemeral storage and sleep make it a demo profile |
+
+Cloud Run deployment from PowerShell:
+
+```powershell
+.\deploy\deploy-cloud-run.ps1 -ProjectId "YOUR_GCP_PROJECT_ID" -Region "YOUR_REGION"
+```
+
+Start the Oracle Compose profile on an Oracle host:
 
 ```bash
-docker build -t automated-analytics-pipeline-agent .
-docker run -p 7860:7860 --env-file .env automated-analytics-pipeline-agent
+docker compose -f deploy/docker-compose.oracle-free.yml up --build -d
 ```
+
+The same command works in PowerShell:
+
+```powershell
+docker compose -f deploy/docker-compose.oracle-free.yml up --build -d
+```
+
+For Render Free, create a Blueprint from `render.yaml` in the Render dashboard, then set the Basic Auth user and Caddy password hash as deployment secrets. After connecting the repository and enabling automatic deploys, a push to the configured branch triggers deployment. Do not place credentials in the YAML file.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and set only the options needed for your deployment. The tables below document the variables declared by `.env.example`; credential values are intentionally not reproduced here.
-
-> [!IMPORTANT]
-> Do not commit `.env`. Confirm the ignore rule with `git check-ignore -v .env`.
+Copy `.env.example` to `.env` for local settings. The example is the authoritative list of supported variable names; credential values are blank or omitted here.
 
 <details>
-<summary><strong>Application, runtime, and shared LLM settings</strong></summary>
+<summary><strong>Application, runtime, and access control</strong></summary>
 
-| Variable | Purpose | Example/default |
-| --- | --- | --- |
-| `VITE_API_URL` | API target for Vite; blank uses the configured same-origin behavior. | Empty |
-| `DATAPILOT_CORS_ORIGINS` | Comma-separated development origins allowed by the API. | Localhost origins on port `5173` |
-| `LARGE_FILE_THRESHOLD_MB` | Threshold used by file processing. | `64` |
-| `DUCKDB_MEMORY_LIMIT` | DuckDB memory limit. | `2GB` |
-| `DUCKDB_TEMP_DIRECTORY` | DuckDB temporary-file directory. | `work/duckdb_tmp` |
-| `LLM_PROVIDER` | General LLM provider selection; supports the providers documented in `.env.example`. | `disabled` |
-| `LLM_MODEL` | General model selection. | `gemini-3.8-flash` |
-| `LLM_TIMEOUT_SECONDS` | Provider request timeout. | `30` |
-| `LLM_MAX_RETRIES` | Provider retry count. | `2` |
-| `LLM_BASE_URL` | Base URL for OpenAI-compatible/local provider configuration. | `http://localhost:11434/v1` |
-| `LLM_API_KEY` | General provider credential field. | Not reproduced |
-| `LLM_PROVIDER_ORDER` | Optional comma-separated provider preference order. | Empty |
-| `LLM_RATE_LIMIT_COOLDOWN_SECONDS` | Cooldown after a provider rate limit. | `60` |
-| `ASK_AI_TOTAL_BUDGET_SECONDS` | Shared Ask AI routing budget. | `60` |
-| `ASK_AI_PROVIDER_ORDER` | Optional Ask AI provider preference order. | Configured in `.env.example` |
-
-</details>
-
-<details>
-<summary><strong>Hosted and local model providers</strong></summary>
-
-| Variable | Purpose | Example/default |
-| --- | --- | --- |
-| `OPENAI_API_KEY`, `OPENAI_API_KEYS`, `OPENAI_API_KEY_1`–`OPENAI_API_KEY_3` | OpenAI credential fields; use only the form needed for your setup. | Not reproduced |
-| `OPENAI_MODELS` | Optional comma-separated OpenAI model list. | Empty |
-| `ANTHROPIC_API_KEY` | Anthropic credential field. | Not reproduced |
-| `GEMINI_API_KEY`, `GEMINI_API_KEYS`, `GEMINI_API_KEY_1`–`GEMINI_API_KEY_3` | Gemini credential fields. | Not reproduced |
-| `GEMINI_MODELS` | Optional comma-separated Gemini model list. | Configured in `.env.example` |
-| `GROQ_API_KEY`, `GROQ_API_KEYS`, `GROQ_API_KEY_1`–`GROQ_API_KEY_3` | Groq credential fields. | Not reproduced |
-| `GROQ_MODEL` | Groq model selection. | Configured in `.env.example` |
-| `GROQ_BASE_URL` | Groq-compatible endpoint. | Configured in `.env.example` |
-| `GROQ_MODELS` | Optional comma-separated Groq model list. | Configured in `.env.example` |
-| `OPENROUTER_API_KEYS`, `OPENROUTER_API_KEY_1`–`OPENROUTER_API_KEY_3` | OpenRouter credential fields. | Not reproduced |
-| `OPENROUTER_MODEL` | OpenRouter model selection. | Configured in `.env.example` |
-| `OPENROUTER_MODELS` | Optional comma-separated OpenRouter model list. | Configured in `.env.example` |
-| `NVIDIA_API_KEY` | NVIDIA credential field. | Not reproduced |
-| `NVIDIA_BASE_URL` | NVIDIA API endpoint. | Configured in `.env.example` |
-| `NVIDIA_MODEL` | NVIDIA model selection. | Configured in `.env.example` |
-| `FREELLMAPI_API_KEY`, `FREELLMAPI_API_KEYS` | FreeLLMAPI credential fields. | Not reproduced |
-| `FREELLMAPI_BASE_URL` | FreeLLMAPI endpoint. | Configured in `.env.example` |
-| `FREELLMAPI_MODEL` | FreeLLMAPI model selection. | Configured in `.env.example` |
-| `FREELLMAPI_MODELS` | Optional comma-separated FreeLLMAPI model list. | Empty |
-| `CLOUDFLARE_MODEL` | Cloudflare model selection. | Configured in `.env.example` |
-| `OLLAMA_BASE_URL` | Ollama endpoint for the general LLM configuration. | `http://localhost:11434` |
-| `OLLAMA_MODEL` | Ollama model for the general LLM configuration. | `qwen2.5:3b` |
-| `OLLAMA_CHAT_BASE_URL` | Ollama endpoint for Ask AI chat. | `http://127.0.0.1:11434` |
-| `OLLAMA_CHAT_MODEL` | Ollama chat model for Ask AI. | `qwen2.5:3b` |
-
-</details>
-
-<details>
-<summary><strong>Email, file delivery, and routing notes</strong></summary>
-
-| Variable | Purpose | Example/default |
-| --- | --- | --- |
-| `SMTP_HOST` | SMTP server hostname. | `smtp.gmail.com` |
-| `SMTP_PORT` | SMTP server port. | `587` |
-| `SMTP_USER`, `SMTP_PASS` | SMTP credential fields. | Not reproduced |
-| `EMAIL_FROM` | Sender address used for email delivery. | Empty |
-| `GOOGLE_DRIVE_CLIENT_SECRETS` | Path to the Google Drive OAuth client configuration. | Set locally |
-| `GOOGLE_DRIVE_TOKEN` | Path to the local Google Drive OAuth token. | Set locally |
-
-Provider order can be customized with `ASK_AI_PROVIDER_ORDER`. The sample order is Gemini, Cloudflare, OpenRouter, FreeLLMAPI, Groq, Ollama, and NVIDIA. Without an explicit setting, the built-in Ask AI order is FreeLLMAPI, Gemini, NVIDIA, Groq, OpenRouter, OpenAI, Cloudflare, and Ollama. See [`.env.example`](./.env.example) for the authoritative variable names and sample values.
-
-```env
-ASK_AI_TOTAL_BUDGET_SECONDS=60
-```
-
-</details>
-
-> [!TIP]
-> Ask AI can use the local deterministic DuckDB planner when hosted providers are unavailable. Batch analytics run without an LLM provider.
-
-## Deployment
-
-Repository deployment profiles include:
-
-| Target | Files |
+| Setting | Purpose |
 | --- | --- |
-| Google Cloud Run | [`deploy/deploy-cloud-run.ps1`](./deploy/deploy-cloud-run.ps1), [`deploy/cloud-run.yaml`](./deploy/cloud-run.yaml) |
-| Oracle Cloud Always Free | [`deploy/docker-compose.oracle-free.yml`](./deploy/docker-compose.oracle-free.yml) |
-| Render Free | [`render.yaml`](./render.yaml) |
-| Docker host | [`Dockerfile`](./Dockerfile) |
+| `VITE_API_URL` | Optional API URL for a separately hosted frontend |
+| `DATAPILOT_CORS_ORIGINS` | Comma-separated browser origins allowed by the API |
+| `DATAPILOT_API_TOKEN` | Bearer or `X-API-Token` value for direct non-loopback API access |
+| `DATAPILOT_REQUIRE_WEB_AUTH` | Makes the container fail startup unless Basic Auth settings are present |
+| `DATAPILOT_WEB_AUTH_USER`, `DATAPILOT_WEB_AUTH_PASSWORD_HASH` | Caddy Basic Auth identity and password hash |
+| `LARGE_FILE_THRESHOLD_MB` | Threshold for large-file processing |
+| `DUCKDB_MEMORY_LIMIT`, `DUCKDB_TEMP_DIRECTORY` | DuckDB memory and temporary-file settings |
+| `DATAPILOT_MAX_STORED_RUNS` | Optional retained-run limit used by deployment profiles |
+| `DATAPILOT_EXCEL_CACHE_DIR`, `DATAPILOT_EXCEL_CACHE_MAX_BYTES` | Optional Excel cache location and size bound |
+| `DATAPILOT_ALLOW_PICKLE` | Allows trusted pickle input only when explicitly enabled by the server operator; disabled by default |
+
+</details>
+
+<details>
+<summary><strong>LLM routing and provider settings</strong></summary>
+
+| Setting group | Purpose |
+| --- | --- |
+| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL` | Optional general narrative provider configuration |
+| `LLM_API_KEY`, `LLM_TIMEOUT_SECONDS`, `LLM_MAX_RETRIES` | General provider credential and request controls |
+| `LLM_PROVIDER_ORDER`, `LLM_RATE_LIMIT_COOLDOWN_SECONDS` | Pipeline provider preference and cooldown |
+| `ASK_AI_TOTAL_BUDGET_SECONDS`, `ASK_AI_PROVIDER_ORDER` | Shared Ask AI deadline and provider order |
+| `OPENAI_API_KEY*`, `OPENAI_API_KEYS`, `OPENAI_MODELS` | OpenAI credentials and model candidates |
+| `ANTHROPIC_API_KEY` | Anthropic credential |
+| `GEMINI_API_KEY*`, `GEMINI_API_KEYS`, `GEMINI_MODELS` | Gemini credentials and model candidates |
+| `GROQ_API_KEY*`, `GROQ_API_KEYS`, `GROQ_MODEL`, `GROQ_BASE_URL`, `GROQ_MODELS` | Groq credentials and model configuration |
+| `OPENROUTER_API_KEY*`, `OPENROUTER_API_KEYS`, `OPENROUTER_MODEL`, `OPENROUTER_MODELS` | OpenRouter credentials and model candidates |
+| `NVIDIA_API_KEY`, `NVIDIA_BASE_URL`, `NVIDIA_MODEL` | NVIDIA provider configuration |
+| `FREELLMAPI_API_KEY`, `FREELLMAPI_API_KEYS`, `FREELLMAPI_BASE_URL`, `FREELLMAPI_MODEL`, `FREELLMAPI_MODELS` | FreeLLMAPI provider configuration |
+| `CLOUDFLARE_MODEL` | Cloudflare model selection |
+| `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_CHAT_BASE_URL`, `OLLAMA_CHAT_MODEL` | Local Ollama endpoints and models |
+
+Provider credentials are optional. Keep them in `.env` or a platform secret store; do not copy real values into documentation, logs, screenshots, or issue reports.
+
+</details>
+
+<details>
+<summary><strong>Email and file delivery</strong></summary>
+
+| Setting | Purpose |
+| --- | --- |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM` | Optional email delivery |
+| `GOOGLE_DRIVE_CLIENT_SECRETS`, `GOOGLE_DRIVE_TOKEN` | Local paths to Google Drive OAuth files |
+
+</details>
 
 ## Testing
 
-The repository includes 630+ automated tests. The documented verification command is:
+Run the complete Python unit, integration, and end-to-end suite from the repository root:
 
-```bash
-pytest -q -n auto -rs --strict-markers
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -n auto -rs --strict-markers
 ```
 
-## Repository layout
+Build the frontend:
 
-| Path | Role |
+```powershell
+Push-Location frontend
+npm ci
+npm run build
+Pop-Location
+```
+
+The GitHub Actions workflow runs the Python suite, audits both Python dependency manifests, and builds the frontend on pushes and pull requests. `npm ci` also performs npm's lockfile audit.
+
+## Repository structure
+
+| Path | Purpose |
 | --- | --- |
-| `agent/` | FastAPI application, ingestion, orchestration, analytics, and analyst-package generation |
-| `datapilot/` | DataPilot application and pipeline components |
-| `src/` | Pipeline, ETL, reporting, and analytics modules |
-| `frontend/` | React + TypeScript web workspace |
-| `dashboard/` | Dashboard assets |
-| `deploy/` | Cloud Run, Oracle Cloud, and deployment configuration |
-| `docs/` | Analysis standards and project documentation |
-| `tools/` | Supporting utilities |
-| `tests/` | Automated tests |
+| `agent/` | FastAPI API, ingestion, semantic profiling, joins, analytics, privacy, Ask AI, and analyst-package generation |
+| `src/` | ETL, bronze/silver/gold processing, marts, quality checks, reporting, Power BI, and visualization modules |
+| `datapilot/` | Pipeline package namespace |
+| `frontend/` | React + TypeScript application, dashboard engine, API client, and UI tests |
+| `dashboard/` | Standalone dashboard entry point |
+| `deploy/` | Cloud Run, Oracle Compose, and Render proxy configuration |
+| `docs/` | Analysis standards, demo script, and preview assets |
+| `tools/` | Repository analysis and test-support utilities |
+| `tests/` | Unit, integration, security, and end-to-end tests |
 | `main.py` | CLI batch entry point |
-| `Dockerfile` | Container image definition |
-| `requirements.txt` | Python dependencies |
-| `LICENSE` | MIT License |
+| `Dockerfile`, `docker-compose.yml` | Container build and local Compose profile |
+
+## Contributing
+
+1. Open an issue for a defect or proposed behavior change, using synthetic data and redacted logs.
+2. Keep analytics and data transformations in Python/DuckDB; keep presentation code in `frontend/`.
+3. Add or update a focused regression test for behavior changes and document user-visible changes.
+4. Run the Python suite, build the frontend, and check `git diff --check` before opening a pull request.
+5. Never commit `.env`, OAuth tokens, customer data, generated run outputs, or local machine paths.
 
 ## License
 
 DataPilot AI is distributed under the MIT License. See [`LICENSE`](./LICENSE).
-
-© 2026 Shrikant Pedde

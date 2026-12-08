@@ -822,13 +822,8 @@ def protect_sidecar_csv(src: Path, dest: Path, run_id: str, *, chunksize: int = 
 
 
 def finalize_sidecar(raw_path: Path, final_path: Path, run_id: str) -> dict[str, int] | None:
-    """Protect ``raw_path`` -> ``final_path``. Fail closed unless DATAPILOT_GOVERNANCE_FAIL_OPEN=1."""
+    """Protect ``raw_path`` -> ``final_path`` and fail closed if masking fails."""
     raw_path = Path(raw_path)
     if not raw_path.exists():
         return None
-    try:
-        return protect_sidecar_csv(raw_path, final_path, run_id)
-    except Exception:
-        if os.environ.get("DATAPILOT_GOVERNANCE_FAIL_OPEN", "").strip() == "1":
-            return None
-        raise
+    return protect_sidecar_csv(raw_path, final_path, run_id)

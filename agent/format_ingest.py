@@ -29,7 +29,7 @@ from .ingest import detect_file_encoding
 SUPPORTED_FORMATS = {
     ".csv", ".xlsx", ".xls", ".xlsm", ".tsv", ".json", ".jsonl",
     ".parquet", ".sqlite", ".db", ".sql", ".feather", ".orc",
-    ".h5", ".hdf5", ".sav", ".sas7bdat", ".dta", ".pkl", ".zip",
+    ".sav", ".sas7bdat", ".dta", ".pkl", ".zip",
     ".pickle", ".txt", ".xml",
 }
 PICKLE_FORMATS = {".pkl", ".pickle"}
@@ -315,49 +315,6 @@ def _write_frames(
     return safe_name(table_name), target
 
 
-def _generic_hdf5_frames(path: Path) -> Iterator[tuple[str, Iterable[Any]]]:
-    import h5py
-    import pandas as pd
-
-    found = False
-    with h5py.File(path, "r") as hdf:
-        datasets: list[tuple[str, Any]] = []
-
-        def collect(name: str, node: Any) -> None:
-            if isinstance(node, h5py.Dataset) and node.ndim in {1, 2}:
-                datasets.append((name, node))
-
-        hdf.visititems(collect)
-        for name, dataset in datasets:
-            found = True
-            table_name = name.replace("/", "_")
-
-            def chunks(dataset=dataset, table_name=table_name):
-                for offset in range(0, dataset.shape[0], 100_000):
-                    values = dataset[offset : offset + 100_000]
-                    if dataset.dtype.names:
-                        frame = pd.DataFrame.from_records(values)
-                    elif dataset.ndim == 1:
-                        frame = pd.DataFrame({table_name: values})
-                    else:
-                        raw_columns = dataset.attrs.get("columns")
-                        if raw_columns is not None and len(raw_columns) == values.shape[1]:
-                            columns = [
-                                item.decode("utf-8") if isinstance(item, bytes) else str(item)
-                                for item in raw_columns
-                            ]
-                        else:
-                            columns = [f"column_{index + 1}" for index in range(values.shape[1])]
-                        frame = pd.DataFrame(values, columns=columns)
-                    yield frame
-
-            yield table_name, chunks()
-
-    if not found:
-        raise ValueError(
-            f"No one- or two-dimensional datasets found in HDF5 file {path.name}."
-        )
-
 def _pandas_frames(path: Path, suffix: str) -> Iterator[tuple[str, Iterable[Any]]]:
     if suffix in {".sav", ".sas7bdat"}:
         import pyreadstat
@@ -381,28 +338,6 @@ def _pandas_frames(path: Path, suffix: str) -> Iterator[tuple[str, Iterable[Any]
             yield path.stem, iter(reader)
         finally:
             reader.close()
-        return
-
-    if suffix in {".h5", ".hdf5"}:
-        import pandas as pd
-
-        try:
-            store = pd.HDFStore(path, mode="r")
-        except Exception:
-            yield from _generic_hdf5_frames(path)
-            return
-        with store:
-            keys = store.keys()
-            if not keys:
-                store.close()
-                yield from _generic_hdf5_frames(path)
-                return
-            for index, key in enumerate(keys, start=1):
-                try:
-                    frames = store.select(key, chunksize=100_000)
-                except (TypeError, ValueError):
-                    frames = (store.select(key),)
-                yield f"{path.stem}_{key.strip('/') or index}", frames
         return
 
     if suffix in {".pkl", ".pickle"}:
@@ -960,7 +895,7 @@ def expand_sources(
             converted = _sql_dump_to_sqlite(path, staging)
             append_converted(converted, "sql_table")
         elif suffix in {
-            ".feather", ".orc", ".h5", ".hdf5", ".sav", ".sas7bdat",
+            ".feather", ".orc", ".sav", ".sas7bdat",
             ".dta", ".pkl", ".pickle", ".xml",
         }:
             converted = _convert_tabular_file(path, staging)

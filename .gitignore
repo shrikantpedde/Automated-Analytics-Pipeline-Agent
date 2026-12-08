@@ -1,5 +1,7 @@
-# Secrets - NEVER commit these
+# Secrets and local environment files. Keep the template tracked.
 .env
+.env.*
+!.env.example
 credentials.json
 token.json
 
@@ -8,11 +10,21 @@ token.json
 venv/
 __pycache__/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.cache/
 *.py[cod]
+*.tsbuildinfo
+.coverage
+coverage/
+htmlcov/
 
 # Outputs & temp
 outputs/
 work/
+logs/
+tmp/
+temp/
 *.log
 *.tmp
 pip-unpack-*/
@@ -25,12 +37,10 @@ pip-metadata-*/
 # Frontend
 frontend/node_modules/
 frontend/.pnpm-store/
+frontend/.vite/
+frontend/dist/
 
 sample_data/
 
-data/aggregated/
-
 data/
-
-credentials.json
 *.duckdb

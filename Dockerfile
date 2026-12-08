@@ -1,4 +1,4 @@
-FROM node:20-alpine AS frontend-build
+FROM node:24-alpine AS frontend-build
 
 WORKDIR /workspace/frontend
 COPY frontend/package.json frontend/package-lock.json ./
@@ -40,4 +40,4 @@ USER datapilot
 EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '7860') + '/api/health', timeout=4).read()" || exit 1
-CMD ["sh", "-c", "if [ \"${DATAPILOT_REQUIRE_WEB_AUTH:-0}\" = \"1\" ] && { [ -z \"${DATAPILOT_WEB_AUTH_USER:-}\" ] || [ -z \"${DATAPILOT_WEB_AUTH_PASSWORD_HASH:-}\" ]; }; then echo 'Render requires DATAPILOT_WEB_AUTH_USER and a Caddy password hash.' >&2; exit 1; fi; if [ -n \"${DATAPILOT_WEB_AUTH_PASSWORD_HASH:-}\" ]; then uvicorn agent.api:app --host 127.0.0.1 --port 7861 --workers 1 & exec caddy run --config /app/deploy/render.Caddyfile --adapter caddyfile; fi; exec uvicorn agent.api:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]
+CMD ["sh", "-c", "if [ \"${DATAPILOT_REQUIRE_WEB_AUTH:-0}\" = \"1\" ] && { [ -z \"${DATAPILOT_WEB_AUTH_USER:-}\" ] || [ -z \"${DATAPILOT_WEB_AUTH_PASSWORD_HASH:-}\" ]; }; then echo 'DATAPILOT_REQUIRE_WEB_AUTH=1 requires DATAPILOT_WEB_AUTH_USER and DATAPILOT_WEB_AUTH_PASSWORD_HASH.' >&2; exit 1; fi; if [ -n \"${DATAPILOT_WEB_AUTH_PASSWORD_HASH:-}\" ]; then uvicorn agent.api:app --host 127.0.0.1 --port 7861 --workers 1 & exec caddy run --config /app/deploy/render.Caddyfile --adapter caddyfile; fi; exec uvicorn agent.api:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]

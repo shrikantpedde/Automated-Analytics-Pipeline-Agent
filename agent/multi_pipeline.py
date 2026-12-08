@@ -4974,8 +4974,7 @@ def run_pipeline(
         except Exception as exc:
             write_json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
             # Fail closed: a PII-masking failure must not ship unmasked exports.
-            if os.environ.get("DATAPILOT_GOVERNANCE_FAIL_OPEN", "").strip() != "1":
-                raise RuntimeError(f"Governance/PII masking failed; refusing to publish unmasked exports: {exc}") from exc
+            raise RuntimeError(f"Governance/PII masking failed; refusing to publish unmasked exports: {exc}") from exc
         relational_analysis = run_hive_analytics(master_path.with_suffix(".parquet"), run_dir)
         from .currency import detect_currency
         relational_analysis["currency"] = detect_currency(

@@ -174,6 +174,7 @@ def test_quarantine_snapshots_and_outlier_flags_are_masked_fail_closed(tmp_path)
 
 
 def test_sidecar_masking_failure_is_fail_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATAPILOT_GOVERNANCE_FAIL_OPEN", "1")
     raw = protected_output_path(tmp_path / "quarantined_rows.csv")
     raw.write_text("source_values_json\n{not json but has a@b.com}\n", encoding="utf-8")
     import agent.governance as gov

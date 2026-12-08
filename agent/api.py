@@ -132,7 +132,7 @@ ALLOWED_EXTENSIONS = {
 
     ".parquet", ".sqlite", ".db", ".sql", ".feather", ".orc",
 
-    ".h5", ".hdf5", ".sav", ".sas7bdat", ".dta", ".pkl", ".pickle",
+    ".sav", ".sas7bdat", ".dta", ".pkl", ".pickle",
 
     ".txt", ".xml",
 
@@ -5182,6 +5182,10 @@ def download_file(run_id: str, filename: str, inline: bool = False) -> FileRespo
 
         raise HTTPException(status_code=400, detail="Invalid output filename.")
 
+    gate_message = _delivery_gate(run_dir)
+    if gate_message:
+        raise HTTPException(status_code=409, detail=gate_message)
+
     target = (run_dir / filename).resolve()
 
     if target.parent != run_dir.resolve() or not target.is_file():
@@ -5248,6 +5252,10 @@ def download_archive(run_id: str) -> StreamingResponse:
                 status_code=409,
                 detail="The analyst deliverable package has not passed completeness checks. Review analyst_package_status.json before downloading the archive.",
             )
+
+    gate_message = _delivery_gate(run_dir)
+    if gate_message:
+        raise HTTPException(status_code=409, detail=gate_message)
 
     # Build inventory of files to include
     run_root = run_dir.resolve()
@@ -5350,6 +5358,10 @@ def view_run_image(run_id: str, filename: str) -> FileResponse:
 
         raise HTTPException(status_code=400, detail="Choose a generated PNG or JPEG image.")
 
+    gate_message = _delivery_gate(run_dir)
+    if gate_message:
+        raise HTTPException(status_code=409, detail=gate_message)
+
     target = (run_dir / filename).resolve()
 
     if target.parent != run_dir.resolve() or not target.is_file():
@@ -5365,6 +5377,10 @@ def view_run_image(run_id: str, filename: str) -> FileResponse:
 def model_diagram(run_id: str) -> FileResponse:
 
     run_dir = _run_directory(run_id)
+
+    gate_message = _delivery_gate(run_dir)
+    if gate_message:
+        raise HTTPException(status_code=409, detail=gate_message)
 
     target = run_dir / "model_schema.png"
 
@@ -5482,16 +5498,16 @@ def _run_email_job(email_job_id: str, run_id: str, run_dir: Path,
 
 def _delivery_gate(run_dir: Path) -> str | None:
     """Return a refusal message when the package QA gate has not passed (None = delivery allowed)."""
-    if os.getenv("DATAPILOT_ALLOW_UNVERIFIED_DELIVERY", "").strip().lower() in {"1", "true", "yes"}:
-        return None
     path = run_dir / "analyst_package_status.json"
     status = _read_json(path, {}) if path.is_file() else {}
     if not isinstance(status, dict) or not status:
         return "This run has no analyst_package_status.json, so its deliverables cannot be verified for delivery."
+    if status.get("status") != "completed":
+        return "Delivery blocked: the analyst package has not completed its privacy and quality checks."
     from .analyst_package.qa_gate import blocking_failures
     qa = status.get("qa_audit") or {}
     failed = blocking_failures(qa) if qa else ["qa_gate_did_not_run"]
-    if status.get("delivery_blocked") or status.get("status") == "failed" or failed:
+    if status.get("delivery_blocked") or failed:
         return ("Delivery blocked: package integrity checks did not pass"
                 + (f" ({', '.join(failed)})" if failed else "")
                 + ". Review qa_audit_report.json and re-run before sending to stakeholders.")

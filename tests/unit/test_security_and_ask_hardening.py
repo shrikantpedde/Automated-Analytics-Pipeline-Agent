@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import zipfile
 
 import duckdb
 from fastapi.testclient import TestClient
@@ -44,6 +45,23 @@ def test_client_cannot_enable_pickle_loading_with_form_field(monkeypatch):
 
     assert response.status_code == 422
     assert "DATAPILOT_ALLOW_PICKLE" in response.json()["detail"]
+
+
+def test_hdf5_inputs_are_rejected_for_files_and_archives(tmp_path):
+    from agent import format_ingest
+
+    hdf5_path = tmp_path / "untrusted.h5"
+    hdf5_path.write_bytes(b"not parsed")
+    assert not {".h5", ".hdf5"} & api.ALLOWED_EXTENSIONS
+    assert not {".h5", ".hdf5"} & format_ingest.SUPPORTED_FORMATS
+    with pytest.raises(ValueError, match="Unsupported input extension"):
+        format_ingest.expand_sources([hdf5_path], tmp_path / "single")
+
+    archive = tmp_path / "untrusted.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("untrusted.h5", b"not parsed")
+    with pytest.raises(ValueError):
+        format_ingest.expand_sources([archive], tmp_path / "archive")
 
 
 def test_sql_sandbox_rejects_literal_relation_and_allows_keyword_columns(tmp_path):
