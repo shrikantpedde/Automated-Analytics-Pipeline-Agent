@@ -137,8 +137,9 @@ class Settings(BaseSettings):
     llm_cooldown_rate_limit_seconds: int = Field(default=60, ge=0, le=3600)
     llm_rate_limit_cooldown_seconds: int | None = Field(default=None, ge=0, le=3600)
     llm_cooldown_quota_seconds: int = Field(default=900, ge=0, le=86400)
-    llm_cooldown_auth_seconds: int = Field(default=300, ge=0, le=3600)
-    llm_cooldown_missing_model_seconds: int = Field(default=300, ge=0, le=3600)
+    llm_cooldown_auth_seconds: int = Field(default=900, ge=0, le=3600)
+    llm_cooldown_missing_model_seconds: int = Field(default=900, ge=0, le=3600)
+    llm_cooldown_local_connect_seconds: int = Field(default=300, ge=0, le=3600)
     llm_cooldown_transient_seconds: int = Field(default=30, ge=0, le=1800)
     llm_base_url: str = "http://localhost:11434/v1"
     llm_api_key: str = "local"
@@ -212,7 +213,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("OLLAMA_BASE_URL", "OLLAMA_CHAT_BASE_URL"),
     )
     ollama_chat_model: str = Field(
-        default="qwen2.5-coder:7b",
+        default="qwen2.5:3b",
         validation_alias=AliasChoices("OLLAMA_MODEL", "OLLAMA_CHAT_MODEL"),
     )
 

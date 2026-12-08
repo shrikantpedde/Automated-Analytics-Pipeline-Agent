@@ -33,13 +33,13 @@ GROQ_CHAT_MODEL_FALLBACKS = (
 GROQ_CHAT_MAX_COMPLETION_TOKENS = 800
 ASK_MAX_OUTPUT_TOKENS = 800
 MODEL_UNAVAILABLE_HTTP_STATUSES = frozenset({404, 410})
-OLLAMA_CONNECT_TIMEOUT_SECONDS = 1.0
+OLLAMA_CONNECT_TIMEOUT_SECONDS = 0.25
 MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 12.0
 MAX_PROVIDER_ROUTING_SECONDS = 55.0
-MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS = 3.5
-MAX_ASK_AI_ANSWER_ROUTING_SECONDS = 10.0
-MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS = 2.5
-MAX_ASK_AI_SQL_ROUTING_SECONDS = 5.0
+MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS = 8.0
+MAX_ASK_AI_ANSWER_ROUTING_SECONDS = 18.0
+MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS = 4.0
+MAX_ASK_AI_SQL_ROUTING_SECONDS = 6.0
 MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS
 MAX_ASK_AI_ROUTING_SECONDS = MAX_ASK_AI_ANSWER_ROUTING_SECONDS
 
@@ -219,9 +219,24 @@ async def _run_provider_attempt(
         raise TimeoutError(f"Provider attempt exceeded {timeout:g} seconds.") from exc
 
 
-def _provider_http_timeout(settings: Settings | None = None, *, connect_seconds: float = 3.0) -> httpx.Timeout:
+def _is_local_provider_url(url: str) -> bool:
+    if not url:
+        return False
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").strip().casefold()
+    return host in {"localhost", "127.0.0.1", "::1"}
+
+
+def _provider_http_timeout(
+    settings: Settings | None = None,
+    *,
+    connect_seconds: float = 3.0,
+    base_url: str = "",
+) -> httpx.Timeout:
     timeout = _provider_attempt_timeout_seconds(settings) if settings is not None else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
-    connect_timeout = min(timeout, connect_seconds)
+    effective_connect = min(connect_seconds, 0.25) if _is_local_provider_url(base_url) else connect_seconds
+    connect_timeout = min(timeout, effective_connect)
     return httpx.Timeout(connect=connect_timeout, read=timeout, write=timeout, pool=connect_timeout)
 
 
@@ -309,17 +324,18 @@ def provider_models(
         "freellmapi": "FREELLMAPI_MODEL",
     }
     fields_set = getattr(settings, "model_fields_set", set())
-    preferred = str(env.get(env_names[provider], "") or "").strip()
+    env_preferred = str(env.get(env_names[provider], "") or "").strip()
     model_setting = f"{provider}_model"
     configured_model = str(getattr(settings, model_setting, "") or "").strip()
     if model_setting in fields_set and configured_model:
-        preferred = configured_model
+        explicit_preferred = configured_model
     else:
-        preferred = preferred or configured_model
+        explicit_preferred = env_preferred
+    preferred = explicit_preferred or configured_model
     configured_env, configured_setting = _PROVIDER_MODEL_FIELDS.get(provider, ("", ""))
     configured = _split_api_keys(env.get(configured_env, "") or getattr(settings, configured_setting, "")) if configured_env else []
     if configured:
-        return tuple(dict.fromkeys([*([preferred] if preferred else []), *configured]))
+        return tuple(dict.fromkeys([*([explicit_preferred] if explicit_preferred else []), *configured]))
     if provider == "openrouter" and preferred.startswith("@preset/"):
         return (preferred,)
     pool = PROVIDER_MODEL_POOLS[provider]
@@ -443,7 +459,29 @@ def provider_model_cooling(candidate: ProviderModelCandidate) -> bool:
         return True
 
 
-def _provider_cooldown_policy(error: Exception, settings: Settings) -> tuple[float, bool]:
+def _is_local_connect_error(
+    error: Exception,
+    candidate: ProviderModelCandidate | None = None,
+) -> bool:
+    if isinstance(error, httpx.ConnectError):
+        return True
+    name = type(error).__name__.casefold()
+    message = str(error).casefold()
+    if "connecterror" in name or "connection refused" in message or "actively refused" in message:
+        return True
+    if isinstance(error, OllamaUnavailable) and "offline" in message:
+        return True
+    if candidate is not None and (candidate.provider == "ollama" or _is_local_provider_url(candidate.base_url)):
+        return isinstance(error, (httpx.ConnectError, httpx.TimeoutException, OllamaUnavailable))
+    return False
+
+
+def _provider_cooldown_policy(
+    error: Exception,
+    settings: Settings,
+    *,
+    candidate: ProviderModelCandidate | None = None,
+) -> tuple[float, bool]:
     status = _provider_status(error)
     message = str(error).casefold()
     if status == 429:
@@ -463,8 +501,16 @@ def _provider_cooldown_policy(error: Exception, settings: Settings) -> tuple[flo
         return float(seconds), quota
     if status in {401, 403}:
         return float(settings.llm_cooldown_auth_seconds), True
+    if status == 400:
+        key_wide = any(term in message for term in (
+            "restricted", "organization", "suspended", "disabled", "deactivated",
+            "blocked", "quota", "billing", "permission", "unauthorized", "invalid_api_key",
+        ))
+        return float(settings.llm_cooldown_auth_seconds), key_wide
     if status in MODEL_UNAVAILABLE_HTTP_STATUSES:
         return float(settings.llm_cooldown_missing_model_seconds), False
+    if _is_local_connect_error(error, candidate):
+        return float(getattr(settings, "llm_cooldown_local_connect_seconds", 300)), True
     if (
         status in {503, 504}
         or isinstance(error, (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError))
@@ -484,17 +530,20 @@ def cool_provider_candidate(
     discover_nvidia: bool = True,
 ) -> float:
     """Mark a failed model, or all models for a key on key-wide quota/auth errors."""
-    seconds, key_wide = _provider_cooldown_policy(error, settings)
+    seconds, key_wide = _provider_cooldown_policy(error, settings, candidate=candidate)
     if seconds <= 0:
         return 0.0
     until = time.monotonic() + seconds
-    models = provider_models(
-        candidate.provider,
-        settings,
-        environ,
-        credential=ProviderCredential(candidate.provider, candidate.api_key, candidate.base_url),
-        discover_nvidia=discover_nvidia,
-    ) if key_wide else (candidate.model,)
+    if candidate.provider == "ollama":
+        models: tuple[str, ...] = (candidate.model,)
+    else:
+        models = provider_models(
+            candidate.provider,
+            settings,
+            environ,
+            credential=ProviderCredential(candidate.provider, candidate.api_key, candidate.base_url),
+            discover_nvidia=discover_nvidia,
+        ) if key_wide else (candidate.model,)
     if key_wide and not models:
         models = (candidate.model,)
     with _COOLDOWN_LOCK:
@@ -742,10 +791,11 @@ async def _openai_compatible_answer(
         "max_tokens": max_output_tokens_for_model(candidate.model, ask_ai=True),
         "response_format": {"type": "json_object"},
     }
-    timeout = _provider_http_timeout()
+    timeout = _provider_http_timeout(base_url=candidate.base_url)
+    headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
-        if response.status_code == 400 and any(token in response.text.casefold() for token in ("response_format", "json_object", "json mode")):
+        if response.status_code == 400 and _groq_rejected_json_mode(response):
             payload.pop("response_format", None)
             response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
     if response.is_error:
@@ -823,7 +873,7 @@ async def _openai_compatible_sql(
         "max_tokens": 768,
         "response_format": {"type": "json_object"},
     }
-    timeout = _provider_http_timeout()
+    timeout = _provider_http_timeout(base_url=candidate.base_url)
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
@@ -902,7 +952,7 @@ async def _ollama_sql(
     user_payload: dict[str, Any] = {"question": question, "query_context": query_context}
     if repair_error is not None:
         user_payload["repair"] = {"previous_sql": previous_sql, "exact_duckdb_error": repair_error}
-    model = settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+    model = settings.ollama_chat_model.strip() or "qwen2.5:3b"
     base_url = settings.ollama_chat_base_url.rstrip("/")
     await _require_ollama_model(base_url, model)
     payload = {
@@ -913,9 +963,10 @@ async def _ollama_sql(
         ],
         "stream": False,
         "format": "json",
+        "keep_alive": "10m",
         "options": {"temperature": 0, "num_ctx": 8192},
     }
-    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS)
+    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url)
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(base_url + "/api/chat", json=payload)
     if response.is_error:
@@ -946,8 +997,8 @@ async def _require_ollama_model(base_url: str, model_name: str) -> None:
     """Skip local Ollama quickly when its server or configured model is unavailable."""
     probe_timeout = httpx.Timeout(
         connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
-        read=1.5,
-        write=1.0,
+        read=0.5,
+        write=0.5,
         pool=OLLAMA_CONNECT_TIMEOUT_SECONDS,
     )
     try:
@@ -1198,6 +1249,14 @@ async def generate_readonly_sql(
         if time.monotonic() >= deadline:
             break
         if provider_attempt == "ollama":
+            ollama_candidate = ProviderModelCandidate(
+                provider="ollama",
+                api_key="local",
+                model=settings.ollama_chat_model.strip() or "qwen2.5:3b",
+                base_url=settings.ollama_chat_base_url.rstrip("/"),
+            )
+            if provider_model_cooling(ollama_candidate):
+                continue
             try:
                 generated = await _run_provider_attempt(
                     lambda: _generate_ollama_sql(
@@ -1217,10 +1276,11 @@ async def generate_readonly_sql(
                 }
                 return generated
             except Exception as exc:
+                cool_provider_candidate(ollama_candidate, exc, settings, discover_nvidia=False)
                 status_code = _provider_status(exc)
                 attempts.append({
                     "provider": "ollama",
-                    "model": settings.ollama_chat_model,
+                    "model": ollama_candidate.model,
                     "status_code": status_code,
                     "failure_reason": _failover_reason(status_code, exc),
                     "reason": str(exc)[:500],
@@ -1335,10 +1395,10 @@ async def _generate_ollama_sql(
 
 
 async def _ollama_answer(question: str, context_json: str, settings: Settings) -> tuple[str, str]:
-    model_name = settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+    model_name = settings.ollama_chat_model.strip() or "qwen2.5:3b"
     base_url = settings.ollama_chat_base_url.rstrip("/")
     await _require_ollama_model(base_url, model_name)
-    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS)
+    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url)
     payload = {
         "model": model_name,
         "messages": [
@@ -1849,26 +1909,165 @@ def deterministic_local_answer(question: str, context_json: str) -> str | None:
                 f"{joins_str} [{join_item['id']}]."
             )
 
-    # 4. Domain breakdowns (Categories & Payment Methods)
-    if ("category" in words or "categories" in words) and any(w in words for w in ("top", "leading", "most", "breakdown", "performance", "gmv", "revenue")):
-        exec_item = next((item for item in evidence if "top_categories" in item.get("facts", {})), None)
+    # 4. Domain breakdowns (Delivery Reviews, Categories, Payment Methods, States)
+    if (words & {"review", "reviews", "rating", "score", "scores"}) and (
+        words & {"deliver", "delivered", "delivery", "deliveries", "late", "delayed", "time"}
+    ):
+        delivery_item = next(
+            (
+                item for item in evidence
+                if isinstance(item.get("facts"), dict)
+                and (
+                    "olist_on_time_delivery_review_average" in item["facts"]
+                    or "delivery_review_rows" in item["facts"]
+                )
+            ),
+            None,
+        )
+        if delivery_item:
+            df_facts = delivery_item["facts"]
+            on_time = _format_metric(df_facts.get("olist_on_time_delivery_review_average"))
+            late = _format_metric(df_facts.get("olist_late_delivery_review_average"))
+            if on_time and late:
+                gap = _format_metric(df_facts.get("olist_late_delivery_review_score_gap"))
+                reviewed = _format_metric(df_facts.get("olist_reviewed_delivery_order_count"))
+                extra = f" (a {gap}-point difference across {reviewed} reviewed orders)" if gap and reviewed else ""
+                return (
+                    f"On-time deliveries average a review score of {on_time} compared to {late} "
+                    f"for late deliveries{extra} [{delivery_item['id']}]."
+                )
+            dr_rows = df_facts.get("delivery_review_rows")
+            if isinstance(dr_rows, list) and dr_rows:
+                rendered = []
+                for row in dr_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    status = str(row.get("delivery_status") or "").strip()
+                    avg_score = _format_metric(row.get("average_review_score"))
+                    cnt = _format_metric(row.get("orders"))
+                    if status and avg_score:
+                        rendered.append(f"{status}: {avg_score} avg score" + (f" ({cnt} orders)" if cnt else ""))
+                if rendered:
+                    return f"Review score comparison by delivery status: {'; '.join(rendered)} [{delivery_item['id']}]."
+
+    if ("category" in words or "categories" in words) and not (words & {"profit", "margin", "discount"}):
+        cat_struct_item = next(
+            (
+                item for item in evidence
+                if isinstance(item.get("facts", {}).get("top_categories"), list)
+                and item["facts"]["top_categories"]
+            ),
+            None,
+        )
+        if cat_struct_item:
+            entries = []
+            for idx, entry in enumerate(cat_struct_item["facts"]["top_categories"][:5], start=1):
+                if not isinstance(entry, dict):
+                    continue
+                cname = str(entry.get("category_english") or entry.get("category") or "").strip()
+                gmv = _format_metric(entry.get("total_item_revenue", entry.get("gmv")))
+                units = _format_metric(entry.get("units_sold", entry.get("order_items")))
+                if cname and gmv:
+                    unit_txt = f", {units} units sold" if units else ""
+                    entries.append(f"{idx}. {cname}: {gmv} GMV{unit_txt}")
+            if entries:
+                return f"Top product categories by GMV and units sold: {'; '.join(entries)} [{cat_struct_item['id']}]."
+        exec_item = next(
+            (item for item in evidence if isinstance(item.get("facts", {}).get("top_categories"), str) and item["facts"]["top_categories"]),
+            None,
+        )
         if exec_item:
             tc = exec_item["facts"]["top_categories"]
             return f"The leading product categories by GMV are {tc} [{exec_item['id']}]."
 
-    if ("payment" in words or "payments" in words or "method" in words) and any(w in words for w in ("top", "leading", "most", "contributes", "breakdown", "value")):
+    if (words & {"payment", "payments", "pay", "credit", "boleto", "voucher", "debit"}) and not (words & {"missing", "null"}):
+        pay_struct_item = next(
+            (
+                item for item in evidence
+                if isinstance(item.get("facts", {}).get("payment_methods"), list)
+                and item["facts"]["payment_methods"]
+            ),
+            None,
+        )
+        if pay_struct_item:
+            entries = []
+            for entry in pay_struct_item["facts"]["payment_methods"]:
+                if not isinstance(entry, dict):
+                    continue
+                ptype = str(entry.get("payment_type") or "").strip()
+                if not ptype or ptype == "not_defined":
+                    continue
+                pval = _format_metric(entry.get("payment_value"))
+                orders_cnt = _format_metric(entry.get("orders"))
+                share = _format_metric(entry.get("share_pct"))
+                if ptype and pval:
+                    detail_parts = [f"{pval} total payment value"]
+                    if orders_cnt:
+                        detail_parts.append(f"{orders_cnt} orders")
+                    if share:
+                        detail_parts.append(f"{share}% share")
+                    entries.append(f"{ptype} ({', '.join(detail_parts)})")
+            if entries:
+                return f"Payment method breakdown: {'; '.join(entries)} [{pay_struct_item['id']}]."
         exec_item = next((item for item in evidence if "top_payment_methods" in item.get("facts", {})), None)
         if exec_item:
             tp = exec_item["facts"]["top_payment_methods"]
-            return f"The leading payment methods in the supplied evidence are: {tp} [{exec_item['id']}]."
+            if tp:
+                return f"The leading payment methods in the supplied evidence are: {tp} [{exec_item['id']}]."
+
+    if words & {"state", "states"}:
+        state_item = next(
+            (
+                item for item in evidence
+                if isinstance(item.get("facts", {}).get("top_states"), list)
+                and item["facts"]["top_states"]
+            ),
+            None,
+        )
+        if state_item:
+            entries = []
+            for idx, entry in enumerate(state_item["facts"]["top_states"][:5], start=1):
+                if not isinstance(entry, dict):
+                    continue
+                st = str(entry.get("state") or entry.get("customer_state") or "").strip()
+                gmv = _format_metric(entry.get("gmv", entry.get("product_revenue")))
+                share = _format_metric(entry.get("share_pct"))
+                if st and gmv:
+                    sh_txt = f" ({share}% share)" if share else ""
+                    entries.append(f"{idx}. {st}: {gmv}{sh_txt}")
+            if entries:
+                return f"Top customer states by GMV: {'; '.join(entries)} [{state_item['id']}]."
+
+    olist_item = next(
+        (
+            item for item in evidence
+            if isinstance(item.get("facts"), dict)
+            and "olist_gross_merchandise_value" in item["facts"]
+            and "olist_eligible_orders" in item["facts"]
+        ),
+        None,
+    )
+    asks_gmv_and_orders = bool(words & {"gmv", "revenue", "sales"}) and bool(words & {"order", "orders"})
+    if olist_item and asks_gmv_and_orders:
+        of = olist_item["facts"]
+        gmv_disp = _format_metric(of.get("olist_gross_merchandise_value"))
+        elig_disp = _format_metric(of.get("olist_eligible_orders"))
+        tot_disp = _format_metric(of.get("olist_total_orders"))
+        if gmv_disp and elig_disp and tot_disp:
+            return (
+                f"Total GMV is {gmv_disp} across {elig_disp} eligible orders "
+                f"(and {tot_disp} full-population orders) [{olist_item['id']}]."
+            )
 
     size_item = next((item for item in evidence if "row_count" in item["facts"] or "distinct_orders" in item["facts"]), None)
     size_facts = size_item["facts"] if size_item else {}
+    order_answered = False
     if ("order" in words or "orders" in words) and ("distinct" in words or "count" in words or "many" in words or "total" in words):
         value = size_facts.get("distinct_orders")
         display = _format_metric(value)
         if display:
             parts.append(f"There are {display} distinct orders in the dataset [{size_item['id']}].")
+            order_answered = True
     elif ("row" in words or "rows" in words or "records" in words) and any(token in words for token in ("many", "count", "total", "number")):
         display = _format_metric(size_facts.get("row_count"))
         if display:
@@ -1999,8 +2198,9 @@ def deterministic_local_answer(question: str, context_json: str) -> str | None:
             if stat not in found_stats:
                 found_stats.append(stat)
 
-    # Handle aggregate questions (single or multi-part) — skip if breakdown already answered
-    if found_stats and not parts:
+    # Handle aggregate questions (single or multi-part) — skip if breakdown already answered,
+    # but still answer requested numeric measures when only order count was answered above.
+    if found_stats and (not parts or order_answered):
         aggregate_items.sort(key=lambda item: matching_measure(item), reverse=True)
         selected = next((item for item in aggregate_items if matching_measure(item)[0] > 0), None)
         if selected:
@@ -2099,9 +2299,15 @@ def _failover_reason(status_code: int | None, error: Exception | None = None) ->
 def should_failover_provider_error(error: Exception) -> bool:
     """Whether another candidate can plausibly serve the same request immediately."""
     status_code = _provider_status(error)
+    message = str(error).casefold()
+    restricted_bad_request = status_code == 400 and any(term in message for term in (
+        "restricted", "organization", "suspended", "disabled", "deactivated",
+        "blocked", "quota", "billing", "permission",
+    ))
     return (
         status_code in MODEL_UNAVAILABLE_HTTP_STATUSES
         or status_code in {401, 403, 408, 429, 502, 503, 504}
+        or restricted_bad_request
         or isinstance(
             error,
             (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError),
@@ -2176,6 +2382,14 @@ async def route_dataset_chat(
         if time.monotonic() >= deadline:
             break
         if provider_attempt == "ollama":
+            ollama_candidate = ProviderModelCandidate(
+                provider="ollama",
+                api_key="local",
+                model=settings.ollama_chat_model.strip() or "qwen2.5:3b",
+                base_url=settings.ollama_chat_base_url.rstrip("/"),
+            )
+            if provider_model_cooling(ollama_candidate):
+                continue
             try:
                 answer, model = await _run_provider_attempt(
                     lambda: _ollama_answer(question, context_json, settings),
@@ -2185,11 +2399,13 @@ async def route_dataset_chat(
                 )
                 return {"answer": answer, "provider": "ollama", "model": model}
             except OllamaUnavailable as exc:
+                cool_provider_candidate(ollama_candidate, exc, settings, discover_nvidia=False)
                 attempts.append({
                     "provider": "ollama", "status_code": None,
                     "failure_reason": "local_provider_unavailable", "reason": str(exc)[:200],
                 })
             except Exception as exc:
+                cool_provider_candidate(ollama_candidate, exc, settings, discover_nvidia=False)
                 status_code = _provider_status(exc)
                 attempts.append({
                     "provider": "ollama", "status_code": status_code,

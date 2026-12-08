@@ -430,7 +430,7 @@ def llm_configuration_error(settings: Settings) -> str | None:
     if provider == "groq":
         configured_model = settings.groq_model.strip() or configured_model
     elif provider == "ollama":
-        configured_model = settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+        configured_model = settings.ollama_chat_model.strip() or "qwen2.5:3b"
     elif provider == "nvidia":
         configured_model = settings.nvidia_model.strip() or configured_model
     if not configured_model:
@@ -1668,7 +1668,7 @@ def summarize_facts(
         return _fallback_response(fallback, "rules", "disabled")
 
     model = (
-        settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+        settings.ollama_chat_model.strip() or "qwen2.5:3b"
         if provider_name == "ollama"
         else settings.llm_model.strip()
     )
@@ -1929,7 +1929,7 @@ def answer_dataset_question(
     model = (
         settings.groq_model.strip() or settings.llm_model.strip()
         if provider_name == "groq"
-        else settings.ollama_chat_model.strip() or "qwen2.5-coder:7b"
+        else settings.ollama_chat_model.strip() or "qwen2.5:3b"
         if provider_name == "ollama"
         else settings.llm_model.strip()
     )

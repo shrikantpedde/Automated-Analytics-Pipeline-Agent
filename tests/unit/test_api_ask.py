@@ -2110,3 +2110,104 @@ def test_pipeline_audit_passes_delivery_and_insight_artifacts_as_bounded_evidenc
     assert delivery["facts"]["statistical_tests"][0]["p_value"] == 0.03
     assert delivery["facts"]["feature_importance"][0]["feature"] == "freight_value"
     assert insight["facts"]["insights"][0]["finding"] == "Delayed orders score lower"
+
+
+def test_ask_ai_multitable_olist_5_canonical_questions_return_http_200_with_verified_metrics(tmp_path: Path, monkeypatch):
+    import pandas as pd
+
+    run_id = "run_20261208_120001"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+
+    # Construct an Olist-shaped multi-table run directory with master parquet + source CSVs + persisted artifacts
+    pd.DataFrame({
+        "order_id": ["o1", "o2", "o3", "o4"],
+        "customer_unique_id": ["cu1", "cu2", "cu3", "cu4"],
+        "order_status": ["delivered", "delivered", "delivered", "canceled"],
+        "customer_state": ["SP", "SP", "RJ", "MG"],
+        "gmv": [500.0, 300.0, 200.0, 0.0],
+        "product_categories": ["health_beauty", "watches_gifts", "health_beauty", "tools"],
+        "payment_methods": ["credit_card", "boleto", "voucher", "debit_card"],
+        "order_purchase_timestamp": ["2018-01-01", "2018-01-02", "2018-01-03", "2018-01-04"],
+        "order_delivered_customer_date": ["2018-01-05", "2018-01-12", "2018-01-06", None],
+        "order_estimated_delivery_date": ["2018-01-10", "2018-01-10", "2018-01-10", "2018-01-10"],
+        "average_review_score": [5.0, 2.0, 4.0, 1.0],
+    }).to_parquet(run_dir / "master_analytics.parquet", index=False)
+
+    pd.DataFrame({
+        "order_id": ["o1", "o2", "o3", "o4"],
+        "order_status": ["delivered", "delivered", "delivered", "canceled"],
+        "order_delivered_customer_date": ["2018-01-05", "2018-01-12", "2018-01-06", None],
+        "order_estimated_delivery_date": ["2018-01-10", "2018-01-10", "2018-01-10", "2018-01-10"],
+    }).to_csv(run_dir / "cleaned_olist_orders_dataset.csv", index=False)
+    pd.DataFrame({
+        "order_id": ["o1", "o2", "o3", "o4"],
+        "payment_type": ["credit_card", "boleto", "voucher", "debit_card"],
+        "payment_value": [500.0, 300.0, 200.0, 50.0],
+    }).to_csv(run_dir / "cleaned_olist_order_payments_dataset.csv", index=False)
+    pd.DataFrame({
+        "order_id": ["o1", "o2", "o3", "o4"],
+        "review_score": [5.0, 2.0, 4.0, 1.0],
+    }).to_csv(run_dir / "cleaned_olist_order_reviews_dataset.csv", index=False)
+    pd.DataFrame({
+        "order_id": ["o1", "o1", "o2", "o3"],
+        "product_id": ["p1", "p1", "p2", "p1"],
+        "price": [250.0, 250.0, 300.0, 200.0],
+    }).to_csv(run_dir / "cleaned_olist_order_items_dataset.csv", index=False)
+    pd.DataFrame({
+        "product_id": ["p1", "p2"],
+        "product_category_name": ["beleza_saude", "relogios_presentes"],
+    }).to_csv(run_dir / "cleaned_olist_products_dataset.csv", index=False)
+    pd.DataFrame({
+        "product_category_name": ["beleza_saude", "relogios_presentes"],
+        "product_category_name_english": ["health_beauty", "watches_gifts"],
+    }).to_csv(run_dir / "cleaned_product_category_name_translation.csv", index=False)
+    (run_dir / "olist_analysis.json").write_text(json.dumps({
+        "gross_merchandise_value": 1000.0,
+        "eligible_orders": 3,
+        "total_orders": 4,
+        "top_categories": [
+            {"category_english": "health_beauty", "total_item_revenue": 700.0, "units_sold": 3},
+            {"category_english": "watches_gifts", "total_item_revenue": 300.0, "units_sold": 1},
+        ],
+        "top_states": [
+            {"state": "SP", "gmv": 800.0, "share_pct": 80.0},
+            {"state": "RJ", "gmv": 200.0, "share_pct": 20.0},
+        ],
+    }), encoding="utf-8")
+    (run_dir / "payment_method_breakdown.csv").write_text(
+        "payment_type,orders,payment_value\n"
+        "credit_card,1,500.0\nboleto,1,300.0\nvoucher,1,200.0\ndebit_card,1,50.0\n",
+        encoding="utf-8",
+    )
+    (run_dir / "delivery_driver_analysis.json").write_text(json.dumps({
+        "delivery_timing_impact": {"on_time_avg_review": 4.5, "late_avg_review": 2.0, "gap": 2.5},
+    }), encoding="utf-8")
+    (run_dir / "metrics_registry.json").write_text(json.dumps({
+        "canonical_revenue": {"label": "GMV", "value": 1000.0, "source_column": "gmv", "aggregation": "sum"},
+        "canonical_orders": {"label": "Eligible Orders", "value": 3, "source_column": "order_id", "aggregation": "count_distinct"},
+    }), encoding="utf-8")
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(llm_provider="disabled"))
+    api.CHAT_RESPONSE_CACHE.clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+
+    client = TestClient(api.app)
+
+    questions_and_checks = [
+        ("What are the total GMV and total orders?", ("1,000", "3", "4")),
+        ("Compare payment methods and their share", ("credit_card", "boleto", "voucher", "debit_card", "47.6")),
+        ("What are the top product categories by GMV and units sold?", ("health_beauty", "700")),
+        ("Which customer states generate the most GMV and what is their share?", ("SP", "800")),
+        ("Compare average review scores for on-time vs late deliveries", ("4.5", "2")),
+    ]
+    for question, expected_tokens in questions_and_checks:
+        response = client.post("/api/chat", json={"run_id": run_id, "question": question})
+        assert response.status_code == 200, f"{question}: {response.text}"
+        ans = response.json()["answer"]
+        assert "could not derive" not in ans.casefold(), f"{question}: gave up: {ans}"
+        for token in expected_tokens:
+            assert token in ans, f"{question}: expected {token!r} in {ans!r}"

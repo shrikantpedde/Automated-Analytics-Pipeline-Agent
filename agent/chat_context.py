@@ -20,7 +20,7 @@ from src.analytics_guardrails import classify_column_role
 MAX_CONTEXT_TOKENS = 1400
 MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS * 4 - 64
 MAX_SAMPLE_ROWS = 10
-ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS = 3.0
+ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS = 6.0
 SENSITIVE_NAME_TERMS = (
     "email", "phone", "address", "first_name", "last_name", "customer_name",
     "full_name", "comment", "review_text", "password", "token",
@@ -384,14 +384,13 @@ def execute_read_only_analytical_query(
         }
         for source_index, (table_name, source_path) in enumerate(resolved_sources.items()):
             check_deadline("schema setup")
+            if table_name.casefold() not in relation_names:
+                continue
             reader = (
                 f"read_parquet({_ql(source_path.as_posix())})"
                 if source_path.suffix.casefold() == ".parquet"
-                else f"read_csv_auto({_ql(source_path.as_posix())}, sample_size=-1)"
+                else f"read_csv_auto({_ql(source_path.as_posix())}, sample_size=20480)"
             )
-            if table_name.casefold() not in relation_names:
-                connection.execute(f"CREATE TEMP VIEW {_qi(table_name)} AS SELECT * FROM {reader}")
-                continue
             allowed = schema_lookup.get(table_name.casefold())
             if allowed is not None:
                 verified = [
@@ -1036,7 +1035,10 @@ def _requested_ranking_measure(question: str, schema: dict[str, Any]) -> dict[st
 def _requested_total_metrics(question: str, schema: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Return requested full-population measures as (label, expression, source column)."""
     folded = question.casefold()
-    if re.search(r"\b(?:by|per|across|top|bottom|breakdown|category|state|region|month|year)\b", folded):
+    if re.search(
+        r"\b(?:by|per|across|top|bottom|breakdown|category|categories|state|states|country|countries|region|regions|segment|segments|month|year|most|highest|lowest|largest|smallest|best|worst|which)\b",
+        folded,
+    ):
         return []
     asks_total = bool(re.search(r"\b(?:total|sum|overall|combined|how much|amount of)\b", folded))
     measures = [
@@ -1063,7 +1065,7 @@ def _requested_total_metrics(question: str, schema: dict[str, Any]) -> list[tupl
         requested.append((label, _q_ident(source["name"]), source["name"]))
 
     if re.search(
-        r"\b(?:distinct|unique)\s+orders?\b|\borders?\s+(?:distinct|unique)\b|"
+        r"\b(?:distinct|unique|total|overall|all)\s+orders?\b|\borders?\s+(?:distinct|unique)\b|"
         r"\b(?:order\s+counts?|count\s+of\s+orders?|number\s+of\s+orders?|how\s+many\s+orders?)\b",
         folded,
     ):
@@ -1075,7 +1077,24 @@ def _requested_total_metrics(question: str, schema: dict[str, Any]) -> list[tupl
         ]
         if ids:
             source = next((item for item in ids if item["snake"] == "order_id"), ids[0])
-            requested.append(("Distinct Orders", f"COUNT(DISTINCT {_q_ident(source['name'])})", source["name"]))
+            status_col = next(
+                (
+                    item["name"]
+                    for item in (schema.get("all_visible") or [])
+                    if (not item.get("table") or item.get("table") == "active_dataset")
+                    and item["snake"] in {"order_status", "status"}
+                ),
+                None,
+            )
+            if status_col:
+                eligible_expr = (
+                    f"COUNT(DISTINCT CASE WHEN COALESCE(NULLIF(UPPER(TRIM(CAST({_q_ident(status_col)} AS VARCHAR))), ''), 'UNKNOWN') "
+                    f"NOT IN ('CANCELED', 'CANCELLED', 'UNAVAILABLE') THEN {_q_ident(source['name'])} END)"
+                )
+                requested.append(("Eligible Orders", eligible_expr, source["name"]))
+                requested.append(("Full Population Orders", f"COUNT(DISTINCT {_q_ident(source['name'])})", source["name"]))
+            else:
+                requested.append(("Distinct Orders", f"COUNT(DISTINCT {_q_ident(source['name'])})", source["name"]))
     return requested
 
 
@@ -1153,6 +1172,8 @@ def _plan_multitable_category_revenue(
     canonical: dict[str, dict[str, Any]] = {}
     for table in tables:
         key = normalize_table(table["name"])
+        if key in {"active_dataset", "master_analytics"}:
+            continue
         previous = canonical.get(key)
         if previous is None or str(table["name"]).casefold().startswith("cleaned_"):
             canonical[key] = table
@@ -1189,7 +1210,7 @@ def _plan_multitable_category_revenue(
                 dimensions.append((table_key, column))
     if not dimensions:
         return None
-    dimensions.sort(key=lambda item: (0 if wants_english and "english" in str(item[1]["name"]).casefold() else 1, str(item[1]["name"]).casefold()))
+    dimensions.sort(key=lambda item: (0 if "english" in str(item[1]["name"]).casefold() else 1, str(item[1]["name"]).casefold()))
     dimension_table, dimension_column = dimensions[0]
 
     requested_path: list[tuple[str, str, str, str]] | None = None
@@ -1268,7 +1289,49 @@ def _plan_multitable_category_revenue(
     if not dim_alias:
         return None
     dim_name = str(dimension_column["name"])
-    dim_expr = f"COALESCE(NULLIF(TRIM(CAST({dim_alias}.{_q_ident(dim_name)} AS VARCHAR)), ''), 'Uncategorized')"
+    fallback_cat_expr = None
+    if "english" in dim_name.casefold():
+        for table_key, hop_alias in aliases.items():
+            if table_key == dimension_table or table_key not in columns_by_table:
+                continue
+            raw_cat = next(
+                (
+                    str(c.get("name"))
+                    for c in columns_by_table[table_key]
+                    if str(c.get("name") or "").casefold() == "product_category_name"
+                ),
+                None,
+            )
+            if raw_cat:
+                fallback_cat_expr = f"NULLIF(TRIM(CAST({hop_alias}.{_q_ident(raw_cat)} AS VARCHAR)), '')"
+                break
+    if fallback_cat_expr:
+        dim_expr = f"COALESCE(NULLIF(TRIM(CAST({dim_alias}.{_q_ident(dim_name)} AS VARCHAR)), ''), {fallback_cat_expr}, 'Uncategorized')"
+    else:
+        dim_expr = f"COALESCE(NULLIF(TRIM(CAST({dim_alias}.{_q_ident(dim_name)} AS VARCHAR)), ''), 'Uncategorized')"
+    eligibility_join = ""
+    eligibility_where = ""
+    if order_column:
+        orders_key = next(
+            (
+                key for key, cols in columns_by_table.items()
+                if "order" in key and "item" not in key and "payment" not in key and "review" not in key
+                and any(str(c.get("name") or "").casefold() == "order_id" for c in cols)
+                and any(str(c.get("name") or "").casefold() == "order_status" for c in cols)
+            ),
+            None,
+        )
+        if orders_key and orders_key in canonical:
+            orders_table_name = _q_ident(str(canonical[orders_key]["name"]))
+            orders_cols = {str(c.get("name") or "").casefold(): str(c.get("name")) for c in columns_by_table[orders_key]}
+            o_id = _q_ident(orders_cols["order_id"])
+            o_status = _q_ident(orders_cols["order_status"])
+            eligibility_join = (
+                f" JOIN (SELECT {o_id}, {o_status} FROM {orders_table_name} "
+                f"WHERE COALESCE(NULLIF(UPPER(TRIM(CAST({o_status} AS VARCHAR))), ''), 'UNKNOWN') "
+                f"NOT IN ('CANCELED', 'CANCELLED', 'UNAVAILABLE')) o "
+                f"ON {_normalize_join_value_sql('f', order_column)} = {_normalize_join_value_sql('o', orders_cols['order_id'])}"
+            )
     metric_expr = f"TRY_CAST(f.{_q_ident(str(price_column['name']))} AS DOUBLE)"
     units_expr = f"SUM(TRY_CAST(f.{_q_ident(str(quantity_column['name']))} AS DOUBLE))" if quantity_column else "COUNT(*)::BIGINT"
     order_expr = f", COUNT(DISTINCT CAST(f.{_q_ident(order_column)} AS VARCHAR)) AS \"Order Count\"" if order_column else ""
@@ -1278,12 +1341,13 @@ def _plan_multitable_category_revenue(
         f"SELECT {dim_expr} AS \"{_humanize_sql_header(dim_name)}\", "
         f"ROUND(COALESCE(SUM({metric_expr}), 0), 2) AS \"Total Item Revenue\", "
         f"{units_expr} AS \"Units Sold\"{order_expr} "
-        f"FROM {_q_ident(str(source['name']))} f {' '.join(joins)} "
-        f"WHERE {metric_expr} IS NOT NULL GROUP BY 1 "
+        f"FROM {_q_ident(str(source['name']))} f {' '.join(joins)}{eligibility_join} "
+        f"WHERE {metric_expr} IS NOT NULL{eligibility_where} GROUP BY 1 "
         f"ORDER BY SUM({metric_expr}) DESC NULLS LAST LIMIT {limit}"
     )
     return {
         "intent": "top_n",
+        "multitable_category": True,
         "sql": sql,
         "title": f"Top {limit} {('English ' if wants_english else '')}Product Categories by Item Revenue",
         "metric": str(price_column["name"]),
@@ -1292,6 +1356,7 @@ def _plan_multitable_category_revenue(
         "grain": "category",
         "top_n": limit,
         "unit_hint": "",
+        "unit_hints": {"Total Item Revenue": "currency", "Units Sold": "count", **({"Order Count": "count"} if order_column else {})},
         "source_columns": {"revenue": str(price_column["name"]), "units": str(quantity_column["name"]) if quantity_column else "item rows"},
         "primary_metric_column": "Total Item Revenue",
     }
@@ -1328,6 +1393,8 @@ def _plan_olist_payment_method(
         f"SELECT COALESCE(NULLIF(TRIM(CAST({payment_type} AS VARCHAR)), ''), 'Unknown') AS \"Payment Type\", "
         f"COUNT(*) AS \"Payment Records\"{orders}, "
         f"ROUND(COALESCE(SUM(TRY_CAST({payment_value} AS DOUBLE)), 0), 2) AS \"Total Payment Value\", "
+        f"ROUND(100.0 * COALESCE(SUM(TRY_CAST({payment_value} AS DOUBLE)), 0) / "
+        f"NULLIF(SUM(COALESCE(SUM(TRY_CAST({payment_value} AS DOUBLE)), 0)) OVER (), 0), 2) AS \"Share (%)\", "
         f"ROUND(AVG(TRY_CAST({payment_value} AS DOUBLE)), 2) AS \"Average Payment Value\" "
         f"FROM {table_name} WHERE {payment_type} IS NOT NULL GROUP BY 1 "
         f"ORDER BY SUM(TRY_CAST({payment_value} AS DOUBLE)) DESC NULLS LAST LIMIT 20"
@@ -1342,7 +1409,7 @@ def _plan_olist_payment_method(
         "grain": None,
         "top_n": 20,
         "unit_hint": "",
-        "unit_hints": {"Total Payment Value": "currency", "Average Payment Value": "currency"},
+        "unit_hints": {"Total Payment Value": "currency", "Average Payment Value": "currency", "Share (%)": "percent"},
         "source_columns": {"Payment Type": columns["payment_type"], "Payment Value": columns["payment_value"]},
         "primary_metric_column": columns["payment_value"],
     }
@@ -1356,6 +1423,8 @@ def _plan_olist_delivery_review(
     if not re.search(r"\b(review|rating)\b", question, re.I) or not re.search(
         r"\b(deliver(?:y|ies|ed)?|late|delayed|on[- ]?time)\b", question, re.I
     ):
+        return None
+    if re.search(r"\b(?:by\s+month|monthly|by\s+week|weekly|by\s+quarter|quarterly|by\s+year|yearly|trend)\b", question, re.I):
         return None
     tables = [table for table in (table_schemas or []) if isinstance(table, dict) and table.get("name")]
 
@@ -1494,6 +1563,7 @@ def plan_deterministic_analytical_sql(
             select_items.append(f"COALESCE({aggregate}, 0) AS {_q_ident(label)}")
         return {
             "intent": "kpi_summary",
+            "multitable_kpi": len(requested_totals) >= 2,
             "sql": f"SELECT {', '.join(select_items)} FROM active_dataset",
             "title": "Requested Full Population Totals",
             "metric": None,
@@ -3052,6 +3122,17 @@ def build_pipeline_audit_evidence(
             registry = json.loads((dir_path / "metrics_registry.json").read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             registry = {}
+        if isinstance(registry, dict):
+            canonical_facts = {
+                key: registry[key]
+                for key in ("canonical_revenue", "canonical_orders", "canonical_customers")
+                if isinstance(registry.get(key), dict)
+            }
+            if canonical_facts:
+                evidence_items.append({
+                    "label": "Persisted canonical metrics registry",
+                    "facts": canonical_facts,
+                })
         registry_periods = registry.get("periods") if isinstance(registry, dict) else None
         if isinstance(registry_periods, dict):
             evidence_items.append({
@@ -3147,16 +3228,50 @@ def build_pipeline_audit_evidence(
     # 5. Payment breakdown & category performance
     top_payments: list[str] = []
     payment_numeric_facts: dict[str, float] = {}   # e.g. {"credit_card": 12542084.0}
+    payment_method_rows: list[dict[str, Any]] = []
     if dir_path and (dir_path / "payment_method_breakdown.csv").exists():
         try:
             with open(dir_path / "payment_method_breakdown.csv", "r", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                for r in reader:
-                    ptype = r.get("payment_type") or r.get("\ufeffpayment_type")
-                    pval = float(r.get("payment_value") or 0)
-                    if ptype and ptype != "not_defined":
-                        top_payments.append(f"{ptype} ({pval:,.0f})")
-                        payment_numeric_facts[ptype] = round(pval, 2)
+                raw_payment_rows = list(csv.DictReader(f))
+            total_pay_val = sum(
+                float(r.get("payment_value") or 0)
+                for r in raw_payment_rows
+                if (r.get("payment_type") or r.get("\ufeffpayment_type")) not in {None, "", "not_defined"}
+            )
+            for r in raw_payment_rows:
+                ptype = r.get("payment_type") or r.get("\ufeffpayment_type")
+                pval = float(r.get("payment_value") or 0)
+                if ptype and ptype != "not_defined":
+                    share_pct = round(100.0 * pval / total_pay_val, 2) if total_pay_val else 0.0
+                    top_payments.append(f"{ptype} ({pval:,.0f})")
+                    payment_numeric_facts[ptype] = round(pval, 2)
+                    payment_method_rows.append({
+                        "payment_type": ptype,
+                        "orders": int(float(r.get("orders") or 0)),
+                        "payment_transactions": int(float(r.get("payment_transactions") or 0)),
+                        "payment_value": round(pval, 2),
+                        "share_pct": share_pct,
+                    })
+        except Exception:
+            pass
+
+    if dir_path and (dir_path / "late_delivery_vs_review.csv").exists():
+        try:
+            with open(dir_path / "late_delivery_vs_review.csv", "r", encoding="utf-8-sig") as f:
+                dr_rows = []
+                for r in csv.DictReader(f):
+                    if r.get("delivery_status"):
+                        dr_rows.append({
+                            "delivery_status": r.get("delivery_status"),
+                            "orders": int(float(r.get("orders") or 0)),
+                            "average_review_score": round(float(r.get("average_review_score") or 0), 2),
+                            "average_delivery_delay_days": round(float(r.get("average_delivery_delay_days") or 0), 2),
+                        })
+                if dr_rows:
+                    evidence_items.append({
+                        "label": "Verified delivery status vs review score comparison",
+                        "facts": {"delivery_review_rows": dr_rows},
+                    })
         except Exception:
             pass
 
@@ -3230,6 +3345,7 @@ def build_pipeline_audit_evidence(
             "label": "Executive summary findings, top categories, and payment breakdowns",
             "facts": {
                 "top_payment_methods": ", ".join(top_payments[:4]),
+                **({"payment_methods": payment_method_rows[:6]} if payment_method_rows else {}),
                 "top_categories": ", ".join(top_categories[:5]),
                 "total_rows_analyzed": s_data.get("rows_analyzed", s_data.get("rows_analysed")),
                 # Numeric values stored explicitly so verify_numeric_claims can find them
@@ -3438,6 +3554,7 @@ def build_compact_dataset_context(
         }]
         all_columns = list(catalog[0]["columns"])
         connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+        described_by_path: dict[str, list[tuple[str, str]]] = {}
         try:
             for table_name, raw_path in sources.items():
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(table_name)) or str(table_name).casefold() == "active_dataset":
@@ -3448,16 +3565,22 @@ def build_compact_dataset_context(
                 resolved = candidate.resolve()
                 if primary_root not in resolved.parents:
                     raise FileNotFoundError(f"The cleaned table {table_name} is outside the active run directory.")
-                reader = (
-                    f"read_parquet({_ql(resolved.as_posix())})"
-                    if resolved.suffix.casefold() == ".parquet"
-                    else f"read_csv_auto({_ql(resolved.as_posix())}, sample_size=-1)"
-                )
-                described = connection.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
+                resolved_key = str(resolved).casefold()
+                if resolved_key not in described_by_path:
+                    reader = (
+                        f"read_parquet({_ql(resolved.as_posix())})"
+                        if resolved.suffix.casefold() == ".parquet"
+                        else f"read_csv_auto({_ql(resolved.as_posix())}, sample_size=20480)"
+                    )
+                    described_by_path[resolved_key] = [
+                        (str(row[0]), str(row[1]).upper())
+                        for row in connection.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
+                    ]
+                described = described_by_path[resolved_key]
                 table_columns = [
-                    {"name": str(row[0]), "type": str(row[1]).upper(), "table": str(table_name)}
-                    for row in described
-                    if (include_internal_columns or not str(row[0]).startswith("_")) and not _sensitive(str(row[0]))
+                    {"name": col_name, "type": col_type, "table": str(table_name)}
+                    for col_name, col_type in described
+                    if (include_internal_columns or not col_name.startswith("_")) and not _sensitive(col_name)
                 ]
                 if not table_columns:
                     continue

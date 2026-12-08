@@ -10,6 +10,8 @@ import hashlib
 
 import hmac
 
+import inspect
+
 import ipaddress
 
 import json
@@ -1226,26 +1228,30 @@ def _ask_full_population_metrics(
         persisted_values["distinct_orders_source_column"] = persisted_orders.get("source_column")
     if isinstance(persisted_customers, dict) and persisted_customers.get("value") is not None:
         persisted_values["canonical_customers"] = copy.deepcopy(persisted_customers)
-    if persisted_values:
-        if verification_summary:
-            persisted_values["metric_verification"] = verification_summary
-        persisted_values["population_scope"] = "Full population metrics loaded from verified run artifacts."
-        with _ASK_POPULATION_METRICS_LOCK:
-            _ASK_POPULATION_METRICS_CACHE[cache_key] = (
-                metadata_fingerprint,
-                data_fingerprint,
-                copy.deepcopy(persisted_values),
-            )
-            if len(_ASK_POPULATION_METRICS_CACHE) > 64:
-                _ASK_POPULATION_METRICS_CACHE.pop(next(iter(_ASK_POPULATION_METRICS_CACHE)))
-        return persisted_values
 
+    persisted_verified = bool(
+        verification_summary.get("verified") is True
+        or str(verification_summary.get("status") or "").casefold() == "verified"
+    )
     tables = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
     active_table = next(
         (table for table in tables if isinstance(table, dict) and table.get("name") == "active_dataset"),
         None,
     )
-    if not isinstance(active_table, dict):
+    if (persisted_values and persisted_verified) or not isinstance(active_table, dict):
+        if persisted_values:
+            if verification_summary:
+                persisted_values["metric_verification"] = verification_summary
+            persisted_values["population_scope"] = "Full population metrics loaded from verified run artifacts."
+            with _ASK_POPULATION_METRICS_LOCK:
+                _ASK_POPULATION_METRICS_CACHE[cache_key] = (
+                    metadata_fingerprint,
+                    data_fingerprint,
+                    copy.deepcopy(persisted_values),
+                )
+                if len(_ASK_POPULATION_METRICS_CACHE) > 64:
+                    _ASK_POPULATION_METRICS_CACHE.pop(next(iter(_ASK_POPULATION_METRICS_CACHE)))
+            return persisted_values
         return {}
     columns = [column for column in active_table.get("columns", []) if isinstance(column, dict) and column.get("name")]
     numeric = [
@@ -1575,6 +1581,30 @@ def _deterministic_chat_fallback(
                     }
             except Exception:
                 logger.exception("Senior analyst table formatter failed in fallback")
+        if live is None and display_facts is facts and question.strip():
+            try:
+                from agent.llm_router import deterministic_local_answer
+
+                local_ans = deterministic_local_answer(
+                    question,
+                    json.dumps({"question_evidence": items}, ensure_ascii=False, default=str),
+                )
+            except Exception:
+                local_ans = None
+            if local_ans:
+                local_cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", local_ans)))
+                return {
+                    "answer": local_ans[:4000],
+                    "provider": "deterministic DuckDB fallback",
+                    "model": "local-deterministic",
+                    "citations": local_cites,
+                    "run_id": run_id,
+                    "session_id": run_id,
+                    "evidence": items,
+                    "charts": [],
+                    "insights": [],
+                    "error": None,
+                }
         if isinstance(facts, dict):
             bullets = _format_deterministic_evidence_bullets(facts)
             detail = (
@@ -1590,7 +1620,7 @@ def _deterministic_chat_fallback(
     else:
         answer = f"{reason} No matching pre-computed aggregate was available, so I cannot state a numeric result."
     return {
-        "answer": answer[:900],
+        "answer": answer[:4000],
         "provider": "deterministic DuckDB fallback",
         "model": None,
         "citations": citations,
@@ -1629,6 +1659,218 @@ def _ask_llm_sql_configured(settings: Settings) -> bool:
     return bool(configured_provider_credentials(settings))
 
 
+def _persisted_artifact_query_result(question: str, run_dir: Path | None) -> dict[str, Any] | None:
+    """Resolve supported analytical questions directly from persisted run artifacts when SQL is unavailable."""
+    if run_dir is None or not run_dir.exists():
+        return None
+    q_words = set(re.findall(r"[a-z]+", str(question or "").casefold()))
+    if not q_words:
+        return None
+    q_lower = str(question or "").casefold()
+    olist_analysis = _read_json(run_dir / "olist_analysis.json", {})
+    registry = _read_json(run_dir / "metrics_registry.json", {})
+    delivery_analysis = _read_json(run_dir / "delivery_driver_analysis.json", {})
+
+    # 1. On-time vs late delivery review scores
+    if (q_words & {"review", "reviews", "rating", "score", "scores"}) and (
+        q_words & {"deliver", "delivered", "delivery", "deliveries", "late", "delayed", "time"}
+    ) and not re.search(r"\b(?:by|per)\s+(?:month|week|day|year|quarter|state|category)\b", q_lower):
+        rows: list[dict[str, Any]] = []
+        late_csv = run_dir / "late_delivery_vs_review.csv"
+        if late_csv.exists():
+            try:
+                with late_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+                    for raw_row in csv.DictReader(handle):
+                        status = str(raw_row.get("delivery_status") or "").strip()
+                        if not status:
+                            continue
+                        avg_val = _finite_number(raw_row.get("average_review_score"))
+                        cnt_val = _finite_number(raw_row.get("orders"))
+                        if avg_val is not None:
+                            rows.append({
+                                "delivery_status": status,
+                                "orders": int(cnt_val) if cnt_val is not None else 0,
+                                "average_review_score": round(avg_val, 4),
+                            })
+            except Exception:
+                rows = []
+        if not rows and isinstance(delivery_analysis, dict):
+            timing = delivery_analysis.get("delivery_timing_impact")
+            if isinstance(timing, dict):
+                on_time = _finite_number(timing.get("on_time_avg_review"))
+                late = _finite_number(timing.get("late_avg_review"))
+                if on_time is not None:
+                    rows.append({"delivery_status": "on_time", "average_review_score": round(on_time, 4)})
+                if late is not None:
+                    rows.append({"delivery_status": "late", "average_review_score": round(late, 4)})
+        if rows:
+            return {
+                "status": "ok",
+                "columns": list(rows[0].keys()),
+                "rows": rows,
+                "truncated": False,
+                "plan": {
+                    "intent": "delivery_review_comparison",
+                    "title": "On-Time vs Late Delivery Review Scores",
+                    "unit_hint": "score",
+                    "primary_metric_column": "average_review_score",
+                },
+            }
+
+    # 2. Payment method comparison
+    if (q_words & {"payment", "payments", "pay", "credit", "boleto", "voucher", "debit"}) and not (q_words & {"missing", "null"}):
+        pay_rows: list[dict[str, Any]] = []
+        pay_csv = run_dir / "payment_method_breakdown.csv"
+        if pay_csv.exists():
+            try:
+                with pay_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+                    raw_rows = list(csv.DictReader(handle))
+                total_val = sum(_finite_number(r.get("payment_value")) or 0.0 for r in raw_rows)
+                for raw_row in raw_rows:
+                    ptype = str(raw_row.get("payment_type") or "").strip()
+                    if not ptype or ptype == "not_defined":
+                        continue
+                    orders_cnt = _finite_number(raw_row.get("orders"))
+                    pay_val = _finite_number(raw_row.get("payment_value"))
+                    if orders_cnt is None or pay_val is None:
+                        continue
+                    share_pct = round(pay_val * 100.0 / total_val, 2) if total_val > 0 else 0.0
+                    pay_rows.append({
+                        "payment_type": ptype,
+                        "orders": int(orders_cnt),
+                        "payment_value": round(pay_val, 2),
+                        "share_pct": share_pct,
+                    })
+            except Exception:
+                pay_rows = []
+        if not pay_rows and isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("payment_methods"), list):
+            raw_list = [r for r in olist_analysis["payment_methods"] if isinstance(r, dict) and r.get("payment_type") != "not_defined"]
+            total_val = sum(_finite_number(r.get("payment_value")) or 0.0 for r in raw_list)
+            for r in raw_list:
+                ptype = str(r.get("payment_type") or "").strip()
+                orders_cnt = _finite_number(r.get("orders"))
+                pay_val = _finite_number(r.get("payment_value"))
+                if ptype and orders_cnt is not None and pay_val is not None:
+                    pay_rows.append({
+                        "payment_type": ptype,
+                        "orders": int(orders_cnt),
+                        "payment_value": round(pay_val, 2),
+                        "share_pct": round(pay_val * 100.0 / total_val, 2) if total_val > 0 else 0.0,
+                    })
+        if pay_rows:
+            return {
+                "status": "ok",
+                "columns": ["payment_type", "orders", "payment_value", "share_pct"],
+                "rows": pay_rows,
+                "truncated": False,
+                "plan": {
+                    "intent": "payment_method_breakdown",
+                    "title": "Payment Method Comparison",
+                    "unit_hint": "currency",
+                    "primary_metric_column": "payment_value",
+                },
+            }
+
+    # 3. Top product categories
+    if ("category" in q_words or "categories" in q_words) and not (q_words & {"bottom", "worst", "lowest", "least", "profit", "margin", "discount"}):
+        cat_rows: list[dict[str, Any]] = []
+        if isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("top_categories"), list):
+            for entry in olist_analysis["top_categories"][:10]:
+                if not isinstance(entry, dict):
+                    continue
+                cname = str(entry.get("category_english") or entry.get("category") or "").strip()
+                gmv = _finite_number(entry.get("total_item_revenue", entry.get("gmv")))
+                units = _finite_number(entry.get("units_sold", entry.get("order_items")))
+                if cname and gmv is not None:
+                    cat_rows.append({
+                        "product_category": cname,
+                        "gmv": round(gmv, 2),
+                        "units_sold": int(units) if units is not None else 0,
+                    })
+        if cat_rows:
+            return {
+                "status": "ok",
+                "columns": ["product_category", "gmv", "units_sold"],
+                "rows": cat_rows,
+                "truncated": False,
+                "plan": {
+                    "intent": "top_n",
+                    "title": "Top Product Categories by GMV and Units Sold",
+                    "unit_hint": "currency",
+                    "primary_metric_column": "gmv",
+                },
+            }
+
+    # 4. Top customer states
+    if (q_words & {"state", "states"}) and not (q_words & {"bottom", "worst", "lowest", "least"}):
+        state_rows: list[dict[str, Any]] = []
+        if isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("top_states"), list):
+            for entry in olist_analysis["top_states"][:10]:
+                if not isinstance(entry, dict):
+                    continue
+                st = str(entry.get("customer_state") or entry.get("state") or "").strip()
+                gmv = _finite_number(entry.get("gmv", entry.get("product_revenue")))
+                share = _finite_number(entry.get("share_pct"))
+                if st and gmv is not None:
+                    state_rows.append({
+                        "customer_state": st,
+                        "gmv": round(gmv, 2),
+                        "share_pct": round(share, 2) if share is not None else None,
+                    })
+        if state_rows:
+            return {
+                "status": "ok",
+                "columns": ["customer_state", "gmv", "share_pct"],
+                "rows": state_rows,
+                "truncated": False,
+                "plan": {
+                    "intent": "top_n",
+                    "dimension": "customer_state",
+                    "title": "Top Customer States by GMV",
+                    "unit_hint": "currency",
+                    "primary_metric_column": "gmv",
+                },
+            }
+
+    # 5. Total GMV and order counts
+    has_gmv_ask = bool(q_words & {"gmv", "revenue", "sales"})
+    has_orders_ask = bool(q_words & {"order", "orders"})
+    has_breakdown_ask = bool(q_words & {"category", "categories", "state", "states", "payment", "month", "monthly", "delivery", "late", "review"})
+    if (has_gmv_ask and has_orders_ask) and not has_breakdown_ask and not re.search(r"\b(?:by|per)\b", q_lower):
+        row_data: dict[str, Any] = {}
+        if isinstance(olist_analysis, dict):
+            gmv_val = _finite_number(olist_analysis.get("gross_merchandise_value", olist_analysis.get("delivered_gmv", olist_analysis.get("total_gmv"))))
+            elig_val = _finite_number(olist_analysis.get("eligible_orders"))
+            tot_val = _finite_number(olist_analysis.get("total_orders"))
+            if gmv_val is not None:
+                row_data["total_gmv"] = round(gmv_val, 2)
+            if elig_val is not None:
+                row_data["eligible_orders"] = int(elig_val)
+            if tot_val is not None:
+                row_data["full_population_orders"] = int(tot_val)
+        if not row_data and isinstance(registry, dict):
+            rev = _finite_number((registry.get("canonical_revenue") or {}).get("value") if isinstance(registry.get("canonical_revenue"), dict) else None)
+            ords = _finite_number((registry.get("canonical_orders") or {}).get("value") if isinstance(registry.get("canonical_orders"), dict) else None)
+            if rev is not None:
+                row_data["total_gmv"] = round(rev, 2)
+            if ords is not None:
+                row_data["eligible_orders"] = int(ords)
+        if row_data:
+            return {
+                "status": "ok",
+                "columns": list(row_data.keys()),
+                "rows": [row_data],
+                "truncated": False,
+                "plan": {
+                    "intent": "kpi_summary",
+                    "title": "Total GMV and Orders",
+                    "unit_hint": "currency",
+                    "primary_metric_column": "total_gmv" if "total_gmv" in row_data else list(row_data.keys())[0],
+                },
+            }
+    return None
+
+
 def _ask_live_query(
     question: str,
     run_id: str,
@@ -1648,6 +1890,7 @@ def _ask_live_query(
     )
 
     active_path = dataset_path.get("active_dataset") if isinstance(dataset_path, dict) else dataset_path
+    run_dir: Path | None = None
     if active_path is not None:
         run_dir = Path(active_path).resolve().parent
         persisted_registry = _read_json(run_dir / "metrics_registry.json", {})
@@ -1695,10 +1938,19 @@ def _ask_live_query(
             planned.get("intent") in {
                 "row_lookup", "row_count", "payment_method_breakdown", "delivery_review_comparison"
             }
+            or bool(planned.get("multitable_category"))
             or (
                 planned.get("intent") == "kpi_summary"
                 and not is_complex_query
-                and re.search(r"\b(?:19|20)\d{2}\b", question)
+                and (
+                    bool(planned.get("multitable_kpi"))
+                    or bool(re.search(r"\b(?:19|20)\d{2}\b", question))
+                )
+            )
+            or (
+                planned.get("intent") == "top_n"
+                and not is_complex_query
+                and str(planned.get("dimension") or "").casefold() == "customer_state"
             )
         )
     )
@@ -1775,23 +2027,62 @@ def _ask_live_query(
                 str(deterministic_error)[:300],
             )
 
+    def _fallback_planned_or_artifact() -> dict[str, Any] | None:
+        if planned and planned.get("sql") and str(planned["sql"]) not in attempted_sql:
+            attempted_sql.add(str(planned["sql"]))
+            try:
+                res = _run_validated(str(planned["sql"]))
+                _retain_result_primary(res, planned)
+                return {
+                    "status": "ok",
+                    "plan": planned,
+                    "canonical_metrics": canonical_metrics,
+                    "rate_limited": rate_limited,
+                    **res,
+                }
+            except Exception as planned_exc:
+                logger.debug("Fallback planned SQL failed for run %s: %s", run_id, str(planned_exc)[:300])
+        if not is_complex_query:
+            artifact_res = _persisted_artifact_query_result(question, run_dir)
+            if artifact_res is not None:
+                artifact_res.setdefault("canonical_metrics", canonical_metrics)
+                artifact_res["rate_limited"] = rate_limited
+                return artifact_res
+        return None
+
+    def _call_generate_readonly_sql(**call_kwargs: Any) -> dict[str, Any]:
+        sig_params = inspect.signature(generate_readonly_sql).parameters
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        filtered_kwargs = {
+            k: v
+            for k, v in call_kwargs.items()
+            if accepts_kwargs or k in sig_params
+        }
+        try:
+            return asyncio.run(generate_readonly_sql(question, query_context or {}, settings, **filtered_kwargs))
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+            stripped = {k: v for k, v in filtered_kwargs.items() if k not in {"ask_ai", "routing_deadline"}}
+            return asyncio.run(generate_readonly_sql(question, query_context or {}, settings, **stripped))
+
     try:
         if not requires_sql:
             return None
         if not llm_sql_configured:
+            fallback_res = _fallback_planned_or_artifact()
+            if fallback_res is not None:
+                return fallback_res
             return {"status": "unavailable"}
         canonical_metrics = _ask_full_population_metrics(dataset_path, query_schema, metrics_registry)
         query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
         from agent.llm_router import MAX_ASK_AI_SQL_ROUTING_SECONDS
 
         routing_deadline = time.monotonic() + MAX_ASK_AI_SQL_ROUTING_SECONDS
-        generated = asyncio.run(generate_readonly_sql(
-            question,
-            query_context,
-            settings,
+        generated = _call_generate_readonly_sql(
             ask_ai=True,
             routing_deadline=routing_deadline,
-        ))
+        )
         sql = generated.get("sql")
         active_plan = dict(planned or {})
         if generated.get("unit_hints"):
@@ -1805,9 +2096,15 @@ def _ask_live_query(
     except ChatProviderError as exc:
         rate_limited = "429" in str(exc) or "rate" in str(exc).casefold()
         logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, str(exc))
+        fallback_res = _fallback_planned_or_artifact()
+        if fallback_res is not None:
+            return fallback_res
         return {"status": "unavailable", "rate_limited": rate_limited}
 
     if not sql:
+        fallback_res = _fallback_planned_or_artifact()
+        if fallback_res is not None:
+            return fallback_res
         return {"status": "unavailable", "rate_limited": rate_limited}
 
     if sql:
@@ -1823,6 +2120,9 @@ def _ask_live_query(
             }
         except Exception as first_error:
             if isinstance(first_error, TimeoutError):
+                fallback_res = _fallback_planned_or_artifact()
+                if fallback_res is not None:
+                    return fallback_res
                 return {"status": "resource_limited", "message": str(first_error), "rate_limited": rate_limited}
             repairable = _ask_repairable_duckdb_error(first_error)
             if isinstance(first_error, ValueError) and not repairable:
@@ -1836,15 +2136,12 @@ def _ask_live_query(
                             metrics_registry,
                         )
                         query_context = _ask_query_context(run_id, question, compact_context, evidence, canonical_metrics)
-                    repaired = asyncio.run(generate_readonly_sql(
-                        question,
-                        query_context,
-                        settings,
+                    repaired = _call_generate_readonly_sql(
                         repair_error=str(first_error),
                         previous_sql=str(sql),
                         ask_ai=True,
                         routing_deadline=routing_deadline,
-                    ))
+                    )
                     repaired_sql = repaired.get("sql")
                     if repaired_sql:
                         if active_plan is None:
@@ -1873,6 +2170,9 @@ def _ask_live_query(
             else:
                 logger.warning("DuckDB SQL query failed for run %s: %s", run_id, str(first_error)[:500])
 
+    fallback_res = _fallback_planned_or_artifact()
+    if fallback_res is not None:
+        return fallback_res
     return {"status": "failed", "rate_limited": rate_limited}
 
 
@@ -3481,7 +3781,7 @@ def _ask_chat_timeout_fallback(request: ChatRequest) -> dict[str, Any] | JSONRes
     )
 
 
-ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 25.0
+ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 30.0
 
 
 def _with_ask_chat_timeout(handler: Any) -> Any:
@@ -3792,6 +4092,22 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         else:
             synthesis = route_dataset_chat(question, provider_context, settings)
         result = await asyncio.wait_for(synthesis, timeout=MAX_ASK_AI_ANSWER_ROUTING_SECONDS)
+        if result.get("provider") == "local-deterministic":
+            from agent.llm_router import deterministic_local_answer
+
+            full_local = deterministic_local_answer(
+                question,
+                json.dumps(
+                    {"question_evidence": filter_internal_agent_columns(evidence).get("evidence", [])},
+                    ensure_ascii=False,
+                    default=str,
+                ),
+            )
+            if full_local and (
+                not str(result.get("answer") or "").strip()
+                or len(full_local) >= len(str(result.get("answer") or ""))
+            ):
+                result = {**result, "answer": full_local}
     except asyncio.TimeoutError:
         logger.info("Ask AI answer synthesis reached its deadline for run %s; using verified evidence", run_dir.name)
         result = _deterministic_chat_fallback(

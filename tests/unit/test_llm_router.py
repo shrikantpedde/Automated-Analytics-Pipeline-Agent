@@ -152,13 +152,13 @@ def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
         {"OPENROUTER_MODEL": "router-specific-model", "LLM_MODEL": "global-model-must-not-win"},
     )[0] == "router-specific-model"
 
-    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 10
+    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 18.0
     assert router._provider_attempt_timeout_seconds(
         Settings(llm_timeout_seconds=12),
         max_timeout_seconds=router.MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
-    ) == 3.5
-    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 5
-    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 2.5
+    ) == 8.0
+    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 6.0
+    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 4.0
 
 
 def test_openrouter_free_model_precedes_legacy_configured_pool():
@@ -282,8 +282,8 @@ def test_ask_ai_sql_uses_dedicated_provider_order_and_fast_waterfall(monkeypatch
         asyncio.run(generate_readonly_sql("Count rows", "{}", settings, ask_ai=True))
 
     assert attempted == ["openrouter", "groq", "cloudflare", "nvidia", "gemini", "ollama"]
-    assert deadlines == [105.0] * 6
-    assert timeouts == [2.5] * 6
+    assert deadlines == [106.0] * 6
+    assert timeouts == [4.0] * 6
 
 
 @pytest.mark.parametrize("model", ["auto:fastest", "auto:most-reliable", "auto:balanced"])
@@ -626,7 +626,7 @@ def test_missing_or_retired_model_gets_configurable_short_cooldown(status_code):
 
     assert _failover_reason(status_code, error) == "model_unavailable"
     assert should_failover_provider_error(error)
-    assert cooldown_seconds == 300
+    assert cooldown_seconds == 900
     assert provider_model_cooling(candidate)
 
 
@@ -1153,3 +1153,109 @@ def test_deterministic_responder_ignores_internal_agent_columns():
     ]})
     answer2 = deterministic_local_answer("What is the total _agent_revenue_class?", context_explicit)
     assert "999.99" in answer2
+
+
+@pytest.mark.parametrize(
+    ("status_code", "detail"),
+    [
+        (400, "Organization has been restricted"),
+        (401, "Invalid authentication credentials"),
+        (403, "Quota exceeded"),
+        (404, "Model not found"),
+        (410, "Model retired"),
+    ],
+)
+def test_restricted_org_400_and_auth_codes_cool_down_for_15_minutes(status_code: int, detail: str):
+    import agent.llm_router as router
+
+    candidate = ProviderModelCandidate(
+        provider="openrouter",
+        api_key="or-restricted-key",
+        model="meta-llama/llama-3.3-70b-instruct:free",
+        base_url="https://openrouter.ai/api/v1",
+    )
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    response = httpx.Response(status_code, request=request, json={"error": {"message": detail}})
+    error = router._http_provider_error("openrouter", response)
+
+    assert should_failover_provider_error(error)
+    cooldown_seconds = cool_provider_candidate(
+        candidate,
+        error,
+        Settings(llm_provider="openrouter", openrouter_api_key="or-restricted-key"),
+        environ={},
+    )
+    assert cooldown_seconds == 900
+    assert provider_model_cooling(candidate)
+
+
+def test_local_provider_connect_error_fails_fast_and_cools_5_minutes():
+    import agent.llm_router as router
+
+    freellm = ProviderModelCandidate(
+        provider="freellmapi",
+        api_key="free-key",
+        model="auto:fastest",
+        base_url="http://127.0.0.1:31415/v1",
+    )
+    local_timeout = router._provider_http_timeout(base_url=freellm.base_url)
+    assert local_timeout.connect == pytest.approx(0.25)
+
+    req = httpx.Request("POST", "http://127.0.0.1:31415/v1/chat/completions")
+    conn_err = httpx.ConnectError("Connection refused", request=req)
+    assert should_failover_provider_error(conn_err)
+    cooldown_seconds = cool_provider_candidate(
+        freellm,
+        conn_err,
+        Settings(llm_provider="freellmapi", freellmapi_api_key="free-key"),
+        environ={},
+    )
+    assert cooldown_seconds == 300
+    assert provider_model_cooling(freellm)
+
+
+def test_deterministic_local_answer_covers_all_five_olist_questions():
+    evidence_payload = json.dumps({"question_evidence": [
+        {
+            "id": "E1",
+            "label": "Verified Olist order, customer, cancellation, and delivery KPIs",
+            "facts": {
+                "olist_gross_merchandise_value": 13494400.74,
+                "olist_eligible_orders": 98207,
+                "olist_total_orders": 99441,
+                "olist_on_time_delivery_review_average": 4.29,
+                "olist_late_delivery_review_average": 2.57,
+                "olist_late_delivery_review_score_gap": 1.72,
+                "olist_reviewed_delivery_order_count": 96361,
+                "top_categories": [
+                    {"category_english": "health_beauty", "total_item_revenue": 1258681.34, "units_sold": 9670},
+                    {"category_english": "watches_gifts", "total_item_revenue": 1205005.68, "units_sold": 5991},
+                ],
+                "payment_methods": [
+                    {"payment_type": "credit_card", "orders": 76505, "payment_value": 12542084.19, "share_pct": 78.34},
+                    {"payment_type": "boleto", "orders": 19784, "payment_value": 2869361.27, "share_pct": 17.92},
+                    {"payment_type": "voucher", "orders": 3866, "payment_value": 379436.87, "share_pct": 2.37},
+                    {"payment_type": "debit_card", "orders": 1528, "payment_value": 217989.79, "share_pct": 1.36},
+                ],
+                "top_states": [
+                    {"state": "SP", "gmv": 5202955.05, "share_pct": 38.56},
+                    {"state": "RJ", "gmv": 1824092.67, "share_pct": 13.52},
+                ],
+            },
+        },
+    ]})
+
+    gmv_ans = deterministic_local_answer("What are the total GMV and total orders?", evidence_payload)
+    assert gmv_ans and "13,494,400.74" in gmv_ans and "98,207" in gmv_ans and "99,441" in gmv_ans
+
+    pay_ans = deterministic_local_answer("Compare payment methods and their share", evidence_payload)
+    assert pay_ans and "credit_card" in pay_ans and "78.34%" in pay_ans and "boleto" in pay_ans
+
+    cat_ans = deterministic_local_answer("What are the top product categories by GMV and units sold?", evidence_payload)
+    assert cat_ans and "health_beauty" in cat_ans and "1,258,681.34" in cat_ans and "9,670" in cat_ans
+
+    state_ans = deterministic_local_answer("Which customer states generate the most GMV and what is their share?", evidence_payload)
+    assert state_ans and "SP" in state_ans and "38.56%" in state_ans
+
+    rev_ans = deterministic_local_answer("Compare average review scores for on-time vs late deliveries", evidence_payload)
+    assert rev_ans and "4.29" in rev_ans and "2.57" in rev_ans
