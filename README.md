@@ -1,12 +1,10 @@
 ---
----
 title: DataPilot AI
 emoji: 📊
 colorFrom: blue
 colorTo: indigo
 sdk: docker
 app_port: 7860
----
 ---
 # Automated Analytics Pipeline Agent (DataPilot AI)
 
