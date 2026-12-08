@@ -2211,3 +2211,109 @@ def test_ask_ai_multitable_olist_5_canonical_questions_return_http_200_with_veri
         assert "could not derive" not in ans.casefold(), f"{question}: gave up: {ans}"
         for token in expected_tokens:
             assert token in ans, f"{question}: expected {token!r} in {ans!r}"
+
+
+def test_ask_routes_gemini_and_ollama_with_deterministic_sql_evidence(tmp_path: Path, monkeypatch):
+    import pandas as pd
+
+    run_id = "run_20261208_150000"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    pd.DataFrame({
+        "customer_state": ["SP", "SP", "RJ"],
+        "gmv": [500.0, 300.0, 200.0],
+        "order_id": ["o1", "o2", "o3"],
+    }).to_parquet(run_dir / "master_analytics.parquet", index=False)
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    api.CHAT_RESPONSE_CACHE.clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+
+    seen_contexts: list[dict] = []
+
+    async def fake_gemini(_question, context_json, _candidate):
+        payload = json.loads(context_json)
+        seen_contexts.append(payload)
+        live = next(
+            item for item in payload["question_evidence"]
+            if item["label"] == "Live DuckDB analytical query result"
+        )
+        return f"SP leads with 800.00 [{live['id']}].", "gemini-3.8-flash"
+
+    monkeypatch.setattr(
+        api,
+        "load_settings",
+        lambda *_args, **_kwargs: Settings(llm_provider="gemini", gemini_api_key="configured"),
+    )
+    monkeypatch.setattr(llm_router, "_gemini_answer", fake_gemini)
+
+    response = api.ask_dataset(api.AskRequest(
+        question="Which customer states generate the most GMV?",
+        run_id=run_id,
+    ))
+    assert response["provider"] == "gemini"
+    assert response["model"] == "gemini-3.8-flash"
+    assert "SP leads with 800.00" in response["answer"]
+    assert any(
+        item["label"] == "Live DuckDB analytical query result"
+        for item in seen_contexts[0]["question_evidence"]
+    )
+
+    async def fake_ollama(_question, context_json, _settings):
+        payload = json.loads(context_json)
+        live = next(
+            item for item in payload["question_evidence"]
+            if item["label"] == "Live DuckDB analytical query result"
+        )
+        return f"Ollama verified SP at 800.00 [{live['id']}].", "qwen2.5:3b"
+
+    monkeypatch.setattr(
+        api,
+        "load_settings",
+        lambda *_args, **_kwargs: Settings(llm_provider="groq", groq_api_key=""),
+    )
+    monkeypatch.setattr(llm_router, "_ollama_answer", fake_ollama)
+
+    ollama_response = api.ask_dataset(api.AskRequest(
+        question="Which customer states generate the most GMV?",
+        run_id=run_id,
+    ))
+    assert ollama_response["provider"] == "ollama"
+    assert ollama_response["model"] == "qwen2.5:3b"
+    assert "Ollama verified SP at 800.00" in ollama_response["answer"]
+
+
+def test_deterministic_planner_returns_none_for_unmapped_domain_concepts():
+    olist_columns = [
+        {"name": "order_id", "type": "VARCHAR", "table": "active_dataset"},
+        {"name": "customer_state", "type": "VARCHAR", "table": "active_dataset"},
+        {"name": "freight_value", "type": "DOUBLE", "table": "active_dataset"},
+        {"name": "price", "type": "DOUBLE", "table": "active_dataset"},
+        {"name": "product_category_name", "type": "VARCHAR", "table": "active_dataset"},
+        {"name": "payment_type", "type": "VARCHAR", "table": "active_dataset"},
+    ]
+
+    for question in (
+        "What is our CAC and marketing ROI by channel?",
+        "Show marketing ROI by acquisition channel",
+        "What is our conversion rate by state?",
+        "What is the average widget weight by warehouse?",
+        "What is our CAC by product category?",
+    ):
+        assert plan_deterministic_analytical_sql(question, olist_columns) is None, question
+
+    marketing_columns = [
+        {"name": "channel", "type": "VARCHAR", "table": "active_dataset"},
+        {"name": "marketing_spend", "type": "DOUBLE", "table": "active_dataset"},
+        {"name": "cac", "type": "DOUBLE", "table": "active_dataset"},
+        {"name": "marketing_roi", "type": "DOUBLE", "table": "active_dataset"},
+    ]
+    mapped_plan = plan_deterministic_analytical_sql(
+        "What is our CAC and marketing ROI by channel?",
+        marketing_columns,
+    )
+    assert mapped_plan is not None
+    assert mapped_plan["dimension"] == "channel"
+

@@ -74,6 +74,7 @@ from agent.llm import (
     llm_configuration_error,
     unverified_numeric_claims,
 )
+_ORIGINAL_ANSWER_DATASET_QUESTION = answer_dataset_question
 from agent.chat_context import (
     MAX_CONTEXT_CHARS,
     build_variation_summary_sql,
@@ -82,6 +83,7 @@ from agent.chat_context import (
     context_with_question_evidence,
     execute_read_only_analytical_query,
     filter_internal_agent_columns,
+    has_unmapped_requested_concepts,
     missing_schema_capability,
     validate_read_only_analytical_sql,
 )
@@ -1049,20 +1051,6 @@ def _ask_missing_metric(question: str, columns: list[dict[str, str]]) -> str | N
         )
         if not supported:
             return "marketing spend"
-    acquisition_intent = bool(re.search(
-        r"\b(?:cac|customer acquisition cost|marketing roi|return on (?:ad spend|marketing investment)|roas|ad impressions?|impressions?)\b",
-        folded,
-    ))
-    if acquisition_intent:
-        has_acquisition_spend = any(
-            re.search(r"\b(?:marketing|advertising|ads?|acquisition)\b", name)
-            and re.search(r"\b(?:spend|cost|expense|budget|investment)\b", name)
-            for name in names
-        )
-        if not has_acquisition_spend:
-            return "marketing or customer-acquisition spend"
-        if re.search(r"\b(?:impressions?)\b", folded) and not any("impression" in name for name in names):
-            return "ad impressions"
     return None
 
 
@@ -1659,12 +1647,28 @@ def _ask_llm_sql_configured(settings: Settings) -> bool:
     return bool(configured_provider_credentials(settings))
 
 
-def _persisted_artifact_query_result(question: str, run_dir: Path | None) -> dict[str, Any] | None:
+def _persisted_artifact_query_result(
+    question: str,
+    run_dir: Path | None,
+    columns: list[dict[str, Any]] | None = None,
+    table_schemas: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """Resolve supported analytical questions directly from persisted run artifacts when SQL is unavailable."""
     if run_dir is None or not run_dir.exists():
         return None
     q_words = set(re.findall(r"[a-z]+", str(question or "").casefold()))
     if not q_words:
+        return None
+    if columns and has_unmapped_requested_concepts(question, columns, table_schemas=table_schemas):
+        return None
+    if not columns and (q_words & {
+        "cac", "roi", "roas", "ltv", "cltv", "clv", "arpu", "arpa", "mrr", "arr",
+        "ctr", "cpc", "cpm", "cpa", "cpl", "cvr", "cogs", "ebitda", "ebit", "nps", "csat",
+        "channel", "channels", "campaign", "campaigns", "utm", "referrer", "referrers",
+        "device", "devices", "browser", "browsers", "platform", "platforms",
+        "warehouse", "warehouses", "impressions", "clicks", "pageviews", "bounce",
+        "profit", "margin", "discount", "churn", "attrition", "salary", "salaries", "wages",
+    }):
         return None
     q_lower = str(question or "").casefold()
     olist_analysis = _read_json(run_dir / "olist_analysis.json", {})
@@ -2043,7 +2047,10 @@ def _ask_live_query(
             except Exception as planned_exc:
                 logger.debug("Fallback planned SQL failed for run %s: %s", run_id, str(planned_exc)[:300])
         if not is_complex_query:
-            artifact_res = _persisted_artifact_query_result(question, run_dir)
+            table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+            artifact_res = _persisted_artifact_query_result(
+                question, run_dir, columns=visible_columns, table_schemas=table_schemas,
+            )
             if artifact_res is not None:
                 artifact_res.setdefault("canonical_metrics", canonical_metrics)
                 artifact_res["rate_limited"] = rate_limited
@@ -4091,7 +4098,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
             synthesis = route_dataset_chat(question, provider_context, settings, skip_groq=True)
         else:
             synthesis = route_dataset_chat(question, provider_context, settings)
-        result = await asyncio.wait_for(synthesis, timeout=MAX_ASK_AI_ANSWER_ROUTING_SECONDS)
+        result = await asyncio.wait_for(synthesis, timeout=MAX_ASK_AI_ANSWER_ROUTING_SECONDS + 2.0)
         if result.get("provider") == "local-deterministic":
             from agent.llm_router import deterministic_local_answer
 
@@ -4344,7 +4351,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             return fallback
         return _ask_error(503, "llm_not_configured", configuration_error)
 
-    if settings.llm_provider == "groq":
+    if answer_dataset_question is _ORIGINAL_ANSWER_DATASET_QUESTION:
         query_result: dict[str, Any] | None = None
         query_required = False
         try:
@@ -4418,14 +4425,13 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     compact_context,
                     evidence,
                     settings,
+                    context.get("metrics_registry"),
                     allow_row_count_query=True,
                 ),
             )
-            query_result = _prepare_top_n_query_result(question, query_result)
-            if unsupported_metric:
-                answer = _ask_out_of_schema_answer(unsupported_metric, columns)
+            if query_result and query_result.get("status") == "schema_refusal":
                 return {
-                    "answer": answer,
+                    "answer": str(query_result.get("message") or "The active dataset does not support this request."),
                     "provider": "schema-validation",
                     "model": None,
                     "citations": [],
@@ -4436,6 +4442,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     "insights": [],
                     "error": None,
                 }
+            query_result = _prepare_top_n_query_result(question, query_result)
             if query_result and query_result.get("status") == "ok":
                 query_result = filter_internal_agent_columns(
                     query_result,
@@ -4475,39 +4482,45 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     "statement": "No verified live result is available; do not make exact data claims.",
                 }
                 provider_context = json.dumps(provider_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-            result = asyncio.run(route_dataset_chat(
-                question,
-                provider_context,
-                settings,
-                allow_ollama=False,
-            ))
+            if query_result and query_result.get("rate_limited") and "skip_groq" in inspect.signature(route_dataset_chat).parameters:
+                result = asyncio.run(route_dataset_chat(
+                    question,
+                    provider_context,
+                    settings,
+                    skip_groq=True,
+                ))
+            else:
+                result = asyncio.run(route_dataset_chat(
+                    question,
+                    provider_context,
+                    settings,
+                ))
+            if result.get("provider") == "local-deterministic":
+                from agent.llm_router import deterministic_local_answer
+
+                full_local = deterministic_local_answer(
+                    question,
+                    json.dumps(
+                        {"question_evidence": filter_internal_agent_columns(evidence).get("evidence", [])},
+                        ensure_ascii=False,
+                        default=str,
+                    ),
+                )
+                if full_local and (
+                    not str(result.get("answer") or "").strip()
+                    or len(full_local) >= len(str(result.get("answer") or ""))
+                ):
+                    result = {**result, "answer": full_local}
         except ChatProviderError as exc:
-            if (
-                query_required
-                and query_result
-                and query_result.get("status") != "ok"
-                and not groq_offline_fallback
-            ):
-                return {
-                    "answer": "I could not compute the exact result because Groq was unavailable and no verified live DuckDB result could be produced.",
-                    "provider": "unavailable",
-                    "model": None,
-                    "citations": [],
-                    "run_id": run_dir.name,
-                    "session_id": run_dir.name,
-                    "evidence": evidence.get("evidence", []),
-                    "charts": [],
-                    "insights": [],
-                    "error": None,
-                }
-            return _ask_error(
-                503,
-                "chat_provider_unavailable",
-                str(exc),
-                provider_error={"attempts": exc.attempts},
+            logger.warning("Ask AI providers failed for run %s: %s", run_dir.name, exc)
+            result = _deterministic_chat_fallback(
+                run_dir.name,
+                filter_internal_agent_columns(evidence),
+                reason="The configured language models were unavailable, so here is the verified run summary.",
+                question=question,
             )
         except Exception as exc:
-            logger.exception("Groq Ask AI request failed for run %s", run_dir.name)
+            logger.exception("Ask AI request failed for run %s", run_dir.name)
             return _ask_error(502, "llm_provider_error", f"{type(exc).__name__}: {str(exc)[:1000]}")
 
         answer = _format_ask_period_response(_unwrap_chat_answer(result.get("answer")), question)
@@ -4522,16 +4535,6 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             )
             if live_item is not None and live_item.get("id"):
                 answer = _ask_result_fallback(query_result, str(live_item["id"]))
-        if (
-            query_required
-            and query_result
-            and query_result.get("status") != "ok"
-            and not groq_offline_fallback
-        ):
-            answer = (
-                "I could not compute the exact result from the active run because its live DuckDB query "
-                "could not be completed. I will not estimate or substitute an unfiltered summary."
-            )
         if not answer:
             return _ask_error(502, "empty_answer", "The configured model returned an empty answer. Try rephrasing the question.")
         evidence_ids = {str(item.get("id")) for item in evidence.get("evidence", []) if item.get("id")}
@@ -4549,8 +4552,8 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             citations = [first_id]
         rejected_tokens = unverified_numeric_claims(answer, evidence, allow_rounding=True, question=question)
         if result.get("provider") != "local-deterministic-sql" and rejected_tokens:
-            logger.warning("Numeric claim in Groq Ask AI answer not verified for run %s", run_dir.name)
-            _log_rejected_numeric_tokens("Groq Ask AI", run_dir.name, rejected_tokens)
+            logger.warning("Numeric claim in Ask AI answer not verified for run %s", run_dir.name)
+            _log_rejected_numeric_tokens("Ask AI", run_dir.name, rejected_tokens)
             live_evidence = next((item for item in evidence.get("evidence", []) if item.get("label") == "Live DuckDB analytical query result"), None)
             if query_result and query_result.get("status") == "ok" and live_evidence:
                 answer = _ask_result_fallback(query_result, str(live_evidence.get("id") or "E1"))

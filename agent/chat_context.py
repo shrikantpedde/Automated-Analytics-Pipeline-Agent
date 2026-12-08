@@ -672,7 +672,7 @@ def missing_schema_capability(
         (r"\b(countr(?:y|ies)|nation|nationality)\b", "a country or nation column", r"\b(country|nation|nationality)\b"),
         (r"\b(region|territory|state|province|area|zone)\b", "a region, state, or territory column", r"\b(region|territory|state|province|area|zone)\b"),
         (r"\b(cit(?:y|ies)|town|branch|location|store)\b", "a city, branch, location, or store column", r"\b(city|town|branch|location|store)\b"),
-        (r"\b(category|categories|department|division|channel|campaign|platform|device)\b", "the requested category or channel column", r"\b(category|department|division|channel|campaign|platform|device)\b"),
+        (r"\b(category|categories|department|division)\b", "the requested category or department column", r"\b(category|department|division)\b"),
         (r"\b(product|products|sku|stock\s*code|item|items|merchandise)\b", "a product, item, or SKU column", r"\b(product|item|sku|stock\s*code|description|merchandise)\b"),
         (r"\b(plan|contract|tier|subscription|package|payment)\b", "a plan, contract, or payment column", r"\b(plan|contract|tier|subscription|package|payment|method)\b"),
     )
@@ -682,6 +682,137 @@ def missing_schema_capability(
                 continue
             return missing_label
     return None
+
+
+_UNMAPPED_METRIC_CONCEPTS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"\b(?:cac|customer\s+acquisition\s+cost)\b", re.I),
+        re.compile(r"\bcac\b|acquisition.*\b(?:cost|spend|expense)\b|\b(?:cost|spend|expense).*acquisition\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:marketing\s+roi|return\s+on\s+(?:ad\s+spend|marketing(?:\s+investment)?)|roas)\b", re.I),
+        re.compile(r"\b(?:roas|roi)\b|(?:marketing|advertising|ads?)\b.*\b(?:roi|return|spend|cost|budget|investment)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:roi|return\s+on\s+investment)\b", re.I),
+        re.compile(r"\broi\b|return\s+on\s+investment", re.I),
+    ),
+    (
+        re.compile(r"\b(?:ltv|cltv|clv|lifetime\s+value)\b", re.I),
+        re.compile(r"\b(?:ltv|cltv|clv)\b|lifetime.*value|value.*lifetime", re.I),
+    ),
+    (
+        re.compile(r"\b(?:arpu|arpa)\b", re.I),
+        re.compile(r"\b(?:arpu|arpa)\b|average\s+revenue\s+per", re.I),
+    ),
+    (
+        re.compile(r"\b(?:mrr|arr)\b", re.I),
+        re.compile(r"\b(?:mrr|arr)\b|(?:monthly|annual)\s+recurring", re.I),
+    ),
+    (
+        re.compile(r"\b(?:conversion\s+rate|cvr)\b", re.I),
+        re.compile(r"\b(?:conversion|cvr|converted)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:ctr|click[- ]?through\s+rate)\b", re.I),
+        re.compile(r"\b(?:ctr|click)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:cpc|cost\s+per\s+click|cpm|cpa|cpl)\b", re.I),
+        re.compile(r"\b(?:cpc|cpm|cpa|cpl|clicks?|impressions?|leads?)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:impressions?|clicks?|pageviews?|bounce\s+rate)\b", re.I),
+        re.compile(r"\b(?:impression|click|pageview|bounce)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:cogs|cost\s+of\s+goods(?:\s+sold)?)\b", re.I),
+        re.compile(r"\b(?:cogs|cost\s+of\s+goods|unit\s+cost|product\s+cost)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:ebitda|ebit|gross\s+profit|net\s+profit|operating\s+profit|gross\s+margin|net\s+margin|operating\s+margin)\b", re.I),
+        re.compile(r"\b(?:ebitda|ebit|profit|margin)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:nps|net\s+promoter(?:\s+score)?|csat)\b", re.I),
+        re.compile(r"\b(?:nps|promoter|csat|satisfaction)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:headcount|payroll|salary|salaries|wages?)\b", re.I),
+        re.compile(r"\b(?:headcount|payroll|salary|salaries|wage|compensation|pay)\b", re.I),
+    ),
+)
+
+_UNMAPPED_DIMENSION_CONCEPTS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"\b(?:marketing\s+|sales\s+|acquisition\s+|traffic\s+|distribution\s+)?channels?\b", re.I),
+        re.compile(r"\bchannel\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:ad\s+)?campaigns?\b", re.I),
+        re.compile(r"\bcampaign\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:traffic\s+|acquisition\s+|lead\s+)?mediums?\b|\butm(?:_[a-z]+)?\b|\breferrers?\b", re.I),
+        re.compile(r"\b(?:medium|utm|referrer)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:devices?|browsers?|operating\s+systems?)\b", re.I),
+        re.compile(r"\b(?:device|browser|os|operating\s+system)\b", re.I),
+    ),
+    (
+        re.compile(r"\bplatforms?\b", re.I),
+        re.compile(r"\bplatform\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:warehouses?|fulfillment\s+centers?)\b", re.I),
+        re.compile(r"\b(?:warehouse|fulfillment)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:sales\s+reps?|salespersons?|account\s+executives?)\b", re.I),
+        re.compile(r"\b(?:rep|salesperson|executive)\b", re.I),
+    ),
+    (
+        re.compile(r"\bbrands?\b", re.I),
+        re.compile(r"\bbrand\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:suppliers?|vendors?|manufacturers?)\b", re.I),
+        re.compile(r"\b(?:supplier|vendor|manufacturer)\b", re.I),
+    ),
+)
+
+
+def has_unmapped_requested_concepts(
+    question: str,
+    columns: list[dict[str, Any]],
+    *,
+    table_schemas: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Return True when the prompt asks for domain metrics or dimensions absent from the schema."""
+    q_clean = " ".join(str(question or "").split()).strip()
+    if not q_clean:
+        return False
+    catalog_columns = [
+        column
+        for table in (table_schemas or [])
+        if isinstance(table, dict)
+        for column in (table.get("columns") or [])
+        if isinstance(column, dict) and column.get("name")
+    ]
+    visible_columns = [*columns, *catalog_columns]
+    normalized_names = [
+        re.sub(r"[^a-z0-9]+", " ", str(column.get("name") or "").casefold()).strip()
+        for column in visible_columns
+        if isinstance(column, dict) and column.get("name") and not _planner_is_internal(str(column.get("name")))
+    ]
+    if not normalized_names:
+        return False
+
+    for mention_re, column_re in (*_UNMAPPED_METRIC_CONCEPTS, *_UNMAPPED_DIMENSION_CONCEPTS):
+        if mention_re.search(q_clean) and not any(column_re.search(name) for name in normalized_names):
+            return True
+    return False
 
 
 def _col_match_score(q_lower: str, q_tokens: set[str], col_name: str, synonym_groups: list[tuple[re.Pattern[str], tuple[str, ...]]]) -> float:
@@ -912,13 +1043,18 @@ def _pick_metric_for_question(q_lower: str, q_tokens: set[str], schema: dict[str
 
 
 def _pick_metric_spec(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) -> tuple[str | None, str | None, str]:
+    name, expr, label, _raw_score = _pick_metric_spec_with_score(q_lower, q_tokens, schema)
+    return name, expr, label
+
+
+def _pick_metric_spec_with_score(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) -> tuple[str | None, str | None, str, float]:
     """Resolve best metric column or derived (quantity * price) SQL expression for the prompt."""
     measures = [
         item for item in (schema.get("measures") or [])
         if not item.get("table") or item.get("table") == "active_dataset"
     ]
     if not measures:
-        return None, None, "Value"
+        return None, None, "Value", 0.0
 
     def _mlabel(col: str) -> str:
         return re.sub(r"[_\-]+", " ", str(col or "Value")).strip().title()
@@ -956,11 +1092,11 @@ def _pick_metric_spec(q_lower: str, q_tokens: set[str], schema: dict[str, Any]) 
         )
         if qty_col and price_col and not explicitly_asks_qty_or_price and (asks_revenue_or_exec or best_raw_score < 40.0):
             expr = f"(TRY_CAST({_q_ident(qty_col)} AS DOUBLE) * TRY_CAST({_q_ident(price_col)} AS DOUBLE))"
-            return "revenue", expr, "Revenue"
+            return "revenue", expr, "Revenue", max(best_raw_score, 60.0)
         if re.search(r"\b(revenue|sales|gmv|turnover|mrr|arr|bookings)\b", q_lower):
-            return None, None, "Revenue"
+            return None, None, "Revenue", 0.0
 
-    return best_col, _q_ident(best_col), _mlabel(best_col)
+    return best_col, _q_ident(best_col), _mlabel(best_col), max(0.0, best_raw_score)
 
 
 def _resolve_schema_monetary_metric(
@@ -1104,6 +1240,7 @@ def _pick_dimension_for_question(
     schema: dict[str, Any],
     *,
     allow_high_card_explicit: bool = True,
+    allow_default_fallback: bool = True,
 ) -> dict[str, Any] | None:
     candidates: list[dict[str, Any]] = list(schema.get("dimensions") or [])
     if allow_high_card_explicit:
@@ -1137,6 +1274,8 @@ def _pick_dimension_for_question(
                 best_explicit = (sc + bonus, c)
     if best_explicit is not None:
         return best_explicit[1]
+    if not allow_default_fallback:
+        return None
 
     # Default highest-signal business dimension strictly 2 <= cardinality <= 50 when known
     dims = schema.get("dimensions") or []
@@ -1520,12 +1659,6 @@ def plan_deterministic_analytical_sql(
 
     query_schema = compact_context.get("query_schema") if isinstance(compact_context, dict) else None
     table_schemas = query_schema.get("tables") if isinstance(query_schema, dict) else None
-    specialized = _plan_olist_payment_method(q_clean, table_schemas)
-    if specialized:
-        return specialized
-    specialized = _plan_olist_delivery_review(q_clean, table_schemas)
-    if specialized:
-        return specialized
     missing = missing_schema_capability(q_clean, columns, table_schemas=table_schemas)
     if missing:
         return {
@@ -1533,6 +1666,14 @@ def plan_deterministic_analytical_sql(
             "refusal": f"The active dataset is missing {missing}, so I cannot compute this request.",
             "missing": missing,
         }
+    if has_unmapped_requested_concepts(q_clean, columns, table_schemas=table_schemas):
+        return None
+    specialized = _plan_olist_payment_method(q_clean, table_schemas)
+    if specialized:
+        return specialized
+    specialized = _plan_olist_delivery_review(q_clean, table_schemas)
+    if specialized:
+        return specialized
 
     multitable_plan = _plan_multitable_category_revenue(q_clean, query_schema)
     if multitable_plan:
@@ -1579,7 +1720,7 @@ def plan_deterministic_analytical_sql(
             },
         }
 
-    metric, qm, metric_label = _pick_metric_spec(q_lower, q_tokens, schema)
+    metric, qm, metric_label, metric_match_score = _pick_metric_spec_with_score(q_lower, q_tokens, schema)
     ranking_measure = _requested_ranking_measure(q_clean, schema)
     if ranking_measure:
         metric = ranking_measure["name"]
@@ -2074,7 +2215,47 @@ def plan_deterministic_analytical_sql(
         }
 
     # 7. Top / Bottom N or Breakdown by Dimension
-    dim = _pick_dimension_for_question(q_lower, q_tokens, schema, allow_high_card_explicit=True)
+    explicit_dim_requested = bool(
+        re.search(r"\b(?:by|across|per|split\s+by|grouped\s+by)\s+[a-z0-9_]", q_lower)
+        or re.search(r"\b(?:top|bottom|best|worst|leading|highest|lowest|which)\s+(?:\d{1,2}\s+)?[a-z]", q_lower)
+    )
+    dim = _pick_dimension_for_question(
+        q_lower,
+        q_tokens,
+        schema,
+        allow_high_card_explicit=True,
+        allow_default_fallback=not explicit_dim_requested,
+    )
+    if explicit_dim_requested and dim is None and (is_top_n or is_breakdown):
+        return None
+    explicit_count_request = bool(
+        re.search(r"\b(?:count|counts|how\s+many|number\s+of|records?|rows?|orders?|customers?|items?|products?)\b", q_lower)
+    )
+    explicit_metric_clause = re.search(
+        r"\b(?:what\s+is|show|compare|calculate|compute|by)\s+(?:our\s+|the\s+)?(?P<phrase>[a-z][a-z0-9_ ]{2,40})",
+        q_lower,
+    )
+    if (
+        (is_top_n or is_breakdown)
+        and dim is not None
+        and qm
+        and metric_match_score <= 0.0
+        and not ranking_measure
+        and not explicit_count_request
+        and not rfm_intent
+        and not price_intent
+        and explicit_metric_clause
+    ):
+        # Do not silently substitute the first unrelated numeric measure (e.g. freight_value)
+        # when the user asked for an unmapped metric concept.
+        phrase = explicit_metric_clause.group("phrase").strip()
+        dim_tokens = _norm_tokens(re.sub(r"[^a-z0-9]+", " ", dim["name"].casefold()))
+        phrase_tokens = _norm_tokens(phrase) - {
+            "top", "bottom", "best", "worst", "most", "least", "highest", "lowest", "largest", "smallest",
+            "average", "avg", "mean", "total", "sum", "overall", "the", "a", "an", "our", "all",
+        }
+        if phrase_tokens and not (phrase_tokens <= dim_tokens):
+            return None
     if (
         dim
         and re.search(r"\b(?:order\s+counts?|count\s+of\s+orders?)\b", q_lower)
