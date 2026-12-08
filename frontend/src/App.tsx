@@ -18,6 +18,10 @@ import { Badge, Button, Card, ProgressBar } from "./components/ui";
 import { api, apiUrl } from "./services/api";
 import { fmtExact } from "./dashboard/engine";
 
+export function uploadTimeoutMs(totalBytes: number): number {
+  return Math.max(120_000, Math.min(600_000, Math.ceil(totalBytes / (512 * 1024)) * 1000));
+}
+
 type View = "overview" | "preview" | "model" | "dashboard" | "deliverables";
 type LocalFile = File & { webkitRelativePath?: string; relativePath?: string };
 type DirectoryEntry =
@@ -765,7 +769,8 @@ export default function App() {
   const startAnalysis = () => {
     if (!files.length || busy || uploading) return;
     clearJobPolls();
-    if (files.length > 100 || files.some((file) => file.size > 200 * 1024 * 1024) || files.reduce((total, file) => total + file.size, 0) > 1024 * 1024 * 1024) {
+    const uploadBytes = files.reduce((total, file) => total + file.size, 0);
+    if (files.length > 100 || files.some((file) => file.size > 200 * 1024 * 1024) || uploadBytes > 1024 * 1024 * 1024) {
       setError("The selection exceeds the 100-file, 200 MB-per-file, or 1 GB-per-run upload limit.");
       return;
     }
@@ -861,7 +866,7 @@ export default function App() {
     const xhr = new XMLHttpRequest();
     analysisXhrRef.current = xhr;
     xhr.open("POST", apiUrl("/api/runs"));
-    xhr.timeout = 120000;
+    xhr.timeout = uploadTimeoutMs(uploadBytes);
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) setUploadPct(Math.round(event.loaded / event.total * 100));
     };

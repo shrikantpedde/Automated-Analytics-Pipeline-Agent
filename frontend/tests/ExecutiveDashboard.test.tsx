@@ -5,7 +5,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { api } from "../src/services/api";
-import { renderInsightHighlights } from "../src/App";
+import { renderInsightHighlights, uploadTimeoutMs } from "../src/App";
 import ExecutiveDashboard from "../src/dashboard/ExecutiveDashboard";
 import { normalizeDashboardModel, type DashboardModel } from "../src/dashboard/types";
 
@@ -199,5 +199,13 @@ describe("ExecutiveDashboard", () => {
 
     expect(container.textContent).toBe(insight);
     expect(container.querySelectorAll("strong")).toHaveLength(7);
+  });
+});
+
+describe("upload timeout", () => {
+  it("scales the request timeout with the selected upload size and caps it", () => {
+    expect(uploadTimeoutMs(0)).toBe(120_000);
+    expect(uploadTimeoutMs(200 * 1024 * 1024)).toBe(400_000);
+    expect(uploadTimeoutMs(1024 * 1024 * 1024)).toBe(600_000);
   });
 });

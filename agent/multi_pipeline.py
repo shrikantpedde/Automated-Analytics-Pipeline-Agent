@@ -13,6 +13,7 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -363,10 +364,36 @@ def _generic_joined_dataset(
         customer_column = next((name for name in names if "customer" in name.casefold() and "unique" in name.casefold()), None)
 
     numeric_columns = [column for column in table_columns if _numeric_type(str(column.get("type", "")))]
-    metric_words = ("revenue", "gmv", "sales", "amount", "payment_value", "price", "freight_value", "profit", "cost")
-    metric_priority = ("revenue", "gmv", "sales", "amount", "payment_value", "price", "freight_value", "profit", "cost")
+    metric_words = (
+        "revenue", "gmv", "sales", "amount", "payment_value", "line_total", "linetotal",
+        "extended_price", "total_price", "price", "freight_value", "profit", "cost",
+    )
+    metric_priority = (
+        "revenue", "gmv", "sales", "amount", "payment_value", "line_total", "linetotal",
+        "extended_price", "total_price", "price", "freight_value", "profit", "cost",
+    )
+    has_quantity = any(_column_matches(str(column.get("name", "")), _QUANTITY_COLUMN_TOKENS) for column in numeric_columns)
+    unit_price_names = {
+        "price", "unitprice", "priceperunit", "rateperunit", "unitrate", "itemprice",
+    }
+    unit_price_candidates = [
+        column for column in numeric_columns
+        if _column_tokens(str(column.get("name", ""))) in unit_price_names
+    ]
+    has_extended_amount = any(
+        column not in unit_price_candidates
+        and any(token in _column_tokens(str(column.get("name", ""))) for token in (
+            "revenue", "gmv", "sales", "amount", "paymentvalue", "total", "extended", "linetotal",
+        ))
+        for column in numeric_columns
+    )
+    metric_candidates = numeric_columns
+    if has_quantity and unit_price_candidates and not has_extended_amount:
+        # A price-per-unit is not additive. A verified derived ``revenue`` column
+        # wins above; if derivation was blocked, omit the unsafe fallback total.
+        metric_candidates = [column for column in numeric_columns if column not in unit_price_candidates]
     metric = min(
-        (column for column in numeric_columns if any(word in str(column.get("name", "")).casefold() for word in metric_words)),
+        (column for column in metric_candidates if any(word in str(column.get("name", "")).casefold() for word in metric_words)),
         key=lambda column: next(index for index, word in enumerate(metric_priority) if word in str(column.get("name", "")).casefold()),
         default=None,
     )
@@ -1517,17 +1544,32 @@ def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, li
             for _, expr in candidates
         ) + f" FROM {qi(raw_table)}"
     ).fetchone()
+    scored = [(int(count or 0), index) for index, count in enumerate(counts) if count]
     ranked = sorted(
-        ((int(count or 0), index) for index, count in enumerate(counts) if count),
+        scored,
         key=lambda item: (-item[0], item[1]),
     )[:6]
     if not ranked:
         return candidates[0][1], [], False
     chosen = [candidates[index] for _, index in ranked]
-    ambiguous = (
-        len(ranked) > 1 and ranked[0][0] == ranked[1][0]
-        and all("%d" in name and "%m" in name for name, _ in chosen[:2])
-    )
+    best_score = max(count for count, _ in scored)
+    best_formats = [candidates[index][0] for count, index in scored if count == best_score]
+
+    def day_month_order(fmt: str) -> str | None:
+        tokens = re.findall(r"%[dmY]", fmt)
+        if tokens[:2] == ["%d", "%m"]:
+            return "day-first"
+        if tokens[:2] == ["%m", "%d"]:
+            return "month-first"
+        return None
+
+    orders = {day_month_order(fmt) for fmt in best_formats}
+    ambiguous = "day-first" in orders and "month-first" in orders
+    if ambiguous:
+        # An ambiguous value must be parsed using the documented day-first
+        # policy before DuckDB's locale-dependent native cast is attempted.
+        day_first = [item for item in chosen if day_month_order(item[0]) == "day-first"]
+        chosen = day_first + [item for item in chosen if item not in day_first]
     expression = chosen[0][1] if len(chosen) == 1 else "COALESCE(" + ", ".join(e for _, e in chosen) + ")"
     return expression, [name for name, _ in chosen], ambiguous
 
@@ -1560,7 +1602,9 @@ def _column_tokens(name: str) -> str:
 
 def _is_excel_date_name(name: str) -> bool:
     normalized = _column_tokens(name)
-    return any(token in normalized for token in ("date", "datetime", "timestamp", "eventtime", "ordertime"))
+    return normalized in {"ts", "unixtime", "unixts", "epoch", "epochtime"} or any(
+        token in normalized for token in ("date", "datetime", "timestamp", "eventtime", "ordertime")
+    )
 
 
 def _is_stock_code_name(name: str) -> bool:
@@ -1888,26 +1932,18 @@ def make_clean_table(
     dq = chr(34) + chr(34)  # ""
     all_null = " AND ".join(f'"{name.replace(chr(34), dq)}" IS NULL' for name in names)
 
-    # Near-empty rows (e.g. only a date and a compiler filled in) are junk, and imputation would
-    # otherwise turn them into fabricated observations. Only applied when such rows are a small
-    # minority of a table whose typical row is mostly filled, so naturally sparse tables are safe.
-    sparse_rows = 0
-    sparse_predicate = "FALSE"
+    # Sparse but non-empty observations can be legitimate sensor events or survey responses.
+    # Measure them for review, but never treat low completeness as proof that a row is junk.
+    sparse_rows_observed = 0
     if len(names) >= 4:
         filled = " + ".join(f'CASE WHEN "{name.replace(chr(34), dq)}" IS NOT NULL THEN 1 ELSE 0 END' for name in names)
         threshold = max(1, int(0.25 * len(names)))
-        typical, candidates = con.execute(
-            f"SELECT MEDIAN(filled), COUNT(*) FILTER (WHERE filled > 0 AND filled <= {threshold}) "
+        candidates = con.execute(
+            f"SELECT COUNT(*) FILTER (WHERE filled > 0 AND filled <= {threshold}) "
             f"FROM (SELECT {filled} AS filled FROM {qi(normalized)})"
-        ).fetchone()
-        total_rows = int(con.execute(f"SELECT COUNT(*) FROM {qi(normalized)}").fetchone()[0])
-        if (
-            typical is not None and float(typical) >= 0.6 * len(names)
-            and 0 < int(candidates or 0) <= 0.10 * max(total_rows, 1)
-        ):
-            sparse_predicate = f"(({filled}) > 0 AND ({filled}) <= {threshold})"
-            sparse_rows = int(candidates)
-    keep_predicate = f"NOT ({all_null}) AND NOT ({sparse_predicate})"
+        ).fetchone()[0]
+        sparse_rows_observed = int(candidates or 0)
+    keep_predicate = f"NOT ({all_null})"
     raw_rows = int(
         con.execute(f"SELECT COUNT(*) FROM {qi(raw_table)}").fetchone()[0]
     )
@@ -2048,7 +2084,8 @@ def make_clean_table(
         "raw_rows": raw_rows,
         "cleaned_rows": cleaned_rows,
         "empty_rows_removed": empty_rows,
-        "sparse_rows_removed": sparse_rows,
+        "sparse_rows_removed": 0,
+        "_sparse_rows_observed": sparse_rows_observed,
         "duplicate_rows_removed": duplicate_rows,
         "cross_sheet_duplicate_rows_removed": cross_sheet_duplicates,
         "within_sheet_duplicate_rows_removed": within_sheet_duplicates,
@@ -4196,6 +4233,11 @@ def _olist_grain_reconciliation(
     }
 
 
+def _new_run_name(now: datetime | None = None) -> str:
+    timestamp = (now or datetime.now()).strftime("run_%Y%m%d_%H%M%S")
+    return f"{timestamp}_{uuid.uuid4().hex[:12]}"
+
+
 def run_pipeline(
     input_dir: str | Path,
     output_dir: str | Path,
@@ -4219,9 +4261,18 @@ def run_pipeline(
     if not files:
         raise ValueError(f"No supported data files found in {input_dir}")
 
-    run_name = datetime.now().strftime("run_%Y%m%d_%H%M%S")
-    run_dir = output_dir / run_name
-    run_dir.mkdir(parents=True, exist_ok=True)
+    output_root = Path(output_dir)
+    output_root.mkdir(parents=True, exist_ok=True)
+    for _attempt in range(5):
+        run_name = _new_run_name()
+        run_dir = output_root / run_name
+        try:
+            run_dir.mkdir(exist_ok=False)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError("Could not allocate a unique run directory after five attempts.")
     # A run directory must remain discoverable even when setup fails before the
     # analyst-package phase. The completed package replaces this partial status.
     write_json(run_dir / "analyst_package_status.json", {
@@ -4261,6 +4312,7 @@ def run_pipeline(
         clean_tables: dict[str, str] = {}
         raw_tables = dict(registry)
         quality: dict[str, Any] = {}
+        sparse_rows_observed_by_table: dict[str, int] = {}
         profiles: dict[str, Any] = {}
         semantic_profiles: dict[str, dict[str, Any]] = {}
         audit_records: list[str] = []
@@ -4270,6 +4322,7 @@ def run_pipeline(
         for name, raw_table in registry.items():
             clean_table = f"clean_{name}"
             quality[name] = make_clean_table(con, raw_table, clean_table)
+            sparse_rows_observed_by_table[name] = int(quality[name].pop("_sparse_rows_observed", 0) or 0)
             clean_tables[name] = clean_table
             # Match cancellations/returns to the sales they reverse BEFORE the reversal rows are quarantined.
             # Tables without reversals return None here and are left completely untouched.
@@ -4435,6 +4488,8 @@ def run_pipeline(
                     f"{quality[name]['empty_rows_removed']}",
                     f"{name}: near-empty rows removed (<=25% of columns filled)="
                     f"{quality[name]['sparse_rows_removed']}",
+                    f"{name}: sparse non-empty rows observed and retained="
+                    f"{sparse_rows_observed_by_table[name]}",
                     f"{name}: exact duplicate rows removed="
                     f"{quality[name]['duplicate_rows_removed']}",
                     f"{name}: text values were trimmed; blank text normalized "
@@ -5204,6 +5259,11 @@ def run_pipeline(
         for table_name, item in quality.items():
             if item["retention"] < min_retention and not item["retention_gate_exempt"]:
                 quality_warnings.append(f"{table_name}: retained {item['retention']:.1%}, below the {min_retention:.1%} review threshold.")
+        for table_name, observed in sparse_rows_observed_by_table.items():
+            if observed:
+                quality_warnings.append(
+                    f"{table_name}: retained {observed:,} partially populated non-empty row(s); review their source semantics if unexpected."
+                )
         if quarantine_count:
             quality_warnings.append(
                 f"{quarantine_count:,} row(s) violated configured business rules and were excluded; inspect quarantined_rows.csv."

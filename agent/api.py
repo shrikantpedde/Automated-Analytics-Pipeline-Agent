@@ -102,6 +102,7 @@ from agent.relational_analytics import build_question_evidence
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 OUTPUT_ROOT = PROJECT_ROOT / "outputs"
+_RUN_ID_RE = re.compile(r"run_\d{8}_\d{6}(?:_[a-f0-9]{12})?")
 
 JOB_STATE_ROOT = PROJECT_ROOT / "work" / "jobs"
 
@@ -309,6 +310,15 @@ _archive_lock = threading.RLock()
 _run_retention_lock = threading.RLock()
 
 _active_job_id: str | None = None
+
+
+def _job_blocks_new_run(job: dict[str, Any]) -> bool:
+    """Keep admission closed through the asynchronous export phase."""
+    return (
+        job.get("status") in {"queued", "running"}
+        or job.get("phase") == "core_ready"
+        or job.get("exports_status") in {"pending", "running", "building"}
+    )
 
 _email_jobs: dict[str, dict[str, Any]] = {}
 
@@ -2541,7 +2551,7 @@ def _cleanup_stored_runs() -> int:
 
             try:
 
-                if path.is_symlink() or not path.is_dir() or not re.fullmatch(r"run_\d{8}_\d{6}", path.name):
+                if path.is_symlink() or not path.is_dir() or not _RUN_ID_RE.fullmatch(path.name):
 
                     continue
 
@@ -2676,7 +2686,7 @@ def _cleanup_generated_storage() -> None:
 
 def _run_directory(run_id: str) -> Path:
 
-    if not re.fullmatch(r"run_\d{8}_\d{6}", run_id):
+    if not _RUN_ID_RE.fullmatch(run_id):
 
         raise HTTPException(status_code=404, detail="Analysis run was not found.")
 
@@ -3289,7 +3299,7 @@ async def start_run(
 
             active = _jobs.get(_active_job_id, {})
 
-            if active.get("status") in {"queued", "running"}:
+            if _job_blocks_new_run(active):
 
                 raise HTTPException(status_code=409, detail="An analysis is already running. Wait for it to finish before starting another.")
 
@@ -3563,7 +3573,7 @@ def list_runs() -> dict[str, Any]:
 
     for path in OUTPUT_ROOT.glob("run_*"):
 
-        if path.is_dir() and re.fullmatch(r"run_\d{8}_\d{6}", path.name):
+        if path.is_dir() and _RUN_ID_RE.fullmatch(path.name):
 
             summary = _summary(path)
 
@@ -3594,7 +3604,7 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
             }
         candidates = [
             path for path in OUTPUT_ROOT.glob("run_*")
-            if path.is_dir() and re.fullmatch(r"run_\d{8}_\d{6}", path.name)
+            if path.is_dir() and _RUN_ID_RE.fullmatch(path.name)
         ]
         if not candidates:
             return {

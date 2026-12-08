@@ -533,6 +533,104 @@ def test_basket_support_floor_and_same_base_variant_filter():
     assert variants.empty
 
 
+def test_basket_pair_enumeration_is_bounded_by_vocabulary_and_basket_size(monkeypatch: pytest.MonkeyPatch):
+    import agent.analyst_package.engine as engine
+
+    monkeypatch.setattr(engine, "MAX_BASKET_VOCABULARY", 3, raising=False)
+    monkeypatch.setattr(engine, "MAX_ITEMS_PER_BASKET", 2, raising=False)
+    rows = [
+        {"CustomerID": "C1", "EventDate": pd.Timestamp("2024-01-01"), "OrderID": "O1", "SKU": f"SKU{i:04d}"}
+        for i in range(1000)
+    ] + [
+        {"CustomerID": "C2", "EventDate": pd.Timestamp("2024-01-01"), "OrderID": "O2", "SKU": f"SKU{i:04d}"}
+        for i in range(1000)
+    ]
+    seen_sizes: list[int] = []
+    original_combinations = engine.combinations
+
+    def bounded_combinations(items, count):
+        values = list(items)
+        seen_sizes.append(len(values))
+        assert len(values) <= 2
+        return original_combinations(values, count)
+
+    monkeypatch.setattr(engine, "combinations", bounded_combinations)
+    frame = pd.DataFrame(rows)
+    fields = Fields(entity="CustomerID", date="EventDate", order="OrderID", metric=None)
+    basket_pairs(frame, fields)
+    assert seen_sizes and max(seen_sizes) <= 2
+
+
+def test_analysis_frame_respects_estimated_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import agent.analyst_package as package
+
+    source = tmp_path / "wide.csv"
+    pd.DataFrame({f"measure_{index}": range(100) for index in range(10)}).to_csv(source, index=False)
+    monkeypatch.setattr(package, "MAX_ANALYSIS_FRAME_BYTES", 8 * 100 * 3, raising=False)
+
+    frame, sampled = package._load_frame(source)
+    assert frame.shape[0] == 100
+    assert frame.shape[1] == 3
+    assert sampled is True
+    assert frame.attrs["source_row_count"] == 100
+    assert frame.attrs["columns_limited"] is True
+
+
+def test_analysis_frame_estimates_text_timestamp_columns_as_strings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import agent.analyst_package as package
+
+    source = tmp_path / "timestamp_columns.csv"
+    pd.DataFrame({
+        f"timestamp_text_{index}": [f"unparsed-timestamp-{row:08d}" for row in range(100)]
+        for index in range(10)
+    }).to_csv(source, index=False)
+    monkeypatch.setattr(package, "MAX_ANALYSIS_FRAME_BYTES", 4 * 1024, raising=False)
+
+    frame, sampled = package._load_frame(source)
+    assert frame.shape[0] < 100
+    assert frame.shape[1] == 1
+    assert sampled is True
+
+
+def test_run_id_suffix_is_unique_within_one_timestamp():
+    from datetime import datetime
+
+    from agent.multi_pipeline import _new_run_name
+
+    timestamp = datetime(2026, 12, 9, 12, 30, 45)
+    first = _new_run_name(timestamp)
+    second = _new_run_name(timestamp)
+    assert first != second
+    assert first.startswith("run_20261209_123045_")
+
+
+def test_api_resolves_collision_safe_run_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime
+
+    from agent.multi_pipeline import _new_run_name
+
+    run_id = _new_run_name(datetime(2026, 12, 9, 12, 30, 45))
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    assert api._run_directory(run_id) == run_dir.resolve()
+
+
+def test_completed_core_job_with_running_exports_blocks_new_run():
+    assert api._job_blocks_new_run({"status": "completed", "exports_status": "running"})
+    assert api._job_blocks_new_run({"status": "running", "exports_status": "pending"})
+    assert not api._job_blocks_new_run({"status": "completed", "exports_status": "completed"})
+
+
+def test_physical_rate_unit_names_are_not_percentages():
+    from agent.chat_context import _column_unit_class
+
+    for name in ("heart_rate", "flow_rate", "sampling_rate", "frame_rate", "pulse_rate"):
+        assert _column_unit_class(name, "DOUBLE") == "number"
+    for name in ("heart_rate_pct", "conversion_rate", "churn_rate", "retention_rate"):
+        assert _column_unit_class(name, "DOUBLE") == "percent"
+
+
 def test_full_rfm_cohorts_and_workbook_retention_formulas(tmp_path: Path):
     frame = _base_frame(100)
     ctx = _context(tmp_path, frame)

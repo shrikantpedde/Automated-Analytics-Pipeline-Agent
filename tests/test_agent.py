@@ -260,9 +260,10 @@ def test_pipeline_cleans_semicolon_messy_data_and_builds_dataset_kpis(tmp_path):
     assert cleaned.shape[1] == 9                                    # not one giant column
     assert list(quarantined.columns) == ["source_table", "source_row_number", "quarantine_reason", "source_values_json"]
     assert quarantined.empty
-    assert set(cleaned["Animal type"]) == {"red squirrel", "hedgehog", "European bison", "lynx"}
-    assert set(cleaned["Country"]) == {"Poland", "Germany", "Slovakia", "Hungary"}
-    assert quality["sparse_rows_removed"] == 6
+    assert set(cleaned["Animal type"].dropna()) == {"red squirrel", "hedgehog", "European bison", "lynx"}
+    assert set(cleaned["Country"].dropna()) == {"Poland", "Germany", "Slovakia", "Hungary"}
+    assert cleaned["Animal type"].isna().sum() == 6  # partially populated rows are retained
+    assert quality["sparse_rows_removed"] == 0
     assert cleaned["Weight kg"].min() > 0 and cleaned["Body Length cm"].min() > 0
     assert any(c["column"] == "Weight kg" and c["rows"] == 5 for c in quality["value_standardizations"])
     assert not {"Latitude", "Longitude"} & {c["column"] for c in quality.get("imputation_checks", [])}

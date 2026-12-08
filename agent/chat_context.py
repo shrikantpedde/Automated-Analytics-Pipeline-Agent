@@ -61,7 +61,18 @@ def _sensitive(name: str) -> bool:
 def _column_unit_class(name: str, dtype: str = "") -> str:
     """Classify output units from column semantics, never from the dataset currency alone."""
     tokens = set(re.findall(r"[a-z0-9]+", str(name).casefold()))
-    if tokens & {"percent", "percentage", "pct", "share", "ratio", "rate"}:
+    explicit_percentage = tokens & {
+        "percent", "percentage", "pct", "share", "ratio", "margin",
+        "conversion", "churn", "retention", "repeat",
+    }
+    if explicit_percentage:
+        return "percent"
+    physical_rate_tokens = {
+        "heart", "flow", "sampling", "frame", "pulse", "respiratory", "respiration",
+        "ventilation", "breathing", "speed", "velocity", "heartbeats",
+    }
+    physical_rate = "rate" in tokens and bool(tokens & physical_rate_tokens)
+    if "rate" in tokens and not physical_rate:
         return "percent"
     explicit_unitless = tokens & {
         "review", "score", "rating", "day", "days", "duration", "time", "age",

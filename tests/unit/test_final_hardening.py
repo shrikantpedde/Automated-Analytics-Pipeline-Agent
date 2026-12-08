@@ -52,6 +52,156 @@ def test_parse_dates_handles_empty_native_and_timezone_inputs():
     assert str(parse_dates(pd.Series(["2024-03-01T10:00:00Z"]), utc=True).iloc[0].tz) == "UTC"
 
 
+def test_duckdb_date_plan_flags_native_and_regional_ties(monkeypatch: pytest.MonkeyPatch):
+    import agent.multi_pipeline as multi_pipeline
+
+    monkeypatch.setattr(multi_pipeline, "_DATE_FORMATS", ("%d/%m/%Y", "%m/%d/%Y"))
+
+    class CountTie:
+        def execute(self, _query: str):
+            return self
+
+        def fetchone(self):
+            return (2, 2, 2, 0)  # native, D/M, M/D, Excel serial
+
+    expression, formats, ambiguous = multi_pipeline._date_parse_plan(CountTie(), "dates", '"date_text"')
+    assert ambiguous is True
+    assert formats[0] == "%d/%m/%Y"
+    assert expression.index("try_strptime") < expression.index("TRY_CAST")
+
+
+def test_epoch_timestamp_names_are_recognized_without_broad_ts_substrings():
+    from agent.multi_pipeline import _is_excel_date_name
+
+    for name in ("ts", "unix_time", "unix_ts", "epoch", "epoch_time", "timestamp_s", "timestamp_ms"):
+        assert _is_excel_date_name(name)
+    assert not _is_excel_date_name("products")
+
+
+def test_compact_postal_and_government_identifiers_are_kept_as_text(tmp_path: Path):
+    from agent.format_ingest import csv_identifier_type_overrides
+
+    source = tmp_path / "identifiers.csv"
+    headers = ("zipcode", "postalcode", "pincode", "zip", "ssn", "ein", "iban", "sku", "upc")
+    source.write_text(",".join(headers) + "\n" + ",".join(["02108"] * len(headers)) + "\n", encoding="utf-8")
+    overrides = csv_identifier_type_overrides(source, ",")
+    assert set(overrides) == set(headers)
+    assert set(overrides.values()) == {"VARCHAR"}
+
+
+def test_excel_total_prefix_is_not_a_footer_and_hidden_sheets_are_skipped(tmp_path: Path, caplog):
+    from openpyxl import Workbook
+
+    from agent.format_ingest import _excel_xlsx_to_csv
+
+    source = tmp_path / "clinical.xlsx"
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    workbook = Workbook()
+    visible = workbook.active
+    visible.title = "Vitals"
+    visible.append(["Category", "Value"])
+    visible.append(["Total Cholesterol", 218])
+    visible.append(["Grand Total", 218])
+    hidden = workbook.create_sheet("Lookup")
+    hidden.sheet_state = "veryHidden"
+    hidden.append(["Helper", "Value"])
+    hidden.append(["Total Assets", 99])
+    workbook.save(source)
+
+    with caplog.at_level("WARNING"):
+        converted = _excel_xlsx_to_csv(source, staging, include_metadata=True)
+    assert len(converted) == 1
+    frame = pd.read_csv(converted[0][1], dtype=str, keep_default_na=False)
+    assert frame["Category"].tolist() == ["Total Cholesterol"]
+    assert converted[0][2]["footer_rows_skipped"] == 1
+    assert "hidden worksheet" in caplog.text.casefold()
+
+
+def test_cleaner_retains_sparse_nonempty_sensor_event_and_reports_observation():
+    from agent.multi_pipeline import make_clean_table
+
+    rows = [{
+        "__agent_source_row__": index,
+        "SensorID": f"S{index:03d}",
+        "Reading": float(index),
+        "Status": "normal",
+        "Note": "routine",
+    } for index in range(1, 101)]
+    rows.append({"__agent_source_row__": 101, "SensorID": None, "Reading": 999.0, "Status": None, "Note": None})
+    con = duckdb.connect()
+    try:
+        con.register("input_rows", pd.DataFrame(rows))
+        con.execute("CREATE TABLE raw_sensor AS SELECT * FROM input_rows")
+        quality = make_clean_table(con, "raw_sensor", "clean_sensor")
+        assert quality["sparse_rows_removed"] == 0
+        assert quality["_sparse_rows_observed"] == 1
+        assert con.execute("SELECT COUNT(*) FROM clean_sensor").fetchone()[0] == 101
+        assert con.execute("SELECT COUNT(*) FROM clean_sensor WHERE Reading = 999").fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def test_generic_headline_uses_derived_quantity_times_unit_price():
+    from agent.multi_pipeline import _generic_joined_dataset, make_clean_table
+
+    con = duckdb.connect()
+    try:
+        con.register("input_rows", pd.DataFrame({
+            "__agent_source_row__": [1, 2],
+            "TransactionID": ["T1", "T2"],
+            "Quantity": [3, 1],
+            "UnitPrice": [10.0, 12.0],
+        }))
+        con.execute("CREATE TABLE raw_lines AS SELECT * FROM input_rows")
+        quality = make_clean_table(con, "raw_lines", "clean_lines")
+        assert quality["metric_definition"]["status"] == "proposed"
+        _, kpis = _generic_joined_dataset(
+            con, "SELECT * FROM clean_lines", "raw_lines", quality["columns"],
+            fact_table="clean_lines", metric_definition=quality["metric_definition"],
+            fact_quality=quality, applied_relationships=[],
+        )
+        assert kpis["total_revenue_or_amount"] == pytest.approx(42.0)
+    finally:
+        con.close()
+
+
+def test_generic_headline_does_not_sum_unit_price_when_derivation_is_blocked():
+    from agent.multi_pipeline import _generic_joined_dataset
+
+    con = duckdb.connect()
+    try:
+        con.execute("CREATE TABLE lines (Quantity BIGINT, UnitPrice DOUBLE)")
+        con.execute("INSERT INTO lines VALUES (3, 10), (1, 12)")
+        columns = [{"name": row[0], "type": row[1]} for row in con.execute("DESCRIBE lines").fetchall()]
+        _, kpis = _generic_joined_dataset(
+            con, "SELECT * FROM lines", "lines", columns,
+            fact_table="lines", metric_definition={"status": "blocked"},
+            fact_quality={}, applied_relationships=[],
+        )
+        assert "total_revenue_or_amount" not in kpis
+    finally:
+        con.close()
+
+
+def test_generic_headline_prefers_explicit_line_total_over_unit_price():
+    from agent.multi_pipeline import _generic_joined_dataset
+
+    con = duckdb.connect()
+    try:
+        con.execute("CREATE TABLE lines (Quantity BIGINT, UnitPrice DOUBLE, LineTotal DOUBLE)")
+        con.execute("INSERT INTO lines VALUES (3, 10, 30), (1, 12, 12)")
+        columns = [{"name": row[0], "type": row[1]} for row in con.execute("DESCRIBE lines").fetchall()]
+        _, kpis = _generic_joined_dataset(
+            con, "SELECT * FROM lines", "lines", columns,
+            fact_table="lines", metric_definition={"status": "not_proposed"},
+            fact_quality={}, applied_relationships=[],
+        )
+        assert kpis["total_revenue_or_amount"] == pytest.approx(42.0)
+    finally:
+        con.close()
+
+
 # ------------------------------------------------------------------ returns netting (DuckDB)
 def _table(rows):
     df = pd.DataFrame(rows, columns=["__agent_source_row__", "Invoice", "StockCode", "Quantity", "Price", "InvoiceDate", "Customer ID"])

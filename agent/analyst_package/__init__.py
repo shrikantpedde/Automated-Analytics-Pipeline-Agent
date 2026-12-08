@@ -99,6 +99,7 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
 
 MAX_ANALYSIS_ROWS = 500_000
 MAX_ANALYSIS_CELLS = 12_000_000
+MAX_ANALYSIS_FRAME_BYTES = 250 * 1024 * 1024
 
 _INTERNAL_FIELD_RE = re.compile(r"(?<![A-Za-z0-9])_[A-Za-z0-9][A-Za-z0-9_]*", re.I)
 
@@ -444,10 +445,11 @@ _ITEM_KEY_RE = re.compile(r"(stockcode|itemcode|sku|productcode|itemid|productid
 
 
 def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool]:
-    """Load the full analysis population through 500,000 rows, then a bounded preview.
+    """Load a bounded analysis frame, prioritizing useful columns within memory limits.
 
     Browser drill-downs and workbook detail sheets keep their own smaller caps; this
-    frame feeds repeat/cohort analysis and must not silently downsample eligible data.
+    frame feeds repeat/cohort analysis. Exact population totals remain DuckDB-side;
+    this Pandas frame is marked sampled if its rows or columns are bounded.
     """
     del use_sample
     import duckdb
@@ -471,15 +473,114 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
             or (has_stock_code and "description" in name.casefold())
         ] or column_names
         row_limit = min(source_rows, MAX_ANALYSIS_ROWS)
-        projection = ", ".join('"' + column.replace('"', '""') + '"' for column in analysis_columns)
+        sample_rows = min(max(row_limit, 1), 2048)
+        column_metadata = {str(item[0]): str(item[1]).upper() for item in described}
+        text_columns = [
+            name for name in analysis_columns
+            if any(token in column_metadata[name] for token in ("VARCHAR", "CHAR", "STRING", "TEXT"))
+        ]
+        sample_stats: dict[str, tuple[int, float]] = {}
+        if text_columns:
+            sample_projection = ", ".join(qi(name) for name in analysis_columns)
+            stat_expressions = []
+            for name in text_columns:
+                ref = qi(name)
+                stat_expressions.extend((
+                    f"COUNT(DISTINCT CAST({ref} AS VARCHAR))",
+                    f"COALESCE(AVG(LENGTH(CAST({ref} AS VARCHAR))), 0)",
+                ))
+            stats = conn.execute(
+                f"SELECT {', '.join(stat_expressions)} FROM "
+                f"(SELECT {sample_projection} FROM _analysis_source LIMIT {sample_rows}) AS _frame_sample"
+            ).fetchone() or ()
+            for index, name in enumerate(text_columns):
+                sample_stats[name] = (int(stats[index * 2] or 0), float(stats[index * 2 + 1] or 0.0))
+
+        column_order: dict[str, tuple[int, int]] = {}
+        bytes_per_row: dict[str, int] = {}
+        date_name_tokens = {"date", "datetime", "timestamp", "time", "epoch", "unix", "ts", "dob", "birth", "birthday"}
+        for original_index, name in enumerate(analysis_columns):
+            dtype = column_metadata[name]
+            normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+            separated_name = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).casefold()
+            words = set(re.findall(r"[a-z0-9]+", separated_name))
+            has_datetime_name = bool(words & date_name_tokens) or normalized in {"created", "updated"} or (
+                bool(words & {"created", "updated"}) and bool(words & {"at", "on"})
+            )
+            has_temporal_type = any(token in dtype for token in ("DATE", "TIME", "TIMESTAMP"))
+            is_datetime = has_temporal_type or has_datetime_name
+            is_numeric = any(token in dtype for token in (
+                "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
+                "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "REAL", "DECIMAL", "BOOLEAN",
+            ))
+            role = classify_column_role(name, dtype=dtype)
+            if is_datetime:
+                priority = 0
+                if has_temporal_type:
+                    bytes_per_row[name] = 8
+                elif name in sample_stats:
+                    bytes_per_row[name] = max(64, int(48 + sample_stats[name][1] * 4))
+                else:
+                    bytes_per_row[name] = 128
+            elif is_numeric and role != "identifier":
+                priority = 1
+                bytes_per_row[name] = 8
+            elif name in sample_stats:
+                distinct, average_length = sample_stats[name]
+                low_cardinality = distinct <= min(100, max(1, sample_rows // 2))
+                priority = 2 if low_cardinality else 4
+                bytes_per_row[name] = max(64, int(48 + average_length * 4))
+            elif role == "identifier":
+                priority = 3
+                bytes_per_row[name] = 8 if is_numeric else 64
+            else:
+                priority = 4
+                bytes_per_row[name] = 128
+            column_order[name] = (priority, original_index)
+
+        ordered_columns = sorted(analysis_columns, key=lambda name: column_order[name])
+        estimated_rows = max(row_limit, 1)
+        byte_budget = max(int(MAX_ANALYSIS_FRAME_BYTES), 1)
+        cell_budget = max(int(MAX_ANALYSIS_CELLS), 1)
+        selected_columns: list[str] = []
+        estimated_bytes = 0
+        estimated_cells = 0
+        for name in ordered_columns:
+            column_bytes = estimated_rows * bytes_per_row[name]
+            column_cells = estimated_rows
+            if selected_columns and (
+                estimated_bytes + column_bytes > byte_budget
+                or estimated_cells + column_cells > cell_budget
+            ):
+                continue
+            if not selected_columns and column_bytes > byte_budget:
+                row_limit = max(1, min(row_limit, byte_budget // bytes_per_row[name]))
+                estimated_rows = max(row_limit, 1)
+                column_bytes = estimated_rows * bytes_per_row[name]
+                column_cells = estimated_rows
+            selected_columns.append(name)
+            estimated_bytes += column_bytes
+            estimated_cells += column_cells
+
+        if not selected_columns:
+            # The first source column remains available even under unusually small
+            # configured budgets; row limiting above keeps its estimated frame bounded.
+            name = ordered_columns[0]
+            row_limit = max(1, min(row_limit, byte_budget // bytes_per_row[name]))
+            selected_columns = [name]
+
+        projection = ", ".join(qi(column) for column in selected_columns)
         df = conn.execute(f"SELECT {projection} FROM _analysis_source LIMIT {row_limit + 1}").fetchdf()
     finally:
         conn.close()
-    sampled = source_rows > row_limit
-    if sampled:
+    row_sampled = source_rows > row_limit
+    columns_limited = len(selected_columns) < len(analysis_columns)
+    sampled = row_sampled or columns_limited
+    if row_sampled:
         df = df.iloc[:row_limit].copy()
     df.attrs["source_row_count"] = source_rows
     df.attrs["sampled"] = sampled
+    df.attrs["columns_limited"] = columns_limited
     return df, sampled
 
 

@@ -11,6 +11,7 @@ import csv
 import hashlib
 import io
 import itertools
+import logging
 import os
 import re
 import sqlite3
@@ -37,6 +38,7 @@ MAX_ARCHIVE_DEPTH = 2
 MAX_ARCHIVE_FILES = 100
 MAX_ARCHIVE_FILE_BYTES = 200 * 1024 * 1024
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+log = logging.getLogger(__name__)
 
 
 def safe_name(value: str) -> str:
@@ -135,7 +137,7 @@ def _excel_header(rows: list[tuple[Any, ...]], max_columns: int) -> tuple[int, l
     return header_index, unique_headers(padded), observed_width
 
 
-_EXCEL_FOOTER = re.compile(r"^(?:grand\s+)?(?:sub\s*total|total|note\s*:|source\s*:|footnote\s*:|disclaimer\s*:|prepared\b|generated\b)", re.I)
+_EXCEL_FOOTER = re.compile(r"^(?:(?:grand\s+)?total|sub\s*total)s?\s*:?\s*$", re.I)
 
 
 def _is_excel_footer(row: Iterable[Any]) -> bool:
@@ -151,6 +153,9 @@ def csv_identifier_type_overrides(path: str | Path, delimiter: str) -> dict[str,
 
     overrides: dict[str, str] = {}
     preserved_tokens = {"zip", "postal", "postcode", "code", "account", "phone", "sku", "invoice"}
+    compact_identifiers = {
+        "zipcode", "postalcode", "pincode", "ssn", "ein", "iban", "upc",
+    }
     entity_id_prefixes = ("customer", "order", "product", "user", "employee", "vendor", "record", "transaction", "invoice")
     for header in headers:
         name = str(header).strip()
@@ -158,7 +163,7 @@ def csv_identifier_type_overrides(path: str | Path, delimiter: str) -> dict[str,
         normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
         has_id = bool(words.intersection({"id", "identifier", "uuid", "guid"})) or normalized in {"id", "uuid", "guid"}
         has_compact_entity_id = any(normalized == f"{prefix}id" for prefix in entity_id_prefixes)
-        if words.intersection(preserved_tokens) or has_id or has_compact_entity_id:
+        if words.intersection(preserved_tokens) or has_id or has_compact_entity_id or normalized in compact_identifiers:
             overrides[name] = "VARCHAR"
     return overrides
 
@@ -171,6 +176,9 @@ def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fa
     results: list[tuple[str, Path]] = []
     try:
         for index, sheet in enumerate(workbook.worksheets, start=1):
+            if getattr(sheet, "sheet_state", "visible") != "visible":
+                log.warning("Skipping hidden worksheet %r in %s.", sheet.title, path.name)
+                continue
             formula_sheet = formula_workbook[sheet.title]
             for worksheet in (sheet, formula_sheet):
                 try:

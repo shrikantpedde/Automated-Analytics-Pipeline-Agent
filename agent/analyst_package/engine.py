@@ -1435,11 +1435,33 @@ def _same_item_family(item_a: str, item_b: str) -> bool:
     return False
 
 
+MAX_BASKET_VOCABULARY = 250
+MAX_ITEMS_PER_BASKET = 50
+
+
+def _bound_basket_items(baskets: Any) -> list[list[str]]:
+    """Keep the most frequent items and bound each basket before pair enumeration."""
+    item_counts: dict[str, int] = {}
+    for basket in baskets:
+        for item in basket:
+            item_counts[item] = item_counts.get(item, 0) + 1
+    vocabulary = sorted(item_counts, key=lambda item: (-item_counts[item], item))[:MAX_BASKET_VOCABULARY]
+    allowed = set(vocabulary)
+    return [
+        sorted(
+            (item for item in basket if item in allowed),
+            key=lambda item: (-item_counts[item], item),
+        )[:MAX_ITEMS_PER_BASKET]
+        for basket in baskets
+    ]
+
+
 def basket_pairs(df: pd.DataFrame, f: Fields, *, top_n: int = 25) -> pd.DataFrame:
-    """Calculate exact item co-occurrence metrics from detected transaction fields.
+    """Calculate bounded item co-occurrence metrics from detected transaction fields.
 
     Noise controls: charge/bookkeeping lines are dropped before baskets are formed; a pair must co-occur in at least
     ``basket_support_floor`` baskets (max(30, 0.1% of baskets)); variants of one base item are never paired.
+    Pair enumeration is limited to the 250 most frequent items and 50 items per basket.
     """
     if not (f.entity and f.date and f.entity in df and f.date in df):
         return pd.DataFrame()
@@ -1484,9 +1506,10 @@ def basket_pairs(df: pd.DataFrame, f: Fields, *, top_n: int = 25) -> pd.DataFram
     basket_count = int(len(baskets))
     if basket_count < 2:
         return pd.DataFrame()
+    bounded_baskets = _bound_basket_items(baskets)
     item_counts: dict[str, int] = {}
     pair_counts: dict[tuple[str, str], int] = {}
-    for basket in baskets:
+    for basket in bounded_baskets:
         for item in basket:
             item_counts[item] = item_counts.get(item, 0) + 1
         for pair in combinations(basket, 2):
