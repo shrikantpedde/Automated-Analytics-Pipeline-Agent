@@ -27,71 +27,39 @@ Batch analytics are deterministic and run without an LLM provider by default. As
 
 ## Architecture
 
-> **Core Design Invariant:** All ingestion, joins, reconciliation, statistics, and deliverable builds execute in **Python + DuckDB with `0` LLM calls**. LLMs are isolated strictly to the optional **Ask AI** query layer behind a read-only AST sandbox, schema gate, and numeric claim verifier.
+> **Core Design Invariant:** All ingestion, joins, reconciliation, statistics, and deliverable builds run in **Python + DuckDB with `0` LLM calls**. LLMs are isolated strictly to the optional **Ask AI** query layer behind a read-only AST sandbox, schema gate, and numeric claim verifier.
 
 ```mermaid
 flowchart TD
   classDef stage fill:#0f172a,stroke:#38bdf8,stroke-width:1.5px,color:#f8fafc
-  classDef engine fill:#1e293b,stroke:#22c55e,stroke-width:2px,color:#f8fafc
+  classDef engine fill:#052e16,stroke:#22c55e,stroke-width:2px,color:#f0fdf4
   classDef guard fill:#31102f,stroke:#f43f5e,stroke-width:1.5px,color:#ffe4e6
   classDef output fill:#172554,stroke:#60a5fa,stroke-width:1.5px,color:#eff6ff
 
-  subgraph S1["1. Universal Ingestion & Semantic Profiling"]
-    direction TB
-    I1["Multi-Format Inputs<br/>CSV · TSV · XLSX/XLS · Parquet · JSON · SQLite · ZIP"]:::stage
-    I2["Encoding & Header Normalizer<br/>BOM/delimiter detection · multi-header cleanup · pickle/HDF5 locked"]:::stage
-    I3["Dynamic Semantic Profiler<br/>Infers measure, dimension, event_time, entity/txn ID, status, geo & PII"]:::stage
-    I4{"Dataset Topology<br/>Classifier"}:::stage
-    I1 --> I2 --> I3 --> I4
+  subgraph L1["1. Universal Ingestion & Semantic Profiling"]
+    direction LR
+    I1["Multi-Format Ingestion<br/>CSV · XLSX · Parquet · JSON · ZIP"]:::stage --> I2["Header & Type Normalizer<br/>Encoding/BOM · pickle/HDF5 locked"]:::stage --> I3["Semantic Column Profiler<br/>Measures · IDs · dates · geo · PII"]:::stage --> I4{"Topology<br/>Classifier"}:::stage
   end
 
-  subgraph S2["2. Relational Integrity & Accounting Reconciliation"]
-    direction TB
-    R1["Temporal Sheet Union<br/>Combines period splits with source_sheet lineage"]:::stage
-    R2["Relational Star / Snowflake Joiner<br/>Validates key uniqueness for 1:1 & N:1 joins"]:::stage
-    R3["M:N Cartesian Fanout Blocker<br/>Hard-blocks multi-to-many row multiplication"]:::guard
-    R4["Accounting Hygiene Engine<br/>Exact dedup · mixed-date parser · rule quarantine · return netting"]:::stage
-    R5["Penny-Exact Reconciliation Bridge<br/>Audits raw -> eligible -> reported deltas"]:::engine
-    R1 --> R4
-    R2 --> R4
-    R2 -.->|Unsafe M:N Grain| R3
-    R4 --> R5
+  subgraph L2["2. Relational Integrity & Accounting Reconciliation"]
+    direction LR
+    R1["Sheet Union & 1:1 / N:1 Joins<br/>Preserves source_sheet lineage"]:::stage --> R2["Accounting Hygiene<br/>Dedup · dates · quarantine · returns"]:::stage --> R3["Reconciliation Bridge<br/>Penny-exact raw-to-reported audit"]:::engine
+    R1 -.->|"M:N Grain"| R4["M:N Fanout Blocker<br/>Hard-blocks row multiplication"]:::guard
   end
 
-  subgraph S3["3. Deterministic DuckDB Analytics & PII Governance"]
-    direction TB
-    A1[("DuckDB + Parquet Analytical Core<br/>0 LLM Calls · Canonical Metrics Layer")]:::engine
-    A2["Temporal & Statistical Engine<br/>Partial-period cutoffs · YoY/MoM · Kruskal-Wallis/t-test + effect sizes"]:::engine
-    A3["Behavioral & Risk Models<br/>RFM · Cohort retention · Pareto · Market basket · MAD/IQR outliers"]:::engine
-    A4["Fail-Closed PII Governance<br/>Masks/hashes PII across outputs; halts export if redaction fails"]:::guard
-    A1 --> A2 --> A3 --> A4
+  subgraph L3["3. Deterministic DuckDB Analytics & PII Governance"]
+    direction LR
+    A1[("DuckDB + Parquet Core<br/>0 LLM Calls · Canonical KPIs")]:::engine --> A2["Statistical & Period Engine<br/>Cutoffs · YoY/MoM · hypothesis tests"]:::engine --> A3["Behavioral & Risk Models<br/>RFM · cohorts · Pareto · outliers"]:::engine --> A4["Fail-Closed PII Governance<br/>Masks PII · halts on failure"]:::guard
   end
 
-  subgraph S4["4. Executive Deliverables & Guardrailed Ask AI"]
-    direction TB
-    D1["25+ Reconciled Deliverables<br/>PDF · DOCX · 12-Slide PPTX · Formula XLSX · Offline HTML · Power BI DAX/M · SQL · IPYNB"]:::output
-    D2["React + TypeScript Analytics Studio<br/>Overview · Data Model · Insights & SQL · Deliverables & Audit"]:::output
-    Q1["Ask AI Natural-Language Interface<br/>Scoped strictly to active run"]:::output
-    Q2["Multi-Provider LLM Waterfall (60s Shared Budget)<br/>FreeLLMAPI → Gemini → NVIDIA → Groq → OpenRouter → OpenAI → Cloudflare → Ollama"]:::stage
-    Q3["Deterministic DuckDB SQL Planner<br/>Offline / rate-limit fallback"]:::engine
-    Q4["Read-Only AST SQL Sandbox<br/>Single SELECT only · blocks DDL/DML, catalogs & external file reads"]:::guard
-    Q5["Active-Run Schema Gate & Decimal Numeric Verifier<br/>Rejects missing columns & unverified numbers before display"]:::guard
-
-    D2 --> Q1 --> Q2
-    Q2 -.->|Rate-Limited / Offline| Q3
-    Q2 --> Q4
-    Q3 --> Q4 --> Q5
+  subgraph L4["4. Executive Deliverables & Guardrailed Ask AI"]
+    direction LR
+    D1["25+ Deliverables & React UI<br/>PDF · DOCX · PPTX · XLSX · HTML · DAX"]:::output --> Q1["Ask AI Query Layer<br/>60s LLM waterfall / SQL fallback"]:::stage --> Q2["AST Read-Only Sandbox<br/>Single SELECT · blocks DDL/DML"]:::guard --> Q3["Schema & Numeric Gate<br/>Verifies columns & decimals"]:::guard
   end
 
-  I4 -->|Time-Partitioned Sheets| R1
-  I4 -->|Relational Keys Verified| R2
-  R5 --> A1
-  A4 --> D1
-  A4 --> D2
-  Q5 -->|Verified Read-Only Query| A1
+  L1 --> L2 --> L3 --> L4
+  Q3 -.->|"Verified Query"| A1
 ```
-
-
 
 ### End-to-end pipeline stages
 
