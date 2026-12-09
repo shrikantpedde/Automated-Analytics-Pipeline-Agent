@@ -4960,11 +4960,11 @@ def run_pipeline(
                     metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
                 )
                 if domain_analysis.get("detected"):
-                    # Domain plugin created its own analysis table (e.g., _olist_eligible_order_analytics)
+                    # Domain plugin created its own analysis table (e.g., _olist_order_analytics)
                     # We need to find which table it created
                     # For now, check if the domain plugin uses a known table name
                     if domain_plugin.domain_id == "olist":
-                        analysis_table = "_olist_eligible_order_analytics"
+                        analysis_table = "_olist_order_analytics"
                     else:
                         # Generic fallback: use the master SQL
                         con.execute(f"CREATE OR REPLACE TEMP VIEW {qi(analysis_table)} AS {master_sql}")
