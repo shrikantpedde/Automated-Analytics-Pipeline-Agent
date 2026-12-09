@@ -21,7 +21,7 @@ from .protocol import DomainPlugin
 from . import register_plugin
 from agent.sql_utils import qi, ql, extract_currency_symbol
 from src.features import analyze_delivery_drivers, score_rfm_quantiles
-from src.analytics_guardrails import detect_boundary_cutoffs
+from src.analytics_guardrails import detect_boundary_cutoffs, is_internal_column
 
 
 def _json_safe(value):
@@ -70,6 +70,402 @@ def field(table, *candidates):
         if norm(name) in table[2]:
             return table[2][norm(name)]
     return None
+
+
+_ACCENT_FROM = "áàâãäåéèêëíìîïóòôõöúùûüçñýÿÁÀÂÃÄÅÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇÑÝ"
+_ACCENT_TO = "aaaaaaeeeeiiiiooooouuuucnyyAAAAAAEEEEIIIIOOOOOUUUUCNY"
+_OLIST_FALLBACK_CATEGORIES = {
+    "pc_gamer": "pc_gamer",
+    "portateis_cozinha_e_preparadores_de_alimentos": "small_appliances_kitchen_food_prep",
+}
+_OLIST_CATEGORY_TYPO_FIXES = {
+    "home_confort": "home_comfort",
+    "costruction_tools_garden": "construction_tools_garden",
+    "fashio_female_clothing": "fashion_female_clothing",
+}
+
+
+def _table_descriptions(con: Any, table: str) -> list[dict[str, str]]:
+    return [
+        {"name": str(row[0]), "type": str(row[1])}
+        for row in con.execute(f"DESCRIBE {qi(table)}").fetchall()
+    ]
+
+
+def _replace_olist_source_table(
+    con: Any,
+    logical_name: str,
+    clean_tables: dict[str, str],
+    profiles: dict[str, Any],
+    quality: dict[str, Any] | None,
+    select_sql: str,
+    *,
+    deduplicated_rows: bool = False,
+    reprofile_columns: set[str] | None = None,
+) -> None:
+    """Materialize one bounded Olist source cleanup and refresh its exposed schema."""
+    target = f"_olist_normalized_{norm(logical_name)}"
+    old_rows = int(con.execute(f"SELECT COUNT(*) FROM {qi(clean_tables[logical_name])}").fetchone()[0])
+    con.execute(f"CREATE OR REPLACE TEMP TABLE {qi(target)} AS {select_sql}")
+    clean_tables[logical_name] = target
+    descriptions = _table_descriptions(con, target)
+    new_rows = int(con.execute(f"SELECT COUNT(*) FROM {qi(target)}").fetchone()[0])
+    old_columns = profiles.get(logical_name, {}).get("columns", [])
+    old_by_name = {norm(str(item.get("name", ""))): item for item in old_columns if isinstance(item, dict)}
+    renamed_aliases = {
+        "product_name_length": "product_name_lenght",
+        "product_description_length": "product_description_lenght",
+    }
+    refresh = {norm(name) for name in (reprofile_columns or set())}
+    profile_columns = []
+    refresh_descriptions = [column for column in descriptions if norm(column["name"]) in refresh]
+    refresh_stats = {}
+    if refresh_descriptions:
+        # Called only after multi_pipeline has loaded completely; profile transformed values in one DuckDB scan.
+        from agent.multi_pipeline import _batch_column_profile_stats, column_profile
+
+        _rows, refresh_stats = _batch_column_profile_stats(con, target, refresh_descriptions)
+    for column in descriptions:
+        name = column["name"]
+        prior_name = renamed_aliases.get(name, name)
+        prior = old_by_name.get(norm(prior_name), {})
+        if norm(name) in refresh and name in refresh_stats:
+            profile_columns.append(column_profile(con, target, column, profile_stats=refresh_stats[name]))
+        elif prior:
+            profile_columns.append({
+                **prior, **column, "rows": new_rows,
+                "null_count": prior.get("null_count", 0),
+                "null_percent": prior.get("null_percent", 0.0),
+                "distinct_count": prior.get("distinct_count", 0),
+                "min": prior.get("min"), "max": prior.get("max"),
+                "mean": prior.get("mean"), "median": prior.get("median"),
+            })
+        else:
+            # Keep the profile contract complete for newly-added, non-refreshed fields.
+            profile_columns.append({
+                **column, "rows": new_rows, "null_count": 0, "null_percent": 0.0,
+                "distinct_count": 0, "min": None, "max": None, "mean": None, "median": None,
+            })
+    profile = profiles.setdefault(logical_name, {})
+    profile["columns"] = profile_columns
+    profile["rows"] = new_rows
+    if quality is not None and logical_name in quality:
+        details = quality[logical_name]
+        details["columns"] = descriptions
+        details["data_columns"] = [
+            column["name"] for column in descriptions
+            if not str(column["name"]).startswith("__agent_")
+        ]
+        details["cleaned_rows"] = new_rows
+        raw_rows = int(details.get("raw_rows", new_rows) or new_rows)
+        details["retention"] = new_rows / max(raw_rows, 1)
+        if deduplicated_rows and old_rows > new_rows:
+            details["duplicate_rows_removed"] = int(details.get("duplicate_rows_removed", 0) or 0) + old_rows - new_rows
+        data_columns = details["data_columns"]
+        if data_columns:
+            null_counts = con.execute(
+                "SELECT " + ", ".join(f"COUNT(*) FILTER (WHERE {qi(column)} IS NULL)" for column in data_columns)
+                + f" FROM {qi(target)}"
+            ).fetchone()
+            details["after_null_counts"] = {column: int(null_counts[index] or 0) for index, column in enumerate(data_columns)}
+        details.setdefault("olist_hygiene", []).append({
+            "rows_before": old_rows,
+            "rows_after": new_rows,
+            "rows_removed": max(old_rows - new_rows, 0),
+            "deduplicated_rows": max(old_rows - new_rows, 0) if deduplicated_rows else 0,
+        })
+
+
+def _source_column_map(con: Any, table: str) -> dict[str, str]:
+    return {norm(column["name"]): column["name"] for column in _table_descriptions(con, table)}
+
+
+def _accent_normalized_city(column: str, *, strip_state_suffix: bool = False) -> str:
+    source = f"LOWER(TRIM(REGEXP_REPLACE(CAST(s.{qi(column)} AS VARCHAR), '^[*\\s]+', '')))"
+    normalized = f"TRANSLATE({source}, '{_ACCENT_FROM}', '{_ACCENT_TO}')"
+    if strip_state_suffix:
+        normalized = f"TRIM(REGEXP_REPLACE({normalized}, '\\s+-\\s+[a-z]{{2}}$', '', 'i'))"
+        normalized = f"CASE WHEN REGEXP_FULL_MATCH({normalized}, '[0-9]{{5,}}') THEN NULL ELSE NULLIF({normalized}, '') END"
+    return normalized
+
+
+def _zip_prefix_expression(column: str) -> str:
+    value = f"TRIM(CAST(s.{qi(column)} AS VARCHAR))"
+    return f"CASE WHEN REGEXP_FULL_MATCH({value}, '[0-9]{{1,5}}') THEN LPAD({value}, 5, '0') ELSE NULLIF({value}, '') END"
+
+
+def normalize_olist_source_tables(
+    con: Any,
+    clean_tables: dict[str, str],
+    profiles: dict[str, Any],
+    quality: dict[str, Any] | None = None,
+) -> None:
+    """Normalize Olist-specific known source defects before any analytics/export path."""
+    for logical_name, table in list(clean_tables.items()):
+        key = norm(logical_name)
+        columns = _source_column_map(con, table)
+        projections = [f"s.{qi(column)} AS {qi(column)}" for column in columns.values()]
+        projection_by_name = {norm(column): index for index, column in enumerate(columns.values())}
+
+        if "geolocation" in key:
+            for semantic, bounds in (("geolocationlat", (-34.0, 5.5)), ("geolocationlng", (-74.0, -34.0))):
+                column = columns.get(semantic)
+                if column:
+                    low, high = bounds
+                    projections[projection_by_name[semantic]] = (
+                        f"CASE WHEN TRY_CAST(s.{qi(column)} AS DOUBLE) BETWEEN {low} AND {high} "
+                        f"THEN TRY_CAST(s.{qi(column)} AS DOUBLE) ELSE NULL END AS {qi(column)}"
+                    )
+            city = columns.get("geolocationcity")
+            if city:
+                projections[projection_by_name["geolocationcity"]] = f"{_accent_normalized_city(city)} AS {qi(city)}"
+            postal = columns.get("geolocationzipcodeprefix")
+            if postal:
+                projections[projection_by_name["geolocationzipcodeprefix"]] = f"{_zip_prefix_expression(postal)} AS {qi(postal)}"
+            geo_projections = [
+                projection for column, projection in zip(columns.values(), projections)
+                if not is_internal_column(column)
+            ]
+            source = f"{qi(table)} s"
+            _replace_olist_source_table(
+                con, logical_name, clean_tables, profiles, quality,
+                "SELECT DISTINCT * FROM (SELECT " + ", ".join(geo_projections) + f" FROM {source}) cleaned_geo",
+                deduplicated_rows=True,
+                reprofile_columns=set(columns.values()),
+            )
+            continue
+
+        if "seller" in key and "translation" not in key:
+            city = columns.get("sellercity")
+            postal = columns.get("sellerzipcodeprefix")
+            if city or postal:
+                for semantic, column in (("sellercity", city), ("sellerzipcodeprefix", postal)):
+                    if not column:
+                        continue
+                    index = projection_by_name[semantic]
+                    expression = _accent_normalized_city(column, strip_state_suffix=True) if semantic == "sellercity" else _zip_prefix_expression(column)
+                    projections[index] = f"{expression} AS {qi(column)}"
+                _replace_olist_source_table(
+                    con, logical_name, clean_tables, profiles, quality,
+                    f"SELECT {', '.join(projections)} FROM {qi(table)} s",
+                    reprofile_columns={column for column in (city, postal) if column},
+                )
+            continue
+
+        if "product" in key and "translation" not in key:
+            category = columns.get("productcategoryname")
+            typo_aliases = {
+                "productnamelenght": "product_name_length",
+                "productdescriptionlenght": "product_description_length",
+            }
+            dimension_columns = [
+                columns[name] for name in ("productweightg", "productlengthcm", "productheightcm", "productwidthcm")
+                if name in columns
+            ]
+            if category:
+                category_value = f"COALESCE(NULLIF(TRIM(CAST(s.{qi(category)} AS VARCHAR)), ''), 'uncategorized')"
+            else:
+                category_value = "'uncategorized'"
+            medians = [
+                f"MEDIAN(NULLIF(TRY_CAST({qi(column)} AS DOUBLE), 0)) OVER (PARTITION BY __olist_category) AS {qi('__median_' + norm(column))}"
+                for column in dimension_columns
+            ]
+            source_select = ", ".join(["s.*", f"{category_value} AS __olist_category"])
+            median_select = ", ".join(["normalized.*", *medians])
+            outputs = []
+            for source_column in columns.values():
+                semantic = norm(source_column)
+                if semantic == "isdimensionimputed":
+                    continue
+                alias = typo_aliases.get(semantic, source_column)
+                if semantic == "productcategoryname":
+                    outputs.append(f"__olist_category AS {qi(alias)}")
+                elif source_column in dimension_columns:
+                    median = qi("__median_" + norm(source_column))
+                    outputs.append(
+                        f"COALESCE(NULLIF(TRY_CAST({qi(source_column)} AS DOUBLE), 0), {median}) AS {qi(alias)}"
+                    )
+                else:
+                    outputs.append(f"{qi(source_column)} AS {qi(alias)}")
+            imputation_tests = [
+                f"((TRY_CAST({qi(column)} AS DOUBLE) IS NULL OR TRY_CAST({qi(column)} AS DOUBLE) = 0) "
+                f"AND {qi('__median_' + norm(column))} IS NOT NULL)"
+                for column in dimension_columns
+            ]
+            flag_expr = "CAST(" + (" OR ".join(imputation_tests) if imputation_tests else "FALSE") + " AS INTEGER)"
+            outputs.append(f"{flag_expr} AS is_dimension_imputed")
+            _replace_olist_source_table(
+                con, logical_name, clean_tables, profiles, quality,
+                "WITH normalized AS (SELECT " + source_select + f" FROM {qi(table)} s), "
+                "medians AS (SELECT " + median_select + " FROM normalized) "
+                "SELECT " + ", ".join(outputs) + " FROM medians",
+                reprofile_columns={
+                    *([category] if category else []), *dimension_columns, "is_dimension_imputed",
+                },
+            )
+            continue
+
+        if "translation" in key:
+            portuguese = columns.get("productcategoryname")
+            english = columns.get("productcategorynameenglish")
+            if portuguese and english:
+                rows = []
+                for source_column in columns.values():
+                    if norm(source_column) == "productcategorynameenglish":
+                        value = f"LOWER(TRIM(CAST(s.{qi(source_column)} AS VARCHAR)))"
+                        cases = " ".join(
+                            f"WHEN {value} = '{bad}' THEN '{good}'"
+                            for bad, good in _OLIST_CATEGORY_TYPO_FIXES.items()
+                        )
+                        rows.append(f"CASE {cases} ELSE COALESCE(NULLIF({value}, ''),")
+                        fallback_cases = " ".join(
+                            f"WHEN LOWER(TRIM(CAST(s.{qi(portuguese)} AS VARCHAR))) = '{bad}' THEN '{good}'"
+                            for bad, good in _OLIST_FALLBACK_CATEGORIES.items()
+                        )
+                        rows[-1] += f"CASE {fallback_cases} ELSE LOWER(TRIM(CAST(s.{qi(portuguese)} AS VARCHAR))) END) END AS {qi(source_column)}"
+                    else:
+                        rows.append(f"s.{qi(source_column)} AS {qi(source_column)}")
+                source = f"(SELECT * FROM {qi(table)}) s"
+                fallback_rows = []
+                for bad, good in _OLIST_FALLBACK_CATEGORIES.items():
+                    values = [
+                        f"'{bad}'" if norm(column) == norm(portuguese)
+                        else f"'{good}'" if norm(column) == norm(english)
+                        else "NULL"
+                        for column in columns.values()
+                    ]
+                    fallback_rows.append(
+                        "SELECT " + ", ".join(f"{value} AS {qi(column)}" for value, column in zip(values, columns.values()))
+                        + f" WHERE NOT EXISTS (SELECT 1 FROM {qi(table)} WHERE LOWER(TRIM(CAST({qi(portuguese)} AS VARCHAR))) = '{bad}')"
+                    )
+                union_sql = " UNION ALL ".join(fallback_rows)
+                _replace_olist_source_table(
+                    con, logical_name, clean_tables, profiles, quality,
+                    "WITH cleaned AS (SELECT " + ", ".join(rows) + f" FROM {source}) "
+                    f"SELECT * FROM cleaned UNION ALL {union_sql}",
+                    reprofile_columns={english},
+                )
+            continue
+
+        if "orders" in key:
+            status = columns.get("orderstatus")
+            approved = columns.get("orderapprovedat")
+            carrier = columns.get("orderdeliveredcarrierdate")
+            delivered = columns.get("orderdeliveredcustomerdate")
+            status_expr = f"LOWER(TRIM(CAST(s.{qi(status)} AS VARCHAR)))" if status else "''"
+            approved_expr = f"TRY_CAST(s.{qi(approved)} AS TIMESTAMP)" if approved else "NULL::TIMESTAMP"
+            carrier_expr = f"TRY_CAST(s.{qi(carrier)} AS TIMESTAMP)" if carrier else "NULL::TIMESTAMP"
+            delivered_expr = f"TRY_CAST(s.{qi(delivered)} AS TIMESTAMP)" if delivered else "NULL::TIMESTAMP"
+            inverted_conditions = []
+            if approved and carrier:
+                inverted_conditions.append(f"({carrier_expr} IS NOT NULL AND {approved_expr} IS NOT NULL AND {carrier_expr} < {approved_expr})")
+            if carrier and delivered:
+                inverted_conditions.append(f"({delivered_expr} IS NOT NULL AND {carrier_expr} IS NOT NULL AND {delivered_expr} < {carrier_expr})")
+            purchase = columns.get("orderpurchasetimestamp")
+            if purchase:
+                purchase_expr = f"TRY_CAST(s.{qi(purchase)} AS TIMESTAMP)"
+                if approved:
+                    inverted_conditions.append(f"({approved_expr} IS NOT NULL AND {purchase_expr} IS NOT NULL AND {approved_expr} < {purchase_expr})")
+                if delivered:
+                    inverted_conditions.append(f"({delivered_expr} IS NOT NULL AND {purchase_expr} IS NOT NULL AND {delivered_expr} < {purchase_expr})")
+            inverted = " OR ".join(inverted_conditions) or "FALSE"
+            status_conflicts = []
+            if delivered:
+                status_conflicts.append(f"({status_expr} IN ('canceled', 'cancelled', 'unavailable') AND ({carrier_expr} IS NOT NULL OR {delivered_expr} IS NOT NULL))")
+                status_conflicts.append(f"({delivered_expr} IS NOT NULL AND {status_expr} <> '' AND {status_expr} <> 'delivered')")
+                status_conflicts.append(f"({status_expr} = 'delivered' AND {delivered_expr} IS NULL)")
+            status_conflict = " OR ".join(status_conflicts) or "FALSE"
+            invalid = f"(({inverted}) OR ({status_conflict}))"
+            clear_delivery_dates = f"(({inverted}) OR ({status_expr} IN ('canceled', 'cancelled', 'unavailable') AND ({carrier_expr} IS NOT NULL OR {delivered_expr} IS NOT NULL)) OR ({delivered_expr} IS NOT NULL AND {status_expr} <> '' AND {status_expr} <> 'delivered'))"
+            order_outputs = []
+            for source_column in columns.values():
+                semantic = norm(source_column)
+                if semantic == "hasinvaliddeliverytimestamps":
+                    continue
+                if semantic in {"orderdeliveredcarrierdate", "orderdeliveredcustomerdate"}:
+                    order_outputs.append(f"CASE WHEN ({clear_delivery_dates}) THEN NULL ELSE TRY_CAST(s.{qi(source_column)} AS TIMESTAMP) END AS {qi(source_column)}")
+                else:
+                    order_outputs.append(f"s.{qi(source_column)} AS {qi(source_column)}")
+            order_outputs.append(f"CAST(({invalid}) AS INTEGER) AS has_invalid_delivery_timestamps")
+            _replace_olist_source_table(
+                con, logical_name, clean_tables, profiles, quality,
+                f"SELECT {', '.join(order_outputs)} FROM {qi(table)} s",
+                reprofile_columns={
+                    *([carrier] if carrier else []), *([delivered] if delivered else []),
+                    "has_invalid_delivery_timestamps",
+                },
+            )
+            continue
+
+        if "payment" in key:
+            payment_value = columns.get("paymentvalue")
+            installments = columns.get("paymentinstallments")
+            payment_type = columns.get("paymenttype")
+            invalid_conditions = []
+            if payment_value:
+                invalid_conditions.append(f"TRY_CAST(s.{qi(payment_value)} AS DOUBLE) <= 0")
+            if installments:
+                invalid_conditions.append(f"TRY_CAST(s.{qi(installments)} AS DOUBLE) < 1")
+            invalid = " OR ".join(f"COALESCE(({condition}), FALSE)" for condition in invalid_conditions) or "FALSE"
+            outputs = []
+            for source_column in columns.values():
+                semantic = norm(source_column)
+                if semantic == "haspaymentanomaly":
+                    continue
+                if payment_value and semantic == "paymentvalue":
+                    outputs.append(f"CASE WHEN TRY_CAST(s.{qi(source_column)} AS DOUBLE) <= 0 THEN NULL ELSE TRY_CAST(s.{qi(source_column)} AS DOUBLE) END AS {qi(source_column)}")
+                elif installments and semantic == "paymentinstallments":
+                    outputs.append(f"CASE WHEN TRY_CAST(s.{qi(source_column)} AS DOUBLE) < 1 THEN NULL ELSE TRY_CAST(s.{qi(source_column)} AS INTEGER) END AS {qi(source_column)}")
+                elif payment_type and semantic == "paymenttype":
+                    value = f"LOWER(TRIM(CAST(s.{qi(source_column)} AS VARCHAR)))"
+                    outputs.append(f"CASE WHEN {value} IN ('', 'not defined', 'not-defined', 'not_defined') THEN 'not_defined' ELSE {value} END AS {qi(source_column)}")
+                else:
+                    outputs.append(f"s.{qi(source_column)} AS {qi(source_column)}")
+            outputs.append(f"CAST(({invalid}) AS INTEGER) AS has_payment_anomaly")
+            _replace_olist_source_table(
+                con, logical_name, clean_tables, profiles, quality,
+                f"SELECT {', '.join(outputs)} FROM {qi(table)} s",
+                reprofile_columns={
+                    *([payment_value] if payment_value else []), *([installments] if installments else []),
+                    *([payment_type] if payment_type else []), "has_payment_anomaly",
+                },
+            )
+            continue
+
+        if "review" in key:
+            review_id = columns.get("reviewid")
+            outputs = []
+            for source_column in columns.values():
+                if norm(source_column) in {"reviewcommenttitle", "reviewcommentmessage"}:
+                    outputs.append(f"REGEXP_REPLACE(COALESCE(CAST(s.{qi(source_column)} AS VARCHAR), ''), '[\\r\\n]+', ' ', 'g') AS {qi(source_column)}")
+                else:
+                    outputs.append(f"s.{qi(source_column)} AS {qi(source_column)}")
+            if review_id:
+                sort_columns = [column for column in columns.values() if column != review_id]
+                preferred = [column for column in sort_columns if norm(column) in {"reviewanswertimestamp", "reviewcreationdate"}]
+                remaining = [column for column in sort_columns if column not in preferred]
+                order_by = ", ".join(
+                    [*(f"TRY_CAST({qi(column)} AS TIMESTAMP) DESC NULLS LAST" for column in preferred),
+                     *(f"CAST({qi(column)} AS VARCHAR) ASC NULLS LAST" for column in remaining)]
+                ) or qi(review_id)
+                query = f"SELECT {', '.join(outputs)} FROM {qi(table)} s QUALIFY ROW_NUMBER() OVER (PARTITION BY s.{qi(review_id)} ORDER BY {order_by}) = 1"
+            else:
+                query = f"SELECT {', '.join(outputs)} FROM {qi(table)} s"
+            _replace_olist_source_table(
+                con, logical_name, clean_tables, profiles, quality, query,
+                deduplicated_rows=bool(review_id), reprofile_columns=set(columns.values()),
+            )
+            continue
+
+        if "customer" in key:
+            postal = columns.get("customerzipcodeprefix")
+            if postal:
+                projections[projection_by_name["customerzipcodeprefix"]] = f"{_zip_prefix_expression(postal)} AS {qi(postal)}"
+                _replace_olist_source_table(
+                    con, logical_name, clean_tables, profiles, quality,
+                    f"SELECT {', '.join(projections)} FROM {qi(table)} s",
+                    reprofile_columns={postal},
+                )
 
 
 def _top20_category_gmv_share(pareto: Any) -> float | None:
@@ -213,6 +609,7 @@ class OlistPlugin:
         metric_verification: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run full Olist analysis - extracted from build_olist_analysis."""
+        normalize_olist_source_tables(con, clean_tables, profiles, quality)
         orders = find_table(clean_tables, profiles, {"order_id", "order_purchase_timestamp"}, ("order",))
         if not orders:
             return self._empty_result()
@@ -241,6 +638,7 @@ class OlistPlugin:
         fields = [f"CAST(o.{qi(oid)} AS VARCHAR) AS order_id",
                   f"CAST(o.{qi(cid)} AS VARCHAR) AS customer_id" if cid else "NULL::VARCHAR AS customer_id",
                   cast_order(status, "order_status", "VARCHAR"),
+                  f"CAST(CASE WHEN LOWER(TRIM(COALESCE(CAST(o.{qi(status)} AS VARCHAR), ''))) NOT IN ('canceled','cancelled','unavailable') THEN 1 ELSE 0 END AS INTEGER) AS is_eligible_order" if status else "1::INTEGER AS is_eligible_order",
                   cast_order(purchase, "order_purchase_timestamp"),
                   cast_order(field(orders, "order_approved_at"), "order_approved_at"),
                   cast_order(field(orders, "order_delivered_carrier_date"), "order_delivered_carrier_date"),
@@ -352,23 +750,26 @@ class OlistPlugin:
         else:
             ctes.append("customers_dim AS (SELECT NULL::VARCHAR customer_id,NULL::VARCHAR customer_unique_id,NULL::VARCHAR customer_city,NULL::VARCHAR customer_state,NULL::VARCHAR customer_zip_code_prefix WHERE FALSE)")
 
-        select = ["o.order_id", "o.customer_id", "c.customer_unique_id", "o.order_status", "o.order_purchase_timestamp", "o.order_approved_at", "o.order_delivered_carrier_date", "o.order_delivered_customer_date", "o.order_estimated_delivery_date", "c.customer_city", "c.customer_state", "c.customer_zip_code_prefix", "i.item_count", "i.gmv", "i.freight_value", "i.product_categories", "i.seller_states", "p.payment_value", "p.payment_methods", "r.average_review_score", "r.review_count",
-                  "date_diff('day',CAST(o.order_purchase_timestamp AS DATE),CAST(o.order_delivered_customer_date AS DATE)) delivery_days",
-                  "date_diff('day',CAST(o.order_estimated_delivery_date AS DATE),CAST(o.order_delivered_customer_date AS DATE)) delivery_delay_days",
-                  "CASE WHEN o.order_delivered_customer_date IS NOT NULL AND o.order_estimated_delivery_date IS NOT NULL THEN CAST(o.order_delivered_customer_date>o.order_estimated_delivery_date AS INTEGER) ELSE NULL END sla_breach"]
+        select = ["o.order_id", "o.customer_id", "c.customer_unique_id", "o.order_status", "o.is_eligible_order", "o.order_purchase_timestamp", "o.order_approved_at", "o.order_delivered_carrier_date", "o.order_delivered_customer_date", "o.order_estimated_delivery_date", "c.customer_city", "c.customer_state", "c.customer_zip_code_prefix", "COALESCE(i.item_count, 0)::BIGINT AS item_count", "CASE WHEN i.item_count IS NULL THEN 0 ELSE i.gmv END::DOUBLE AS gmv", "CASE WHEN i.item_count IS NULL THEN 0 ELSE i.freight_value END::DOUBLE AS freight_value", "COALESCE(NULLIF(TRIM(i.product_categories), ''), 'uncategorized') AS product_categories", "COALESCE(NULLIF(TRIM(i.seller_states), ''), 'unknown') AS seller_states", "p.payment_value", "COALESCE(NULLIF(TRIM(p.payment_methods), ''), 'unknown') AS payment_methods", "r.average_review_score", "COALESCE(r.review_count, 0)::BIGINT AS review_count",
+                  "CAST(CASE WHEN LOWER(TRIM(COALESCE(o.order_status, ''))) = 'delivered' THEN 1 ELSE 0 END AS INTEGER) AS is_delivered",
+                  "CAST(CASE WHEN COALESCE(r.review_count, 0) > 0 THEN 1 ELSE 0 END AS INTEGER) AS has_review",
+                  "CASE WHEN o.order_delivered_customer_date IS NOT NULL THEN date_diff('day',CAST(o.order_purchase_timestamp AS DATE),CAST(o.order_delivered_customer_date AS DATE)) ELSE NULL END AS delivery_days",
+                  "CASE WHEN o.order_delivered_customer_date IS NOT NULL AND o.order_estimated_delivery_date IS NOT NULL THEN date_diff('day',CAST(o.order_estimated_delivery_date AS DATE),CAST(o.order_delivered_customer_date AS DATE)) ELSE NULL END AS delivery_delay_days",
+                  "CASE WHEN LOWER(TRIM(COALESCE(o.order_status, ''))) = 'delivered' AND o.order_delivered_customer_date IS NOT NULL AND o.order_estimated_delivery_date IS NOT NULL THEN CAST(o.order_delivered_customer_date>o.order_estimated_delivery_date AS INTEGER) ELSE NULL END AS sla_breach"]
 
         analytics_columns = [
-            "order_id", "customer_id", "customer_unique_id", "order_status",
+            "order_id", "customer_id", "customer_unique_id", "order_status", "is_eligible_order",
             "order_purchase_timestamp", "order_approved_at", "order_delivered_carrier_date",
             "order_delivered_customer_date", "order_estimated_delivery_date", "customer_city",
             "customer_state", "customer_zip_code_prefix", "item_count", "gmv", "freight_value",
             "product_categories", "seller_states", "payment_value", "payment_methods",
-            "average_review_score", "review_count", "delivery_days", "delivery_delay_days", "sla_breach",
+            "average_review_score", "review_count", "is_delivered", "has_review", "delivery_days", "delivery_delay_days", "sla_breach",
         ]
 
         ctes.append("order_analytics AS (SELECT " + ", ".join(select) + " FROM orders_base o LEFT JOIN customers_dim c ON o.customer_id=c.customer_id LEFT JOIN items_by_order i ON o.order_id=i.order_id LEFT JOIN payments_by_order p ON o.order_id=p.order_id LEFT JOIN reviews_by_order r ON o.order_id=r.order_id)")
         projection = ", ".join(qi(column) for column in analytics_columns)
         con.execute("CREATE OR REPLACE TEMP TABLE _olist_order_analytics AS WITH " + ", ".join(ctes) + f" SELECT {projection} FROM order_analytics")
+        con.execute("CREATE OR REPLACE TEMP TABLE _olist_eligible_order_analytics AS SELECT * FROM _olist_order_analytics WHERE is_eligible_order = 1")
 
         # Write reproducible SQL
         (run_dir / "olist_order_analytics.sql").write_text(
@@ -376,14 +777,17 @@ class OlistPlugin:
             "-- named below in the same DuckDB session. Child tables are aggregated to one row per\n"
             "-- order before joining, preventing item/payment/review fan-out.\n"
             "CREATE OR REPLACE VIEW olist_order_analytics AS WITH " + ",\n".join(ctes)
-            + f"\nSELECT {projection} FROM order_analytics;\n",
+            + f"\nSELECT {projection} FROM order_analytics WHERE is_eligible_order = 1;\n",
             encoding="utf-8",
         )
 
-        # Export final analytics CSV
+        # Preserve the full lifecycle for audit while the canonical analytical CSV is eligible-order scoped.
+        all_orders = run_dir / "master_orders_all.csv"
+        all_orders_path = "'" + str(all_orders).replace("'", "''") + "'"
+        con.execute(f"COPY (SELECT {projection} FROM _olist_order_analytics ORDER BY order_id) TO {all_orders_path} (HEADER, DELIMITER ',')")
         master = run_dir / "final_analytics_dataset.csv"
         master_path = "'" + str(master).replace("'", "''") + "'"
-        con.execute(f"COPY (SELECT {projection} FROM _olist_order_analytics ORDER BY order_id) TO {master_path} (HEADER, DELIMITER ',')")
+        con.execute(f"COPY (SELECT {projection} FROM _olist_eligible_order_analytics ORDER BY order_id) TO {master_path} (HEADER, DELIMITER ',')")
 
         # Core KPIs
         row = con.execute("SELECT COUNT(*),COUNT(*) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(gmv),COUNT(*) FILTER(WHERE gmv>0),AVG(delivery_days) FILTER(WHERE delivery_days IS NOT NULL),COUNT(*) FILTER(WHERE sla_breach IS NOT NULL),SUM(sla_breach) FROM _olist_order_analytics").fetchone()

@@ -16,6 +16,7 @@ import remarkGfm from "remark-gfm";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { Badge, Button, Card, ProgressBar } from "./components/ui";
 import { api, apiUrl } from "./services/api";
+import { resolveRunMarkdownImageUrl } from "./services/markdown";
 import { fmtExact } from "./dashboard/engine";
 
 export function uploadTimeoutMs(totalBytes: number): number {
@@ -3986,7 +3987,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         </div>
       ) : (
         /\.(md|markdown)$/i.test(file.name)
-          ? <div className="markdown-preview"><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{data?.text || text || "This file is empty."}</ReactMarkdown></div></div>
+          ? <div className="markdown-preview"><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ img: ({ src, alt }) => <img src={resolveRunMarkdownImageUrl(run.run_id, src)} alt={alt || ""} loading="lazy" /> }}>{data?.text || text || "This file is empty."}</ReactMarkdown></div></div>
           : <pre className="text-preview">{data?.text || text || "This file is empty."}</pre>
       )}
     </section>

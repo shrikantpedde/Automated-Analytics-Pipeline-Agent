@@ -165,7 +165,7 @@ _PII_STRONG_NAME = re.compile(
     r"|(?:^|_)(?:customer|cust|client|person|employee|patient|student|user|member)_?(?:unique_)?id(?:_|$)"
     r"|(?:^|_)address(?:_line_?\d?|_1|_2)?$|^address(?:_|$)"
 )
-_MACRO_GEOGRAPHY_COLUMNS = {"customer_city", "geolocation_city"}
+_MACRO_GEOGRAPHY_COLUMNS = {"customer_city", "seller_city", "geolocation_city"}
 # Descriptors of a PII-ish word are not PII themselves (address_type, email_domain, phone_flag ...).
 _PII_NAME_EXEMPT = re.compile(r"(?:_type|_flag|_count|_status|_category|_domain|_valid|_verified|_present|_length|_hash|_masked|_kind)$")
 _PHONE_STRICT = re.compile(r"^\s*(?:(?:\+\d{1,3}[ .-]?)?(?:\(?\d{2,4}\)?[ .-]?)\d{3,4}[ .-]?\d{3,4}|\+?\d{1,3}[ .-]?\d{5}[ .-]?\d{5})\s*$")
@@ -278,6 +278,90 @@ def mask_pii_value(value: object, salt: str) -> object:
     return f"sha256:{digest[:16]}"
 
 
+_OLIST_ORDER_TIMESTAMPS = (
+    "order_purchase_timestamp", "order_approved_at", "order_delivered_carrier_date",
+    "order_delivered_customer_date", "order_estimated_delivery_date",
+)
+_OLIST_SOURCE_TIMESTAMPS = _OLIST_ORDER_TIMESTAMPS + (
+    "review_creation_date", "review_answer_timestamp",
+)
+_OLIST_INTEGER_COLUMNS = (
+    "item_count", "review_count", "delivery_days", "delivery_delay_days", "sla_breach",
+    "is_eligible_order", "is_delivered", "has_review",
+)
+_OLIST_CURRENCY_COLUMNS = {
+    "gmv", "freight_value", "payment_value", "historical_clv_proxy", "price", "unit_price",
+}
+
+
+def _is_customer_identity_column(column: object) -> bool:
+    name = snake_case(column).casefold()
+    return bool(re.fullmatch(r"customer(?:_unique)?_(?:id|key)", name)) or name == "customer_key"
+
+
+def _hash_customer_identity(value: object, salt: str) -> object:
+    if value is None or pd.isna(value) or str(value).strip() == "":
+        return ""
+    text = str(value)
+    if text.startswith("sha256:"):
+        return text
+    return "sha256:" + hashlib.sha256((salt + text).encode("utf-8")).hexdigest()
+
+
+def _read_governed_csv(path: Path) -> pd.DataFrame:
+    """Read CSVs while retaining identifier-like ZIP prefixes as strings."""
+    header = pd.read_csv(path, encoding="utf-8", nrows=0)
+    zip_columns = {
+        str(column): "string" for column in header.columns
+        if re.search(r"(?:^|_)(?:zip|postal|pin)(?:_code)?(?:_code)?(?:_prefix)?$", snake_case(column), re.I)
+        or "zipcodeprefix" in snake_case(column).replace("_", "").casefold()
+    }
+    return pd.read_csv(path, encoding="utf-8", low_memory=False, dtype=zip_columns or None)
+
+
+def _normalize_olist_export(frame: pd.DataFrame, *, analytics_scope: bool = False) -> pd.DataFrame:
+    """Apply the Olist CSV contract after CSV inference and before CSV/Parquet writes."""
+    out = frame.copy(deep=True)
+    for column in out.columns:
+        name = snake_case(column).casefold()
+        if "zipcodeprefix" in name.replace("_", "") or re.search(r"(?:^|_)(?:zip|postal|pin)(?:_code)?(?:_code)?(?:_prefix)?$", name):
+            values = out[column].astype("string").str.strip()
+            out[column] = values.map(
+                lambda value: value.zfill(5) if value is not pd.NA and re.fullmatch(r"\d{1,5}", str(value)) else value
+            ).astype("string")
+        if name in _OLIST_CURRENCY_COLUMNS:
+            out[column] = pd.to_numeric(out[column], errors="coerce").round(2)
+
+    for column in _OLIST_SOURCE_TIMESTAMPS:
+        if column not in out.columns:
+            continue
+        parsed = pd.to_datetime(out[column], errors="coerce", utc=True)
+        formatted = pd.Series("", index=out.index, dtype="string")
+        valid = parsed.notna()
+        if valid.any():
+            formatted.loc[valid] = parsed.loc[valid].dt.tz_convert(None).dt.strftime("%Y-%m-%d %H:%M:%S")
+        out[column] = formatted
+
+    if not analytics_scope:
+        return out
+
+    for column in _OLIST_INTEGER_COLUMNS:
+        if column not in out.columns:
+            continue
+        values = pd.to_numeric(out[column], errors="coerce")
+        if column in {"item_count", "review_count", "is_eligible_order", "is_delivered", "has_review"}:
+            values = values.fillna(0)
+        out[column] = values.round(0).astype("Int64")
+
+    for column in ("product_categories",):
+        if column in out.columns:
+            out[column] = out[column].astype("string").str.strip().replace("", pd.NA).fillna("uncategorized")
+    for column in ("seller_states", "payment_methods"):
+        if column in out.columns:
+            out[column] = out[column].astype("string").str.strip().replace("", pd.NA).fillna("unknown")
+    return out
+
+
 def preserve_raw_baseline(files: Iterable[Path], run_dir: Path) -> dict[str, str]:
     raw_dir = run_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -316,9 +400,10 @@ def apply_governance_outputs(
     raw_checksums = preserve_raw_baseline(input_files, run_dir)
 
     csv_path = run_dir / master_csv
-    frame = pd.read_csv(csv_path, encoding="utf-8", low_memory=False) if csv_path.exists() else pd.DataFrame()
+    frame = _read_governed_csv(csv_path) if csv_path.exists() else pd.DataFrame()
     frame = normalize_headers(frame)
-    frame = enforce_iso_formats(frame)
+    olist_analytics_scope = {"order_id", "order_status"}.issubset(frame.columns) and "is_eligible_order" in frame.columns
+    frame = _normalize_olist_export(frame, analytics_scope=olist_analytics_scope) if olist_analytics_scope else enforce_iso_formats(frame)
     frame = frame.loc[:, [column for column in frame.columns if not is_internal_column(str(column))]]
 
     pii_columns = detect_pii_columns(frame)
@@ -333,6 +418,11 @@ def apply_governance_outputs(
             return ""
         return mask_pii_value(value if isinstance(value, str) else str(value), s)
 
+    def _mask_column(value: object, column: object, s: str = salt) -> object:
+        if _is_customer_identity_column(column):
+            return _hash_customer_identity(value, s)
+        return _mask_any(value, s)
+
     scrub_cols = {item["column"] for item in pii_report if item["kind"] in {"email-in-text", "phone-in-text"}}
 
     def _scrub_any(value: object, s: str = salt) -> object:
@@ -341,7 +431,9 @@ def apply_governance_outputs(
         return _scrub_text(value if isinstance(value, str) else str(value), s)
 
     for column in pii_columns:
-        masked[column] = masked[column].map(_scrub_any if column in scrub_cols else _mask_any)
+        masked[column] = masked[column].map(
+            _scrub_any if column in scrub_cols else lambda value, col=column: _mask_column(value, col)
+        )
 
     if not masked.empty:
         # Atomic replace: never truncate the only copy of the master export before the new one is on disk.
@@ -366,9 +458,14 @@ def apply_governance_outputs(
             raise RuntimeError("Could not write privacy-masked master_analytics.parquet") from exc
 
     # Apply the same protection to canonical table exports that may contain PII.
+    retained_general_geography: set[str] = set()
     for export_path in run_dir.glob("cleaned_*.csv"):
         try:
-            export = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", low_memory=False))
+            if export_path.name.casefold().startswith("cleaned_olist_"):
+                export = normalize_headers(_read_governed_csv(export_path))
+                export = _normalize_olist_export(export)
+            else:
+                export = enforce_iso_formats(_read_governed_csv(export_path))
         except Exception:
             continue
         protected = export.copy(deep=True)
@@ -380,10 +477,47 @@ def apply_governance_outputs(
                 if non_null and parsed.notna().sum() / non_null >= 0.95:
                     protected[column] = parsed
         export_report = pii_column_report(protected)
+        for column in protected.columns:
+            if _is_customer_identity_column(column) and not any(item["column"] == column for item in export_report):
+                export_report.append({"column": str(column), "detection": "column-name", "kind": "identity-key"})
         export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
         for column in [item["column"] for item in export_report]:
             if column in protected.columns:
-                protected[column] = protected[column].map(_scrub_any if column in export_scrub else _mask_any)
+                protected[column] = protected[column].map(
+                    _scrub_any if column in export_scrub else lambda value, col=column: _mask_column(value, col)
+                )
+                if column not in pii_columns:
+                    pii_columns.append(column)
+        if export_path.name.casefold() == "cleaned_olist_sellers_dataset.csv" and "seller_city" in protected.columns:
+            retained_general_geography.add("seller_city")
+        protected.to_csv(export_path, index=False, encoding="utf-8")
+
+    # Olist-specific companion exports share the same salt and canonical type/rounding rules.
+    for export_name, analytics_scope in (
+        ("final_analytics_dataset.csv", True),
+        ("master_orders_all.csv", True),
+        ("customer_rfm.csv", False),
+    ):
+        export_path = run_dir / export_name
+        if not export_path.is_file():
+            continue
+        export = normalize_headers(_read_governed_csv(export_path))
+        export = (
+            _normalize_olist_export(export, analytics_scope=analytics_scope)
+            if analytics_scope else _normalize_olist_export(enforce_iso_formats(export))
+        )
+        protected = export.copy(deep=True)
+        export_report = pii_column_report(protected)
+        for column in protected.columns:
+            if _is_customer_identity_column(column) and not any(item["column"] == column for item in export_report):
+                export_report.append({"column": str(column), "detection": "column-name", "kind": "identity-key"})
+        scrub_columns = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+        for item in export_report:
+            column = item["column"]
+            if column in protected.columns:
+                protected[column] = protected[column].map(
+                    _scrub_any if column in scrub_columns else lambda value, col=column: _mask_column(value, col)
+                )
                 if column not in pii_columns:
                     pii_columns.append(column)
         protected.to_csv(export_path, index=False, encoding="utf-8")
@@ -398,6 +532,10 @@ def apply_governance_outputs(
         {"column": column, "detection": "column-name", "kind": "identifier-retained-unmasked",
          "action": "retained_unmasked", "business_rule": "Identifier retained unmasked for joins/analysis; treat as personal data and confirm lawful basis before sharing"}
         for column in retained_unmasked_ids
+    ] + [
+        {"column": column, "detection": "column-name", "kind": "general-geography",
+         "action": "retained_general_geography", "business_rule": "City retained as a general geographic descriptor; it was not hashed or masked"}
+        for column in sorted(retained_general_geography)
     ]
     pii_audit = pd.DataFrame(audit_rows, columns=["column", "detection", "kind", "action", "business_rule"])
     privacy_path = run_dir / "Privacy_&_PII_Audit.csv"
@@ -413,11 +551,12 @@ def apply_governance_outputs(
         # Deprecated field is empty: these identifiers are explicitly not pseudonymized.
         "pseudonymous_id_columns": [],
         "privacy_actions": {
-            **{str(column): "masked_or_hashed" for column in pii_columns},
+            **{str(column): "sha256_hashed" if _is_customer_identity_column(column) else "masked_or_hashed" for column in pii_columns},
             **{str(column): "retained_unmasked" for column in retained_unmasked_ids},
+            **{str(column): "retained_general_geography" for column in retained_general_geography},
         },
         "retained_unmasked_columns": retained_unmasked_ids,
-        "masking": {"method": "sha256-salted-truncated", "applies_to": pii_columns, "salt_source": salt_source},
+        "masking": {"method": "field-specific salted masking; identity keys use SHA-256", "applies_to": pii_columns, "salt_source": salt_source},
         "raw_baseline_directory": "raw/",
         "row_count": int(len(frame)),
         "column_count": int(len(frame.columns)),
