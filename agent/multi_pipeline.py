@@ -14,8 +14,10 @@ import shutil
 import tempfile
 import time
 import uuid
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 from xml.sax.saxutils import escape
@@ -40,6 +42,7 @@ from .relational_analytics import infer_currency_metadata, run_hive_analytics
 from .report_styling import pdf_report as styled_pdf_report, docx_report as styled_docx_report
 from .sql_utils import qi, ql, extract_currency_symbol
 from .domains import detect_domain, DOMAIN_PLUGINS, register_plugin
+from .analysis_ready import prepare_master_analytics_for_eda
 from src.cleaning import (
     detect_iqr_outliers, is_date_like_column, validate_schema_profiles,
     write_timestamp_flags,
@@ -789,7 +792,9 @@ def analyze_joined_business_metrics(
         values = query_one(
             "category performance",
             f"SELECT COUNT(*) FROM (SELECT CAST({category_col} AS VARCHAR) AS label "
-            f"FROM {qi(table)} WHERE {category_col} IS NOT NULL{merchandise_filter} GROUP BY 1) categories",
+            f"FROM {qi(table)} WHERE {category_col} IS NOT NULL "
+            f"AND LOWER(TRIM(CAST({category_col} AS VARCHAR))) NOT IN ('uncategorized', 'unknown'){merchandise_filter} "
+            "GROUP BY 1) categories",
         )
         if values and int(values[0] or 0) > 1:
             category_rows = con.execute(
@@ -3201,7 +3206,7 @@ if __name__ == "__main__":
 
 
 def _full_population_quantiles(con: Any, table: str, column: str) -> tuple[float, float, float]:
-    """Calculate exact continuous quartiles over every valid row in DuckDB."""
+    """Calculate exact continuous quartiles over every valid value in DuckDB."""
     ref = qi(column)
     type_row = con.execute(f"DESCRIBE SELECT {ref} FROM {qi(table)}").fetchone()
     value_expr = ref if type_row and _numeric_type(str(type_row[1])) else f"TRY_CAST({ref} AS DOUBLE)"
@@ -3215,8 +3220,8 @@ def _full_population_quantiles(con: Any, table: str, column: str) -> tuple[float
     return tuple(float(value) for value in values)  # type: ignore[return-value]
 
 
-def _reservoir_numeric_sample(con: Any, table: str, column: str, sample_rows: int = 10_000):
-    """Return a deterministic reservoir sample for plotting, never for statistics."""
+def _reservoir_numeric_sample(con: Any, table: str, column: str, sample_rows: int = 10_000) -> pd.DataFrame:
+    """Return a deterministic sample for callers that need a standalone numeric preview."""
     ref = qi(column)
     type_row = con.execute(f"DESCRIBE SELECT {ref} FROM {qi(table)}").fetchone()
     value_expr = ref if type_row and _numeric_type(str(type_row[1])) else f"TRY_CAST({ref} AS DOUBLE)"
@@ -3225,6 +3230,30 @@ def _reservoir_numeric_sample(con: Any, table: str, column: str, sample_rows: in
         f"FROM {qi(table)} WHERE {value_expr} IS NOT NULL AND isfinite(CAST({value_expr} AS DOUBLE))) valid "
         f"USING SAMPLE {int(sample_rows)} ROWS (reservoir, 42)"
     ).fetchdf()
+
+
+def _render_numeric_distribution(spec: dict[str, Any]) -> bytes:
+    """Render an isolated histogram in a worker process; Matplotlib state stays local."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axis = plt.subplots(figsize=(8, 4.5))
+    axis.hist(spec["sample"], bins=30, color="#B0B0B0", edgecolor="white", linewidth=0.35)
+    median = float(spec["median"])
+    axis.axvline(median, color="#1B365D", linewidth=1.6, label=f"Median {median:,.2f}")
+    axis.set_title(f"{spec['name']} distribution · median {median:,.2f}, IQR {float(spec['q3']) - float(spec['q1']):,.2f}")
+    axis.set_xlabel(spec["name"])
+    axis.set_ylabel("Rows")
+    axis.grid(axis="y", alpha=0.15, linewidth=0.5)
+    axis.spines["top"].set_visible(False)
+    axis.spines["right"].set_visible(False)
+    axis.legend(frameon=False)
+    fig.tight_layout()
+    buffer = BytesIO()
+    fig.savefig(buffer, format="png", dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    return buffer.getvalue()
 
 
 def make_charts_pdf(
@@ -3237,6 +3266,7 @@ def make_charts_pdf(
     business_analysis: dict[str, Any] | None = None,
     correlation_analysis: dict[str, Any] | None = None,
     canonical_metric_value: float | None = None,
+    analysis_table: str | None = None,
 ) -> list[str]:
     import matplotlib
     matplotlib.use("Agg")
@@ -3245,6 +3275,67 @@ def make_charts_pdf(
 
     chart_count = 0
     preview_images: list[str] = []
+    chart_table = analysis_table or clean_tables[fact_name]
+    chart_columns = columns_for(con, chart_table)
+    pii_columns = {
+        str(column.get("name", ""))
+        for profile in table_profiles.values()
+        for column in profile.get("columns", [])
+        if column.get("pii_redacted")
+    }
+    normalized_chart_names = {re.sub(r"[^a-z0-9]", "", str(col["name"]).casefold()): str(col["name"]) for col in chart_columns}
+    numeric_candidates: list[str] = []
+    for column in chart_columns:
+        name, typ = str(column["name"]), str(column["type"]).upper()
+        normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+        if (
+            not any(token in typ for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL"))
+            or is_internal_column(name) or is_pii_column_name(name) or name in pii_columns
+            or is_date_like_column(name)
+            or normalized.endswith(("missingflag", "outlierflag", "rawaudit"))
+        ):
+            continue
+        if normalized.endswith("analysis"):
+            numeric_candidates.append(name)
+            continue
+        if normalized_chart_names.get(normalized + "analysis"):
+            continue  # use the winsorized companion for statistical charts
+        numeric_candidates.append(name)
+
+    # Read one stable reservoir for all candidate measures and exact full-population
+    # quartiles in one DuckDB query, rather than scanning the source twice per column.
+    numeric_candidates = numeric_candidates[:24]
+    sample_indexes = {name: index for index, name in enumerate(numeric_candidates)}
+    row_count = int(con.execute(f"SELECT COUNT(*) FROM {qi(chart_table)}").fetchone()[0] or 0)
+    numeric_specs: list[dict[str, Any]] = []
+    if numeric_candidates:
+        aliases = [f"__sample_{index}" for index in range(len(numeric_candidates))]
+        sample_query = "SELECT " + ", ".join(
+            f"TRY_CAST({qi(name)} AS DOUBLE) AS {qi(alias)}" for name, alias in zip(numeric_candidates, aliases)
+        ) + f" FROM {qi(chart_table)} USING SAMPLE 10000 ROWS (reservoir, 42)"
+        sample_frame = con.execute(sample_query).fetchdf()
+        numeric_candidates = [
+            name for index, name in enumerate(numeric_candidates)
+            if not sample_frame.empty and sample_frame.iloc[:, index].notna().any()
+            and classify_column_role(name, sample_frame.iloc[:, index].dropna().head(500).tolist(), str(next(col["type"] for col in chart_columns if col["name"] == name))) != "identifier"
+        ][:8]
+        if numeric_candidates:
+            quantiles: list[str] = []
+            for index, name in enumerate(numeric_candidates):
+                value = f"TRY_CAST({qi(name)} AS DOUBLE)"
+                finite = f"{value} IS NOT NULL AND isfinite({value})"
+                quantiles.extend(
+                    f"quantile_cont({value}, {quantile}) FILTER (WHERE {finite})"
+                    for quantile in (0.25, 0.5, 0.75)
+                )
+            quantile_row = con.execute(f"SELECT {', '.join(quantiles)} FROM {qi(chart_table)}").fetchone() or ()
+            for index, name in enumerate(numeric_candidates):
+                sample_column = f"__sample_{sample_indexes[name]}"
+                values = sample_frame[sample_column].dropna().tolist() if sample_column in sample_frame else []
+                q1, median, q3 = quantile_row[index * 3:index * 3 + 3]
+                if values and q1 is not None and median is not None and q3 is not None:
+                    numeric_specs.append({"name": name, "sample": values, "q1": float(q1), "median": float(median), "q3": float(q3)})
+
     with PdfPages(path) as pdf:
         def save_page(fig: Any) -> None:
             """Save the chart to the full PDF and retain a few compact report previews."""
@@ -3254,62 +3345,43 @@ def make_charts_pdf(
                 fig.savefig(preview, dpi=130, bbox_inches="tight")
                 preview_images.append(str(preview))
 
-        for table_name, table in clean_tables.items():
-            for column in table_profiles[table_name]["columns"]:
-                typ = column["type"].upper()
-                if column.get("pii_redacted") or is_internal_column(str(column.get("name", ""))):
-                    continue
-                if not any(
-                    token in typ
-                    for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL")
-                ):
-                    continue
-
-                col_ref = '"' + column['name'].replace('"', '""') + '"'
-                frame = _reservoir_numeric_sample(con, table, str(column["name"]))
-                if frame.empty:
-                    continue
-                if classify_column_role(str(column["name"]), frame["value"].tolist(), typ) == "identifier":
-                    continue
-
-                fig, axis = plt.subplots(figsize=(8, 4.5))
-                axis.hist(frame["value"], bins=30, color="#B0B0B0", edgecolor="white", linewidth=0.35)
-                q1_value, median_value, q3_value = _full_population_quantiles(con, table, str(column["name"]))
-                iqr_value = float(q3_value) - float(q1_value)
-                median_value = float(median_value)
-                axis.axvline(median_value, color="#1B365D", linewidth=1.6, label=f"Median {median_value:,.2f}")
-                axis.set_title(f"{column['name']} distribution · median {median_value:,.2f}, IQR {iqr_value:,.2f}")
-                axis.set_xlabel(column["name"])
-                axis.set_ylabel("Rows")
-                axis.grid(axis="y", alpha=0.15, linewidth=0.5)
-                axis.spines["top"].set_visible(False)
-                axis.spines["right"].set_visible(False)
-                axis.legend(frameon=False)
-                fig.tight_layout()
-                save_page(fig)
-                plt.close(fig)
-                chart_count += 1
-
-                if chart_count >= 8:
-                    break
-            if chart_count >= 8:
-                break
+        workers = min(4, len(numeric_specs), os.cpu_count() or 1)
+        if len(numeric_specs) >= 4 and row_count >= 50_000 and workers >= 2:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                rendered = list(pool.map(_render_numeric_distribution, numeric_specs))
+        else:
+            rendered = [_render_numeric_distribution(spec) for spec in numeric_specs]
+        for png_bytes in rendered:
+            fig, axis = plt.subplots(figsize=(8, 4.5))
+            axis.imshow(plt.imread(BytesIO(png_bytes)))
+            axis.axis("off")
+            save_page(fig)
+            plt.close(fig)
+            chart_count += 1
 
         # Add category driver charts using SUM(primary_metric) on high-signal low/medium-cardinality dimensions (2..50 distinct).
-        fact_cols = table_profiles[fact_name]["columns"]
+        fact_cols = chart_columns
+        analytical_companions = {
+            re.sub(r"[^a-z0-9]", "", str(column["name"]).casefold())[:-8]: str(column["name"])
+            for column in fact_cols
+            if re.sub(r"[^a-z0-9]", "", str(column["name"]).casefold()).endswith("analysis")
+        }
         primary_metric_col = next(
             (
                 str(c["name"])
                 for c in fact_cols
                 if not is_internal_column(str(c.get("name", "")))
+                and not is_pii_column_name(str(c.get("name", "")))
                 and any(t in str(c.get("type", "")).upper() for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL"))
                 and any(k in str(c["name"]).lower() for k in ("revenue", "sales", "amount", "gmv", "total", "profit", "mrr", "arr", "value"))
+                and re.sub(r"[^a-z0-9]", "", str(c["name"]).casefold()).endswith("analysis")
             ),
             next(
                 (
-                    str(c["name"])
+                    analytical_companions.get(re.sub(r"[^a-z0-9]", "", str(c["name"]).casefold()), str(c["name"]))
                     for c in fact_cols
                     if not is_internal_column(str(c.get("name", "")))
+                    and not is_pii_column_name(str(c.get("name", "")))
                     and any(t in str(c.get("type", "")).upper() for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL"))
                     and classify_column_role(str(c["name"]), dtype=str(c.get("type", ""))) != "identifier"
                 ),
@@ -3319,39 +3391,32 @@ def make_charts_pdf(
         if chart_count < 10:
             for column in fact_cols:
                 cname = str(column["name"])
-                if "VARCHAR" not in column["type"].upper() or column.get("pii_redacted") or is_internal_column(cname):
+                if "VARCHAR" not in column["type"].upper() or cname in pii_columns or is_pii_column_name(cname) or is_internal_column(cname):
                     continue  # category charts print raw labels; PII must never be charted
                 col_ref = '"' + cname.replace('"', '""') + '"'
-                nu_row = con.execute(f"SELECT COUNT(DISTINCT {col_ref}) FROM {qi(clean_tables[fact_name])} WHERE {col_ref} IS NOT NULL").fetchone()
-                nu = int(nu_row[0] or 0) if nu_row else 0
-                if nu < 2 or nu > 50:
+                if primary_metric_col:
+                    m_ref = qi(primary_metric_col)
+                    aggregate = con.execute(
+                        f"SELECT CAST({col_ref} AS VARCHAR) AS label, SUM(TRY_CAST({m_ref} AS DOUBLE)) AS val "
+                        f"FROM {qi(chart_table)} WHERE {col_ref} IS NOT NULL AND TRIM(CAST({col_ref} AS VARCHAR)) <> '' "
+                        f"AND TRY_CAST({m_ref} AS DOUBLE) IS NOT NULL "
+                        f"GROUP BY 1 ORDER BY val DESC NULLS LAST LIMIT 51"
+                    ).fetchdf()
+                    title_prefix = f"Top {cname} by {primary_metric_col}"
+                else:
+                    aggregate = con.execute(
+                        f"SELECT CAST({col_ref} AS VARCHAR) AS label, COUNT(*) AS val "
+                        f"FROM {qi(chart_table)} WHERE {col_ref} IS NOT NULL AND TRIM(CAST({col_ref} AS VARCHAR)) <> '' "
+                        f"GROUP BY 1 ORDER BY val DESC NULLS LAST LIMIT 51"
+                    ).fetchdf()
+                    title_prefix = f"Top values by row count · {cname}"
+                if len(aggregate) < 2 or len(aggregate) > 50:
                     continue
-                sample_vals = [
-                    r[0] for r in con.execute(
-                        f"SELECT DISTINCT {col_ref} FROM {qi(clean_tables[fact_name])} WHERE {col_ref} IS NOT NULL LIMIT 30"
-                    ).fetchall()
-                ]
+                sample_vals = aggregate["label"].tolist()
                 col_role = classify_column_role(cname, sample_vals, str(column["type"]))
                 if col_role in {"identifier", "free_text", "pii", "sensitive", "internal_metadata"}:
                     continue
-                if primary_metric_col:
-                    m_ref = '"' + primary_metric_col.replace('"', '""') + '"'
-                    query = (
-                        f"SELECT CAST({col_ref} AS VARCHAR) AS label, SUM(CAST({m_ref} AS DOUBLE)) AS val "
-                        f"FROM {qi(clean_tables[fact_name])} "
-                        f"WHERE {col_ref} IS NOT NULL AND TRIM(CAST({col_ref} AS VARCHAR)) <> '' AND {m_ref} IS NOT NULL "
-                        f"GROUP BY 1 ORDER BY val DESC LIMIT 10"
-                    )
-                    title_prefix = f"Top {cname} by {primary_metric_col}"
-                else:
-                    query = (
-                        f"SELECT CAST({col_ref} AS VARCHAR) AS label, COUNT(*) AS val "
-                        f"FROM {qi(clean_tables[fact_name])} "
-                        f"WHERE {col_ref} IS NOT NULL AND TRIM(CAST({col_ref} AS VARCHAR)) <> '' "
-                        f"GROUP BY 1 ORDER BY val DESC LIMIT 10"
-                    )
-                    title_prefix = f"Top values by row count · {cname}"
-                frame = con.execute(query).fetchdf()
+                frame = aggregate.head(10)
                 if len(frame) < 2:
                     continue
                 fig, axis = plt.subplots(figsize=(8.5, 4.6))
@@ -4726,14 +4791,7 @@ def run_pipeline(
             # Skip domain plugin for single-table generic mode
             domain_plugin = None
             domain_analysis = {"detected": False, "kpis": {}, "insights": [], "warnings": [], "charts": [], "chart_insights": []}
-            # Compute joined dataset KPIs directly from the single table
-            joined_dataset, joined_kpis = _generic_joined_dataset(
-                con, master_sql, fact_name, profiles[fact_name]["columns"],
-                fact_table=clean_tables[fact_name],
-                metric_definition=quality[fact_name].get("metric_definition"),
-                fact_quality=quality[fact_name], applied_relationships=[],
-            )
-            kpis.update(joined_kpis)
+            joined_dataset = {}
         else:
             # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             # MULTI-TABLE MODE (original logic)
@@ -4973,20 +5031,26 @@ def run_pipeline(
             else:
                 con.execute(f"CREATE OR REPLACE TEMP VIEW {qi(analysis_table)} AS {master_sql}")
 
-            analysis_master_sql = f"SELECT * FROM {qi(analysis_table)}"
 
-            # For generic (non-domain) case, compute joined dataset KPIs
-            # For domain case, use the domain plugin's joined_dataset if available
-            if domain_analysis.get("detected"):
-                joined_dataset = domain_analysis.get("joined_dataset", {})
-            else:
-                joined_dataset, joined_kpis = _generic_joined_dataset(
-                    con, analysis_master_sql, fact_name, columns_for(con, analysis_table),
-                    fact_table=clean_tables[fact_name],
-                    metric_definition=quality[fact_name].get("metric_definition"),
-                    fact_quality=quality[fact_name], applied_relationships=applied_relationships,
-                )
-                kpis.update(joined_kpis)
+        # Prepare every canonical master table only after the single-table or
+        # relational/domain source has been selected. This shared path keeps
+        # single-file uploads and multi-table archives on the same EDA contract.
+        master_preparation = prepare_master_analytics_for_eda(con, analysis_table)
+        analysis_table = str(master_preparation["table"])
+        analysis_statistical_table = str(master_preparation["statistics_table"])
+        write_json(run_dir / "analysis_preparation.json", master_preparation["audit"])
+        analysis_master_sql = f"SELECT * FROM {qi(analysis_table)}"
+
+        if domain_analysis.get("detected"):
+            joined_dataset = domain_analysis.get("joined_dataset", {})
+        else:
+            joined_dataset, joined_kpis = _generic_joined_dataset(
+                con, analysis_master_sql, fact_name, columns_for(con, analysis_table),
+                fact_table=clean_tables[fact_name],
+                metric_definition=quality[fact_name].get("metric_definition"),
+                fact_quality=quality[fact_name], applied_relationships=applied_relationships,
+            )
+            kpis.update(joined_kpis)
 
         # Preserve the legacy per-table export for multi-table runs and
         # non-comma-delimited single-source files. The canonical single-table
@@ -5118,6 +5182,9 @@ def run_pipeline(
         business_analysis = analyze_joined_business_metrics(
             con, analysis_table, columns_for(con, analysis_table)
         )
+        business_chart_analysis = analyze_joined_business_metrics(
+            con, analysis_statistical_table, columns_for(con, analysis_statistical_table)
+        )
         kpis.update(business_analysis.get("kpis", {}))
         kpis.update(domain_analysis.get("kpis", {}))
 
@@ -5201,13 +5268,13 @@ def run_pipeline(
         def quote_identifier_safe(name: str) -> str:
             return '"' + name.replace(chr(34), chr(34)*2) + '"'
         correlation_columns = [
-            column for column in columns_for(con, analysis_table)
+            column for column in columns_for(con, analysis_statistical_table)
             if not key_like(str(column.get("name", "")))
             and not _correlation_identifier_column(str(column.get("name", "")))
             and classify_column_role(str(column.get("name", "")), dtype=str(column.get("type", ""))) != "identifier"
         ]
         correlation_analysis = numeric_correlation_analysis(
-            con, analysis_table, correlation_columns, quote_identifier_safe
+            con, analysis_statistical_table, correlation_columns, quote_identifier_safe
         )
         metric_definition = (quality.get(fact_name) or {}).get("metric_definition") or {}
         derived_metric = metric_definition.get("metric_name")
@@ -6244,9 +6311,10 @@ def run_pipeline(
             clean_tables,
             fact_name,
             extra_charts=domain_analysis.get("charts", []),
-            business_analysis=business_analysis,
+            business_analysis=business_chart_analysis,
             correlation_analysis=correlation_analysis,
             canonical_metric_value=total_reconciliation.get("primary_revenue_value"),
+            analysis_table=analysis_table,
         )
         core_sections = [
             "## 1. Executive Summary & Key KPIs",

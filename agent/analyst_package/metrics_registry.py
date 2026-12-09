@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -83,6 +84,31 @@ def _full_population_metric_value(ctx: Any, metric: str, aggregation: str) -> An
         return connection.execute(f"SELECT {select_expression} FROM {source}{where}").fetchone()[0]
     finally:
         connection.close()
+
+
+def _raw_analysis_metric_value(ctx: Any, metric: str, aggregation: str) -> float | None:
+    """Resolve an uncapped total from the canonical master when audit totals are absent."""
+    frame = getattr(ctx, "dashboard_frame", None)
+    if not isinstance(frame, pd.DataFrame) or metric not in frame.columns:
+        return None
+    values = pd.to_numeric(frame[metric], errors="coerce")
+    status_column = next((
+        str(column) for column in frame.columns
+        if _normalized_name(column) in {"orderstatus", "status"}
+    ), None)
+    if status_column:
+        eligible = ~frame[status_column].astype("string").str.strip().str.casefold().isin(
+            {"canceled", "cancelled", "unavailable"}
+        )
+        values = values.loc[eligible]
+    values = values.loc[values.map(lambda value: pd.notna(value) and math.isfinite(float(value)))]
+    if values.empty:
+        return 0.0
+    if str(aggregation or "sum").casefold() in {"mean", "avg", "average"}:
+        return float(values.mean())
+    if str(aggregation or "sum").casefold() in {"sum", "total"}:
+        return float(values.sum())
+    return None
 
 
 def _full_population_order_count(ctx: Any) -> dict[str, Any] | None:
@@ -283,6 +309,13 @@ def _periods(ctx: Any) -> dict[str, Any]:
     aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum").casefold()
     if source and date and date in ctx.frame.columns:
         import duckdb
+        dashboard_frame = getattr(ctx, "dashboard_frame", None)
+        source_columns = list(getattr(dashboard_frame, "columns", []))
+        metric_analysis_column = next((
+            str(column) for column in source_columns
+            if _normalized_name(column) == _normalized_name(metric) + "analysis"
+        ), None) if metric else None
+        period_metric = metric_analysis_column or metric
         date_column = qi(date)
         if pd.api.types.is_datetime64_any_dtype(ctx.frame[date].dtype):
             date_expr = f"CAST({date_column} AS TIMESTAMP)"
@@ -292,8 +325,11 @@ def _periods(ctx: Any) -> dict[str, Any]:
         unit = grain_units.get(grain.upper(), "month")
         period_expr = f"DATE_TRUNC('{unit}', {date_expr})"
         eligible_rows = _eligibility_filter([str(column) for column in ctx.frame.columns]) or "TRUE"
-        if metric and metric in ctx.frame.columns:
-            metric_expr = _full_metric_expression(ctx, metric)
+        if period_metric and (period_metric in ctx.frame.columns or period_metric in source_columns):
+            metric_expr = (
+                f"TRY_CAST({qi(period_metric)} AS DOUBLE)"
+                if metric_analysis_column else _full_metric_expression(ctx, period_metric)
+            )
             finite = f"{metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))"
             aggregate_fn = "AVG" if aggregation == "mean" else "SUM"
             aggregate_value = f"{aggregate_fn}({metric_expr}) FILTER (WHERE ({eligible_rows}) AND ({finite}))"
@@ -569,6 +605,8 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
     metric = ctx.analysis.fields.metric
     aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum")
     raw_value = totals.get("primary_revenue_value")
+    if raw_value is None:
+        raw_value = _raw_analysis_metric_value(ctx, metric, aggregation)
     if raw_value is None:
         raw_value = next(
             (item.get("value") for item in ctx.analysis.kpis if item.get("key") in {"metric_total", "total_gmv"}),

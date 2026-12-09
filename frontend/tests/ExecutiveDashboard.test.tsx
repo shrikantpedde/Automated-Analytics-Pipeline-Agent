@@ -211,7 +211,7 @@ describe("upload timeout", () => {
 });
 
 describe("run image retry", () => {
-  it("polls transient 202 and 409 responses until the image is ready", async () => {
+  it("polls transient 202 responses after artifacts are ready", async () => {
     vi.useFakeTimers();
     const response = (status: number) => ({
       status,
@@ -220,7 +220,7 @@ describe("run image retry", () => {
     }) as Response;
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response(202))
-      .mockResolvedValueOnce(response(409))
+      .mockResolvedValueOnce(response(202))
       .mockResolvedValueOnce(response(200));
     vi.stubGlobal("fetch", fetchMock);
     const createObjectUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ready-image");
@@ -234,6 +234,29 @@ describe("run image retry", () => {
       createObjectUrl.mockRestore();
       vi.unstubAllGlobals();
       vi.useRealTimers();
+    }
+  });
+
+  it("does not request images before artifacts are ready", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await expect(loadRunImage("/api/runs/pending/images/chart.png", false)).resolves.toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not retry a 409 delivery gate response", async () => {
+    const response = { status: 409, ok: false } as Response;
+    const fetchMock = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await expect(loadRunImage("/api/runs/blocked/images/chart.png")).rejects.toThrow("Image request failed (409)");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

@@ -3681,13 +3681,50 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
 @app.get("/api/runs/{run_id}/dashboard-model")
 def get_dashboard_model(run_id: str) -> JSONResponse:
     """Filter-ready model for the React executive dashboard (cube + governance + bounded drill-down records)."""
+    run_dir = _run_directory(run_id)
+    exports_status = str(_summary(run_dir).get("exports_status") or "pending")
+    signature = _dashboard_model_signature(run_dir)
+    cache_policy = (
+        os.environ.get("DATAPILOT_DASHBOARD_API_MAX_RECORDS", ""),
+        os.environ.get("DATAPILOT_DASHBOARD_MAX_PAYLOAD_MB", ""),
+    )
+    model = _cached_dashboard_model(str(run_dir), exports_status, signature, cache_policy)
+    is_ready = bool(model.get("available")) and exports_status in {"completed", "ready", "partial", "ok"}
+    headers = {"Cache-Control": "private, max-age=60, stale-while-revalidate=180" if is_ready else "no-store"}
+    if is_ready:
+        headers["ETag"] = '"' + hashlib.sha256(repr((exports_status, signature, cache_policy)).encode("utf-8")).hexdigest() + '"'
+    return JSONResponse(_sanitize_public_payload(model), headers=headers)
+
+
+def _dashboard_model_signature(run_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """Version the bounded model cache from its inputs without reading large artifact bodies."""
+    names = (
+        "interactive_dashboard.html", "dashboard_payload.json", "relational_analysis.json",
+        "analyst_package_status.json", "metric_reconciliation_signoff.csv",
+    )
+    signature = []
+    for name in names:
+        try:
+            info = (run_dir / name).stat()
+            signature.append((name, int(info.st_mtime_ns), int(info.st_size)))
+        except OSError:
+            signature.append((name, -1, -1))
+    return tuple(signature)
+
+
+@lru_cache(maxsize=24)
+def _cached_dashboard_model(
+    run_path: str,
+    exports_status: str,
+    signature: tuple[tuple[str, int, int], ...],
+    cache_policy: tuple[str, str],
+) -> dict[str, Any]:
     from .dashboard_model import load_dashboard_model
 
-    run_dir = _run_directory(run_id)
-    model = _sanitize_public_payload(load_dashboard_model(
-        run_dir, exports_status=str(_summary(run_dir).get("exports_status") or "pending")
-    ))
-    return JSONResponse(model, headers={"Cache-Control": "no-store"})
+    # The policy tuple participates in the cache key; the loader reads the same
+    # environment settings when it applies its record and byte limits.
+    _ = signature, cache_policy
+    return load_dashboard_model(Path(run_path), exports_status=exports_status)
 
 
 def _unwrap_chat_answer(value: Any) -> str:
@@ -5229,11 +5266,14 @@ def download_file(run_id: str, filename: str, inline: bool = False) -> FileRespo
             },
         )
 
+    headers = {"Content-Disposition": f'attachment; filename="{target.name}"'}
+    if target.name == "dashboard_payload.json":
+        headers["Cache-Control"] = "private, max-age=300, stale-while-revalidate=300"
     return FileResponse(
         target,
         filename=target.name,
         content_disposition_type="attachment",
-        headers={"Content-Disposition": f'attachment; filename="{target.name}"'},
+        headers=headers,
     )
 
 @app.get("/api/runs/{run_id}/archive")

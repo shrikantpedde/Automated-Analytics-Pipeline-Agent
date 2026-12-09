@@ -15,8 +15,7 @@ from jsonschema import Draft202012Validator
 from ..date_parsing import parse_dates
 from .context import PackageContext
 from .engine import as_jsonable, label
-from .presentation import analytical_dimensions, presentation_columns
-from src.analytics_guardrails import classify_column_role, is_internal_column
+from .presentation import presentation_columns
 
 
 PAYLOAD_SCHEMA: dict[str, Any] = {
@@ -212,11 +211,16 @@ def _bounded_records(
 
 def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     """Create the schema-validated payload with full rollups and bounded row samples."""
-    frame = ctx.frame
+    # Interactive filters and drill-down records must describe the same source
+    # population as the full-source cube, before statistical-only exclusions or
+    # winsorization are applied to the analyst frame.
+    dashboard_frame = getattr(ctx, "dashboard_frame", None)
+    frame = dashboard_frame if dashboard_frame is not None else ctx.frame
     # The portable payload carries the same full-data aggregate cube as the HTML
     # dashboard. Bounded records remain only a drill-down preview.
     from .dashboard_html import build_cube
     full_rollup = build_cube(ctx)
+    cube_dimensions = full_rollup.get("dims") or []
     fields = ctx.analysis.fields
     from .metrics_registry import metrics_registry_for
     metrics_registry = metrics_registry_for(ctx)
@@ -224,6 +228,12 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     country_shares = metrics_registry.get("country_shares") or {}
     registered_periods = (metrics_registry.get("periods") or {}).get("values") or []
     source_columns = presentation_columns(frame, ctx.safe_columns, fields)
+    required_columns = [dimension["key"] for dimension in cube_dimensions]
+    required_columns.extend([fields.metric, fields.date])
+    source_columns = list(dict.fromkeys(
+        [name for name in required_columns if name and name in frame.columns and name in ctx.safe_columns]
+        + source_columns
+    ))
     key_map: dict[str, str] = {}
     used: set[str] = set()
     for column in source_columns:
@@ -355,56 +365,58 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         })
 
     filter_dims: list[dict[str, Any]] = []
-    country_dimension = country_shares.get("dimension")
-    candidate_dims = analytical_dimensions(
-        frame,
-        ([country_dimension] if country_dimension in frame.columns else []) + list(fields.dims[:6]),
-    )
-    # Fallback search if primary dims were filtered out, selecting clean 2..50 cardinality business dimensions
-    if len(candidate_dims) < 2:
-        for col in source_columns:
-            if col in candidate_dims or col == fields.metric or col == fields.date or col in fields.id_cols:
-                continue
-            s = frame[col]
-            if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
-                continue
-            nu = int(s.dropna().nunique())
-            if 2 <= nu <= 50:
-                candidate_dims.append(col)
-
-    for source in candidate_dims:
+    for cube_dimension in cube_dimensions:
+        source = str(cube_dimension.get("key") or "")
         if source not in key_map:
             continue
-        series = frame[source]
-        nu = int(series.dropna().nunique())
-        if nu < 2 or nu > 50:
+        values = [str(value) for value in cube_dimension.get("values") or []]
+        if len(values) < 2:
             continue
-        role = classify_column_role(source, series.dropna().head(100).tolist(), str(series.dtype))
-        if role in {"free_text", "identifier", "internal_metadata", "lifecycle_status", "pii", "sensitive"}:
-            continue
-        values = series.dropna().astype(str).value_counts().index[:50].tolist()
-        if series.isna().any():
-            values.append("(missing)")
-        filter_dims.append({"key": key_map[source], "label": label(source), "values": values})
-        if len(filter_dims) >= 4:
-            break
+        filter_dims.append({
+            "key": key_map[source],
+            "label": str(cube_dimension.get("label") or label(source)),
+            "values": values,
+        })
 
     charts: list[dict[str, Any]] = []
-    for index, dimension in enumerate(filter_dims[:3]):
+    for dimension in filter_dims:
         source = next((name for name, key in key_map.items() if key == dimension["key"]), None)
         if source is None:
             continue
-        valid_mask = frame[source].notna() & (frame[source].astype("string").str.strip() != "")
-        if not valid_mask.any():
+        dimension_index = next((i for i, item in enumerate(cube_dimensions) if item.get("key") == source), None)
+        if dimension_index is None:
             continue
-        groups = metric_values.loc[valid_mask].groupby(frame.loc[valid_mask, source].astype("string")).agg(agg).dropna().sort_values(ascending=False)
+        value_index = 1 + len(cube_dimensions)
+        non_null_index = value_index + 2
+        groups_by_index = [0.0] * len(cube_dimensions[dimension_index].get("values") or [])
+        counts_by_index = [0] * len(groups_by_index)
+        for row in full_rollup.get("rows") or []:
+            group_index = int(row[1 + dimension_index])
+            groups_by_index[group_index] += float(row[value_index])
+            counts_by_index[group_index] += int(row[value_index + 1])
+        for row in full_rollup.get("undated_rows") or []:
+            group_index = int(row[dimension_index])
+            groups_by_index[group_index] += float(row[len(cube_dimensions)])
+            counts_by_index[group_index] += int(row[len(cube_dimensions) + 1])
+        if agg == "mean":
+            non_null_by_index = [0] * len(groups_by_index)
+            for row in full_rollup.get("rows") or []:
+                non_null_by_index[int(row[1 + dimension_index])] += int(row[non_null_index])
+            for row in full_rollup.get("undated_rows") or []:
+                non_null_by_index[int(row[dimension_index])] += int(row[len(cube_dimensions) + 2])
+            groups_by_index = [value / non_null_by_index[i] if non_null_by_index[i] else 0.0 for i, value in enumerate(groups_by_index)]
+        groups = sorted(
+            ((str(cube_dimensions[dimension_index]["values"][i]), value)
+             for i, value in enumerate(groups_by_index) if counts_by_index[i] > 0),
+            key=lambda item: (-item[1], item[0]),
+        )
         if len(groups) < 2:
             continue
-        total_value = _number(groups.sum()) or 0.0
-        display_groups = groups.head(10)
-        labels = [str(value) for value in display_groups.index]
-        values = [_number(value) or 0.0 for value in display_groups.to_list()]
-        if country_shares.get("dimension") == source and country_shares.get("values"):
+        display_groups = groups[:10]
+        labels = [value for value, _ in display_groups]
+        values = [_number(value) or 0.0 for _, value in display_groups]
+        total_value = _number(sum(value for _, value in groups)) or 0.0
+        if country_shares.get("dimension") == source and country_shares.get("values") and agg != "mean":
             registered = country_shares["values"][:10]
             labels = [str(item["label"]) for item in registered]
             values = [_number(item.get("value")) or 0.0 for item in registered]

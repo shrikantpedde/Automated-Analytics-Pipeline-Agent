@@ -177,13 +177,19 @@ def build_dataset_kpi_cards(
 
     def category_card(name: str) -> dict[str, str] | None:
         col = _qi(name)
+        known_category = f"LOWER(TRIM(CAST({col} AS VARCHAR))) NOT IN ('uncategorized', 'unknown')"
         top = con.execute(
             f"SELECT {col}, COUNT(*) AS n FROM ({master_sql}) m "
-            f"WHERE {col} IS NOT NULL GROUP BY {col} ORDER BY n DESC, {col} LIMIT 1"
+            f"WHERE {col} IS NOT NULL AND {known_category} GROUP BY {col} ORDER BY n DESC, {col} LIMIT 1"
         ).fetchone()
         if not top:
             return None
-        distinct = int(con.execute(f"SELECT COUNT(DISTINCT {col}) FROM ({master_sql}) m").fetchone()[0] or 0)
+        distinct = int(con.execute(
+            f"SELECT COUNT(DISTINCT {col}) FROM ({master_sql}) m "
+            f"WHERE {col} IS NOT NULL AND {known_category}"
+        ).fetchone()[0] or 0)
+        if not distinct:
+            return None
         share = int(top[1]) / max(stats[name]["filled"], 1)
         return {
             "key": f"category_{_snake(name)}", "label": _label(name),

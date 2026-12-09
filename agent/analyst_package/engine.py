@@ -64,6 +64,12 @@ def is_sensitive(name: str) -> bool:
     return any(token in c for token in SENSITIVE_TOKENS)
 
 
+def _is_analysis_diagnostic(name: str) -> bool:
+    """Keep quality flags in the master export without treating them as business measures."""
+    normalized = snake(name)
+    return normalized.endswith(("_missing_flag", "_outlier_flag", "_raw_audit"))
+
+
 def label(name: str) -> str:
     text = str(name)
     if "__" in text:  # dimension__column from the master join
@@ -229,7 +235,7 @@ def detect_fields(
     # ---- date columns -------------------------------------------------------------
     date_cols: list[str] = []
     for col in df.columns:
-        if is_internal_column(str(col)):
+        if is_internal_column(str(col)) or _is_analysis_diagnostic(str(col)):
             continue
         s = df[col]
         if _is_numeric(s) or pd.api.types.is_bool_dtype(s):
@@ -272,7 +278,7 @@ def detect_fields(
 
     # ---- identifiers ----------------------------------------------------------------
     for col in df.columns:
-        if col in date_cols or is_internal_column(str(col)):
+        if col in date_cols or is_internal_column(str(col)) or _is_analysis_diagnostic(str(col)):
             continue
         nm = snake(col)
         s = df[col]
@@ -333,7 +339,7 @@ def detect_fields(
     measures: list[str] = []
     for col in df.columns:
         s = df[col]
-        if is_internal_column(str(col)) or col in f.id_cols or col in date_cols or not _is_numeric(s):
+        if is_internal_column(str(col)) or _is_analysis_diagnostic(str(col)) or col in f.id_cols or col in date_cols or not _is_numeric(s):
             continue
         nn = int(s.notna().sum())
         is_profile_metric = col == profiled_metric and profile_columns.get(str(col), {}).get("role") == "metric"
@@ -386,7 +392,7 @@ def detect_fields(
     domain_dims = DOMAIN_INDICATORS.get(domain, {}).get("dimensions", [])
 
     for col in df.columns:
-        if is_internal_column(str(col)) or col in f.id_cols or col in date_cols or col == f.metric or is_sensitive(col):
+        if is_internal_column(str(col)) or _is_analysis_diagnostic(str(col)) or col in f.id_cols or col in date_cols or col == f.metric or is_sensitive(col):
             continue
         s = df[col]
         nn = int(s.notna().sum())

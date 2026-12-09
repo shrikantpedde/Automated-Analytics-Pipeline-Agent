@@ -18,11 +18,11 @@ import pandas as pd
 from .context import PackageContext
 from .dashboard_payload import create_dashboard_payload
 from .engine import as_jsonable, fmt_num, fmt_pct, label
-from .presentation import analytical_dimensions
+from .presentation import dashboard_dimensions
 from agent.config import duckdb_connection_config
 from agent.insights import strategic_memo_fields
 
-MAX_CUBE_ROWS = 12_000
+MAX_CUBE_ROWS = 100_000
 TOP_VALUES = 12
 
 
@@ -40,15 +40,17 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
         f"read_parquet({ql(str(path))})" if path.suffix.casefold() == ".parquet"
         else f"read_csv_auto({ql(str(path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
     )
-    a, fields, df = ctx.analysis, ctx.analysis.fields, ctx.frame
+    a, fields = ctx.analysis, ctx.analysis.fields
+    dashboard_frame = getattr(ctx, "dashboard_frame", None)
+    df = dashboard_frame if dashboard_frame is not None else ctx.frame
     ts = a.timeseries if isinstance(a.timeseries, dict) else {}
     country = metrics_registry.get("country_shares") or {}
     period_rows = (metrics_registry.get("periods") or {}).get("values") or []
-    dims = analytical_dimensions(df, list(fields.dims))[:3]
     country_dimension = country.get("dimension")
-    if country_dimension in df.columns and country_dimension not in dims:
-        dims.insert(0, country_dimension)
-    dims = dims[:3]
+    dims = dashboard_dimensions(
+        df,
+        ([country_dimension] if country_dimension in df.columns else []) + list(fields.dims),
+    )
 
     connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     try:
@@ -245,13 +247,14 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
     registry_periods = (metrics_registry.get("periods") or {}).get("values") or []
     a = ctx.analysis
     f = a.fields
-    df = ctx.frame
+    dashboard_frame = getattr(ctx, "dashboard_frame", None)
+    df = dashboard_frame if dashboard_frame is not None else ctx.frame
     ts = a.timeseries
-    dims = analytical_dimensions(df, list(f.dims))[:3]
     country_dimension = (metrics_registry.get("country_shares") or {}).get("dimension")
-    if country_dimension in df.columns and country_dimension not in dims:
-        dims.insert(0, country_dimension)
-    dims = dims[:3]
+    dims = dashboard_dimensions(
+        df,
+        ([country_dimension] if country_dimension in df.columns else []) + list(f.dims),
+    )
 
     # Keep rows without a usable timestamp in a separate aggregate. They belong in all-time
     # totals and all-time dimension charts, but must never be plotted as an invented period.

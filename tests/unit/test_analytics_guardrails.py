@@ -58,7 +58,7 @@ def test_lifecycle_status_is_not_a_segment_or_concentration_dimension():
     assert all("order_status" not in item.get("title", "") for item in analysis.recommendations)
 
 
-def test_interactive_dashboard_filters_do_not_treat_lifecycle_status_as_a_segment(tmp_path):
+def test_interactive_dashboard_exposes_lifecycle_status_as_a_filter_not_a_statistical_segment(tmp_path):
     frame = pd.DataFrame({
         "order_id": [f"o{i}" for i in range(60)],
         "order_date": pd.date_range("2024-01-01", periods=60, freq="D"),
@@ -77,7 +77,7 @@ def test_interactive_dashboard_filters_do_not_treat_lifecycle_status_as_a_segmen
 
     html_dims = [item["key"] for item in build_html_cube(context)["dims"]]
     excel_dims = [item["label"] for item in build_excel_cube(context)["dims"] if item]
-    assert "order_status" not in html_dims
+    assert "order_status" in html_dims
     assert all("status" not in item.casefold() for item in excel_dims)
     assert "order_status" not in {analysis.cross.get("d1"), analysis.cross.get("d2")} if analysis.cross else True
 

@@ -26,6 +26,7 @@ def _make_run(tmp_path: Path, rows: int = 600) -> Path:
         "order_date": dates.strftime("%Y-%m-%d"),
         "country": rng.choice(["UK", "DE", "FR", "ES"], rows, p=[.6, .2, .1, .1]),
         "category": rng.choice(["A", "B", "C"], rows),
+        "order_status": rng.choice(["delivered", "shipped", "processing"], rows),
         "quantity": rng.integers(1, 9, rows),
         "unit_price": np.round(rng.uniform(2, 40, rows), 2),
     })
@@ -68,6 +69,7 @@ def test_dimension_keys_map_to_record_columns(run_dir):
     cols = set(model["records"]["columns"])
     mapped = [v for v in model["dim_keys"].values() if v]
     assert mapped and all(v in cols for v in mapped)
+    assert "order_status" in {dimension["key"] for dimension in model["cube"]["dims"]}
 
 
 def test_missing_dashboard_returns_unavailable_not_error(tmp_path):
@@ -164,9 +166,27 @@ def test_api_route_serves_model(run_dir, monkeypatch):
     monkeypatch.setitem(sys.modules, "agent.emailer", stub)
     from fastapi.testclient import TestClient
     import agent.api as api
+    import agent.dashboard_model as dashboard_model
     monkeypatch.setattr(api, "OUTPUT_ROOT", run_dir.parent)
+    original_loader = dashboard_model.load_dashboard_model
+    calls = []
+
+    def counted_loader(*args, **kwargs):
+        calls.append(1)
+        return original_loader(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_model, "load_dashboard_model", counted_loader)
     client = TestClient(api.app)
     ok = client.get(f"/api/runs/{run_dir.name}/dashboard-model")
     assert ok.status_code == 200 and ok.json()["available"] is True
-    assert ok.headers["cache-control"] == "no-store"
+    assert ok.headers["cache-control"].startswith("private, max-age=")
+    assert ok.headers.get("etag")
+    again = client.get(f"/api/runs/{run_dir.name}/dashboard-model")
+    assert again.status_code == 200 and again.json() == ok.json()
+    assert len(calls) == 1
+    payload = run_dir / "dashboard_payload.json"
+    payload.write_text(payload.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    changed = client.get(f"/api/runs/{run_dir.name}/dashboard-model")
+    assert changed.status_code == 200
+    assert len(calls) == 2
     assert client.get("/api/runs/not_a_run/dashboard-model").status_code == 404

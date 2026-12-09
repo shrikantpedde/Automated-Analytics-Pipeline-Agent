@@ -584,6 +584,29 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
     return df, sampled
 
 
+def _use_winsorized_analysis_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Use capped analytical companions for statistics while preserving source exports."""
+    normalized = {
+        re.sub(r"[^a-z0-9]", "", str(column).casefold()): str(column)
+        for column in frame.columns
+    }
+    replacements: dict[str, str] = {}
+    for column in frame.columns:
+        companion = str(column)
+        key = re.sub(r"[^a-z0-9]", "", companion.casefold())
+        if key.endswith("analysis") and key[:-8] in normalized:
+            base = normalized[key[:-8]]
+            if base != companion:
+                replacements[base] = companion
+    for base, companion in replacements.items():
+        frame[base] = pd.to_numeric(frame[companion], errors="coerce")
+    diagnostics = [
+        str(column) for column in frame.columns
+        if re.search(r"_(?:raw_audit|analysis)(?:_\d+)?$", str(column), re.IGNORECASE)
+    ]
+    return frame.drop(columns=diagnostics) if diagnostics else frame
+
+
 def _product_revenue_from_duckdb(
     source_path: Path,
     frame: pd.DataFrame,
@@ -1157,6 +1180,10 @@ def build_analyst_package(
     try:
         # Load sampled data for visualizations
         df, sampled = _load_frame(src)
+        dashboard_frame = df.copy()
+        # Statistical outputs use capped companions while accounting source values
+        # and raw audit bridges remain unchanged in master_analytics.csv.
+        df = _use_winsorized_analysis_columns(df)
         source_row_count = int(df.attrs.get("source_row_count", len(df)))
         if not profiles or not quality:
             profile_name = fact_table or src.stem
@@ -1166,7 +1193,7 @@ def build_analyst_package(
         parquet_path = run_dir / (src.stem + ".parquet")
         order_status_column = next((
             str(column) for column in df.columns
-            if re.sub(r"[^a-z0-9]", "", str(column).casefold()) == "orderstatus"
+            if re.sub(r"[^a-z0-9]", "", str(column).casefold()) in {"orderstatus", "status"}
         ), None)
         raw_status_counts: dict[str, int] = {}
         if order_status_column:
@@ -1296,6 +1323,7 @@ def build_analyst_package(
         generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         input_files=list(input_files or []),
         analysis=analysis, frame=frame, safe_columns=[c for c in frame.columns if not is_internal_column(str(c)) and not is_sensitive(c)], gate_status=gate_status or "n/a",
+        dashboard_frame=dashboard_frame,
         quality_status=quality_status or "n/a", fact_table=fact_table, domain=domain or str(semantic_profile.get("domain") or ""), relationships=list(applied_relationships or []),
         data_source_path=parquet_path if parquet_path.is_file() else src,
         source_row_count=source_row_count,

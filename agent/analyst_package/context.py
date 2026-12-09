@@ -20,6 +20,7 @@ class PackageContext:
     analysis: Analysis
     frame: pd.DataFrame                      # analysis-ready table (dates parsed); PII columns still present
     safe_columns: list[str]                  # columns that may be shown in samples/dashboards (no PII)
+    dashboard_frame: pd.DataFrame | None = None  # reconciled source values for interactive filter/cube parity
     data_source_path: Path | None = None      # DuckDB source for exact full-population aggregates
     gate_status: str = "UNKNOWN"
     quality_status: str = "UNKNOWN"

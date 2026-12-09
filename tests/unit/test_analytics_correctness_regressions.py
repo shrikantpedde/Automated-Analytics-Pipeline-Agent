@@ -13,7 +13,7 @@ from openpyxl import Workbook, load_workbook
 from agent.analyst_package.context import PackageContext
 from agent.analyst_package.dashboard_payload import create_dashboard_payload
 from agent.analyst_package.engine import analyze
-from agent.analyst_package.metrics_registry import build_metrics_registry
+from agent.analyst_package.metrics_registry import _periods, build_metrics_registry
 from agent.analyst_package.qa_gate import _compare_registry_sections
 from agent.analyst_package.workbook import build_workbook
 from agent.format_ingest import _excel_xlsx_to_csv
@@ -291,3 +291,41 @@ def test_canonical_revenue_matches_dashboard_and_workbook_registry(tmp_path: Pat
     issues: list[str] = []
     _compare_registry_sections("dashboard_payload.json", registry, altered, issues)
     assert any("canonical revenue disagrees" in issue for issue in issues)
+
+
+def test_period_registry_uses_winsorized_companion_and_keeps_raw_canonical_total(tmp_path: Path):
+    ctx = _metrics_context(tmp_path)
+    source_frame = ctx.frame.copy()
+    source_frame["revenue_analysis"] = [20.0, 20.0, 13.35, 10.0, 20.0, 8.0]
+    source_path = tmp_path / "master_analytics.csv"
+    source_frame.to_csv(source_path, index=False)
+    ctx.data_source_path = source_path
+    ctx.dashboard_frame = source_frame
+    ctx.frame = source_frame.drop(columns=["revenue_analysis"]).copy()
+    ctx.frame["revenue"] = source_frame["revenue_analysis"]
+    ctx.analysis = analyze(ctx.frame, hints={"metric": "revenue", "date": "event_date"})
+    ctx.audit["dataset_reconciliation"]["metric_totals"].pop("primary_revenue_value")
+
+    registry = build_metrics_registry(ctx)
+
+    assert registry["canonical_revenue"]["value"] == 123.45
+    assert sum(item["value"] for item in registry["periods"]["values"]) == pytest.approx(91.35)
+    assert sum(item["value"] for item in registry["periods"]["values"]) != pytest.approx(
+        float(source_frame["revenue"].sum())
+    )
+
+
+def test_dashboard_payload_uses_pre_exclusion_source_rows_for_drilldown(tmp_path: Path):
+    ctx = _metrics_context(tmp_path)
+    source_frame = ctx.frame.assign(order_status=["paid", "paid", "paid", "paid", "paid", "canceled"])
+    ctx.dashboard_frame = source_frame
+    ctx.frame = source_frame.loc[source_frame["order_status"] != "canceled"].copy()
+    ctx.safe_columns = list(source_frame.columns)
+    ctx.source_row_count = len(source_frame)
+    ctx.analysis = analyze(ctx.frame, hints={"metric": "revenue", "date": "event_date"})
+
+    payload = create_dashboard_payload(ctx)
+
+    assert len(payload["records"]) == len(source_frame)
+    assert any(record["order_status"] == "canceled" for record in payload["records"])
+    assert payload["rollup"]["all_time_rows"] == len(source_frame)

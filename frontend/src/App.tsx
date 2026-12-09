@@ -92,13 +92,17 @@ type Run = {
     [key: string]: unknown;
   };
   files: OutputFile[];
-  exports_status?: "pending" | "running" | "completed" | "failed" | "building" | "ready";
+  exports_status?: "pending" | "running" | "completed" | "failed" | "building" | "ready" | "partial";
   llm_calls?: number | null;
   domain_analysis?: { detected?: boolean; warnings?: string[] };
 };
 
 function exportsArePending(status?: string | null): boolean {
   return status === "pending" || status === "running" || status === "building";
+}
+
+function exportsAreReady(status?: string | null): boolean {
+  return status === "completed" || status === "ready" || status === "partial";
 }
 
 function ExportProgressBanner() {
@@ -489,13 +493,14 @@ const imageUrl = (runId: string, name: string) => apiUrl("/api/runs/" + encodeUR
 const runImageRequests = new Map<string, Promise<string>>();
 const RUN_IMAGE_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 3_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000];
 
-export function loadRunImage(src: string): Promise<string> {
+export function loadRunImage(src: string, ready = true): Promise<string | null> {
+  if (!ready) return Promise.resolve(null);
   const existing = runImageRequests.get(src);
   if (existing) return existing;
   const request = (async () => {
     for (let attempt = 0; ; attempt += 1) {
       const response = await fetch(src, { cache: "no-store" });
-      if ((response.status === 202 || response.status === 409) && attempt < RUN_IMAGE_RETRY_DELAYS_MS.length) {
+      if (response.status === 202 && attempt < RUN_IMAGE_RETRY_DELAYS_MS.length) {
         await new Promise((resolve) => window.setTimeout(resolve, RUN_IMAGE_RETRY_DELAYS_MS[attempt]));
         continue;
       }
@@ -508,22 +513,44 @@ export function loadRunImage(src: string): Promise<string> {
   return request;
 }
 
-function RunImage({ src, alt, className }: { src: string; alt: string; className?: string }) {
+function RunImage({ src, alt, className, ready = true }: { src: string; alt: string; className?: string; ready?: boolean }) {
+  const imageRef = useRef<HTMLSpanElement | null>(null);
   const [cachedSrc, setCachedSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    setInView(false);
+    if (!ready) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const target = imageRef.current;
+    if (!target) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        setInView(true);
+        observer.disconnect();
+      }
+    }, { rootMargin: "160px" });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [src, ready]);
   useEffect(() => {
     let active = true;
     setCachedSrc(null);
     setFailed(false);
-    void loadRunImage(src).then(
-      (value) => { if (active) setCachedSrc(value); },
+    if (!ready || !inView) return () => { active = false; };
+    void loadRunImage(src, ready).then(
+      (value) => { if (active && value) setCachedSrc(value); },
       () => { if (active) setFailed(true); },
     );
     return () => { active = false; };
-  }, [src]);
+  }, [src, ready, inView]);
+  if (!ready) return <span className={className} role="img" aria-label={alt}>Waiting for completed artifacts</span>;
   if (cachedSrc) return <img src={cachedSrc} alt={alt} className={className} />;
   if (failed) return <span className={className} role="img" aria-label={alt}>Image unavailable</span>;
-  return <span className={className} role="img" aria-label={alt} />;
+  return <span ref={imageRef} className={className} role="img" aria-label={alt} />;
 }
 
 const sidebarNavItems: Array<{ id: View; icon: typeof LayoutGrid; label: string }> = [
@@ -637,6 +664,14 @@ export default function App() {
       setDashboardPayloadError("");
       return;
     }
+    if (view !== "dashboard") {
+      setDashboardData(null);
+      setDashboardPayload(null);
+      setDashboardError("");
+      setDashboardPayloadError("");
+      setDashboardBusy(false);
+      return;
+    }
     if (exportsArePending(run.exports_status)) {
       setDashboardData(null);
       setDashboardPayload(null);
@@ -673,7 +708,7 @@ export default function App() {
       setDashboardPayloadError("");
     }
     return () => { cancelled = true; };
-  }, [run?.run_id, run?.files?.length, run?.exports_status]);
+  }, [run?.run_id, run?.files?.length, run?.exports_status, view]);
 
   useEffect(() => {
     setChartGroup("All");
@@ -983,6 +1018,10 @@ export default function App() {
     const chosen = previewFile || csvs.find((file) => file.name.includes("master") || file.name.includes("cleaned"))?.name || csvs[0]?.name;
     if (!chosen) return;
     if (!previewFile) { setPreviewFile(chosen); return; }
+    if (view !== "preview" || !exportsAreReady(run.exports_status)) {
+      setPreviewBusy(false);
+      return;
+    }
 
     let cancelled = false;
     setPreviewBusy(true);
@@ -992,13 +1031,12 @@ export default function App() {
       .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "Preview could not be loaded."); })
       .finally(() => { if (!cancelled) setPreviewBusy(false); });
     return () => { cancelled = true; };
-  }, [run, previewFile, previewPage, previewPageSize]);
+  }, [run?.run_id, run?.files?.length, run?.exports_status, previewFile, previewPage, previewPageSize, view]);
 
   // Schema loader
   useEffect(() => {
     if (!run) return;
-    if (exportsArePending(run.exports_status)) {
-      setSchema(null);
+    if (view !== "model" || !exportsAreReady(run.exports_status)) {
       setSchemaBusy(false);
       return;
     }
@@ -1009,7 +1047,7 @@ export default function App() {
       .catch(() => { if (!cancelled) setSchema(null); })
       .finally(() => { if (!cancelled) setSchemaBusy(false); });
     return () => { cancelled = true; };
-  }, [run?.run_id, run?.exports_status]);
+  }, [run?.run_id, run?.exports_status, view]);
 
   const tableRows = useMemo(() => {
     if (!run?.quality?.tables) return [];
@@ -1803,7 +1841,7 @@ export default function App() {
                       <div className="chart-gallery">
                         {visibleChartFiles.map((file) => (
                           <button key={file.name} type="button" className="chart-gallery-button" onClick={() => setLightboxChart(file)} aria-label={"Zoom chart " + prettify(file.name)}>
-                            <RunImage src={imageUrl(run.run_id, file.name)} alt={prettify(file.name)} />
+                            <RunImage src={imageUrl(run.run_id, file.name)} alt={prettify(file.name)} ready={exportsAreReady(run.exports_status)} />
                             <span>{prettify(file.name.replace(/\.[^.]+$/, ""))}</span>
                           </button>
                         ))}
@@ -1836,7 +1874,7 @@ export default function App() {
                           <p>Cleaned dataset preview</p>
                         </div>
                         <span className="badge badge-good">
-                          {preview ? `first ${preview.rows.length} of ${n(preview.total_rows)} rows` : "loading..."}
+                          {preview ? `first ${preview.rows.length} of ${n(preview.total_rows)} rows` : "open Data Preview to load rows"}
                         </span>
                       </div>
                       <MasterTablePreview
@@ -1971,7 +2009,7 @@ export default function App() {
         <div className="chart-lightbox" role="dialog" aria-modal="true" aria-label={prettify(lightboxChart.name)} onClick={() => setLightboxChart(null)}>
           <button className="chart-lightbox-close" type="button" onClick={() => setLightboxChart(null)} aria-label="Close chart preview"><X size={18} /></button>
           <figure onClick={(event) => event.stopPropagation()}>
-            <RunImage src={imageUrl(run.run_id, lightboxChart.name)} alt={prettify(lightboxChart.name)} />
+            <RunImage src={imageUrl(run.run_id, lightboxChart.name)} alt={prettify(lightboxChart.name)} ready={exportsAreReady(run.exports_status)} />
             <figcaption>{prettify(lightboxChart.name.replace(/\.[^.]+$/, ""))}</figcaption>
           </figure>
         </div>
@@ -2236,10 +2274,10 @@ function DashboardChartFrame({ title, subtitle, children, hide }: { title: strin
   );
 }
 
-function DashboardChartImage({ src, alt }: { src: string; alt: string }) {
+function DashboardChartImage({ src, alt, ready }: { src: string; alt: string; ready: boolean }) {
   return (
     <div className="dashboard-chart-image-wrap">
-      <RunImage src={src} alt={alt} className="dashboard-chart-image" />
+      <RunImage src={src} alt={alt} className="dashboard-chart-image" ready={ready} />
     </div>
   );
 }
@@ -2443,7 +2481,7 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
           <p>Cross-filtered executive readout for {run.joined_dataset?.file?.replace(/\.csv$/i, "").replace(/_/g, " ") || "the active dataset"}.</p>
         </div>
         <div className="dashboard-heading-actions">
-          {htmlDashboardFile && (
+          {htmlDashboardFile && exportsAreReady(run.exports_status) && (
             <a
               href={fileUrl(run.run_id, htmlDashboardFile.name) + "?inline=true"}
               target="_blank"
@@ -2458,7 +2496,7 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
         </div>
       </div>
       {error && <Notice tone="error" message={error} />}
-      {exportsArePending(run.exports_status)
+      {!exportsAreReady(run.exports_status)
         ? <ExportProgressBanner />
         : <ExecutiveDashboard key={`${run.run_id}:${run.exports_status || "complete"}`} runId={run.run_id} />}
       {!payload && payloadError && !data && (
@@ -2503,13 +2541,13 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
                 {visibleTrendData.length > 1 ? <ResponsiveContainer width="100%" height={260}><LineChart data={visibleTrendData} margin={{ top: 12, right: 18, bottom: 4, left: 4 }}>
                   {chartGrid}<XAxis dataKey="period" tick={chartTick} angle={-25} textAnchor="end" height={58} interval="preserveStartEnd" axisLine={{ stroke: "var(--border-subtle)" }} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => formatAnalyticValue(Number(value), trendUnit)} />
                   <Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value), trendUnit), trendMetric?.[0] || "Value"]} /><Line type="monotone" dataKey="value" stroke="var(--accent-primary)" strokeWidth={3} dot={{ r: 3, fill: "var(--accent-primary)" }} activeDot={{ r: 6 }} />
-                </LineChart></ResponsiveContainer> : trendChart ? <DashboardChartImage src={chartImage(trendChart)} alt="Trend over time" /> : <DashboardEmptyChart busy={busy} text="Time series measures will appear here when available." />}
+                </LineChart></ResponsiveContainer> : trendChart ? <DashboardChartImage src={chartImage(trendChart)} alt="Trend over time" ready={exportsAreReady(run.exports_status)} /> : <DashboardEmptyChart busy={busy} text="Time series measures will appear here when available." />}
               </DashboardChartFrame>
               <DashboardChartFrame title="Category & segment breakdown" subtitle={dimensionName ? `By ${prettify(dimensionName)}` : "Quality retention by source table"}>
                 {(breakdownData.length ? breakdownData : tableBreakdown).length ? <ResponsiveContainer width="100%" height={260}><BarChart data={breakdownData.length ? breakdownData : tableBreakdown} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>
                   {chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} tickFormatter={(value) => dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || "")) : `${value}%`} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} />
                   <Tooltip {...chartTooltip} formatter={(value) => [dimensionName ? formatAnalyticValue(Number(value), String(dimensionMetric?.unit || "")) : `${Number(value).toFixed(1)}%`, "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} />
-                </BarChart></ResponsiveContainer> : categoryChart ? <DashboardChartImage src={chartImage(categoryChart)} alt="Category breakdown" /> : <DashboardEmptyChart busy={busy} text="No category breakdown is available for this run." />}
+                </BarChart></ResponsiveContainer> : categoryChart ? <DashboardChartImage src={chartImage(categoryChart)} alt="Category breakdown" ready={exportsAreReady(run.exports_status)} /> : <DashboardEmptyChart busy={busy} text="No category breakdown is available for this run." />}
               </DashboardChartFrame>
             </div>
             {(cohortRows.length > 0 || exceptionData.length > 0 || topPerformers.length > 0) && (
@@ -2518,10 +2556,10 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
                   <ResponsiveContainer width="100%" height={240}><BarChart data={(cohortRows.length ? cohortRows : breakdownData).slice(0, 8)} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 12 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={120} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), cohortRows.length ? "Entities" : "Metric value"]} /><Bar dataKey="value" fill="var(--accent-purple)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer>
                 </DashboardChartFrame>
               <DashboardChartFrame title={exceptionData.length ? "Exceptions and outliers" : "Correlation matrix"} subtitle={exceptionData.length ? "Detected measures requiring review" : "Pearson correlation across the profiled measures"} hide={!exceptionData.length && !correlationChart}>
-                  {exceptionData.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 7, 7, 6]} /></BarChart></ResponsiveContainer> : correlationChart ? <DashboardChartImage src={chartImage(correlationChart)} alt="Pearson correlation matrix" /> : <DashboardEmptyChart busy={busy} text="No correlation measures were available." />}
+                  {exceptionData.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={exceptionData} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>{chartGrid}<XAxis dataKey="name" tick={chartTick} axisLine={false} tickLine={false} /><YAxis tick={chartTick} axisLine={false} tickLine={false} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Finding"]} /><Bar dataKey="value" fill="var(--accent-warning)" radius={[6, 7, 7, 6]} /></BarChart></ResponsiveContainer> : correlationChart ? <DashboardChartImage src={chartImage(correlationChart)} alt="Pearson correlation matrix" ready={exportsAreReady(run.exports_status)} /> : <DashboardEmptyChart busy={busy} text="No correlation measures were available." />}
                 </DashboardChartFrame>
                 <DashboardChartFrame title="Top performers" subtitle="Leading measured segments or retained tables" hide={!topPerformers.length && !topPerformersChart}>
-                  {topPerformers.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={topPerformers} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer> : topPerformersChart ? <DashboardChartImage src={chartImage(topPerformersChart)} alt="Top performers" /> : null}
+                  {topPerformers.length ? <ResponsiveContainer width="100%" height={240}><BarChart data={topPerformers} layout="vertical" margin={{ top: 8, right: 18, bottom: 4, left: 18 }}>{chartGrid}<XAxis type="number" tick={chartTick} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" tick={chartTick} axisLine={false} tickLine={false} width={125} /><Tooltip {...chartTooltip} formatter={(value) => [formatAnalyticValue(Number(value)), "Value"]} /><Bar dataKey="value" fill="var(--accent-secondary)" radius={[0, 7, 7, 0]} /></BarChart></ResponsiveContainer> : topPerformersChart ? <DashboardChartImage src={chartImage(topPerformersChart)} alt="Top performers" ready={exportsAreReady(run.exports_status)} /> : null}
                 </DashboardChartFrame>
               </div>
             )}
@@ -3243,7 +3281,7 @@ function DataModelBox({
     return (
       <div className="data-model-box">
         <a href={diagram} target="_blank" rel="noreferrer" className="data-model-img-link">
-          <RunImage src={diagram} alt="Data model diagram" className="data-model-thumb" />
+          <RunImage src={diagram} alt="Data model diagram" className="data-model-thumb" ready={exportsAreReady(run.exports_status)} />
         </a>
         <button className="text-button" style={{ marginTop: 8 }} onClick={goModel}>
           View full schema details <ArrowRight size={11} />
@@ -3327,7 +3365,7 @@ function MasterTablePreview({
         </div>
       ) : (
         <div style={{ padding: 24, textAlign: "center", color: "#8492a7" }}>
-          No data preview rows available.
+          Open the Data Preview tab to load table rows.
         </div>
       )}
 
@@ -3542,13 +3580,13 @@ function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; bu
             <p className="loading"><LoaderCircle size={16} className="spin" />Loading schema...</p>
           ) : (!hasSingleTable && hasDiagram && showImageDiagram) ? (
             <a href={diagram} target="_blank" rel="noreferrer" title="Open full resolution diagram">
-              <RunImage src={diagram} alt="Data model diagram" />
+              <RunImage src={diagram} alt="Data model diagram" ready={exportsAreReady(run.exports_status)} />
             </a>
           ) : tables.length > 0 ? (
             <DataModelBox run={run} schema={schema} goModel={() => undefined} />
           ) : hasDiagram ? (
             <a href={diagram} target="_blank" rel="noreferrer" title="Open full resolution diagram">
-              <RunImage src={diagram} alt="Data model diagram" />
+              <RunImage src={diagram} alt="Data model diagram" ready={exportsAreReady(run.exports_status)} />
             </a>
           ) : (
             <Empty title="Diagram not rendered" detail="View columnar details below." icon={<Network size={20} />} />
@@ -3786,7 +3824,7 @@ function Deliverables({
                 <p>Interactive cross-filtered HTML dashboard, boardroom PDF report, PowerPoint deck, and reconciliation workbook.</p>
               </div>
               <div className="deliverables-spotlight-actions">
-                {htmlDash && (
+                {htmlDash && exportsAreReady(exportsStatus) && (
                   <>
                     <button type="button" className="hero-action-btn hero-action-green" onClick={() => setPreviewFile(htmlDash)}>
                       <Eye size={14} /> Preview Interactive Dashboard
@@ -3852,12 +3890,13 @@ function Deliverables({
                         <button
                           type="button"
                           className="preview-file-button"
+                          disabled={!exportsAreReady(exportsStatus)}
                           onClick={() => setPreviewFile(file)}
                           aria-expanded={previewFile?.name === file.name}
                         >
                           <Eye size={13} /><span>Preview</span>
                         </button>
-                        {file.extension.toLowerCase() === ".html" && (
+                        {file.extension.toLowerCase() === ".html" && exportsAreReady(exportsStatus) && (
                           <a href={fileUrl(run.run_id, file.name) + "?inline=true"} target="_blank" rel="noreferrer" className="download-tile-button" aria-label={"Open " + file.name}>
                             <ArrowUpRight size={13} /><span>Open</span>
                           </a>
@@ -3893,9 +3932,10 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
   const isPdf = file.extension === ".pdf";
   const isHtml = file.extension === ".html";
   const isBinaryOffice = file.extension === ".pptx";
+  const ready = exportsAreReady(run.exports_status);
 
   useEffect(() => {
-    if (isImage || isPdf || isHtml || isBinaryOffice) return;
+    if (!ready || isImage || isPdf || isHtml || isBinaryOffice) return;
     let cancelled = false;
     setLoading(true);
     setData(null);
@@ -3920,7 +3960,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         .finally(() => { if (!cancelled) setLoading(false); });
     }
     return () => { cancelled = true; };
-  }, [run.run_id, file.name, file.extension, isImage, isPdf, isHtml, isBinaryOffice]);
+  }, [run.run_id, run.exports_status, file.name, file.extension, isImage, isPdf, isHtml, isBinaryOffice, ready]);
 
   return (
     <section className="output-preview" aria-label={"Preview of " + file.name}>
@@ -3933,7 +3973,9 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
           <X size={15} />
         </button>
       </div>
-      {isHtml ? (
+      {!ready ? (
+        <p className="loading" role="status">File previews are available after artifact generation completes.</p>
+      ) : isHtml ? (
         <iframe
           className="pdf-preview"
           sandbox="allow-scripts"
@@ -3947,7 +3989,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         <iframe className="pdf-preview" src={fileUrl(run.run_id, file.name) + "?inline=true"} title={"PDF preview: " + file.name} />
       ) : isImage ? (
         <div className="image-preview">
-          <RunImage src={imageUrl(run.run_id, file.name)} alt={file.name} />
+          <RunImage src={imageUrl(run.run_id, file.name)} alt={file.name} ready={ready} />
         </div>
       ) : loading ? (
         <p className="loading" role="status"><LoaderCircle className="spin" size={16} />Loading preview…</p>
