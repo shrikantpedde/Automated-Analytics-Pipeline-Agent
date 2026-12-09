@@ -5,7 +5,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { api } from "../src/services/api";
-import { renderInsightHighlights, uploadTimeoutMs } from "../src/App";
+import { loadRunImage, renderInsightHighlights, uploadTimeoutMs } from "../src/App";
 import ExecutiveDashboard from "../src/dashboard/ExecutiveDashboard";
 import { normalizeDashboardModel, type DashboardModel } from "../src/dashboard/types";
 
@@ -207,5 +207,33 @@ describe("upload timeout", () => {
     expect(uploadTimeoutMs(0)).toBe(120_000);
     expect(uploadTimeoutMs(200 * 1024 * 1024)).toBe(400_000);
     expect(uploadTimeoutMs(1024 * 1024 * 1024)).toBe(600_000);
+  });
+});
+
+describe("run image retry", () => {
+  it("polls transient 202 and 409 responses until the image is ready", async () => {
+    vi.useFakeTimers();
+    const response = (status: number) => ({
+      status,
+      ok: status >= 200 && status < 300,
+      blob: async () => new Blob(["png"]),
+    }) as Response;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(202))
+      .mockResolvedValueOnce(response(409))
+      .mockResolvedValueOnce(response(200));
+    vi.stubGlobal("fetch", fetchMock);
+    const createObjectUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ready-image");
+
+    try {
+      const loadedImage = loadRunImage("/api/runs/retry-test/images/chart.png");
+      await vi.runAllTimersAsync();
+      await expect(loadedImage).resolves.toBe("blob:ready-image");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      createObjectUrl.mockRestore();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });

@@ -487,14 +487,22 @@ export function renderInsightHighlights(value: string, currencyCode?: string | n
 const fileUrl = (runId: string, fileName: string) => apiUrl("/api/runs/" + encodeURIComponent(runId) + "/files/" + encodeURIComponent(fileName));
 const imageUrl = (runId: string, name: string) => apiUrl("/api/runs/" + encodeURIComponent(runId) + "/images/" + encodeURIComponent(name));
 const runImageRequests = new Map<string, Promise<string>>();
+const RUN_IMAGE_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 3_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000];
 
-function loadRunImage(src: string): Promise<string> {
+export function loadRunImage(src: string): Promise<string> {
   const existing = runImageRequests.get(src);
   if (existing) return existing;
-  const request = fetch(src, { cache: "force-cache" }).then(async (response) => {
-    if (!response.ok) throw new Error(`Image request failed (${response.status}).`);
-    return URL.createObjectURL(await response.blob());
-  });
+  const request = (async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await fetch(src, { cache: "no-store" });
+      if ((response.status === 202 || response.status === 409) && attempt < RUN_IMAGE_RETRY_DELAYS_MS.length) {
+        await new Promise((resolve) => window.setTimeout(resolve, RUN_IMAGE_RETRY_DELAYS_MS[attempt]));
+        continue;
+      }
+      if (!response.ok) throw new Error(`Image request failed (${response.status}).`);
+      return URL.createObjectURL(await response.blob());
+    }
+  })();
   runImageRequests.set(src, request);
   request.catch(() => runImageRequests.delete(src));
   return request;
@@ -3235,7 +3243,7 @@ function DataModelBox({
     return (
       <div className="data-model-box">
         <a href={diagram} target="_blank" rel="noreferrer" className="data-model-img-link">
-          <img src={diagram} alt="Data model diagram" className="data-model-thumb" />
+          <RunImage src={diagram} alt="Data model diagram" className="data-model-thumb" />
         </a>
         <button className="text-button" style={{ marginTop: 8 }} onClick={goModel}>
           View full schema details <ArrowRight size={11} />
@@ -3534,13 +3542,13 @@ function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; bu
             <p className="loading"><LoaderCircle size={16} className="spin" />Loading schema...</p>
           ) : (!hasSingleTable && hasDiagram && showImageDiagram) ? (
             <a href={diagram} target="_blank" rel="noreferrer" title="Open full resolution diagram">
-              <img src={diagram} alt="Data model diagram" />
+              <RunImage src={diagram} alt="Data model diagram" />
             </a>
           ) : tables.length > 0 ? (
             <DataModelBox run={run} schema={schema} goModel={() => undefined} />
           ) : hasDiagram ? (
             <a href={diagram} target="_blank" rel="noreferrer" title="Open full resolution diagram">
-              <img src={diagram} alt="Data model diagram" />
+              <RunImage src={diagram} alt="Data model diagram" />
             </a>
           ) : (
             <Empty title="Diagram not rendered" detail="View columnar details below." icon={<Network size={20} />} />

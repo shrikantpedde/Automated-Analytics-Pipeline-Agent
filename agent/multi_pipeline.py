@@ -5259,11 +5259,8 @@ def run_pipeline(
         for table_name, item in quality.items():
             if item["retention"] < min_retention and not item["retention_gate_exempt"]:
                 quality_warnings.append(f"{table_name}: retained {item['retention']:.1%}, below the {min_retention:.1%} review threshold.")
-        for table_name, observed in sparse_rows_observed_by_table.items():
-            if observed:
-                quality_warnings.append(
-                    f"{table_name}: retained {observed:,} partially populated non-empty row(s); review their source semantics if unexpected."
-                )
+        # Retained sparse-row counts are informational and are already recorded in
+        # the cleaning audit. Completeness alone is not evidence of a failed run.
         if quarantine_count:
             quality_warnings.append(
                 f"{quarantine_count:,} row(s) violated configured business rules and were excluded; inspect quarantined_rows.csv."

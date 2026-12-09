@@ -21,6 +21,7 @@ htmlcov/
 
 # Outputs & temp
 outputs/
+deliverables/
 work/
 logs/
 tmp/

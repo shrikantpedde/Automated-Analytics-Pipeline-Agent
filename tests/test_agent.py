@@ -253,7 +253,8 @@ def test_pipeline_cleans_semicolon_messy_data_and_builds_dataset_kpis(tmp_path):
 
     result = run_pipeline(_dirty_semicolon_animals(tmp_path), tmp_path / "out", use_ai=False)
     run_dir = Path(result["output_dir"])
-    quality = json.loads((run_dir / "quality_report.json").read_text(encoding="utf-8"))["tables"]["animals"]
+    quality_report = json.loads((run_dir / "quality_report.json").read_text(encoding="utf-8"))
+    quality = quality_report["tables"]["animals"]
     cleaned = pd.read_csv(run_dir / "cleaned_animals.csv", encoding="utf-8-sig")
     quarantined = pd.read_csv(run_dir / "quarantined_rows.csv", encoding="utf-8-sig")
 
@@ -264,6 +265,9 @@ def test_pipeline_cleans_semicolon_messy_data_and_builds_dataset_kpis(tmp_path):
     assert set(cleaned["Country"].dropna()) == {"Poland", "Germany", "Slovakia", "Hungary"}
     assert cleaned["Animal type"].isna().sum() == 6  # partially populated rows are retained
     assert quality["sparse_rows_removed"] == 0
+    assert quality_report["gate_status"] == "PASS", quality_report["quality_warnings"]
+    assert quality_report["quality_check_status"] == "PASS"
+    assert not any("partially populated" in warning for warning in quality_report["quality_warnings"])
     assert cleaned["Weight kg"].min() > 0 and cleaned["Body Length cm"].min() > 0
     assert any(c["column"] == "Weight kg" and c["rows"] == 5 for c in quality["value_standardizations"])
     assert not {"Latitude", "Longitude"} & {c["column"] for c in quality.get("imputation_checks", [])}

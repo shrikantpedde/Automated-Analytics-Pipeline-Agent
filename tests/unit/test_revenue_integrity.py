@@ -8,11 +8,46 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 
 from agent.charge_segregation import segregate_non_merchandise_charges
 from agent.governance import apply_qa_result
 from agent.returns_netting import apply_return_netting, plan_return_matches
 from agent.revenue_bridge import build_revenue_bridge
+
+
+def test_chart_and_model_previews_are_available_during_exports(tmp_path: Path, monkeypatch):
+    from agent import api as api_module
+
+    run_id = "run_20261209_042946_abcdef012345"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    (run_dir / "analyst_package_status.json").write_text(json.dumps({
+        "status": "partial",
+        "run_id": run_id,
+        "warnings": ["Pipeline started; analyst-package verification is pending."],
+        "delivery_blocked": False,
+    }), encoding="utf-8")
+    (run_dir / "chart_trend.png").write_bytes(b"png-preview")
+    (run_dir / "model_schema.png").write_bytes(b"model-preview")
+    monkeypatch.setattr(api_module, "OUTPUT_ROOT", tmp_path)
+    client = TestClient(api_module.app)
+
+    chart = client.get(f"/api/runs/{run_id}/images/chart_trend.png")
+    diagram = client.get(f"/api/runs/{run_id}/model-diagram")
+    pending = client.get(f"/api/runs/{run_id}/images/chart_later.png")
+
+    assert chart.status_code == 200 and chart.content == b"png-preview"
+    assert diagram.status_code == 200 and diagram.content == b"model-preview"
+    assert pending.status_code == 202 and pending.headers["retry-after"] == "1"
+
+    (run_dir / "analyst_package_status.json").write_text(json.dumps({
+        "status": "partial",
+        "delivery_blocked": True,
+        "qa_audit": {"overall": "FAIL", "checks": {"reconciliation": {"status": "FAIL"}}},
+    }), encoding="utf-8")
+    blocked = client.get(f"/api/runs/{run_id}/images/chart_trend.png")
+    assert blocked.status_code == 409
 
 COLUMNS = [{"name": n, "type": t} for n, t in [
     ("__agent_source_row__", "BIGINT"), ("Invoice", "VARCHAR"), ("StockCode", "VARCHAR"), ("Description", "VARCHAR"),

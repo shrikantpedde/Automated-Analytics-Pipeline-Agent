@@ -53,7 +53,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, JSONResponse as StarletteJSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse as StarletteJSONResponse, Response, StreamingResponse
 
 from fastapi.staticfiles import StaticFiles
 
@@ -5358,7 +5358,7 @@ def _remove_temp_archive(path: Path) -> None:
 
 @app.get("/api/runs/{run_id}/images/{filename}")
 
-def view_run_image(run_id: str, filename: str) -> FileResponse:
+def view_run_image(run_id: str, filename: str) -> Response:
 
     run_dir = _run_directory(run_id)
 
@@ -5368,37 +5368,107 @@ def view_run_image(run_id: str, filename: str) -> FileResponse:
 
         raise HTTPException(status_code=400, detail="Choose a generated PNG or JPEG image.")
 
+    target = (run_dir / filename).resolve()
+
+    if target.parent != run_dir.resolve():
+        raise HTTPException(status_code=404, detail="Generated image was not found.")
+
+    if target.is_file():
+        gate_message = _preview_delivery_gate(run_id, run_dir)
+        if gate_message:
+            raise HTTPException(status_code=409, detail=gate_message)
+
+        media_type = "image/png" if suffix == ".png" else "image/jpeg"
+        return FileResponse(target, media_type=media_type, headers={"Cache-Control": "private, no-cache"})
+
+    if _run_exports_pending(run_id, run_dir):
+        return JSONResponse(
+            status_code=202,
+            content={"status": "pending", "detail": "Generated image is not ready yet."},
+            headers={"Retry-After": "1", "Cache-Control": "no-store"},
+        )
+
     gate_message = _delivery_gate(run_dir)
     if gate_message:
         raise HTTPException(status_code=409, detail=gate_message)
 
-    target = (run_dir / filename).resolve()
-
-    if target.parent != run_dir.resolve() or not target.is_file():
-
-        raise HTTPException(status_code=404, detail="Generated image was not found.")
-
-    media_type = "image/png" if suffix == ".png" else "image/jpeg"
-
-    return FileResponse(target, media_type=media_type, headers={"Cache-Control": "private, max-age=31536000, immutable"})
+    raise HTTPException(status_code=404, detail="Generated image was not found.")
 
 @app.get("/api/runs/{run_id}/model-diagram")
 
-def model_diagram(run_id: str) -> FileResponse:
+def model_diagram(run_id: str) -> Response:
 
     run_dir = _run_directory(run_id)
+
+    target = (run_dir / "model_schema.png").resolve()
+    if target.parent != run_dir.resolve():
+        raise HTTPException(status_code=404, detail="The model diagram is not available for this run.")
+
+    if target.is_file():
+        gate_message = _preview_delivery_gate(run_id, run_dir)
+        if gate_message:
+            raise HTTPException(status_code=409, detail=gate_message)
+
+        return FileResponse(target, media_type="image/png", headers={"Cache-Control": "private, no-cache"})
+
+    if _run_exports_pending(run_id, run_dir):
+        return JSONResponse(
+            status_code=202,
+            content={"status": "pending", "detail": "The model diagram is not ready yet."},
+            headers={"Retry-After": "1", "Cache-Control": "no-store"},
+        )
 
     gate_message = _delivery_gate(run_dir)
     if gate_message:
         raise HTTPException(status_code=409, detail=gate_message)
 
-    target = run_dir / "model_schema.png"
+    raise HTTPException(status_code=404, detail="The model diagram is not available for this run.")
 
-    if not target.is_file():
 
-        raise HTTPException(status_code=404, detail="The model diagram is not available for this run.")
+def _run_exports_pending(run_id: str, run_dir: Path) -> bool:
+    """Recognize the initial package marker and asynchronous API export phase."""
+    package_state = _read_json(run_dir / "analyst_package_status.json", {})
+    package_warnings = package_state.get("warnings", []) if isinstance(package_state, dict) else []
+    package_pending = (
+        isinstance(package_state, dict)
+        and (
+            package_state.get("status") in {"pending", "running", "building"}
+            or (
+                package_state.get("status") == "partial"
+                and any("analyst-package verification is pending" in str(warning).casefold() for warning in package_warnings)
+            )
+        )
+    )
+    if package_pending:
+        return True
 
-    return FileResponse(target, media_type="image/png")
+    with _jobs_lock:
+        for job in _jobs.values():
+            result = job.get("result") or {}
+            if result.get("run_id") != run_id:
+                continue
+            if job.get("phase") == "core_ready":
+                return True
+            if job.get("status") in {"queued", "running", "completed"} and job.get("exports_status") in {"pending", "running", "building"}:
+                return True
+    return False
+
+
+def _preview_delivery_gate(run_id: str, run_dir: Path) -> str | None:
+    """Serve previews during export unless QA has explicitly failed."""
+    if not _run_exports_pending(run_id, run_dir):
+        return _delivery_gate(run_dir)
+
+    package_state = _read_json(run_dir / "analyst_package_status.json", {})
+    if not isinstance(package_state, dict):
+        return _delivery_gate(run_dir)
+    qa = package_state.get("qa_audit") or {}
+    from .analyst_package.qa_gate import blocking_failures
+
+    failed = blocking_failures(qa) if qa else []
+    if package_state.get("delivery_blocked") or failed:
+        return _delivery_gate(run_dir) or "Delivery blocked: package integrity checks did not pass."
+    return None
 
 def _run_email_job(email_job_id: str, run_id: str, run_dir: Path,
 
