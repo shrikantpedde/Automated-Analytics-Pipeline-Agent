@@ -1236,12 +1236,20 @@ class OlistPlugin:
                     if is_partial:
                         bar.set_hatch("//")
             peak = f.loc[f.gmv.idxmax()]
+            max_gmv = float(f.gmv.max()) if len(f) else 0.0
+            if max_gmv > 0:
+                ax.set_ylim(0, max_gmv * 1.16)
             ax.set(title=f"GMV peaked at {currency_label}{peak.gmv:,.0f} in {peak.revenue_month}", xlabel="Purchase Month", ylabel=f"GMV {currency_label}".strip())
-            ax.tick_params(axis='x', rotation=35)
+            ax.tick_params(axis='x', rotation=35, labelsize=8.5)
             ax.grid(axis='y', alpha=0.3, linewidth=0.5)
-            for bar, val in zip(bars, f.gmv):
-                if val > 0:
-                    ax.text(bar.get_x() + bar.get_width()/2, val, f'{currency_label}{val:,.0f}', ha='center', va='bottom', fontsize=8)
+            last_labeled_idx = -10
+            peak_pos = int(f.gmv.to_numpy().argmax()) if len(f) else -1
+            for idx_pos, (bar, val) in enumerate(zip(bars, f.gmv)):
+                if val <= 0:
+                    continue
+                if len(f) <= 12 or idx_pos == peak_pos or (idx_pos - last_labeled_idx >= 2 and val >= max_gmv * 0.04):
+                    ax.text(bar.get_x() + bar.get_width()/2, val + max_gmv * 0.015, f'{currency_label}{val:,.0f}', ha='center', va='bottom', fontsize=7.5)
+                    last_labeled_idx = idx_pos
             save(fig, "monthly_revenue.png")
 
         # Delivery SLA analysis chart
@@ -1367,10 +1375,21 @@ class OlistPlugin:
             fig, ax = plt.subplots(figsize=(8.5, 4.8))
             colors = [SLATE] * len(f)
             if len(f): colors[int(f.late_rate.fillna(-1).to_numpy().argmax())] = NAVY
-            bars = ax.bar(f.review_score.astype(str), f.avg_delivery_delay_days, color=colors, edgecolor='none')
+            def _fmt_score_label(val: Any) -> str:
+                if val is None or isinstance(val, bool):
+                    return "N/A"
+                try:
+                    num = float(val)
+                except (TypeError, ValueError):
+                    return str(val)
+                return f"{num:.2f}".rstrip("0").rstrip(".") if math.isfinite(num) else "N/A"
+
+            score_labels = [_fmt_score_label(v) for v in f.review_score]
+            bars = ax.bar(score_labels, f.avg_delivery_delay_days, color=colors, edgecolor='none')
+            ax.tick_params(axis='x', labelsize=8.5)
             ax.axhline(0, color=SLATE, linewidth=1.5, linestyle='--', alpha=0.7)
             max_late = f.loc[f.late_rate.idxmax()] if f.late_rate.notna().any() else f.iloc[0]
-            ax.set(title=f"Score {max_late.review_score:g} orders have {max_late.late_rate:.1%} late deliveries", xlabel="Review Score", ylabel="Average Days vs Estimate (Positive = Late)")
+            ax.set(title=f"Score {_fmt_score_label(max_late.review_score)} orders have {max_late.late_rate:.1%} late deliveries", xlabel="Review Score", ylabel="Average Days vs Estimate (Positive = Late)")
             ax.grid(axis='y', alpha=0.3, linewidth=0.5)
             for bar, val in zip(bars, f.avg_delivery_delay_days):
                 ax.text(bar.get_x() + bar.get_width()/2, val + 0.1, f'{val:.1f}', ha='center', va='bottom' if val > 0 else 'top', fontsize=8)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -532,13 +533,22 @@ def apply_governance_outputs(
                 with parquet_tmp_path.open("wb") as parquet_file:
                     pq_ready.to_parquet(parquet_file, index=False, engine="pyarrow", compression="snappy")
                 os.replace(parquet_tmp_path, parquet_path)
+                del pq_ready
             except Exception as exc:
                 parquet_tmp_path.unlink(missing_ok=True)
                 log.exception("Could not write privacy-masked master_analytics.parquet")
                 raise RuntimeError("Could not write privacy-masked master_analytics.parquet") from exc
+            finally:
+                del masked
+                gc.collect()
 
-    # Apply the same protection to canonical table exports that may contain PII.
-    for export_path in run_dir.glob("cleaned_*.csv"):
+    # Apply the same protection to canonical table exports (cleaned_* and final_analytics_dataset) that may contain PII.
+    export_candidates = list(run_dir.glob("cleaned_*.csv"))
+    final_analytics_csv = run_dir / "final_analytics_dataset.csv"
+    if final_analytics_csv.is_file():
+        export_candidates.append(final_analytics_csv)
+    known_pii_map = {col: pii_kind_by_col.get(col, "pii") for col in pii_columns}
+    for export_path in export_candidates:
         try:
             if export_path.stat().st_size > large_threshold_bytes:
                 sample_exp = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", nrows=2000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
@@ -546,6 +556,10 @@ def apply_governance_outputs(
                 export_cols = [item["column"] for item in export_report]
                 export_kind = {item["column"]: item.get("kind") for item in export_report}
                 export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+                for col in sample_exp.columns:
+                    if col in known_pii_map and col not in export_cols:
+                        export_cols.append(col)
+                        export_kind[col] = known_pii_map[col]
                 for c in export_cols:
                     if c not in pii_columns:
                         pii_columns.append(c)
@@ -573,11 +587,17 @@ def apply_governance_outputs(
         export_cols = [item["column"] for item in export_report]
         export_kind = {item["column"]: item.get("kind") for item in export_report}
         export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+        for col in protected.columns:
+            if col in known_pii_map and col not in export_cols:
+                export_cols.append(col)
+                export_kind[col] = known_pii_map[col]
         protected = _mask_governance_frame(protected, export_cols, export_kind, export_scrub, salt)
         for c in export_cols:
             if c not in pii_columns:
                 pii_columns.append(c)
         protected.to_csv(export_path, index=False, encoding="utf-8")
+        del export, protected
+        gc.collect()
 
     detail = {item["column"]: item for item in pii_report}
     audit_rows = [

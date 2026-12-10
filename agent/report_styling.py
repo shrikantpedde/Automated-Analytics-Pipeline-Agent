@@ -1052,7 +1052,7 @@ def build_executive_presentation(
             f"• Leader: {top_sku} generates {top_rev:,.2f} ({top_share:.2f}% of sales).",
             f"• SKU Pareto: Top 20 products account for {top20_share:.1f}% of catalog revenue.",
             f"• Order Velocity: {int(pr_df.iloc[0]['Order Count']):,} distinct transactions for top SKU alone.",
-            "• Inventory Strategy: Implement Tier-1 automated safety stock reordering to prevent stockouts on top 20 hero SKUs."
+            "• Inventory Strategy: Implement Tier 1 automated safety stock reordering to prevent stockouts on top 20 hero SKUs."
         ]
         add_text_box(slide, Inches(9.1), Inches(1.5), Inches(3.8), Inches(0.4),
                      "Product Portfolio Insights", font_size=18, bold=True, color=CORAL)

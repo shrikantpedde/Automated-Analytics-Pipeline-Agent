@@ -385,6 +385,7 @@ def execute_read_only_analytical_query(
         duck_cfg = duckdb_connection_config(temp_directory=spill_directory)
         connection.execute(f"SET memory_limit={_ql(duck_cfg['memory_limit'])}")
         connection.execute(f"SET temp_directory={_ql(duck_cfg['temp_directory'])}")
+        connection.execute("SET TimeZone = 'UTC'")
         folded_schema_lookup = {name.casefold(): item for name, item in schemas_by_name.items()}
         schema_lookup = {
             name.casefold(): (
@@ -1861,32 +1862,55 @@ def _plan_olist_delivery_review(
     review_key = _q_ident(review_columns["order_id"])
     order_key = _q_ident(order_columns["order_id"])
     review_score = _q_ident(review_columns["review_score"])
+    status_col = order_columns.get("order_status") or order_columns.get("status")
+    eligible_where = ""
+    if status_col:
+        eligible_where = (
+            f" WHERE COALESCE(NULLIF(LOWER(TRIM(CAST(o.{_q_ident(status_col)} AS VARCHAR))), ''), 'unknown') "
+            f"NOT IN ('canceled', 'cancelled', 'unavailable')"
+        )
     delivered = f"TRY_CAST(o.{_q_ident(delivered_name)} AS TIMESTAMP)"
     estimated = f"TRY_CAST(o.{_q_ident(estimated_name)} AS TIMESTAMP)"
     sql = (
-        f"WITH joined AS (SELECT r.{review_score} AS review_score, "
-        f"CAST(o.{order_key} AS VARCHAR) AS order_id, {delivered} AS delivered_at, "
-        f"{estimated} AS estimated_at FROM {review_ref} r JOIN {order_ref} o "
-        f"ON TRIM(CAST(r.{review_key} AS VARCHAR)) = TRIM(CAST(o.{order_key} AS VARCHAR))) "
-        f"SELECT CASE WHEN delivered_at IS NULL OR estimated_at IS NULL THEN 'Unknown' "
-        f"WHEN delivered_at <= estimated_at THEN 'On time' ELSE 'Late' END AS \"Delivery Status\", "
-        f"COUNT(DISTINCT order_id) AS \"Order Count\", "
-        f"ROUND(AVG(TRY_CAST(review_score AS DOUBLE)), 2) AS \"Average Review Score\", "
+        f"WITH rev AS ("
+        f"SELECT TRIM(CAST({review_key} AS VARCHAR)) AS order_id, "
+        f"AVG(TRY_CAST({review_score} AS DOUBLE)) AS review_score "
+        f"FROM {review_ref} WHERE {review_key} IS NOT NULL GROUP BY 1"
+        f"), joined AS ("
+        f"SELECT CAST(o.{order_key} AS VARCHAR) AS order_id, r.review_score AS review_score, "
+        f"{delivered} AS delivered_at, {estimated} AS estimated_at "
+        f"FROM {order_ref} o "
+        f"LEFT JOIN rev r ON TRIM(CAST(o.{order_key} AS VARCHAR)) = r.order_id"
+        f"{eligible_where}"
+        f"), timestamped AS ("
+        f"SELECT * FROM joined WHERE delivered_at IS NOT NULL AND estimated_at IS NOT NULL"
+        f") SELECT "
+        f"CASE WHEN delivered_at <= estimated_at THEN 'On time' ELSE 'Late' END AS \"Delivery Status\", "
+        f"COUNT(DISTINCT order_id)::BIGINT AS \"Orders with Dates\", "
+        f"ROUND(100.0 * COUNT(DISTINCT order_id) / NULLIF((SELECT COUNT(DISTINCT order_id) FROM timestamped), 0), 2) AS \"Share of Timestamped Orders (%)\", "
+        f"COUNT(DISTINCT CASE WHEN review_score IS NOT NULL THEN order_id END)::BIGINT AS \"Reviewed Orders\", "
+        f"ROUND(AVG(review_score), 2) AS \"Average Review Score\", "
         f"ROUND(AVG(CASE WHEN delivered_at > estimated_at "
         f"THEN DATE_DIFF('day', CAST(estimated_at AS DATE), CAST(delivered_at AS DATE)) END), 2) AS \"Average Delay Days\" "
-        f"FROM joined GROUP BY 1 ORDER BY 1"
+        f"FROM timestamped GROUP BY 1 ORDER BY 1"
     )
     return {
         "intent": "delivery_review_comparison",
         "sql": sql,
-        "title": "Review Scores by Delivery Status",
+        "title": "Review Scores & SLA Rate by Delivery Status (Timestamped Eligible Orders)",
         "metric": review_columns["review_score"],
         "dimension": "Delivery Status",
         "time_col": delivered_name,
-        "grain": None,
-        "top_n": 3,
+        "grain": "eligible orders with delivered and estimated timestamps",
+        "top_n": 2,
         "unit_hint": "",
-        "unit_hints": {"Average Review Score": "score", "Average Delay Days": "days"},
+        "unit_hints": {
+            "Orders with Dates": "count",
+            "Share of Timestamped Orders (%)": "percent",
+            "Reviewed Orders": "count",
+            "Average Review Score": "score",
+            "Average Delay Days": "days",
+        },
         "source_columns": {
             "Review Score": review_columns["review_score"],
             "Delivered Date": delivered_name,
@@ -2840,14 +2864,29 @@ def _fmt_cell(
             column_units=column_units,
             source_column=source_column,
         )
-        if unit_class == "percent" or "%" in col_name or "pct" in c_low or "rate" in c_low or "share" in c_low or "change" in c_low:
-            sign = "+" if "change" in c_low and fval > 0 else ""
+        c_norm = re.sub(r"[_\-\s]+", " ", c_low).strip()
+        has_percent_token = bool(re.search(r"(?:%|percent(?:age)?|\bpct\b|\brate\b|\bshare\b)", c_norm))
+        is_delta_col = bool(re.search(r"\b(?:change|diff|delta|variance)\b", c_norm))
+        unit_sym_map = {"BRL": "R$ ", "USD": "$", "EUR": "€", "GBP": "£", "INR": "₹", "JPY": "¥"}
+        resolved_unit_hint = unit_sym_map.get(unit_hint.strip().upper(), unit_hint) if unit_hint else ""
+        if (
+            unit_class == "percent"
+            or "%" in col_name
+            or (has_percent_token and unit_class != "currency")
+        ):
+            sign = "+" if (is_delta_col or "growth" in c_norm or "yoy" in c_norm or "mom" in c_norm) and fval > 0 else ""
             return f"{sign}{fval:,.2f}%"
-        if unit_class == "count" or any(k in c_low for k in ("records", "rows", "entities", "populated", "missing rows", "outlier rows")):
+        if unit_class == "count" or any(k in c_norm for k in ("records", "rows", "entities", "populated", "missing rows", "outlier rows")):
             return f"{int(round(fval)):,}"
-        if any(k in c_low for k in ("days", "freq")):
+        if any(k in c_norm for k in ("days", "freq")):
             return f"{fval:,.1f}" if abs(fval) < 100 and not float(fval).is_integer() else f"{int(round(fval)):,}"
-        prefix = unit_hint if unit_hint and unit_class == "currency" else ""
+        prefix = resolved_unit_hint if resolved_unit_hint and (unit_class == "currency" or (is_delta_col and unit_class != "count")) else ""
+        if is_delta_col:
+            sign = "+" if fval > 0 else ("-" if fval < 0 else "")
+            if prefix:
+                spacer = "" if (prefix.endswith((" ", "\u00a0")) or not sign) else " "
+                return f"{prefix}{spacer}{sign}{abs(fval):,.2f}"
+            return f"{sign}{abs(fval):,.2f}"
         if float(fval).is_integer() and not prefix:
             return f"{int(fval):,}"
         return f"{prefix}{fval:,.2f}"
@@ -2864,8 +2903,9 @@ def _humanize_sql_header(name: str) -> str:
         return "Value"
     if " " in s or "(" in s or "%" in s:
         return s
+    acronyms = {"id", "sku", "uk", "gmv", "kpi", "rfm", "sla", "pii", "iqr", "aov", "roas", "yoy", "mom"}
     return " ".join(
-        part.upper() if part.lower() in {"id", "sku", "uk", "gmv", "kpi", "rfm"} or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", part) else part.capitalize()
+        part.upper() if part.lower() in acronyms or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", part) else part.capitalize()
         for part in re.sub(r"[_\-]+", " ", s).strip().split()
     )
 
@@ -3001,7 +3041,20 @@ def format_deterministic_analyst_response(
         verb = "ranks lowest" if intent == "bottom_n" else "leads"
         if plan.get("denominator_note"):
             takeaways.append(f"Basis: {plan['denominator_note']}{cite}")
-        headline = f"**{top_name} {verb} `{cols[0]}` at {top_val}{top_share}.**{cite}"
+        raw_dim_label = str(plan.get("dimension") or "").strip()
+        resolved_dim_label = _humanize_sql_header(raw_dim_label) if raw_dim_label else ""
+        if not resolved_dim_label or resolved_dim_label.casefold() in {"segment", "dimension", "group", "value"}:
+            for src_k, src_v in source_columns.items():
+                if str(src_k).casefold() in {"segment", "dimension", str(raw_cols[0]).casefold(), str(cols[0]).casefold()} and str(src_v).strip():
+                    resolved_dim_label = _humanize_sql_header(str(src_v))
+                    break
+        if (not resolved_dim_label or resolved_dim_label.casefold() in {"segment", "dimension", "group", "value"}) and plan.get("title"):
+            title_match = re.search(r"\bby\s+(.+)$", str(plan["title"]), re.I)
+            if title_match:
+                resolved_dim_label = _humanize_sql_header(title_match.group(1).strip())
+        if not resolved_dim_label:
+            resolved_dim_label = cols[0]
+        headline = f"**{top_name} {verb} {resolved_dim_label} at {top_val}{top_share}.**{cite}"
         if share_col and len(rows) >= 2:
             top3_share = sum(float(r[col_idx[share_col]] or 0) for r in rows[:min(3, len(rows))] if isinstance(r[col_idx[share_col]], (int, float)))
             takeaways.append(
@@ -3379,29 +3432,39 @@ def _profile_columns(profile: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def _compact_payload(payload: dict[str, Any]) -> str:
     """Keep serialized model context below the configured 1,400-token estimate."""
+    preserve_48 = {"monthly_totals", "periods", "series", "monthly", "monthly_revenue", "forecast", "rows"}
+    preserve_24 = {"groups", "top_categories", "payment_methods", "segments", "delivery_review_rows"}
+
     def encode() -> str:
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
-    def compact_values(value: Any, *, depth: int = 0) -> Any:
+    def compact_values(value: Any, *, depth: int = 0, key: str = "") -> Any:
         if isinstance(value, float):
             return round(value, 4) if math.isfinite(value) else None
         if isinstance(value, dict):
             if depth >= 5:
                 return {}
+            item_limit = 24 if key == "facts" else 18
             return {
-                str(key)[:96]: compact_values(item, depth=depth + 1)
-                for key, item in list(value.items())[:16]
+                str(k)[:96]: compact_values(item, depth=depth + 1, key=str(k))
+                for k, item in list(value.items())[:item_limit]
             }
         if isinstance(value, list):
-            return [compact_values(item, depth=depth + 1) for item in value[:MAX_SAMPLE_ROWS]]
+            if key in preserve_48:
+                cap = 48
+            elif key in preserve_24:
+                cap = 24
+            else:
+                cap = MAX_SAMPLE_ROWS
+            return [compact_values(item, depth=depth + 1, key=key) for item in value[:cap]]
         if isinstance(value, str):
             return value[:160]
         return value
 
     original_schema_count = len(payload.get("schema", []))
-    payload["sample_rows"] = compact_values(payload.get("sample_rows", [])[:MAX_SAMPLE_ROWS])
-    payload["numeric_statistics"] = compact_values(payload.get("numeric_statistics", [])[:12])
-    payload["categorical_top_values"] = compact_values(payload.get("categorical_top_values", [])[:8])
+    payload["sample_rows"] = compact_values(payload.get("sample_rows", [])[:MAX_SAMPLE_ROWS], key="sample_rows")
+    payload["numeric_statistics"] = compact_values(payload.get("numeric_statistics", [])[:12], key="numeric_statistics")
+    payload["categorical_top_values"] = compact_values(payload.get("categorical_top_values", [])[:8], key="categorical_top_values")
     schema = payload.get("schema", [])
     payload["schema"] = [[str(item[0])[:96], str(item[1])[:40]] for item in schema if isinstance(item, list) and len(item) >= 2]
     text = encode()
@@ -3411,8 +3474,8 @@ def _compact_payload(payload: dict[str, Any]) -> str:
     payload["sample_rows"] = []
     payload["categorical_top_values"] = []
     payload["numeric_statistics"] = payload["numeric_statistics"][:6]
-    payload["summary"] = compact_values(payload.get("summary", {}))
-    payload["model_schema"] = compact_values(payload.get("model_schema", {}))
+    payload["summary"] = compact_values(payload.get("summary", {}), key="summary")
+    payload["model_schema"] = compact_values(payload.get("model_schema", {}), key="model_schema")
     payload["available_columns"] = [str(column)[:96] for column in payload.get("available_columns", [])[:100]]
     for limit in (100, 50, 20, 10, 5, 1, 0):
         payload["schema"] = payload["schema"][:limit]
@@ -3435,12 +3498,59 @@ def _compact_payload(payload: dict[str, Any]) -> str:
     if len(text) <= MAX_CONTEXT_CHARS:
         return text
 
+    priority_labels = {
+        "Persisted canonical metrics registry",
+        "Population scope and cleaning vs outlier retention",
+        "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified monthly revenue with complete-period peak and cutoff flags",
+        "Monthly revenue time-series with peak and trough periods",
+        "Deterministic time-series forecast and projections",
+        "Executive summary findings, top categories, and payment breakdowns",
+    }
     q_ev = payload.get("question_evidence")
+    forecast_summary = (payload.get("summary") or {}).get("forecast") if isinstance(payload.get("summary"), dict) else None
+    series_snapshot: dict[str, Any] | None = None
+    scope_snapshot: dict[str, Any] | None = None
     if isinstance(q_ev, list):
+        for item in q_ev:
+            if not isinstance(item, dict) or not isinstance(item.get("facts"), dict):
+                continue
+            lbl = str(item.get("label") or "")
+            f_dict = item["facts"]
+            if lbl == "Monthly revenue time-series with peak and trough periods" and f_dict.get("monthly_totals"):
+                series_snapshot = {
+                    "peak_month": f_dict.get("peak_month"),
+                    "peak_value": f_dict.get("peak_value"),
+                    "trough_month": f_dict.get("trough_month"),
+                    "trough_value": f_dict.get("trough_value"),
+                    "periods": [[m.get("period"), m.get("value")] for m in f_dict["monthly_totals"] if isinstance(m, dict)],
+                }
+            elif lbl == "Deterministic time-series forecast and projections" and f_dict.get("forecast") and not forecast_summary:
+                forecast_summary = {
+                    "method": f_dict.get("method"),
+                    "grain": f_dict.get("grain"),
+                    "horizon": f_dict.get("horizon"),
+                    "forecast": f_dict.get("forecast"),
+                }
+            elif lbl == "Population scope and cleaning vs outlier retention":
+                scope_snapshot = f_dict
+        # Pin canonical monthly series, forecast, and population scope snapshots inside summary
+        # whenever evidence trimming begins, so large evidence sets never evict complete periods/forecasts.
+        if series_snapshot or forecast_summary or scope_snapshot:
+            sum_box = dict(payload.get("summary") or {}) if isinstance(payload.get("summary"), dict) else {}
+            if series_snapshot:
+                sum_box["monthly_series"] = series_snapshot
+            if forecast_summary:
+                sum_box["forecast"] = forecast_summary
+            if scope_snapshot:
+                sum_box["population_scopes"] = scope_snapshot
+            payload["summary"] = sum_box
         live_ev = [item for item in q_ev if isinstance(item, dict) and item.get("label") == "Live DuckDB analytical query result"]
         kpi_ev = [item for item in q_ev if isinstance(item, dict) and item.get("label") == "Stored analysis summary KPIs"]
-        other_ev = [item for item in q_ev if item not in live_ev and item not in kpi_ev]
-        for ev_limit in (8, 5, 3, 1, 0):
+        other_low = [item for item in q_ev if item not in live_ev and item not in kpi_ev and str(item.get("label") or "") not in priority_labels]
+        other_hi = [item for item in q_ev if item not in live_ev and item not in kpi_ev and str(item.get("label") or "") in priority_labels]
+        other_ev = [*other_low, *other_hi]
+        for ev_limit in (8, 6, 4, 3, 2, 1, 0):
             # Prefer live DuckDB result + stored KPIs + trailing (most specific) question evidence
             tail = other_ev[-ev_limit:] if ev_limit > 0 else []
             payload["question_evidence"] = [*kpi_ev[:1], *tail, *live_ev[:1]]
@@ -3448,14 +3558,14 @@ def _compact_payload(payload: dict[str, Any]) -> str:
             if len(text) <= MAX_CONTEXT_CHARS:
                 return text
 
-    # Final bounded summary while strictly preserving live DuckDB result & currency metadata.
+    # Final bounded summary while strictly preserving live DuckDB result, complete period series, forecast & scopes.
     live_ev_final: list[Any] = []
     if isinstance(payload.get("question_evidence"), list):
         for item in payload["question_evidence"]:
             if isinstance(item, dict) and item.get("label") == "Live DuckDB analytical query result":
                 f_copy = dict(item.get("facts") or {})
                 if isinstance(f_copy.get("rows"), list):
-                    f_copy["rows"] = f_copy["rows"][:6]
+                    f_copy["rows"] = f_copy["rows"][:36]
                 live_ev_final.append({**item, "facts": f_copy})
                 break
     minimal: dict[str, Any] = {
@@ -3467,6 +3577,14 @@ def _compact_payload(payload: dict[str, Any]) -> str:
     }
     if payload.get("currency"):
         minimal["currency"] = payload["currency"]
+    if forecast_summary or series_snapshot or scope_snapshot:
+        minimal["summary"] = {}
+        if forecast_summary:
+            minimal["summary"]["forecast"] = forecast_summary
+        if series_snapshot:
+            minimal["summary"]["monthly_series"] = series_snapshot
+        if scope_snapshot:
+            minimal["summary"]["population_scopes"] = scope_snapshot
     if live_ev_final:
         minimal["question_evidence"] = live_ev_final
     encoded = json.dumps(minimal, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -3474,6 +3592,16 @@ def _compact_payload(payload: dict[str, Any]) -> str:
         minimal.pop("currency", None)
         minimal["available_columns"] = []
         minimal["schema"] = []
+        encoded = json.dumps(minimal, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(encoded) > MAX_CONTEXT_CHARS and live_ev_final:
+        for row_cap in (24, 12, 6):
+            if isinstance(live_ev_final[0].get("facts", {}).get("rows"), list):
+                live_ev_final[0]["facts"]["rows"] = live_ev_final[0]["facts"]["rows"][:row_cap]
+            encoded = json.dumps(minimal, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            if len(encoded) <= MAX_CONTEXT_CHARS:
+                break
+    if len(encoded) > MAX_CONTEXT_CHARS and isinstance(minimal.get("summary"), dict):
+        minimal["summary"].pop("population_scopes", None)
         encoded = json.dumps(minimal, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return encoded
 
@@ -3905,9 +4033,19 @@ def build_pipeline_audit_evidence(
             }
         })
 
-    # Audit item 5: Monthly time-series (peak/trough)
+    # Audit item 5: Complete monthly/period time-series (peak/trough across all periods) & forecast
     monthly_data: list[dict[str, Any]] = []
-    if dir_path:
+    if isinstance(registry_periods, dict) and isinstance(registry_periods.get("values"), list) and registry_periods["values"]:
+        monthly_data = [
+            {
+                "period": str(m.get("period") or m.get("label") or ""),
+                "value": round(float(m.get("value")), 2),
+                **({"status": str(m.get("status"))} if m.get("status") else {}),
+            }
+            for m in registry_periods["values"]
+            if isinstance(m, dict) and m.get("value") is not None and math.isfinite(float(m.get("value")))
+        ]
+    if not monthly_data and dir_path:
         eda_path = dir_path / "eda.json"
         if eda_path.exists():
             try:
@@ -3916,19 +4054,83 @@ def build_pipeline_audit_evidence(
             except Exception:
                 pass
     if isinstance(monthly_data, list) and monthly_data:
-        sorted_months = sorted(monthly_data, key=lambda m: float(m.get("value", 0)), reverse=True)
+        complete_months = [
+            m for m in monthly_data
+            if str(m.get("status") or "complete").casefold() not in {"partial", "incomplete", "sparse", "no_observations"}
+        ] or monthly_data
+        sorted_months = sorted(complete_months, key=lambda m: float(m.get("value", 0)), reverse=True)
         peak = sorted_months[0] if sorted_months else None
         trough = sorted_months[-1] if sorted_months else None
         evidence_items.append({
             "label": "Monthly revenue time-series with peak and trough periods",
             "facts": {
-                "monthly_totals": [{"period": m.get("period"), "value": round(float(m.get("value", 0)), 2)} for m in monthly_data[:25]],
+                "monthly_totals": [
+                    {"period": m.get("period"), "value": round(float(m.get("value", 0)), 2)}
+                    for m in monthly_data[-60:]
+                ],
                 "peak_month": peak.get("period") if peak else None,
                 "peak_value": round(float(peak.get("value", 0)), 2) if peak else None,
                 "trough_month": trough.get("period") if trough else None,
                 "trough_value": round(float(trough.get("value", 0)), 2) if trough else None,
                 "total_months": len(monthly_data),
             }
+        })
+
+    fc_block = s_data.get("forecast") if isinstance(s_data, dict) else None
+    if isinstance(fc_block, dict) and fc_block.get("available") and fc_block.get("forecast"):
+        fc_points = []
+        for point in fc_block.get("forecast") or []:
+            if not isinstance(point, dict):
+                continue
+            entry = {"period": point.get("period")}
+            for num_k in ("value", "ci_lower", "ci_upper"):
+                if point.get(num_k) is not None and math.isfinite(float(point[num_k])):
+                    entry[num_k] = round(float(point[num_k]), 2)
+            fc_points.append(entry)
+        if fc_points:
+            evidence_items.append({
+                "label": "Deterministic time-series forecast and projections",
+                "facts": {
+                    "method": fc_block.get("method"),
+                    "grain": fc_block.get("grain"),
+                    "horizon": fc_block.get("horizon"),
+                    "validation": fc_block.get("validation"),
+                    "forecast": fc_points,
+                },
+            })
+
+    # Explicit population scope reconciliation: eligible orders vs raw orders & retained outlier flags vs excluded rows
+    retained_outlier_flags: int | None = None
+    quarantined_excluded_rows: int | None = None
+    if dir_path:
+        out_path = dir_path / "outlier_flags.csv"
+        if out_path.is_file():
+            try:
+                with out_path.open("rb") as fh:
+                    retained_outlier_flags = max(0, sum(1 for _ in fh) - 1)
+            except OSError:
+                retained_outlier_flags = None
+        quar_path = dir_path / "quarantined_rows.csv"
+        if quar_path.is_file():
+            try:
+                with quar_path.open("rb") as fh:
+                    quarantined_excluded_rows = max(0, sum(1 for _ in fh) - 1)
+            except OSError:
+                quarantined_excluded_rows = None
+    ord_metric = registry.get("canonical_orders") if isinstance(registry, dict) and isinstance(registry.get("canonical_orders"), dict) else {}
+    eligible_orders_val = ord_metric.get("value") if isinstance(ord_metric, dict) else None
+    raw_orders_val = s_data.get("source_rows") if isinstance(s_data, dict) else None
+    if any(v is not None for v in (eligible_orders_val, raw_orders_val, retained_outlier_flags, quarantined_excluded_rows)):
+        evidence_items.append({
+            "label": "Population scope and cleaning vs outlier retention",
+            "facts": {
+                **({"raw_source_rows": int(raw_orders_val)} if raw_orders_val is not None else {}),
+                **({"eligible_analyzed_rows": int(eligible_orders_val)} if eligible_orders_val is not None else {}),
+                **({"quarantined_excluded_rows": int(quarantined_excluded_rows)} if quarantined_excluded_rows is not None else {}),
+                **({"retained_outlier_flag_events": int(retained_outlier_flags)} if retained_outlier_flags is not None else {}),
+                "outlier_rows_excluded": 0,
+                "note": "Eligible metrics use active non-excluded orders; statistical outlier flags are retained for audit and never excluded.",
+            },
         })
 
     # Audit item 6: RFM customer segments
@@ -3979,11 +4181,13 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
     verified_summary_labels = {
         "Persisted canonical metrics registry",
         "Stored analysis summary KPIs",
+        "Population scope and cleaning vs outlier retention",
         "Pipeline cleaning, deduplication, and row retention audit",
         "Data quality, missing values, and imputation checks",
         "Validated join relationships and star schema",
         "Executive summary findings, top categories, and payment breakdowns",
         "Monthly revenue time-series with peak and trough periods",
+        "Deterministic time-series forecast and projections",
         "Verified Olist order, customer, cancellation, and delivery KPIs",
         "Canonical full-population observation window and period growth",
         "Verified monthly revenue with complete-period peak and cutoff flags",
@@ -3992,16 +4196,29 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         "Metric verification and reportability",
         "Cohort and RFM analysis",
     }
+    high_priority_summary = {
+        "Persisted canonical metrics registry",
+        "Population scope and cleaning vs outlier retention",
+        "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified monthly revenue with complete-period peak and cutoff flags",
+        "Monthly revenue time-series with peak and trough periods",
+        "Deterministic time-series forecast and projections",
+        "Executive summary findings, top categories, and payment breakdowns",
+    }
     summary_evidence = [
         item for item in other_evidence
         if isinstance(item, dict) and item.get("label") in verified_summary_labels
     ]
+    summary_evidence.sort(key=lambda item: 1 if str(item.get("label") or "") in high_priority_summary else 0)
     question_evidence = [
         item for item in other_evidence
         if item not in summary_evidence
     ]
     preserved = [*summary_evidence[:15], *question_evidence[: max(0, 15 - len(summary_evidence))]]
     prioritized = [*preserved[:15], *live_results[:1]]
+    ev_preserve_48 = {"monthly_totals", "periods", "series", "monthly", "forecast", "rows"}
+    ev_preserve_24 = {"groups", "top_categories", "payment_methods", "segments", "delivery_review_rows"}
+
     def compact_fact(value: Any, key: str = "") -> Any:
         if isinstance(value, float):
             return round(value, 4) if math.isfinite(value) else None
@@ -4027,9 +4244,10 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
                 return value[:600]
             return value[:120]
         if isinstance(value, dict):
-            return {str(k)[:80]: compact_fact(item, str(k)) for k, item in list(value.items())[:14]}
+            return {str(k)[:80]: compact_fact(item, str(k)) for k, item in list(value.items())[:18]}
         if isinstance(value, list):
-            return [compact_fact(item, key) for item in value[:MAX_SAMPLE_ROWS]]
+            cap = 48 if key in ev_preserve_48 else (24 if key in ev_preserve_24 else MAX_SAMPLE_ROWS)
+            return [compact_fact(item, key) for item in value[:cap]]
         return value
 
     for item in prioritized:
@@ -4037,9 +4255,9 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
             continue
         facts = item.get("facts", {})
         if isinstance(facts, dict) and isinstance(facts.get("rows"), list):
-            facts = {**facts, "rows": facts["rows"][:MAX_SAMPLE_ROWS]}
+            facts = {**facts, "rows": facts["rows"][:48]}
         if isinstance(facts, dict) and isinstance(facts.get("groups"), list):
-            facts = {**facts, "groups": facts["groups"][:MAX_SAMPLE_ROWS]}
+            facts = {**facts, "groups": facts["groups"][:24]}
         compact_evidence.append({
             "id": str(item.get("id") or "")[:12],
             "label": str(item.get("label") or "")[:100],
@@ -4310,7 +4528,7 @@ def build_compact_dataset_context(
                 "grain": fc_summary.get("grain"),
                 "horizon": fc_summary.get("horizon"),
                 "validation": fc_summary.get("validation"),
-                "forecast": list((fc_summary.get("forecast") or [])[:5]),
+                "forecast": list(fc_summary.get("forecast") or []),
             }
         fi_summary = summary_data.get("target_drivers") if isinstance(summary_data.get("target_drivers"), dict) and (summary_data.get("target_drivers") or {}).get("available") else summary_data.get("feature_importance")
         if isinstance(fi_summary, dict) and fi_summary.get("available"):

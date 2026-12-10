@@ -71,6 +71,12 @@ def _is_analysis_diagnostic(name: str) -> bool:
     return normalized.endswith(("_missing_flag", "_outlier_flag", "_raw_audit"))
 
 
+_ACRONYMS = {
+    "id", "sku", "uk", "gmv", "kpi", "rfm", "sla", "pii", "iqr",
+    "aov", "roas", "ctr", "cvr", "ltv", "cac", "yoy", "mom", "url", "api", "sql",
+}
+
+
 def label(name: str) -> str:
     text = str(name)
     if "__" in text:  # dimension__column from the master join
@@ -78,8 +84,35 @@ def label(name: str) -> str:
     words = re.sub(r"\s+", " ", text.replace("_", " ")).strip().split(" ")
     # Title-case, but keep identifiers and numerals readable: "customer id" -> "Customer ID", "retail ii" -> "Retail II".
     return " ".join(
-        word.upper() if word.casefold() in {"id", "sku", "uk", "gmv", "kpi", "rfm"} or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", word)
+        word.upper() if word.casefold() in _ACRONYMS or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", word)
         else word.capitalize() for word in words if word)
+
+
+def phrase_label(name: str | None) -> str:
+    """Prose-safe metric/dimension phrasing keeping acronyms uppercase and ordinary words lowercase."""
+    text = str(name or "").strip()
+    if not text:
+        return "records"
+    if "__" in text:
+        text = text.split("__", 1)[1]
+    words = re.sub(r"\s+", " ", text.replace("_", " ")).strip().split(" ")
+    return " ".join(
+        word.upper() if word.casefold() in _ACRONYMS or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", word)
+        else word.lower()
+        for word in words if word
+    ) or "records"
+
+
+def pluralize_dim(name: str | None) -> str:
+    """Pluralize humanized dimension names without creating double-'s' like 'payment methodss'."""
+    low = phrase_label(name)
+    if low.endswith("s"):
+        return low
+    if len(low) >= 2 and low.endswith("y") and low[-2] not in "aeiou":
+        return f"{low[:-1]}ies"
+    if low.endswith(("x", "z", "ch", "sh")):
+        return f"{low}es"
+    return f"{low}s"
 
 
 def entity_label(name: str | None, plural: bool = True) -> str:
@@ -1985,6 +2018,7 @@ def analyze(
     if sampled:
         notes.append("The analysis table exceeded the in-memory analysis limit; a repeatable bounded sample was analysed. Detailed totals are sample estimates; pipeline totals remain full-table DuckDB results.")
     ml = label(f.metric) if f.metric else "Records"
+    mlp = phrase_label(f.metric) if f.metric else "records"
     grain_txt = f"one row per {entity_label(f.order, False).lower() if f.order else 'record'}"
 
     # ---- missingness ---------------------------------------------------------------
@@ -2198,10 +2232,10 @@ def analyze(
         if len(t0):
             top_name = str(t0.index[0])
             kpis.append(_kpi("top_segment", f"Top {label(s0['dim'])}", top_name, top_name,
-                             f"Segment of {s0['dim']} with the highest {ml.lower()}.", f"argmax by {s0['dim']}", s0["dim"], "text"))
+                             f"Segment of {label(s0['dim'])} with the highest {mlp}.", f"argmax by {s0['dim']}", s0["dim"], "text"))
             # Add aliases expected by report_builder
             kpis.append(_kpi("top_category", top_name, top_name, top_name,
-                             f"Top {label(s0['dim'])} by {ml.lower()}.", f"argmax by {s0['dim']}", s0["dim"], "text"))
+                             f"Top {label(s0['dim'])} by {mlp}.", f"argmax by {s0['dim']}", s0["dim"], "text"))
             if s0.get("top1_share") is not None:
                 kpis.append(_kpi("top_share", f"Top {label(s0['dim'])} Share", s0["top1_share"], fmt_pct(s0["top1_share"]),
                                  "Share of the measure contributed by the largest segment.", "segment total / grand total", s0["dim"], "ratio"))
@@ -2225,7 +2259,7 @@ def analyze(
                 bottom_name = str(named0.index[-1])
                 t0 = named0  # the bottom KPIs below read t0.iloc[-1]
                 kpis.append(_kpi("bottom_category", bottom_name, bottom_name, bottom_name,
-                                 f"Lowest {ml.lower()} {label(s0['dim'])} (of {int(s0.get('n_segments', len(named0)))} {(label(s0['dim']).lower()[:-1] + 'ies') if label(s0['dim']).lower().endswith('y') else label(s0['dim']).lower() + 's'}).", f"argmin by {s0['dim']}", s0["dim"], "text"))
+                                 f"Lowest {mlp} {label(s0['dim'])} (of {int(s0.get('n_segments', len(named0)))} {pluralize_dim(s0['dim'])}).", f"argmin by {s0['dim']}", s0["dim"], "text"))
                 bottom_gmv = float(t0.iloc[-1]["measure_total"] if "measure_total" in t0.columns else t0.iloc[-1]["value"]) if ("measure_total" in t0.columns or "value" in t0.columns) else None
                 if bottom_gmv is not None:
                     kpis.append(_kpi("bottom_category_gmv", f"Bottom {label(s0['dim'])} {metric_tag}", bottom_gmv, fmt_num(bottom_gmv),
@@ -2266,7 +2300,7 @@ def analyze(
         if ts.get("t12m") is not None:
             baseline_label = "Quarterly Revenue Baseline" if any(tok in (f.metric or "").lower() for tok in ("gmv", "revenue", "sales")) else f"Quarterly {ml} Baseline"
             kpis.append(_kpi("quarterly_baseline", baseline_label, ts["t12m"] / 4, fmt_num(ts["t12m"] / 4),
-                             f"Average quarterly {ml.lower()} (trailing 12 months / 4).", "SUM(last 12M) / 4", f.date or "", "amount"))
+                             f"Average quarterly {mlp} (trailing 12 months / 4).", "SUM(last 12M) / 4", f.date or "", "amount"))
             kpis.append(_kpi("quarterly_variance_pct", "Quarterly Variance %", ts["t12m_growth"], fmt_pct(ts["t12m_growth"], signed=True),
                              "Trailing 12-month growth as proxy for QoQ variance.", "(SUM(last 12M) / SUM(prior 12M)) - 1", f.date or "", "ratio"))
 
@@ -2280,9 +2314,9 @@ def analyze(
             top_state_gmv = float(state_totals.iloc[0])
             top_state_share = top_state_gmv / float(state_totals.sum()) if state_totals.sum() > 0 else 0.0
             kpis.append(_kpi("top_state", "Top State/Region", top_state, top_state,
-                             f"State/region with highest {ml.lower()}.", f"argmax by {state_col}", state_col, "text"))
+                             f"State/region with highest {mlp}.", f"argmax by {state_col}", state_col, "text"))
             kpis.append(_kpi("top_state_share", "Top State/Region Share", top_state_share, fmt_pct(top_state_share),
-                             f"Share of total {ml.lower()} from top state/region.", "top state sum / grand total", state_col, "ratio"))
+                             f"Share of total {mlp} from top state/region.", "top state sum / grand total", state_col, "ratio"))
 
     miss_pct = float(df[f.metric].isna().mean()) if f.metric else None
     if miss_pct is not None:
@@ -2317,6 +2351,7 @@ MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 def build_insights(a: Analysis) -> list[dict[str, Any]]:
     f, ts = a.fields, a.timeseries
     ml = label(f.metric) if f.metric else "records"
+    mlp = phrase_label(f.metric) if f.metric else "records"
     out: list[dict[str, Any]] = []
 
     def add(category: str, title: str, finding: str, so_what: str, evidence: str, priority: float, confidence: str = "High") -> None:
@@ -2348,13 +2383,13 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         gname = ts["grain_name"].lower()
         if tr and tr["significant"] and tr["pct_per_period"] is not None:
             add("Trend", f"{ml} is trending {tr['direction']} (~{abs(tr['pct_per_period']) * 100:.1f}% per {gname})",
-                f"A linear fit over {ts['n_complete']} complete {gname}s shows {ml.lower()} {'rising' if tr['direction'] == 'up' else 'falling'} by about "
+                f"A linear fit over {ts['n_complete']} complete {gname}s shows {mlp} {'rising' if tr['direction'] == 'up' else 'falling'} by about "
                 f"{fmt_num(abs(tr['slope_per_period']))} per {gname} ({abs(tr['pct_per_period']) * 100:.1f}% of the average), R²={tr['r2']:.2f}, p={tr['p_value']:.3g}.",
                 "A statistically reliable direction, not just month-to-month noise." if tr["r2"] >= 0.3 else
                 "The direction is statistically detectable but explains little of the variation; treat it as weak evidence.",
                 "Trend", 90 + 10 * min(1, tr["r2"]), "High" if tr["r2"] >= 0.3 else "Medium")
         elif tr:
-            add("Trend", f"No reliable linear trend in {ml.lower()}",
+            add("Trend", f"No reliable linear trend in {mlp}",
                 f"A linear fit over {ts['n_complete']} complete {gname}s is not statistically significant (p={tr['p_value']:.2g}, R²={tr['r2']:.2f}).",
                 "Treat period-to-period moves as volatility unless a specific cause is identified.", "Trend", 60, "Medium")
         if ts.get("mom") is not None:
@@ -2363,7 +2398,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
                 + (f" and {fmt_pct(ts['yoy'], signed=True)} versus the same month last year." if ts.get("yoy") is not None else "."),
                 "Most recent momentum; check whether the move is seasonal before acting.", "Trend", 85)
         if ts.get("t12m_growth") is not None:
-            add("Trend", f"Trailing-12-month {ml.lower()} {fmt_pct(ts['t12m_growth'], signed=True)}",
+            add("Trend", f"Trailing-12-month {mlp} {fmt_pct(ts['t12m_growth'], signed=True)}",
                 f"The last 12 complete months total {fmt_num(ts['t12m'])}, {fmt_pct(ts['t12m_growth'], signed=True)} against the 12 months before.",
                 "The cleanest like-for-like growth figure because it removes seasonality.", "Trend", 88)
         series = ts["series"]
@@ -2393,11 +2428,11 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         if s.get("top1_share") is not None:
             few = s["n_segments"] <= 3
             conc = s["top1_share"] >= 0.5 or (not few and s["top3_share"] >= 0.7)
-            body = (f"{t.index[0]} contributes {fmt_pct(s['top1_share'], 0)} of {ml.lower()} across {s['n_segments']} {dim} values (HHI={s['hhi']:.3f})."
+            body = (f"{t.index[0]} contributes {fmt_pct(s['top1_share'], 0)} of {mlp} across {s['n_segments']} {dim} values (HHI={s['hhi']:.3f})."
                     if few else
-                    f"The top 3 of {s['n_segments']} {dim} values account for {fmt_pct(s['top3_share'], 0)} of {ml.lower()}; "
+                    f"The top 3 of {s['n_segments']} {dim} values account for {fmt_pct(s['top3_share'], 0)} of {mlp}; "
                     f"{s['n_for_80pct']} segment(s) are needed to reach 80% (HHI={s['hhi']:.3f}).")
-            add("Segments", f"{t.index[0]} leads {dim} with {fmt_pct(s['top1_share'], 0)} of {ml.lower()}", body,
+            add("Segments", f"{t.index[0]} leads {dim} with {fmt_pct(s['top1_share'], 0)} of {mlp}", body,
                 "High concentration means performance depends on a few segments." if conc else
                 "Value is reasonably spread across segments.", "Segments", 80 if conc else 55)
         full = s["full"]
@@ -2411,7 +2446,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
             if len(under):
                 bits.append("below average: " + ", ".join(f"{i} ({r.index_vs_avg:.2f}x)" for i, r in under.iterrows()))
             add("Segments", f"{dim}: value per record differs by segment",
-                f"Average {ml.lower()} per record versus the overall {fmt_num(s['overall_avg'])} - " + "; ".join(bits) + ".",
+                f"Average {mlp} per record versus the overall {fmt_num(s['overall_avg'])} - " + "; ".join(bits) + ".",
                 "Segments with large volume but low value per record are the most direct improvement targets.", "Segments", 70)
         te = s.get("test")
         if te:
@@ -2425,7 +2460,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
     d = a.dist
     if d:
         if d.get("top1pct_share_of_total") is not None and d["top1pct_share_of_total"] >= 0.1:
-            add("Distribution", f"Top 1% of rows hold {fmt_pct(d['top1pct_share_of_total'], 0)} of {ml.lower()}",
+            add("Distribution", f"Top 1% of rows hold {fmt_pct(d['top1pct_share_of_total'], 0)} of {mlp}",
                 f"The largest 1% of records contribute {fmt_pct(d['top1pct_share_of_total'], 0)} of the total; the median row is {fmt_num(d['median'])} versus a mean of {fmt_num(d['mean'])}.",
                 "A heavy tail: averages overstate the typical record, so use medians for 'typical' and manage the tail separately.", "Distribution", 66)
         if d.get("skew") is not None and abs(d["skew"]) >= 2:
@@ -2433,7 +2468,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
                 f"Skewness {d['skew']:.1f}, {d['iqr_outliers_high']:,} high and {d['iqr_outliers_low']:,} low IQR outliers ({fmt_pct(d['iqr_outlier_share'], 1)} of rows). Outliers were flagged, never deleted.",
                 "Report median and percentiles alongside the mean; test any model on log-transformed values.", "Distribution", 50)
         if d.get("negative_share", 0) > 0:
-            add("Data caveat", f"{fmt_pct(d['negative_share'], 1)} of {ml.lower()} values are negative",
+            add("Data caveat", f"{fmt_pct(d['negative_share'], 1)} of {mlp} values are negative",
                 "Negative values are present in the primary measure (refunds, credits, or sign errors).",
                 "Confirm business meaning before summing; totals are net of these values.", "Distribution", 55, "Medium")
 
@@ -2455,7 +2490,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
     if not a.whale_vs_core.empty:
         top = a.whale_vs_core.iloc[0]
         add("Concentration", "Whale vs. core concentration split",
-            f"At {top['grain']} grain, the top 1% cohort holds {fmt_pct(float(top['share_of_positive_metric'] or 0), 1)} of positive {ml.lower()} "
+            f"At {top['grain']} grain, the top 1% cohort holds {fmt_pct(float(top['share_of_positive_metric'] or 0), 1)} of positive {mlp} "
             f"(metric skewness {float(top['skewness']):.2f}); the workbook compares the top 1%, top 5%, and remaining population.",
             "Set concentration limits and resilience plans using entity-level totals; validate exposure before changing policy.",
             "Whale_vs_Core_Split", 72, "High")
@@ -2527,7 +2562,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         if "At Risk" in seg.index and seg.loc["At Risk", "revenue_share"] >= 0.05:
             add(entity_category, f"At-risk {ent_plur} hold {fmt_pct(seg.loc['At Risk', 'revenue_share'], 0)} of {ent_sing} value",
                 f"{int(seg.loc['At Risk', 'customers']):,} previously active {ent_plur} have had no recent activity (avg {seg.loc['At Risk', 'avg_recency_days']:.0f} days).",
-                f"Priority segment to retain or re-engage before {ml.lower()} drops further.", entity_category, 75)
+                f"Priority segment to retain or re-engage before {mlp} drops further.", entity_category, 75)
         ret = cu.get("cohort_retention")
         if ret is not None and 1 in ret.columns and ret[1].notna().sum():
             m1 = float(ret[1].mean())
@@ -2585,7 +2620,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         last_fc = fc_block["forecast"][-1]
         val_fc = fc_block.get("validation") or {}
         mape_txt = f" (holdout MAPE={val_fc['mape'] * 100:.1f}%)" if isinstance(val_fc.get("mape"), (int, float)) else ""
-        add("Forecast", f"Short-horizon {ml.lower()} projection: {fmt_num(last_fc['value'])} by {last_fc['period']}",
+        add("Forecast", f"Short-horizon {mlp} projection: {fmt_num(last_fc['value'])} by {last_fc['period']}",
             f"{fc_block.get('method', 'Time-series')} projects {fmt_num(first_fc['value'])} next period and {fmt_num(last_fc['value'])} at {last_fc['period']} (95% CI {fmt_num(last_fc['ci_lower'])} to {fmt_num(last_fc['ci_upper'])}){mape_txt}.",
             "Use forecast intervals for capacity/budget buffers and track holdout error each refresh.",
             "Forecast", 61, "Medium")
@@ -2610,6 +2645,7 @@ def _bucket(share: float | None) -> str:
 def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
     f, ts = a.fields, a.timeseries
     ml = label(f.metric) if f.metric else "performance"
+    mlp = phrase_label(f.metric) if f.metric else "performance"
     recs: list[dict[str, Any]] = []
 
     def seasonal_growth_evidence(peak_month: int) -> str:
@@ -2665,8 +2701,8 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
             else:
                 rationale = f"{ml} is declining ({ev})."
 
-            add(f"Diagnose the decline in {ml.lower()}",
-                f"Break the decline down by segment, product mix and channel to isolate where {ml.lower()} is being lost; compare the same mix year over year before setting targets.",
+            add(f"Diagnose the decline in {mlp}",
+                f"Break the decline down by segment, product mix and channel to isolate where {mlp} is being lost; compare the same mix year over year before setting targets.",
                 rationale, "High", "Medium", "Commercial analytics", f"{ml} (T12M)", "Trend")
         elif growing:
             # Build evidence string for growth too
@@ -2683,7 +2719,7 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
             else:
                 rationale = f"{ml} is rising ({ev})."
 
-            add(f"Reinforce what is driving growth in {ml.lower()}",
+            add(f"Reinforce what is driving growth in {mlp}",
                 "Identify which segments and periods contribute most of the growth and direct incremental budget and inventory to them.",
                 rationale, "Medium", "Low", "Commercial analytics", f"{ml} growth by segment", "Trend")
         if ts.get("anomalies"):
@@ -2706,14 +2742,14 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
         if (s["n_segments"] >= 4 and s["top3_share"] >= 0.7) or s["top1_share"] >= 0.5:
             add(f"Protect and de-risk the top {dim} segments",
                 f"Put account/coverage plans around {', '.join(map(str, s['table'].index[:3]))}, and set a target to grow the smaller segments so dependency falls.",
-                f"{s['table'].index[0]} alone is {fmt_pct(s['top1_share'], 0)} of {ml.lower()} (top 3 = {fmt_pct(s['top3_share'], 0)}).", "High", "High", "Commercial leadership", f"Top-3 {dim} share", "Segments")
+                f"{s['table'].index[0]} alone is {fmt_pct(s['top1_share'], 0)} of {mlp} (top 3 = {fmt_pct(s['top3_share'], 0)}).", "High", "High", "Commercial leadership", f"Top-3 {dim} share", "Segments")
         full = s["full"]
         big = full[(full["record_share"] >= 0.02) & (full["index_vs_avg"] < 0.8)].sort_values("record_share", ascending=False).head(2)
         if len(big) and f.metric_agg == "sum":
             names = ", ".join(map(str, big.index))
             gap = float(((s["overall_avg"] - big["avg_per_record"]) * big["records"]).sum())
-            add(f"Lift value per record in {names}", f"Review pricing, mix and fulfilment in {names}; these segments have volume but earn well below the average {ml.lower()} per record.",
-                f"Closing the gap to average would add about {fmt_num(gap)} of {ml.lower()}.", _bucket(gap / a.totals["metric_total"] if a.totals.get("metric_total") else None), "Low", "Segment owners", f"{ml} per record by {dim}", "Segments")
+            add(f"Lift value per record in {names}", f"Review pricing, mix and fulfilment in {names}; these segments have volume but earn well below the average {mlp} per record.",
+                f"Closing the gap to average would add about {fmt_num(gap)} of {mlp}.", _bucket(gap / a.totals["metric_total"] if a.totals.get("metric_total") else None), "Low", "Segment owners", f"{ml} per record by {dim}", "Segments")
         tail = full[full["share"] < 0.01]
         if len(tail) >= 10 and tail["share"].sum() < 0.10 and f.metric_agg == "sum":
             add(f"Review the long tail of {dim}", f"{len(tail)} {dim} values each contribute under 1% (together {fmt_pct(tail['share'].sum(), 1)}). Review support costs, service levels and consolidation options before changing coverage.",
@@ -2721,7 +2757,7 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
 
     d = a.dist
     if d and d.get("top1pct_share_of_total") is not None and d["top1pct_share_of_total"] >= 0.2:
-        add("Manage the high-value tail separately", f"The top 1% of rows hold {fmt_pct(d['top1pct_share_of_total'], 0)} of {ml.lower()}. Verify these records and give them dedicated handling (key-account treatment, fraud/error checks).",
+        add("Manage the high-value tail separately", f"The top 1% of rows hold {fmt_pct(d['top1pct_share_of_total'], 0)} of {mlp}. Verify these records and give them dedicated handling (key-account treatment, fraud/error checks).",
             "A few records move the totals.", "High", "Medium", "Finance / Risk", "Top-1% share", "Distribution")
 
     cu = a.customers

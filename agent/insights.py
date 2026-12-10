@@ -15,6 +15,32 @@ logger = logging.getLogger(__name__)
 SENSITIVE = ("name", "email", "phone", "address", "ssn", "passport", "token", "password", "birth", "dob")
 
 
+_INSIGHT_ACRONYMS = {
+    "id", "gmv", "sku", "zip", "sql", "url", "api", "dax", "csv", "pdf",
+    "kpi", "rfm", "sla", "pii", "iqr", "aov", "roas", "ctr", "cvr", "ltv", "cac", "yoy", "mom",
+}
+
+
+def _humanize_label(name: Any) -> str:
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    if "__" in text:
+        text = text.split("__", 1)[1]
+    parts = [p for p in re.split(r"[_\-\s]+", text) if p]
+    return " ".join(p.upper() if p.casefold() in _INSIGHT_ACRONYMS else p.capitalize() for p in parts)
+
+
+def _humanize_phrase(name: Any) -> str:
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    if "__" in text:
+        text = text.split("__", 1)[1]
+    parts = [p for p in re.split(r"[_\-\s]+", text) if p]
+    return " ".join(p.upper() if p.casefold() in _INSIGHT_ACRONYMS else p.lower() for p in parts)
+
+
 def action_chart_titles(
     diagnostics: dict[str, Any] | None = None,
     cohort_rfm: dict[str, Any] | None = None,
@@ -37,6 +63,8 @@ def action_chart_titles(
 
     titles: dict[str, str] = {}
 
+    m_title = _humanize_label(metric) if metric else "Primary metric"
+    m_phrase = _humanize_phrase(metric) if metric else "the primary metric"
     # --- trend: direction + magnitude of the latest period-over-period move
     trend = diag.get("trend") or {}
     if isinstance(trend, dict):
@@ -45,8 +73,8 @@ def action_chart_titles(
         if direction in {"up", "down", "flat"} and magnitude is not None:
             sign = "+" if direction == "up" else ("-" if direction == "down" else "")
             titles["trend"] = (
-                f"{metric or 'Primary metric'} trend {direction}s {sign}{abs(float(magnitude)):.2f}% "
-                f"period-over-period on {metric or 'the primary metric'}."
+                f"{m_title} trend {direction}s {sign}{abs(float(magnitude)):.2f}% "
+                f"period-over-period on {m_phrase}."
             )
 
     # --- concentration: share held by the leading dimension
@@ -56,7 +84,7 @@ def action_chart_titles(
         if top_share is not None:
             titles["concentration"] = (
                 f"Concentration check: the leading segment captures "
-                f"{float(top_share) * 100:.1f}% of {metric or 'the primary metric'}."
+                f"{float(top_share) * 100:.1f}% of {m_phrase}."
             )
 
     # --- per-dimension titles, keyed by the actual dimension name
@@ -69,8 +97,8 @@ def action_chart_titles(
             share = payload.get("share")
             if share is not None:
                 per_dim[str(name)] = (
-                    f"{str(name).replace('_', ' ').title()} has a leading-segment share of "
-                    f"{float(share) * 100:.1f}% of {metric or 'the primary metric'}."
+                    f"{_humanize_label(name)} has a leading-segment share of "
+                    f"{float(share) * 100:.1f}% of {m_phrase}."
                 )
         if per_dim:
             titles["dimensions"] = per_dim
@@ -307,16 +335,18 @@ def _diagnostic_driver_insights(diagnostics: dict[str, Any], metric: str) -> lis
         if share is None:
             continue
         dimension = str(item.get("dimension", "dimension"))
+        m_phrase = _humanize_phrase(metric) or "target metric"
+        d_phrase = _humanize_phrase(dimension) or "dimension"
         coverage = item.get("positive_target_coverage_pct")
-        findings = [f"{group} contributes {float(share):.2f}% of positive {metric} within {dimension}."]
+        findings = [f"{group} contributes {float(share):.2f}% of positive {m_phrase} within {d_phrase}."]
         if coverage is not None and item.get("groups_for_80_pct") is not None:
-            findings.append(f"{int(item['groups_for_80_pct']):,} of {int(item.get('group_count', 0)):,} groups cover {float(coverage):.2f}% of positive {metric}.")
+            findings.append(f"{int(item['groups_for_80_pct']):,} of {int(item.get('group_count', 0)):,} groups cover {float(coverage):.2f}% of positive {m_phrase}.")
         results.append({
             "executive_headline": findings[0],
             "observation": "; ".join(findings),
             "financial_impact": "This is a measured contribution share; no incremental impact has been assumed.",
-            "actionable_recommendation": f"Review the leading {dimension} group and compare its volume, pricing, and eligibility mix with the remaining groups.",
-            "statistical_proof": f"Deterministic Pareto totals from {metric} by {dimension}.",
+            "actionable_recommendation": f"Review the leading {d_phrase} group and compare its volume, pricing, and eligibility mix with the remaining groups.",
+            "statistical_proof": f"Deterministic Pareto totals from {m_phrase} by {d_phrase}.",
             "data_caveats": ["Contributions are calculated over eligible rows and are not causal effects."],
         })
         if len(results) >= 3:
@@ -413,7 +443,7 @@ def build_insights(
     chart_metric = target if target in numeric_cols and not metric_blocked else None
     if chart_metric:
         chart_titles["target_metric"] = chart_metric
-        chart_titles["distribution"] = f"Review {str(chart_metric).replace('_', ' ')} dispersion."
+        chart_titles["distribution"] = f"Review {_humanize_phrase(chart_metric)} dispersion."
     elif metric_blocked:
         chart_titles["metric_block"] = "; ".join(
             item.get("message", "Metric verification failed.") for item in verification.get("findings", [])
@@ -426,7 +456,7 @@ def build_insights(
         if 1 < nunique <= max(20, int(len(frame) * 0.05)):
             top = str(frame[col].value_counts(dropna=True).index[0]) if not frame[col].value_counts(dropna=True).empty else ""
             share = float(frame[col].value_counts(dropna=True).iloc[0] / len(frame) * 100) if len(frame) > 0 else 0.0
-            dim_titles[col] = f"Review {col.replace('_', ' ')} mix: {top} accounts for {share:.2f}% of rows."
+            dim_titles[col] = f"Review {_humanize_phrase(col)} mix: {top} accounts for {share:.2f}% of rows."
     if dim_titles:
         chart_titles["dimensions"] = dim_titles
 

@@ -1579,6 +1579,7 @@ def _deterministic_chat_fallback(
                 plan_meta = display_facts.get("plan") if isinstance(display_facts.get("plan"), dict) else {
                     "intent": display_facts.get("intent"),
                     "title": display_facts.get("title"),
+                    "dimension": display_facts.get("dimension"),
                     "unit_hint": display_facts.get("unit_hint"),
                     "unit_hints": display_facts.get("unit_hints"),
                     "source_columns": display_facts.get("source_columns"),
@@ -3830,6 +3831,239 @@ def get_dashboard_model(run_id: str) -> JSONResponse:
     return JSONResponse(_sanitize_public_payload(model), headers=headers)
 
 
+def _json_drilldown_cell(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if hasattr(value, "item"):
+        return _json_drilldown_cell(value.item())
+    return str(value)
+
+
+def _formula_safe_csv_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+@app.get("/api/runs/{run_id}/drilldown")
+def get_dashboard_drilldown(
+    run_id: str,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    filters: str | None = None,
+    sort_col: str | None = None,
+    sort_dir: str = "asc",
+    page: int = 1,
+    page_size: int = 25,
+    format: str = "json",
+) -> Any:
+    """Query the full cleaned dataset via parameterized DuckDB SQL for exact dashboard drill-down."""
+    import duckdb
+    from agent.analyst_package.engine import is_sensitive
+    from agent.sql_utils import qi, ql
+    from src.analytics_guardrails import is_internal_column
+
+    run_dir = _run_directory(run_id)
+    exports_status = str(_summary(run_dir).get("exports_status") or "pending")
+    signature = _dashboard_model_signature(run_dir)
+    cache_policy = (
+        os.environ.get("DATAPILOT_DASHBOARD_API_MAX_RECORDS", ""),
+        os.environ.get("DATAPILOT_DASHBOARD_MAX_PAYLOAD_MB", ""),
+    )
+    model = _cached_dashboard_model(str(run_dir), exports_status, signature, cache_policy)
+    if not model.get("available"):
+        raise HTTPException(status_code=404, detail=str(model.get("reason") or "Dashboard model is unavailable."))
+
+    root = run_dir.resolve()
+    source_path: Path | None = None
+    for candidate in (
+        run_dir / "master_analytics.parquet",
+        run_dir / "master_analytics.csv",
+        run_dir / "final_analytics_dataset.csv",
+    ):
+        if candidate.is_file() and not candidate.is_symlink():
+            resolved = candidate.resolve()
+            if root in resolved.parents:
+                source_path = resolved
+                break
+    if source_path is None:
+        source_path = _ask_dataset_path(run_dir)
+    if source_path is None:
+        raise HTTPException(status_code=404, detail="No cleaned dataset source found for drill-down.")
+
+    source_sql = (
+        f"read_parquet({ql(str(source_path))})"
+        if source_path.suffix.casefold() == ".parquet"
+        else f"read_csv_auto({ql(str(source_path))}, header=true, sample_size=-1)"
+    )
+
+    page_num = max(1, int(page or 1))
+    size_num = max(1, min(200, int(page_size or 25)))
+    is_csv = str(format or "json").strip().casefold() == "csv"
+
+    con = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+    con.execute("SET TimeZone = 'UTC'")
+    try:
+        desc_rows = con.execute(f"DESCRIBE SELECT * FROM {source_sql}").fetchall()
+        actual_cols = [str(row[0]) for row in desc_rows if row and row[0]]
+        norm_to_actual: dict[str, str] = {}
+        for col in actual_cols:
+            norm_to_actual.setdefault(col, col)
+            norm_to_actual.setdefault(col.casefold(), col)
+            norm_key = re.sub(r"[^a-z0-9]+", "_", col.casefold()).strip("_")
+            norm_to_actual.setdefault(norm_key, col)
+
+        requested_cols = list((model.get("records") or {}).get("columns") or [])
+        if not requested_cols:
+            requested_cols = [
+                col for col in actual_cols
+                if not is_internal_column(col) and not is_sensitive(col)
+            ]
+
+        proj_exprs: list[str] = []
+        valid_ui_cols: list[str] = []
+        ui_to_actual: dict[str, str] = {}
+        for ui_col in requested_cols:
+            if is_internal_column(ui_col) or is_sensitive(ui_col):
+                continue
+            actual = norm_to_actual.get(ui_col) or norm_to_actual.get(ui_col.casefold())
+            if actual and not is_internal_column(actual) and not is_sensitive(actual):
+                valid_ui_cols.append(ui_col)
+                ui_to_actual[ui_col] = actual
+                proj_exprs.append(f"{qi(actual)} AS {qi(ui_col)}")
+
+        if not proj_exprs:
+            return {
+                "total_rows": 0, "page": 1, "page_size": size_num,
+                "page_count": 1, "columns": [], "rows": [],
+            }
+
+        where_clauses: list[str] = []
+        params: list[Any] = []
+
+        date_key = model.get("date_key")
+        actual_date = (
+            norm_to_actual.get(str(date_key)) or norm_to_actual.get(str(date_key or "").casefold())
+            if date_key else None
+        )
+        if actual_date and (date_from or date_to):
+            date_expr = (
+                f"COALESCE(TRY_CAST({qi(actual_date)} AS DATE), "
+                f"CAST(TRY_CAST({qi(actual_date)} AS TIMESTAMP) AS DATE))"
+            )
+            if date_from:
+                where_clauses.append(f"{date_expr} >= TRY_CAST(? AS DATE)")
+                params.append(str(date_from)[:10])
+            if date_to:
+                where_clauses.append(f"{date_expr} <= TRY_CAST(? AS DATE)")
+                params.append(str(date_to)[:10])
+
+        raw_filters: dict[str, Any] = {}
+        if filters:
+            try:
+                parsed = json.loads(filters)
+                if isinstance(parsed, dict):
+                    raw_filters = parsed
+            except (TypeError, ValueError):
+                raw_filters = {}
+
+        dims_by_key = {
+            str(d.get("key")): d
+            for d in ((model.get("cube") or {}).get("dims") or [])
+            if isinstance(d, dict) and d.get("key")
+        }
+        dim_keys_map = model.get("dim_keys") if isinstance(model.get("dim_keys"), dict) else {}
+        for dim_key, selected_raw in raw_filters.items():
+            if not isinstance(selected_raw, list) or not selected_raw:
+                continue
+            selected_vals = [str(v) for v in selected_raw]
+            mapped_key = dim_keys_map.get(dim_key) or dim_key
+            actual_dim = norm_to_actual.get(str(mapped_key)) or norm_to_actual.get(str(dim_key).casefold())
+            if not actual_dim:
+                continue
+            col_text = f"TRIM(CAST({qi(actual_dim)} AS VARCHAR))"
+            dim_meta = dims_by_key.get(str(dim_key)) or {}
+            known_non_other = [
+                str(v) for v in (dim_meta.get("values") or [])
+                if str(v) not in {"Other", "(missing)"}
+            ]
+            include_other = "Other" in selected_vals
+            include_missing = "(missing)" in selected_vals
+            explicit_vals = [v for v in selected_vals if v not in {"Other", "(missing)"}]
+
+            or_parts: list[str] = []
+            if explicit_vals:
+                placeholders = ", ".join("?" for _ in explicit_vals)
+                or_parts.append(f"{col_text} IN ({placeholders})")
+                params.extend(explicit_vals)
+            if include_missing:
+                or_parts.append(f"({qi(actual_dim)} IS NULL OR {col_text} = '' OR {col_text} = '(missing)')")
+            if include_other:
+                if known_non_other:
+                    placeholders = ", ".join("?" for _ in known_non_other)
+                    or_parts.append(
+                        f"({qi(actual_dim)} IS NULL OR {col_text} = '' OR {col_text} NOT IN ({placeholders}))"
+                    )
+                    params.extend(known_non_other)
+                else:
+                    or_parts.append("1=1")
+            if or_parts:
+                where_clauses.append("(" + " OR ".join(or_parts) + ")")
+
+        where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+        total_row = con.execute(f"SELECT COUNT(*)::BIGINT FROM {source_sql}{where_sql}", params).fetchone()
+        total_rows = int(total_row[0] or 0) if total_row else 0
+
+        order_sql = ""
+        if sort_col and sort_col in ui_to_actual:
+            direction = "DESC" if str(sort_dir or "").strip().casefold() == "desc" else "ASC"
+            order_sql = f" ORDER BY {qi(ui_to_actual[sort_col])} {direction} NULLS LAST"
+
+        select_sql = f"SELECT {', '.join(proj_exprs)} FROM {source_sql}{where_sql}{order_sql}"
+        if is_csv:
+            export_limit = 50_000
+            rows_raw = con.execute(f"{select_sql} LIMIT ?", [*params, export_limit]).fetchall()
+            import io
+            buf = io.StringIO()
+            writer = csv.writer(buf, lineterminator="\r\n")
+            writer.writerow(valid_ui_cols)
+            for r in rows_raw:
+                writer.writerow([_formula_safe_csv_cell(_json_drilldown_cell(cell)) for cell in r])
+            csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+            return Response(
+                content=csv_bytes,
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="datapilot_{run_id}_filtered.csv"',
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        page_count = max(1, (total_rows + size_num - 1) // size_num)
+        safe_page = min(page_num, page_count)
+        offset = (safe_page - 1) * size_num
+        rows_raw = con.execute(f"{select_sql} LIMIT ? OFFSET ?", [*params, size_num, offset]).fetchall()
+        rows = [[_json_drilldown_cell(cell) for cell in row] for row in rows_raw]
+        return {
+            "total_rows": total_rows,
+            "page": safe_page,
+            "page_size": size_num,
+            "page_count": page_count,
+            "columns": valid_ui_cols,
+            "rows": rows,
+        }
+    finally:
+        con.close()
+
+
 def _dashboard_model_signature(run_dir: Path) -> tuple[tuple[str, int, int], ...]:
     """Version the bounded model cache from its inputs without reading large artifact bodies."""
     names = (
@@ -5140,7 +5374,13 @@ def get_eda(run_id: str) -> Any:
 
 @app.get("/api/runs/{run_id}/preview/{filename}")
 
-def preview_csv(run_id: str, filename: str, page: int = 1, page_size: int = 100) -> dict[str, Any]:
+def preview_csv(
+    run_id: str,
+    filename: str,
+    page: int = 1,
+    page_size: int = 100,
+    sheet: str | None = None,
+) -> dict[str, Any]:
 
     run_dir = _run_directory(run_id)
 
@@ -5221,47 +5461,80 @@ def preview_csv(run_id: str, filename: str, page: int = 1, page_size: int = 100)
 
                             "page": 1, "page_size": page_size, "page_count": 1, "total_rows": 0,
 
-                            "has_previous": False, "has_next": False, "sheet_name": ""}
+                            "has_previous": False, "has_next": False, "sheet_name": "", "available_sheets": []}
 
-                sheet = workbook.worksheets[0]
+                available_sheets = [ws.title for ws in workbook.worksheets]
 
-                total_rows = max(0, sheet.max_row - 1)
+                def _find_header_row(ws: Any) -> tuple[int, tuple[Any, ...]]:
+                    best_row_idx = 1
+                    best_header: tuple[Any, ...] = ()
+                    best_score = (-1, -1, 0)
+                    for r_idx, row_vals in enumerate(ws.iter_rows(min_row=1, max_row=20, values_only=True), start=1):
+                        vals = tuple(row_vals or ())
+                        non_empty = [v for v in vals if v is not None and str(v).strip() != ""]
+                        str_count = sum(1 for v in non_empty if isinstance(v, str))
+                        score = (1 if len(non_empty) >= 2 else 0, str_count + len(non_empty), -r_idx)
+                        if non_empty and score > best_score:
+                            best_score = score
+                            best_row_idx = r_idx
+                            best_header = vals
+                    return best_row_idx, best_header
 
+                if sheet and sheet in workbook.sheetnames:
+                    selected_sheet = workbook[sheet]
+                    header_row_idx, raw_header = _find_header_row(selected_sheet)
+                else:
+                    selected_sheet = workbook.worksheets[0]
+                    header_row_idx, raw_header = _find_header_row(selected_sheet)
+                    best_sheet_score = (-1, -1)
+                    for idx, ws in enumerate(workbook.worksheets):
+                        h_idx, h_vals = _find_header_row(ws)
+                        non_empty_h = sum(1 for v in h_vals if v is not None and str(v).strip() != "")
+                        has_data = any(
+                            any(cell is not None and str(cell).strip() != "" for cell in r)
+                            for r in ws.iter_rows(min_row=h_idx + 1, max_row=h_idx + 5, values_only=True)
+                        )
+                        is_cover = ws.title.strip().lower() in {"cover", "title", "readme", "index"}
+                        sheet_score = (
+                            1 if (not is_cover and non_empty_h >= 2 and has_data) else (0 if (non_empty_h >= 2 and has_data) else -1),
+                            min(non_empty_h, 12) * 10 - idx,
+                        )
+                        if sheet_score > best_sheet_score:
+                            best_sheet_score = sheet_score
+                            selected_sheet = ws
+                            header_row_idx = h_idx
+                            raw_header = h_vals
+
+                last_non_empty_col = 0
+                for col_i, val in enumerate(raw_header):
+                    if val is not None and str(val).strip() != "":
+                        last_non_empty_col = col_i + 1
+                trimmed_header = raw_header[:last_non_empty_col] if last_non_empty_col > 0 else ()
+                columns = [
+                    str(value).strip() if value is not None and str(value).strip() != "" else f"column_{index + 1}"
+                    for index, value in enumerate(trimmed_header)
+                ]
+
+                non_empty_rows: list[tuple[Any, ...]] = []
+                if columns:
+                    for row in selected_sheet.iter_rows(min_row=header_row_idx + 1, max_row=header_row_idx + 5000, values_only=True):
+                        row_tuple = tuple(row or ())
+                        if any(cell is not None and str(cell).strip() != "" for cell in row_tuple[:len(columns)]):
+                            non_empty_rows.append(row_tuple)
+
+                total_rows = len(non_empty_rows)
                 page_count = max(1, (total_rows + page_size - 1) // page_size)
-
                 page = min(page, page_count)
-
-                values = sheet.iter_rows(min_row=1, max_row=min(sheet.max_row, page * page_size + 1),
-
-                                         values_only=True)
-
-                header = next(values, ())
-
-                columns = [str(value) if value is not None else f"column_{index + 1}"
-
-                           for index, value in enumerate(header)]
-
                 offset = (page - 1) * page_size
+                page_slice = non_empty_rows[offset:offset + page_size]
 
-                rows = []
-
-                for index, row in enumerate(values):
-
-                    if index < offset:
-
-                        continue
-
-                    if len(rows) >= page_size:
-
-                        break
-
-                    rows.append({
-
-                        column: "" if row[column_index] is None else str(row[column_index])
-
+                rows = [
+                    {
+                        column: "" if column_index >= len(row) or row[column_index] is None else str(row[column_index])
                         for column_index, column in enumerate(columns)
-
-                    })
+                    }
+                    for row in page_slice
+                ]
 
                 return {"preview_type": "table", "filename": filename, "columns": columns, "rows": rows,
 
@@ -5269,7 +5542,7 @@ def preview_csv(run_id: str, filename: str, page: int = 1, page_size: int = 100)
 
                         "total_rows": total_rows, "has_previous": page > 1, "has_next": page < page_count,
 
-                        "sheet_name": sheet.title}
+                        "sheet_name": selected_sheet.title, "available_sheets": available_sheets}
 
             finally:
 

@@ -64,6 +64,22 @@ export function defaultFilters(m: DashboardModel): Filters {
   return { from: 0, to: Math.max(0, m.cube.periods.length - 1), dims: {} };
 }
 
+export function eligibleBaselineRows(m: DashboardModel): number {
+  const canonicalOrders = m.metrics_registry?.canonical_orders?.value;
+  const cleanRows = m.governance.row_count_clean;
+  const rawRows = m.governance.row_count_raw;
+  if (
+    canonicalOrders !== null && canonicalOrders !== undefined && canonicalOrders > 0
+    && rawRows !== null && canonicalOrders < rawRows
+  ) {
+    return canonicalOrders;
+  }
+  if (cleanRows !== null && cleanRows > 0 && rawRows !== null && cleanRows < rawRows) {
+    return cleanRows;
+  }
+  return m.cube.all_time_rows;
+}
+
 export function isDateFiltered(m: DashboardModel, f: Filters): boolean {
   return m.cube.has_time && (f.from !== 0 || f.to !== Math.max(0, m.cube.periods.length - 1));
 }
@@ -139,9 +155,15 @@ export function aggregateCube(m: DashboardModel, f: Filters, opt: AggOptions = {
     ? lo === 0 && hi === cube.periods.length - 1 && !isDateFiltered(m, f)
     : true;
   const canonicalRevenue = m.metrics_registry?.canonical_revenue.value;
+  const canonicalOrders = m.metrics_registry?.canonical_orders?.value;
   if (m.meta.agg === "sum" && canonicalRevenue !== null && canonicalRevenue !== undefined
     && !hasSelectedDimension && fullRange && skip === -1 && !opt.completeOnly && opt.includeUndated !== false) {
     acc.val = canonicalRevenue;
+  }
+  if (canonicalOrders !== null && canonicalOrders !== undefined && canonicalOrders > 0
+    && cube.all_time_rows > canonicalOrders
+    && !hasSelectedDimension && fullRange && skip === -1 && !opt.completeOnly && opt.includeUndated !== false) {
+    acc.n = canonicalOrders;
   }
   return acc;
 }
@@ -338,15 +360,18 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
 
   // 3) Volume. 4) Average per row.
   const all = aggregateCube(m, f);
+  const baselineRows = eligibleBaselineRows(m);
+  const baselineScopeLabel = baselineRows < cube.all_time_rows ? "eligible rows" : "rows";
   cards.push(mk({
     key: "volume", label: rowsLabel, value: all.n || null, fmt: "int", baselineLabel: `Share of all ${rowsLabel.toLowerCase()} in the dataset`,
-    baselineDisplay: cube.all_time_rows ? fmtInt(cube.all_time_rows) : null,
-    variancePct: null, note: cube.all_time_rows && all.n ? `${fmtPct((all.n / cube.all_time_rows) * 100)} of all rows` : "",
+    baselineDisplay: baselineRows ? fmtInt(baselineRows) : null,
+    variancePct: null, note: baselineRows && all.n ? `${fmtPct((all.n / baselineRows) * 100)} of all ${baselineScopeLabel}` : "",
     definition: "Count of cleaned rows in the current selection (orders when the order key is unique per row).", targetable: false,
   }));
   if (agg === "sum" && all.n > 0) {
     const avg = all.val / all.n;
-    const overall = cube.all_time_value !== null && cube.all_time_rows ? cube.all_time_value / cube.all_time_rows : null;
+    const baselineValue = m.metrics_registry?.canonical_revenue.value ?? cube.all_time_value;
+    const overall = baselineValue !== null && baselineRows ? baselineValue / baselineRows : null;
     cards.push(mk({
       key: "avg_per_row", label: `Avg per ${meta.row_unit ?? "row"}`, value: avg, baselineLabel: "Dataset average per row",
       baselineDisplay: overall === null ? null : fmtCompact(overall, money, currencySymbol), variancePct: pctChange(avg, overall),
@@ -396,7 +421,7 @@ export function bottomLine(m: DashboardModel, f: Filters, cur: string | null, cu
 }
 
 export function trendTitle(m: DashboardModel, pts: PeriodPoint[], cur: string | null, currencySymbol?: string | null): string {
-  const done = pts.filter((p) => !p.partial && p.value !== null);
+  const done = pts.filter((p) => p.inRange && !p.partial && p.value !== null);
   if (!done.length) return "No data available for selected filters";
   const money = m.meta.agg === "count" ? null : cur;
   const peak = done.reduce((a, b) => ((b.value as number) > (a.value as number) ? b : a));

@@ -229,10 +229,14 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
             name = column["name"]
             field = _qi(name)
             row = connection.execute(
-                f"SELECT COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows, "
-                f"SUM(TRY_CAST({field} AS DOUBLE)) AS total, AVG(TRY_CAST({field} AS DOUBLE)) AS average, "
-                f"MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median, MIN(TRY_CAST({field} AS DOUBLE)) AS minimum, "
-                f"MAX(TRY_CAST({field} AS DOUBLE)) AS maximum FROM _qa_fact "
+                f"SELECT\n"
+                f"  COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows,\n"
+                f"  SUM(TRY_CAST({field} AS DOUBLE)) AS total,\n"
+                f"  AVG(TRY_CAST({field} AS DOUBLE)) AS average,\n"
+                f"  MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median,\n"
+                f"  MIN(TRY_CAST({field} AS DOUBLE)) AS minimum,\n"
+                f"  MAX(TRY_CAST({field} AS DOUBLE)) AS maximum\n"
+                f"FROM _qa_fact\n"
                 f"WHERE TRY_CAST({field} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST({field} AS DOUBLE))"
             ).fetchone()
             facts = {"field": name, **dict(zip(("observed_rows", "total", "average", "median", "minimum", "maximum"), row or []))}
@@ -650,10 +654,14 @@ def run_hive_analytics(
             summary = execute(
                 "measure_summary",
                 f"{metric['name']} summary",
-                f"SELECT COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows, "
-                f"SUM(TRY_CAST({field} AS DOUBLE)) AS total, AVG(TRY_CAST({field} AS DOUBLE)) AS average, "
-                f"MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median, MIN(TRY_CAST({field} AS DOUBLE)) AS minimum, "
-                f"MAX(TRY_CAST({field} AS DOUBLE)) AS maximum FROM _hive_fact "
+                f"SELECT\n"
+                f"  COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows,\n"
+                f"  SUM(TRY_CAST({field} AS DOUBLE)) AS total,\n"
+                f"  AVG(TRY_CAST({field} AS DOUBLE)) AS average,\n"
+                f"  MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median,\n"
+                f"  MIN(TRY_CAST({field} AS DOUBLE)) AS minimum,\n"
+                f"  MAX(TRY_CAST({field} AS DOUBLE)) AS maximum\n"
+                f"FROM _hive_fact\n"
                 f"WHERE TRY_CAST({field} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST({field} AS DOUBLE))",
                 1,
             )

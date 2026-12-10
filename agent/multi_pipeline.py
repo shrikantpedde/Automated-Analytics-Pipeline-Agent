@@ -3055,7 +3055,7 @@ def detect_joins(
                 f"SELECT COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f JOIN {qi(dim_table)} d ON {predicate}"
             ).fetchone()[0] or 0)
             fact_total, dim_total = int(fact_total or 0), int(dim_total or 0)
-            fact_unique = int(fact_non_null or 0) > 0 and int(fact_distinct or 0) == int(fact_non_null or 0)
+            fact_unique = int(fact_non_null or 0) > 1 and int(fact_distinct or 0) == int(fact_non_null or 0)
             dim_unique = dim_total > 0 and int(dim_non_null or 0) == dim_total and int(dim_distinct or 0) == dim_total
             dim_non_null_distinct = int(dim_distinct or 0)
             reverse_coverage = numerator / dim_non_null_distinct if dim_non_null_distinct else 0.0
@@ -3201,42 +3201,87 @@ def select_fact_table(quality: dict[str, Any], profiles: dict[str, Any]) -> str:
     return ranked[0]
 
 
+def _cardinality_label(observed: Any) -> str:
+    """Map observed uniqueness ratio (1:1, N:1, 1:N, N:M) to canonical relationship cardinality."""
+    mapping = {
+        "1:1": "one-to-one",
+        "N:1": "many-to-one",
+        "1:N": "one-to-many",
+        "N:M": "many-to-many",
+        "M:N": "many-to-many",
+    }
+    return mapping.get(str(observed or "").strip().upper(), "many-to-one")
+
+
 def infer_model_relationships(
     con: Any,
     clean_tables: dict[str, str],
     profiles: dict[str, Any],
     master_fact: str,
 ) -> list[dict[str, Any]]:
-    """Infer validated many-to-one relations across every table pair."""
-    relationships: list[dict[str, Any]] = []
-    seen: set[tuple[str, tuple[str, ...], str, tuple[str, ...]]] = set()
+    """Infer deduplicated, true-cardinality relationships across table pairs."""
+    raw_candidates: list[dict[str, Any]] = []
     for source_name in clean_tables:
         for candidate in detect_joins(con, source_name, clean_tables, profiles, include_blocked=True):
             if not candidate.get("join_allowed") and not candidate.get("preaggregation_mode"):
                 continue
-            fact_columns = tuple(candidate.get("fact_columns") or [candidate["fact_column"]])
-            dimension_columns = tuple(candidate.get("dimension_columns") or [candidate["dimension_column"]])
-            identity = (
-                candidate["fact_table"], fact_columns,
-                candidate["dimension_table"], dimension_columns,
-            )
-            if identity in seen:
-                continue
-            seen.add(identity)
-            relationships.append({
-                "fromTable": candidate["fact_table"],
-                "fromColumn": candidate["fact_column"],
-                "fromColumns": list(fact_columns),
-                "toTable": candidate["dimension_table"],
-                "toColumn": candidate["dimension_column"],
-                "toColumns": list(dimension_columns),
-                "cardinality": "many-to-one",
-                "observed_cardinality": candidate.get("cardinality"),
-                "crossFilterDirection": "single",
-                "fkValueCoverage": candidate["fk_value_coverage"],
-                "preaggregationMode": candidate.get("preaggregation_mode"),
-                "usedInMasterTable": candidate["fact_table"] == master_fact,
-            })
+            raw_candidates.append(candidate)
+
+    # Identify peer child-to-child N:M shortcuts sharing a common parent key already linked to master_fact
+    master_linked_keys: set[tuple[str, tuple[str, ...]]] = set()
+    for cand in raw_candidates:
+        if cand["fact_table"] == master_fact:
+            dim_cols = tuple(cand.get("dimension_columns") or [cand["dimension_column"]])
+            master_linked_keys.add((cand["dimension_table"], dim_cols))
+
+    best_by_pair: dict[frozenset[tuple[str, tuple[str, ...]]], dict[str, Any]] = {}
+    for candidate in raw_candidates:
+        fact_t = str(candidate["fact_table"])
+        dim_t = str(candidate["dimension_table"])
+        fact_cols = tuple(candidate.get("fact_columns") or [candidate["fact_column"]])
+        dim_cols = tuple(candidate.get("dimension_columns") or [candidate["dimension_column"]])
+        obs_card = str(candidate.get("cardinality") or "").strip().upper()
+        # Drop redundant N:M child-to-child peer shortcuts when both tables already connect via master_fact on the same key
+        if (
+            fact_t != master_fact
+            and dim_t != master_fact
+            and obs_card in {"N:M", "M:N"}
+            and (fact_t, fact_cols) in master_linked_keys
+            and (dim_t, dim_cols) in master_linked_keys
+        ):
+            continue
+        pair_key = frozenset(((fact_t, fact_cols), (dim_t, dim_cols)))
+        # Rank preferred direction: master_fact first -> N:1 / 1:1 (many/child -> one/parent) -> higher FK coverage
+        score = (
+            0 if fact_t == master_fact else 1,
+            0 if obs_card in {"N:1", "1:1"} else 1,
+            -float(candidate.get("fk_value_coverage") or 0.0),
+            fact_t,
+            dim_t,
+        )
+        prev = best_by_pair.get(pair_key)
+        if prev is None or score < prev["_score"]:
+            best_by_pair[pair_key] = {**candidate, "_score": score}
+
+    relationships: list[dict[str, Any]] = []
+    for candidate in sorted(best_by_pair.values(), key=lambda c: c["_score"]):
+        fact_columns = tuple(candidate.get("fact_columns") or [candidate["fact_column"]])
+        dimension_columns = tuple(candidate.get("dimension_columns") or [candidate["dimension_column"]])
+        obs_card = candidate.get("cardinality")
+        relationships.append({
+            "fromTable": candidate["fact_table"],
+            "fromColumn": candidate["fact_column"],
+            "fromColumns": list(fact_columns),
+            "toTable": candidate["dimension_table"],
+            "toColumn": candidate["dimension_column"],
+            "toColumns": list(dimension_columns),
+            "cardinality": _cardinality_label(obs_card),
+            "observed_cardinality": obs_card,
+            "crossFilterDirection": "single",
+            "fkValueCoverage": candidate["fk_value_coverage"],
+            "preaggregationMode": candidate.get("preaggregation_mode"),
+            "usedInMasterTable": candidate["fact_table"] == master_fact,
+        })
     return relationships
 
 
@@ -3519,27 +3564,57 @@ def _reservoir_numeric_sample(con: Any, table: str, column: str, sample_rows: in
     ).fetchdf()
 
 
-def _render_numeric_distribution(spec: dict[str, Any]) -> bytes:
-    """Render an isolated histogram in a worker process; Matplotlib state stays local."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+def _humanize_chart_field(name: str) -> str:
+    acronyms = {"id", "sku", "uk", "gmv", "kpi", "rfm", "sla", "pii", "iqr", "aov", "roas", "mom", "yoy"}
+    parts = re.sub(r"[_\-]+", " ", str(name or "")).strip().split()
+    return " ".join(p.upper() if p.lower() in acronyms else p.capitalize() for p in parts if p) or str(name)
 
-    fig, axis = plt.subplots(figsize=(8, 4.5))
-    axis.hist(spec["sample"], bins=30, color="#B0B0B0", edgecolor="white", linewidth=0.35)
+
+def _render_numeric_distribution(spec: dict[str, Any]) -> bytes:
+    """Render a thread-safe distribution chart; discrete bar chart for low-cardinality ints."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    import numpy as np
+
+    fig = Figure(figsize=(8, 4.5), facecolor="white")
+    FigureCanvasAgg(fig)
+    axis = fig.subplots()
+
+    sample_arr = np.asarray(
+        [float(v) for v in (spec.get("sample") or []) if v is not None and np.isfinite(float(v))],
+        dtype=float,
+    )
     median = float(spec["median"])
-    axis.axvline(median, color="#1B365D", linewidth=1.6, label=f"Median {median:,.2f}")
-    axis.set_title(f"{spec['name']} distribution · median {median:,.2f}, IQR {float(spec['q3']) - float(spec['q1']):,.2f}")
-    axis.set_xlabel(spec["name"])
+    pretty_name = _humanize_chart_field(str(spec["name"]))
+    iqr = float(spec["q3"]) - float(spec["q1"])
+
+    unique_vals = np.unique(sample_arr) if sample_arr.size else np.array([])
+    is_discrete_int = (
+        1 < len(unique_vals) <= 10
+        and bool(np.all(np.isclose(unique_vals, np.round(unique_vals), atol=1e-6)))
+    )
+    if is_discrete_int:
+        vals_int = np.round(unique_vals).astype(int)
+        counts = [int(np.sum(np.isclose(sample_arr, u, atol=1e-6))) for u in unique_vals]
+        positions = np.arange(len(vals_int))
+        axis.bar(positions, counts, width=0.55, color="#4B6B94", edgecolor="white", linewidth=0.5)
+        axis.set_xticks(positions)
+        axis.set_xticklabels([str(v) for v in vals_int])
+    else:
+        axis.hist(sample_arr, bins=30, color="#B0B0B0", edgecolor="white", linewidth=0.35)
+        axis.axvline(median, color="#1B365D", linewidth=1.6, label=f"Median {median:,.2f}")
+        axis.legend(frameon=False)
+
+    axis.set_title(f"{pretty_name} distribution · median {median:,.2f}, IQR {iqr:,.2f}")
+    axis.set_xlabel(pretty_name)
     axis.set_ylabel("Rows")
     axis.grid(axis="y", alpha=0.15, linewidth=0.5)
     axis.spines["top"].set_visible(False)
     axis.spines["right"].set_visible(False)
-    axis.legend(frameon=False)
     fig.tight_layout()
     buffer = BytesIO()
     fig.savefig(buffer, format="png", dpi=130, bbox_inches="tight")
-    plt.close(fig)
+    fig.clear()
     return buffer.getvalue()
 
 
@@ -3634,17 +3709,7 @@ def make_charts_pdf(
                 fig.savefig(preview, dpi=130, bbox_inches="tight")
                 preview_images.append(str(preview))
 
-        workers = min(4, len(numeric_specs), os.cpu_count() or 1)
-        main_has_file = bool(getattr(sys.modules.get("__main__"), "__file__", None))
-        if len(numeric_specs) >= 4 and row_count >= 50_000 and workers >= 2 and main_has_file:
-            try:
-                with ProcessPoolExecutor(max_workers=workers) as pool:
-                    rendered = list(pool.map(_render_numeric_distribution, numeric_specs))
-            except Exception as exc:
-                log.warning("Chart worker pool unavailable (%s); rendering charts in-process.", type(exc).__name__)
-                rendered = [_render_numeric_distribution(spec) for spec in numeric_specs]
-        else:
-            rendered = [_render_numeric_distribution(spec) for spec in numeric_specs]
+        rendered = [_render_numeric_distribution(spec) for spec in numeric_specs]
         for png_bytes in rendered:
             fig, axis = plt.subplots(figsize=(8, 4.5))
             axis.imshow(plt.imread(BytesIO(png_bytes)))
@@ -5417,7 +5482,7 @@ def run_pipeline(
                         "toTable": dim_name,
                         "toColumn": dim_keys[0],
                         "toColumns": dim_keys,
-                        "cardinality": "many-to-one",
+                        "cardinality": _cardinality_label(candidate.get("cardinality")),
                         "observed_cardinality": candidate.get("cardinality"),
                         "crossFilterDirection": "single",
                         "fkValueCoverage": candidate["fk_value_coverage"],
@@ -6432,6 +6497,14 @@ def run_pipeline(
         analyst_package_status: dict[str, Any] = {"status": "skipped", "warnings": []}
         package_qa_context: dict[str, Any] = {}
         try:
+            # Shrink DuckDB's buffer pool before Pandas/exporters run; keep `con` open for Power BI/charts.
+            try:
+                con.execute("CHECKPOINT")
+                con.execute("SET memory_limit='256MB'")
+            except Exception:
+                pass
+            import gc as _gc
+            _gc.collect()
             _materialize_master_analytics_csv(run_dir)
             from .analyst_package import build_analyst_package
             analyst_package_status = build_analyst_package(
@@ -6936,6 +7009,11 @@ def run_pipeline(
             canonical_metric_value=total_reconciliation.get("primary_revenue_value"),
             analysis_table=analysis_table,
         )
+        if con is not None:
+            con.close()
+            con = None
+        import gc as _gc_post_charts
+        _gc_post_charts.collect()
         core_sections = [
             "## 1. Executive Summary & Key KPIs",
             f"Run {run_name} analysed {len(profiles)} table(s); the selected fact table has {quality[fact_name]['cleaned_rows']:,} cleaned rows.",
@@ -7547,7 +7625,8 @@ def run_pipeline(
             "metrics_registry": metrics_registry,
         }
     finally:
-        con.close()
+        if con is not None:
+            con.close()
         shutil.rmtree(temp_root, ignore_errors=True)
 
 

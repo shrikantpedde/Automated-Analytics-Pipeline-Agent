@@ -260,3 +260,56 @@ describe("run image retry", () => {
     }
   });
 });
+
+describe("P0.4 and P1.1 ExecutiveDashboard live accuracy", () => {
+  it("uses eligible baseline denominator (98,207) over raw rows (99,441) and enforces [from, to] trend bounds", async () => {
+    const user = userEvent.setup();
+    const m = fixture();
+    m.governance.row_count_raw = 99441;
+    m.governance.row_count_clean = 98207;
+    m.metrics_registry = {
+      canonical_revenue: { label: "GMV", value: 480 },
+      canonical_orders: { label: "Eligible Orders", value: 98207 },
+      country_shares: { dimension: null, denominator: 480, values: [] },
+      periods: { grain: "month", values: [] },
+      revenue_bridge: { steps: [], foots: true, difference: 0 },
+    };
+    const { container } = render(<ExecutiveDashboard model={m} />);
+    const footer = screen.getByRole("contentinfo", { name: /governance context/i });
+    expect(footer.textContent).toMatch(/of 98,207/);
+    expect(footer.textContent).not.toMatch(/n = .* of 99,441/);
+
+    await user.selectOptions(screen.getByLabelText("Date range start"), "1");
+    await user.selectOptions(screen.getByLabelText("Date range end"), "2");
+    expect(screen.getByRole("heading", { level: 2 }).textContent).toMatch(/2024-02.*2024-03/);
+    expect(container.querySelector("#xd-trend-title")?.textContent).toMatch(/peaked in 2024-03 at 160/);
+    expect(container.querySelector("#xd-trend-title")?.textContent).not.toMatch(/2024-04/);
+    expect(screen.getByRole("img", { name: /peaked in 2024-03/ })).toBeTruthy();
+  });
+
+  it("queries live /drilldown endpoint when truncated records are filtered", async () => {
+    const user = userEvent.setup();
+    const apiMock = vi.mocked(api);
+    apiMock.mockResolvedValue({
+      columns: ["order_date", "country", "note", "revenue"],
+      rows: [["2024-02-15", "DE", "live row", 99.5]],
+      total_rows: 42,
+      page: 1,
+      page_size: 25,
+      page_count: 2,
+    });
+    const m = fixture();
+    m.records.truncated = true;
+    m.records.held = 60;
+    m.records.total_clean_rows = 98207;
+    m.governance.row_count_raw = 99441;
+    m.governance.row_count_clean = 98207;
+    render(<ExecutiveDashboard model={m} />);
+
+    await user.click(screen.getByRole("button", { name: /^DE: / }));
+    expect(await screen.findByText(/Drill-down: n = 42 of 98,207 cleaned rows/)).toBeTruthy();
+    expect(await screen.findByText("live row")).toBeTruthy();
+    expect(apiMock).toHaveBeenCalled();
+    apiMock.mockReset();
+  });
+});

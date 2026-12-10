@@ -834,25 +834,46 @@ def _derived_evidence_numbers(values: set[Decimal], *, percentage: bool) -> set[
     ordered = sorted((value for value in values if value.is_finite()), key=lambda value: (abs(value), value))
     if percentage:
         base = {value for value in ordered if Decimal(0) <= value <= Decimal(100)}
-        base.update(value * Decimal(100) for value in ordered if Decimal(0) < value < Decimal(1))
-        base = set(sorted(base, key=lambda value: (abs(value), value))[:128])
+        base.update(value * Decimal(100) for value in ordered if Decimal(0) < abs(value) < Decimal(1))
+        base = set(sorted(base, key=lambda value: (abs(value), value))[:160])
         derived = {Decimal(100) - value for value in base}
         for left in base:
             for right in base:
                 derived.add(left + right)
                 derived.add(left - right)
+                derived.add(abs(left - right))
                 if right:
                     derived.add(left * Decimal(100) / right)
-        return {value for value in derived if value.is_finite() and Decimal(0) <= value <= Decimal(100)}
+        metric_base = sorted(
+            {value for value in ordered if abs(value) > Decimal(0)},
+            key=lambda value: (-abs(value), value),
+        )[:96]
+        for left in metric_base:
+            for right in metric_base:
+                if left and left != right:
+                    pct_diff = (right - left) * Decimal(100) / abs(left)
+                    derived.add(pct_diff)
+                    derived.add(abs(pct_diff))
+        return {value for value in derived if value.is_finite() and abs(value) <= Decimal(1000)}
 
-    base = ordered[:80]
+    if len(ordered) > 220:
+        base = list(dict.fromkeys([*ordered[-150:], *ordered[:70]]))
+    else:
+        base = ordered
+    rounded_2 = {value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) for value in base}
     derived: set[Decimal] = set()
     for left in base:
         for right in base:
             derived.add(left + right)
             derived.add(left - right)
+            derived.add(abs(left - right))
             if right:
                 derived.add(left / right)
+    for left in rounded_2:
+        for right in rounded_2:
+            derived.add(left + right)
+            derived.add(left - right)
+            derived.add(abs(left - right))
     return {value for value in derived if value.is_finite()}
 
 
@@ -1066,6 +1087,15 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
         tolerance = Decimal("0.05") if match.group("percent") else Decimal("0")
         if any(abs(candidate - claim) <= tolerance for candidate in derived_numbers):
             continue
+        if allow_rounding and not match.group("percent"):
+            displayed_places = len((match.group("number").split(".", 1) + [""])[1])
+            displayed_step = Decimal(10) ** -displayed_places
+            displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+            if any(
+                (candidate / displayed_step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * displayed_step == claim
+                for candidate in derived_numbers
+            ):
+                continue
 
         # If we have semantic matches, verify against those specific values
         if matching_values:
@@ -1633,9 +1663,16 @@ def summarize_facts(
 
     if candidates:
         errors: list[str] = []
+        budget_seconds = max(5.0, float(os.getenv("DATAPILOT_PIPELINE_LLM_BUDGET_SECONDS", "25") or 25))
+        max_attempts = max(1, int(os.getenv("DATAPILOT_PIPELINE_LLM_MAX_ATTEMPTS", "3") or 3))
+        deadline = time.monotonic() + budget_seconds
+        attempts = 0
         for candidate in candidates:
+            if attempts >= max_attempts or time.monotonic() >= deadline:
+                break
             if provider_model_cooling(candidate):
                 continue
+            attempts += 1
             candidate_settings = _settings_for_candidate(settings, candidate)
             try:
                 client = _provider(candidate_settings)

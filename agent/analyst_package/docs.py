@@ -721,9 +721,10 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ax.plot(x, values, color=BLUE, lw=2.2, marker="o", ms=3.5, label=ml)
             moving_average = pd.Series(values).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
             ax.plot(x, moving_average, color=ORANGE, lw=1.6, ls=":", label="3-period average")
-            step = max(1, len(complete) // 8)
+            step = max(1, (len(complete) + 7) // 8)
             ax.set_xticks(x[::step])
             ax.set_xticklabels([str(p) for p in complete.index][::step], rotation=20 if len(complete) > 8 else 0, ha="right" if len(complete) > 8 else "center", fontsize=8.5)
+            ax.margins(x=0.03, y=0.10)
             ax.yaxis.set_major_formatter(fm)
 
             def title_case_metric(text: str) -> str:
@@ -831,21 +832,22 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         sc = ctx.scorecard
         if sc.empty:
             return
-        height_in = max(0.5 * len(sc) + 1.4, MIN_WIDTH_PX / CHART_DPI * 0.6)
-        width_in = max(7.5, MIN_WIDTH_PX / CHART_DPI)
+        height_in = max(0.55 * len(sc) + 1.6, MIN_WIDTH_PX / CHART_DPI * 0.62)
+        width_in = max(8.8, MIN_WIDTH_PX / CHART_DPI)
         fig, ax = new_figure((width_in, height_in))
         yv = np.arange(len(sc))
         ax.barh(yv + 0.18, sc["dq_score_before"], height=0.34, color="#b7c9e2", label="Before cleaning")
         ax.barh(yv - 0.18, sc["dq_score_after"], height=0.34, color=BLUE, label="After cleaning")
         ax.set_yticks(yv)
-        ax.set_yticklabels(sc["table"], fontsize=8)
-        ax.set_xlim(0, 105)
+        ax.set_yticklabels(sc["table"], fontsize=8.5)
+        ax.set_xlim(0, 106)
         ax.axvline(95, color="#0ca30c", lw=1, ls="--")
-        ax.text(95.5, len(sc) - 0.45, "green ≥ 95", fontsize=7, color="#006300")
+        ax.text(95.5, len(sc) - 0.45, "green ≥ 95", fontsize=7.5, color="#006300")
         ax.invert_yaxis()
         ax.grid(axis="y", visible=False)
-        ax.set_title("Data-quality score by table", loc="left", fontweight="bold", color=INK)
-        ax.legend(frameon=False, fontsize=8, loc="lower left")
+        ax.set_title("Data-quality score by table", loc="left", fontweight="bold", color=INK, pad=18)
+        ax.legend(frameon=False, fontsize=8, loc="lower right", bbox_to_anchor=(1.0, 1.01), ncol=2)
+        fig.tight_layout(pad=1.2)
         save(fig, "chart_data_quality.png")
 
     # Exact aggregates and chart metadata are prepared before rendering; only
@@ -1025,8 +1027,9 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
                 ax2.plot(positions, cumulative, color=ORANGE, marker="o", linewidth=2, label="Cumulative share")
                 ax2.axhline(80, color=MUTED, linewidth=1, linestyle="--", label="80% threshold")
                 ax2.set_ylim(0, max(105, float(np.nanmax(cumulative)) + 5 if len(cumulative) else 105))
-                ax2.set_ylabel("Cumulative merchandise revenue (%)")
-                ax2.yaxis.set_major_formatter(PercentFormatter(xmax=100))
+                ax2.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{int(round(y))}%"))
+                ax2.tick_params(axis="y", labelrotation=0)
+                ax2.set_ylabel("Cumulative merchandise revenue (%)", rotation=270, labelpad=16)
                 ax.set_xticks(positions)
                 ax.set_xticklabels(formatted_labels, rotation=45, ha="right", rotation_mode="anchor", fontsize=8)
                 ax.set_ylabel("Net merchandise revenue")

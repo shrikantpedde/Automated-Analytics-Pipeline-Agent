@@ -110,6 +110,10 @@ export interface MetricsRegistry {
     reconciles?: boolean | null;
     values: Array<{ label: string; value: number | null; share_pct: number | null }>;
   };
+  canonical_orders?: {
+    label?: string;
+    value: number | null;
+  };
   periods: {
     grain: string;
     values: Array<{ period: string; value: number | null; status: "complete" | "partial"; label: string }>;
@@ -246,6 +250,7 @@ function normalizeMetricsRegistry(value: unknown): MetricsRegistry | null {
   if (value === undefined || value === null) return null;
   const registry = asRecord(value);
   const canonical = asRecord(registry?.canonical_revenue);
+  const canonicalOrders = asRecord(registry?.canonical_orders);
   const country = asRecord(registry?.country_shares);
   const periods = asRecord(registry?.periods);
   const bridge = asRecord(registry?.revenue_bridge);
@@ -320,6 +325,9 @@ function normalizeMetricsRegistry(value: unknown): MetricsRegistry | null {
       latest_period: latest,
       latest_period_label: typeof periods.latest_period_label === "string" ? periods.latest_period_label : latest?.label ?? null,
     },
+    ...(canonicalOrders && typeof canonicalOrders.label === "string" && numberOrNull(canonicalOrders.value) ? {
+      canonical_orders: { label: canonicalOrders.label, value: canonicalOrders.value as number | null },
+    } : {}),
     revenue_bridge: { steps, foots: bridge.foots, difference: bridge.difference as number | null },
   };
 }

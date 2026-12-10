@@ -3,10 +3,10 @@ import type { ReactNode } from "react";
 import {
   Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
-import { api } from "../services/api";
+import { api, apiUrl } from "../services/api";
 import {
   OTHER_LABEL, activeFilterCount, breakdown, breakdownTitle, bottomLine, buildKpis, currencyCode, defaultFilters,
-  filterRecords, fmtCompact, fmtExact, fmtInt, fmtPct, isDateFiltered, periodSeries, setDimValues, toCsv,
+  eligibleBaselineRows, filterRecords, fmtCompact, fmtExact, fmtInt, fmtPct, isDateFiltered, periodSeries, setDimValues, toCsv,
   toggleDimValue, trendTitle,
 } from "./engine";
 import { normalizeDashboardModel, type BreakdownRow, type Cell as RecordCell, type DashboardModel, type Filters, type KpiCard, type PeriodPoint } from "./types";
@@ -182,7 +182,7 @@ function TrendChart({ model, filters, points, money, currencySymbol, onPick }: {
               );
             }}
           />
-          <Bar dataKey="v" radius={[3, 3, 0, 0]} cursor="pointer" onClick={(_: unknown, index: number) => onPick(index)} isAnimationActive={false}>
+          <Bar dataKey="v" radius={[3, 3, 0, 0]} cursor="pointer" onClick={(_: unknown, index: number) => onPick(data[index]?.idx ?? index)} isAnimationActive={false}>
             {data.map((p) => (
               <Cell key={p.idx} fill={p.partial ? "url(#xd-hatch)" : p.inRange ? "#0072B2" : "var(--xd-dim-bar)"} stroke={p.inRange && filters.from === filters.to ? "#D55E00" : "none"} strokeWidth={2} />
             ))}
@@ -237,13 +237,14 @@ function cellText(c: RecordCell): string {
   return /^\d{4}-\d{2}-\d{2}T00:00:00(?:\.0+)?Z$/.test(c) ? c.slice(0, 10) : c;
 }
 
-function DrillTable({ model, rows, sort, onSort, page, pageSize, onPage, onPageSize, notes, onExport, exportLabel }: {
+function DrillTable({ model, rows, sort, onSort, page, pageSize, onPage, onPageSize, notes, onExport, exportLabel, totalRows = null, serverPaginated = false }: {
   model: DashboardModel; rows: RecordCell[][]; sort: SortState; onSort: (col: number) => void; page: number; pageSize: number;
   onPage: (p: number) => void; onPageSize: (n: number) => void; notes: string[]; onExport: () => void; exportLabel: string;
+  totalRows?: number | null; serverPaginated?: boolean;
 }) {
   const cols = model.records.columns;
   const sorted = useMemo(() => {
-    if (!sort) return rows;
+    if (serverPaginated || !sort) return rows;
     const { col, dir } = sort;
     const mult = dir === "asc" ? 1 : -1;
     return [...rows].sort((a, b) => {
@@ -253,12 +254,13 @@ function DrillTable({ model, rows, sort, onSort, page, pageSize, onPage, onPageS
       if (typeof x === "number" && typeof y === "number") return (x - y) * mult;
       return String(x).localeCompare(String(y), "en", { numeric: true }) * mult;
     });
-  }, [rows, sort]);
-  const pages = Math.max(1, Math.ceil(sorted.length / pageSize));
+  }, [rows, sort, serverPaginated]);
+  const totalCount = serverPaginated && typeof totalRows === "number" ? totalRows : sorted.length;
+  const pages = Math.max(1, Math.ceil(totalCount / pageSize));
   const safePage = Math.min(page, pages - 1);
-  const slice = sorted.slice(safePage * pageSize, safePage * pageSize + pageSize);
+  const slice = serverPaginated ? rows : sorted.slice(safePage * pageSize, safePage * pageSize + pageSize);
   if (model.records.unavailable_reason) return <EmptyState message={model.records.unavailable_reason} />;
-  if (!rows.length) return <EmptyState />;
+  if (!totalCount && !rows.length) return <EmptyState />;
   return (
     <>
       {notes.map((n) => <p key={n} className="xd-note" role="note">{n}</p>)}
@@ -283,7 +285,7 @@ function DrillTable({ model, rows, sort, onSort, page, pageSize, onPage, onPageS
         </table>
       </div>
       <div className="xd-pager">
-        <span>Rows {fmtInt(safePage * pageSize + 1)}–{fmtInt(Math.min(sorted.length, (safePage + 1) * pageSize))} of {fmtInt(sorted.length)}</span>
+        <span>Rows {fmtInt(totalCount ? safePage * pageSize + 1 : 0)}–{fmtInt(Math.min(totalCount, (safePage + 1) * pageSize))} of {fmtInt(totalCount)}</span>
         <label>Rows per page{" "}
           <select value={pageSize} onChange={(e) => onPageSize(Number(e.target.value))}>{PAGE_SIZES.map((s) => <option key={s} value={s}>{s}</option>)}</select>
         </label>
@@ -313,6 +315,7 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState<number>(25);
   const [reload, setReload] = useState(0);
+  const [liveDrilldown, setLiveDrilldown] = useState<{ rows: RecordCell[][]; total: number; loading: boolean } | null>(null);
 
   useEffect(() => {
     if (injected) { setModel(injected); setFilters(defaultFilters(injected)); setLoading(false); return; }
@@ -358,23 +361,93 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
     };
   }, [model, filters, targets, money, currencySymbol]);
 
+  const active = model && filters ? activeFilterCount(model, filters) : 0;
+  const dateFiltered = model && filters ? isDateFiltered(model, filters) : false;
+
+  const drilldownParams = useMemo(() => {
+    if (!model || !filters || !model.available) return null;
+    const params = new URLSearchParams();
+    if (dateFiltered) {
+      const lo = model.period_bounds[filters.from]?.[0];
+      const hi = model.period_bounds[filters.to]?.[1];
+      if (lo) params.set("date_from", lo);
+      if (hi) params.set("date_to", hi);
+    }
+    const filterMap: Record<string, string[]> = {};
+    model.cube.dims.forEach((d, i) => {
+      const sel = filters.dims[i];
+      if (sel && sel.length) filterMap[d.key] = sel.map((idx) => d.values[idx]).filter((v): v is string => v !== undefined);
+    });
+    if (Object.keys(filterMap).length) params.set("filters", JSON.stringify(filterMap));
+    if (sort) {
+      const colName = model.records.columns[sort.col];
+      if (colName) {
+        params.set("sort_col", colName);
+        params.set("sort_dir", sort.dir);
+      }
+    }
+    params.set("page", String(page + 1));
+    params.set("page_size", String(pageSize));
+    return params;
+  }, [model, filters, dateFiltered, sort, page, pageSize]);
+
+  useEffect(() => {
+    const activeRunId = runId || (model?.records.truncated ? model.run_id : null);
+    const shouldQueryLive = Boolean(
+      activeRunId && model?.available && drilldownParams
+      && (active > 0 || sort !== null || page > 0 || model.records.truncated)
+    );
+    if (!shouldQueryLive || !activeRunId || !drilldownParams) {
+      setLiveDrilldown(null);
+      return;
+    }
+    const controller = new AbortController();
+    setLiveDrilldown((prev) => prev ? { ...prev, loading: true } : { rows: [], total: 0, loading: true });
+    api<{ total_rows?: number; rows?: RecordCell[][] }>(
+      `/api/runs/${encodeURIComponent(activeRunId)}/drilldown?${drilldownParams.toString()}`,
+      { signal: controller.signal },
+    )
+      .then((res) => {
+        if (controller.signal.aborted || !res || !Array.isArray(res.rows)) {
+          setLiveDrilldown(null);
+          return;
+        }
+        setLiveDrilldown({
+          rows: res.rows,
+          total: typeof res.total_rows === "number" ? res.total_rows : res.rows.length,
+          loading: false,
+        });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setLiveDrilldown(null);
+      });
+    return () => { controller.abort(); };
+  }, [runId, model, drilldownParams, active, sort, page]);
+
   if (loading) return <div className="xd-root"><div className="xd-skeleton" role="status" aria-busy="true">Loading dashboard…</div></div>;
   if (error) return <div className="xd-root"><div className="xd-empty" role="alert"><strong>Dashboard unavailable</strong><span>{error}</span><button type="button" className="xd-primary" onClick={() => setReload((n) => n + 1)}>Retry</button></div></div>;
   if (!model) return <div className="xd-root"><EmptyState message="Select or run an analysis to see the executive dashboard." /></div>;
   if (!model.available || !filters || !derived) return <div className="xd-root"><EmptyState message={model.reason ?? "This run has no interactive dashboard data."} /></div>;
 
   const { cube, meta, governance: gov } = model;
-  const active = activeFilterCount(model, filters);
-  const dateFiltered = isDateFiltered(model, filters);
-  const total = derived.records.rows.length;
+  const usingServerDrill = liveDrilldown !== null && !liveDrilldown.loading;
+  const drillRows = usingServerDrill ? liveDrilldown.rows : derived.records.rows;
+  const total = usingServerDrill ? liveDrilldown.total : derived.records.rows.length;
   const heldAll = model.records.held;
-  const sampleNote = model.records.truncated || (gov.row_count_clean ?? 0) > heldAll;
+  const sampleNote = !usingServerDrill && (model.records.truncated || (gov.row_count_clean ?? 0) > heldAll);
   const notes: string[] = [];
-  if (derived.records.unfilterableDims.length) notes.push(`The table is not filtered by ${derived.records.unfilterableDims.join(", ")} (column not present in the drill-down data); KPIs and charts are.`);
-  if (derived.records.dateUnfilterable) notes.push("The table cannot be filtered by date for this run; KPIs and charts are.");
+  if (!usingServerDrill && derived.records.unfilterableDims.length) notes.push(`The table is not filtered by ${derived.records.unfilterableDims.join(", ")} (column not present in the drill-down data); KPIs and charts are.`);
+  if (!usingServerDrill && derived.records.dateUnfilterable) notes.push("The table cannot be filtered by date for this run; KPIs and charts are.");
   if (sampleNote) notes.push(`Drill-down shows ${fmtInt(heldAll)} of ${fmtInt(gov.row_count_clean)} cleaned rows (evenly spaced sample). KPIs and charts use all cleaned rows.`);
 
   const exportCsv = () => {
+    const activeRunId = runId || (model.records.truncated ? model.run_id : null);
+    if (activeRunId && (usingServerDrill || model.records.truncated) && drilldownParams) {
+      const exportParams = new URLSearchParams(drilldownParams);
+      exportParams.set("format", "csv");
+      window.open(apiUrl(`/api/runs/${encodeURIComponent(activeRunId)}/drilldown?${exportParams.toString()}`), "_blank", "noopener");
+      return;
+    }
     const csv = toCsv(model.records.columns, derived.records.rows);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -385,6 +458,7 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
   };
 
   const trend = derived.points;
+  const visibleTrend = dateFiltered ? trend.filter((p) => p.inRange) : trend;
   const topPeriods = (n: number) => { const hi = cube.periods.length - 1; update({ ...filters, from: Math.max(0, hi - n + 1), to: hi }); };
   const rec = gov.reconciliation;
   const recStatus = (rec?.reconciliation_status ?? "NOT_VERIFIED").toUpperCase();
@@ -396,7 +470,7 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
         <p className="xd-eyebrow">Executive dashboard · {meta.title ?? model.run_id}</p>
         <h2 className="xd-bluf" aria-live="polite">{derived.bluf}</h2>
         <p className="xd-meta">
-          <span>n = {fmtInt(derived.cards.find((c) => c.key === "volume")?.value ?? 0)} of {fmtInt(cube.all_time_rows)} {(meta.rows_label ?? "rows").toLowerCase()}</span>
+          <span>n = {fmtInt(derived.cards.find((c) => c.key === "volume")?.value ?? 0)} of {fmtInt(eligibleBaselineRows(model))} {(meta.rows_label ?? "rows").toLowerCase()}</span>
           <span>Refreshed {gov.generated_at ? gov.generated_at.replace("T", " ").replace("Z", " UTC") : "time unknown"}</span>
           <span>Source: {gov.data_source ?? "not recorded"}</span>
           <span className={`xd-chip tone-${chipTone}`}>Reconciliation: {recStatus.replace(/_/g, " ")}</span>
@@ -438,9 +512,9 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
 
       <div className="xd-grid">
         {cube.has_time && (
-          <Panel id="xd-trend" title={trendTitle(model, trend, money, currencySymbol)} subtitle={`${meta.metric} by ${cube.grain.toLowerCase()}. Dimension filters apply; click a bar to filter to that period.`}>
-            {trend.some((p) => p.value !== null) ? (
-              <TrendChart model={model} filters={filters} points={trend} money={money} currencySymbol={currencySymbol}
+          <Panel id="xd-trend" title={trendTitle(model, visibleTrend, money, currencySymbol)} subtitle={`${meta.metric} by ${cube.grain.toLowerCase()}. Dimension filters apply; click a bar to filter to that period.`}>
+            {visibleTrend.some((p) => p.value !== null) ? (
+              <TrendChart model={model} filters={filters} points={visibleTrend} money={money} currencySymbol={currencySymbol}
                 onPick={(idx) => update(filters.from === idx && filters.to === idx ? { ...filters, from: 0, to: cube.periods.length - 1 } : { ...filters, from: idx, to: idx })} />
             ) : <EmptyState />}
           </Panel>
@@ -452,10 +526,11 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
         ))}
       </div>
 
-      <Panel id="xd-drill" title={`Drill-down: n = ${fmtInt(total)} of ${fmtInt(gov.row_count_clean)} cleaned rows`} subtitle="Granular rows behind the filtered numbers. This is a bounded drill-down sample when n is lower than the full cleaned row count; KPIs and charts use the full dataset. Cells are rendered as plain text.">
+      <Panel id="xd-drill" title={`Drill-down: n = ${fmtInt(total)} of ${fmtInt(gov.row_count_clean)} cleaned rows`} subtitle={usingServerDrill ? "Live DuckDB query over the full cleaned dataset matching your active filters." : "Granular rows behind the filtered numbers. This is a bounded drill-down sample when n is lower than the full cleaned row count; KPIs and charts use the full dataset. Cells are rendered as plain text."}>
         <DrillTable
-          model={model} rows={derived.records.rows} sort={sort} page={page} pageSize={pageSize} notes={notes}
-          onSort={(col) => setSort((s) => (s?.col === col ? (s.dir === "asc" ? { col, dir: "desc" } : null) : { col, dir: "asc" }))}
+          model={model} rows={drillRows} sort={sort} page={page} pageSize={pageSize} notes={notes}
+          totalRows={total} serverPaginated={usingServerDrill}
+          onSort={(col) => { setSort((s) => (s?.col === col ? (s.dir === "asc" ? { col, dir: "desc" } : null) : { col, dir: "asc" })); setPage(0); }}
           onPage={setPage} onPageSize={(n) => { setPageSize(n); setPage(0); }} onExport={exportCsv}
           exportLabel={`Download filtered CSV (n = ${fmtInt(total)} of ${fmtInt(gov.row_count_clean)} cleaned rows${sampleNote ? ", bounded sample" : ""})`}
         />

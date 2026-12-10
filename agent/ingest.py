@@ -38,6 +38,7 @@ def _configure_duckdb_pragmas(conn: Any, temp_dir: Path, memory_limit: str | Non
     conn.execute(f"SET memory_limit='{memory_limit}'")
     conn.execute("SET threads=2")
     conn.execute("SET preserve_insertion_order=true")
+    conn.execute("SET TimeZone = 'UTC'")
     conn.execute(f"SET temp_directory='{temp_dir}'")
 
 

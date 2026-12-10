@@ -21,6 +21,7 @@ Each deliverable is built independently: a failure in one is recorded and report
 """
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -1234,9 +1235,10 @@ def build_analyst_package(
         status.update(status="skipped", run_id=run_id, warnings=[f"{analysis_csv} not found; analyst package skipped."])
         return ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
     try:
-        # Load sampled data for visualizations
+        # Load sampled data for visualizations; _drop_analysis_diagnostics creates a new frame
+        # without mutating in place, so avoid duplicating the raw table in RAM.
         df, sampled = _load_frame(src)
-        dashboard_frame = df.copy()
+        dashboard_frame = df
         # Keep uncapped accounting columns for totals, AOV, segment sums, and period trends
         # so headline metrics foot deterministically to master_analytics.parquet.
         df = _drop_analysis_diagnostics(df)
@@ -1646,12 +1648,14 @@ def build_analyst_package(
     advanced_metrics = job_results.get("advanced_metrics")
     advanced_metrics = advanced_metrics if isinstance(advanced_metrics, pd.DataFrame) else pd.DataFrame()
 
-    # These outputs consume the same immutable computed analysis and chart set,
-    # so build them concurrently after the core metrics and charts are ready.
-    artifact_tasks: dict[str, Callable[[], Any]] = {
-        "Excel workbook": lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx),
+    # Build interactive dashboard payload/HTML first while ctx.dashboard_frame is still alive,
+    # then drop the raw unexcluded frame from RAM before heavy workbook/PDF/PPTX exporters run.
+    dashboard_tasks: dict[str, Callable[[], Any]] = {
         "Interactive dashboard": lambda: build_dashboard_html(run_dir / "interactive_dashboard.html", ctx),
         "Structured dashboard payload": lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx),
+    }
+    heavy_tasks: dict[str, Callable[[], Any]] = {
+        "Excel workbook": lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx),
         "Excel interactive dashboard": lambda: build_excel_dashboard(run_dir / "excel_interactive_dashboard.xlsx", ctx),
         "Executive insight report": lambda: build_executive_report(run_dir, ctx),
         "Analysis notebook": lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, analysis_csv),
@@ -1665,8 +1669,29 @@ def build_analyst_package(
         "Analysis notebook": "analysis_notebook.ipynb",
         "Executive presentation": "executive_presentation.pptx",
     }
-    with ThreadPoolExecutor(max_workers=min(6, len(artifact_tasks))) as pool:
-        futures = {pool.submit(guard, name, build): name for name, build in artifact_tasks.items()}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {pool.submit(guard, name, build): name for name, build in dashboard_tasks.items()}
+        for future in as_completed(futures):
+            name = futures[future]
+            result = future.result()
+            output_name = output_name_map[name]
+            if result or ((run_dir / output_name).is_file() and (run_dir / output_name).stat().st_size > 0):
+                status["files"].append(output_name)
+    for critical_name, critical_fn in (
+        ("dashboard_payload.json", lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx)),
+        ("interactive_dashboard.html", lambda: build_dashboard_html(run_dir / "interactive_dashboard.html", ctx)),
+    ):
+        target_p = run_dir / critical_name
+        if not target_p.is_file() or target_p.stat().st_size == 0:
+            if guard(f"{critical_name} (retry)", critical_fn):
+                status["files"].append(critical_name)
+
+    ctx.dashboard_frame = None
+    dashboard_frame = None
+    gc.collect()
+
+    with ThreadPoolExecutor(max_workers=min(3, len(heavy_tasks))) as pool:
+        futures = {pool.submit(guard, name, build): name for name, build in heavy_tasks.items()}
         for future in as_completed(futures):
             name = futures[future]
             result = future.result()
@@ -1677,15 +1702,10 @@ def build_analyst_package(
                 if result or ((run_dir / output_name).is_file() and (run_dir / output_name).stat().st_size > 0):
                     status["files"].append(output_name)
     # Retry any critical deliverable serially if a concurrent task failed (e.g. thread contention)
-    for critical_name, critical_fn in (
-        ("dashboard_payload.json", lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx)),
-        ("interactive_dashboard.html", lambda: build_dashboard_html(run_dir / "interactive_dashboard.html", ctx)),
-        ("analysis_workbook.xlsx", lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx)),
-    ):
-        target_p = run_dir / critical_name
-        if not target_p.is_file() or target_p.stat().st_size == 0:
-            if guard(f"{critical_name} (retry)", critical_fn):
-                status["files"].append(critical_name)
+    target_wb = run_dir / "analysis_workbook.xlsx"
+    if not target_wb.is_file() or target_wb.stat().st_size == 0:
+        if guard("analysis_workbook.xlsx (retry)", lambda: build_workbook(target_wb, ctx)):
+            status["files"].append("analysis_workbook.xlsx")
     if not (run_dir / "executive_insight_report.pdf").is_file() or not (run_dir / "executive_insight_report.md").is_file():
         retry_rep = guard("Executive insight report (retry)", lambda: build_executive_report(run_dir, ctx))
         if retry_rep:
@@ -1742,6 +1762,11 @@ def build_analyst_package(
         status["warnings"].append("Package QA is pending the pipeline executive summary.")
     else:
         qa_result = guard("QA Audit", lambda: run_qa_audit(run_dir, frame, ctx))
+    ctx.dashboard_frame = None
+    ctx.frame = pd.DataFrame()
+    frame = pd.DataFrame()
+    gc.collect()
+    if not defer_qa:
         if qa_result:
             status["files"].append("qa_audit_report.json")
             if qa_result.get("overall") == "FAIL":

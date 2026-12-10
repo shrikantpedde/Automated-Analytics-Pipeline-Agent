@@ -455,8 +455,8 @@ const supported = ".csv,.xlsx,.xls,.xlsm,.tsv,.json,.jsonl,.parquet,.sqlite,.db,
 const ext = (name: string) => "." + (name.split(".").pop() || "").toLowerCase();
 const n = (value: unknown) => Number.isFinite(Number(value)) ? new Intl.NumberFormat("en-US").format(Number(value)) : "Not available";
 const pct = (value: number | undefined | null) => Number.isFinite(Number(value)) ? (Number(value) * 100).toFixed(1) + "%" : "Not available";
-const size = (value: number) => value < 1048576 ? Math.round(value / 1024) + " KB" : (value / 1048576).toFixed(1) + " MB";
-const ACRONYM_TOKENS = new Set(["id", "gmv", "sku", "zip", "sql", "url", "api", "dax", "csv", "pdf", "kpi", "rfm", "uk", "usa", "eu", "gbp", "usd", "eur", "ytd", "mtd", "yoy", "mom"]);
+const size = (value: number) => value < 1024 ? Math.max(0, Math.round(value)) + " B" : value < 1048576 ? Math.round(value / 1024) + " KB" : (value / 1048576).toFixed(1) + " MB";
+const ACRONYM_TOKENS = new Set(["id", "gmv", "sku", "zip", "sql", "url", "api", "dax", "csv", "pdf", "kpi", "rfm", "sla", "pii", "iqr", "aov", "roas", "ctr", "cvr", "ltv", "cac", "uk", "usa", "eu", "gbp", "usd", "eur", "ytd", "mtd", "yoy", "mom"]);
 const ROMAN_TOKENS = /^(?:ii|iii|iv|vi|vii|viii|ix|xi|xii)$/i;     // "online_retail_ii" -> "Online Retail II", never "Ii"
 const titleToken = (token: string) => {
   const lower = token.toLowerCase();
@@ -1304,9 +1304,11 @@ export default function App() {
       .map((name) => {
         const schemaColumn = schemaCols.find((column) => column.name === name);
         const role = String(schemaColumn?.semantic_role || "").toLowerCase();
-        if (role === "identifier" || role === "internal_metadata" || role === "free_text" || role === "pii" || role === "sensitive") return null;
+        if (role === "identifier" || role === "internal_metadata" || role === "free_text" || role === "pii" || role === "sensitive" || role === "datetime" || role.includes("measure") || role.includes("metric") || role === "numeric" || role === "currency") return null;
         if (schemaColumn?.distinct_count != null && (schemaColumn.distinct_count < 2 || schemaColumn.distinct_count > 50)) return null;
         const values = preview.rows.map((row) => String(row[name] ?? "").trim()).filter(Boolean);
+        const numericCount = values.filter((v) => /^[+-]?\d+(?:\.\d+)?$/.test(v)).length;
+        if (values.length > 0 && numericCount / values.length >= 0.8) return null;
         const distinct = new Set(values);
         const cardinality = schemaColumn?.distinct_count ?? distinct.size;
         if (cardinality < 2 || cardinality > 50 || distinct.size < 2) return null;
@@ -3174,6 +3176,39 @@ function classifySemanticRole(column: {
   return "Dimension";
 }
 
+type RelRow = Record<string, unknown>;
+
+function dedupeSchemaRelationships(rawRels: RelRow[], tables: SchemaTable[]): RelRow[] {
+  const colsByTable = new Map<string, Set<string>>();
+  for (const t of tables) {
+    colsByTable.set(
+      t.name.toLowerCase(),
+      new Set((t.columns || []).map((c) => String(c.name || "").toLowerCase()).filter(Boolean)),
+    );
+  }
+  const canonical: RelRow[] = [];
+  const seenPairs = new Set<string>();
+  const ordered = [...rawRels].sort((a, b) => Number(Boolean(b.usedInMasterTable)) - Number(Boolean(a.usedInMasterTable)));
+  for (const rel of ordered) {
+    const fromT = String(rel.fromTable || rel.left || "");
+    const toT = String(rel.toTable || rel.right || "");
+    const fromC = String(rel.fromColumn || "");
+    const toC = String(rel.toColumn || "");
+    if (!fromT || !toT || !fromC || !toC) continue;
+    const fromSet = colsByTable.get(fromT.toLowerCase());
+    const toSet = colsByTable.get(toT.toLowerCase());
+    if (fromSet && fromSet.size > 0 && !fromSet.has(fromC.toLowerCase())) continue;
+    if (toSet && toSet.size > 0 && !toSet.has(toC.toLowerCase())) continue;
+    const sideA = `${fromT.toLowerCase()}.${fromC.toLowerCase()}`;
+    const sideB = `${toT.toLowerCase()}.${toC.toLowerCase()}`;
+    const pairKey = sideA < sideB ? `${sideA}|${sideB}` : `${sideB}|${sideA}`;
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+    canonical.push(rel);
+  }
+  return canonical;
+}
+
 // ── Data Model Diagram Component ──────────────────────────────────────────────
 function DataModelBox({
   run, schema, goModel
@@ -3185,7 +3220,8 @@ function DataModelBox({
   const hasCustomSchema = run.files.some((file) => file.name === "model_schema.png");
   const diagram = apiUrl("/api/runs/" + encodeURIComponent(run.run_id) + "/model-diagram");
   const tables = (schema?.tables || []).filter((table) => table.name !== "final_analytics_dataset");
-  const rels = schema?.relationships || (Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : []);
+  const rawRels = schema?.relationships || (Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : []);
+  const rels = dedupeSchemaRelationships(rawRels, tables);
 
   if (tables.length > 0) {
     if (tables.length === 1 && rels.length === 0) {
@@ -3225,45 +3261,53 @@ function DataModelBox({
     }
 
     const factTable = tables.find((t) => t.role === "fact") || tables[0];
-    const dimTables = tables.filter((t) => t.name !== factTable?.name);
     const relForDim = (dimName: string) => rels.find(
       (r) => String(r.toTable || r.right || "").toLowerCase() === dimName.toLowerCase()
         || String(r.fromTable || r.left || "").toLowerCase() === dimName.toLowerCase(),
     );
+    const allDims = tables.filter((t) => t.name !== factTable?.name);
+    const dimTables = allDims.filter((t) => Boolean(relForDim(t.name)));
+    const unjoinedTables = allDims.filter((t) => !relForDim(t.name));
 
     return (
+      <div style={{ display: "grid", gap: 10 }}>
       <div className="data-model-canvas">
-        {/* Dimension Tables Column */}
+        {/* Connected Dimension / Child Tables Column */}
         {dimTables.length > 0 ? (
           <div className="model-dim-col">
             {dimTables.slice(0, 4).map((table) => (
               <div key={table.name} className="model-table-box dim-box">
                 <strong className="table-box-title">{prettify(table.name)}</strong>
-                <span className="table-box-sub">DIM · {n(table.rows || 0)} rows · {table.columns?.length || 0} cols</span>
+                <span className="table-box-sub">{String(table.role || "DIM").toUpperCase()} · {n(table.rows || 0)} rows · {table.columns?.length || 0} cols</span>
               </div>
             ))}
           </div>
         ) : (
           <div className="model-dim-col">
             <div className="model-table-box dim-box">
-              <strong className="table-box-title">Source Entities</strong>
-              <span className="table-box-sub">DIM · {n(run.rows_kept)} rows</span>
+              <strong className="table-box-title">No Verified Foreign Links</strong>
+              <span className="table-box-sub">Standalone fact table</span>
             </div>
           </div>
         )}
 
-        {/* Connectors showing verified join keys and coverage */}
+        {/* Connectors strictly for tables with verified column relationships */}
         <div className="model-connectors-col">
-          {(dimTables.length > 0 ? dimTables.slice(0, 4) : [null]).map((table, idx) => {
-            const rel = table ? relForDim(table.name) : rels[0];
-            const cov = rel && typeof rel.fkValueCoverage === "number" ? `${(Number(rel.fkValueCoverage) * 100).toFixed(1)}% match` : "many-to-one";
+          {dimTables.length > 0 ? dimTables.slice(0, 4).map((table, idx) => {
+            const rel = relForDim(table.name);
+            const cov = rel && typeof rel.fkValueCoverage === "number" ? `${(Number(rel.fkValueCoverage) * 100).toFixed(1)}% match` : "Verified";
+            const cardLabel = rel ? String(rel.observed_cardinality || rel.cardinality || "") : "";
             const keyHint = rel && (rel.fromColumn || rel.toColumn) ? `${String(rel.fromColumn || "")} → ${String(rel.toColumn || "")}` : "";
             return (
-              <div className="connector-branch" key={table?.name || idx}>
-                <span className="match-tag" title={keyHint || cov}>{cov}{keyHint ? ` · ${keyHint}` : ""}</span>
+              <div className="connector-branch" key={table.name || idx}>
+                <span className="match-tag" title={[keyHint, cardLabel, cov].filter(Boolean).join(" · ")}>{cov}{cardLabel ? ` · ${cardLabel}` : ""}{keyHint ? ` · ${keyHint}` : ""}</span>
               </div>
             );
-          })}
+          }) : (
+            <div className="connector-branch">
+              <span className="match-tag">Standalone fact table</span>
+            </div>
+          )}
         </div>
 
         {/* Fact Table Card */}
@@ -3303,6 +3347,13 @@ function DataModelBox({
             Schema details <ArrowRight size={12} />
           </button>
         </div>
+      </div>
+      {unjoinedTables.length > 0 && (
+        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", padding: "4px 6px" }}>
+          <strong>Unjoined reference table{unjoinedTables.length === 1 ? "" : "s"} (no direct join key to fact table):</strong>{" "}
+          {unjoinedTables.map((t) => prettify(t.name)).join(", ")}
+        </div>
+      )}
       </div>
     );
   }
@@ -3567,7 +3618,8 @@ function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; bu
   const [showImageDiagram, setShowImageDiagram] = useState(false);
 
   const tables = (schema?.tables || []).filter((table) => table.name !== "final_analytics_dataset");
-  const relationships = schema?.relationships || (Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : []);
+  const rawRelationships = schema?.relationships || (Array.isArray(run.quality?.applied_relationships) ? run.quality.applied_relationships : []);
+  const relationships = dedupeSchemaRelationships(rawRelationships, tables);
   const hasSingleTable = tables.length === 1 && relationships.length === 0;
   const businessColumns = tables.flatMap((table) =>
     (table.columns || [])
@@ -3657,7 +3709,9 @@ function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; bu
                   </div>
                   <div className="model-rel-card-meta">
                     <code>{fromC} = {toC}</code>
-                    {Boolean(rel.cardinality) && <span>· {String(rel.cardinality)}</span>}
+                    {Boolean(rel.observed_cardinality || rel.cardinality) && (
+                      <span>· {String(rel.observed_cardinality || rel.cardinality)}</span>
+                    )}
                   </div>
                 </div>
               );
@@ -3974,6 +4028,7 @@ type OutputPreviewProps = { run: Run; file: OutputFile; onClose: () => void };
 function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
   const [data, setData] = useState<OutputPreviewData | null>(null);
   const [text, setText] = useState("");
+  const [pdfBlobUrl, setPdfBlobUrl] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const isImage = [".png", ".jpg", ".jpeg"].includes(file.extension);
@@ -3983,15 +4038,34 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
   const ready = exportsAreReady(run.exports_status);
 
   useEffect(() => {
-    if (!ready || isImage || isPdf || isHtml || isBinaryOffice) return;
+    if (!ready || isImage || isHtml || isBinaryOffice) return;
     let cancelled = false;
+    let createdBlobUrl = "";
     setLoading(true);
     setData(null);
     setText("");
+    setPdfBlobUrl("");
     setError("");
 
     const previewable = [".csv", ".xlsx", ".xlsm", ".docx", ".zip"].includes(file.extension);
-    if (previewable) {
+    if (isPdf) {
+      fetch(fileUrl(run.run_id, file.name) + "?inline=true")
+        .then(async (response) => {
+          if (!response.ok) throw new Error("PDF preview could not be loaded.");
+          const blob = await response.blob();
+          return new Blob([blob], { type: "application/pdf" });
+        })
+        .then((blob) => {
+          createdBlobUrl = URL.createObjectURL(blob);
+          if (!cancelled) {
+            setPdfBlobUrl(createdBlobUrl);
+          } else {
+            URL.revokeObjectURL(createdBlobUrl);
+          }
+        })
+        .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "PDF preview could not be loaded."); })
+        .finally(() => { if (!cancelled) setLoading(false); });
+    } else if (previewable) {
       const query = new URLSearchParams({ page: "1", page_size: "60" });
       api<OutputPreviewData>("/api/runs/" + encodeURIComponent(run.run_id) + "/preview/" + encodeURIComponent(file.name) + "?" + query.toString())
         .then((value) => { if (!cancelled) setData(value); })
@@ -4007,7 +4081,10 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "Preview could not be loaded."); })
         .finally(() => { if (!cancelled) setLoading(false); });
     }
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+    };
   }, [run.run_id, run.exports_status, file.name, file.extension, isImage, isPdf, isHtml, isBinaryOffice, ready]);
 
   return (
@@ -4034,7 +4111,20 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
       ) : isBinaryOffice ? (
         <p className="loading" role="status">PowerPoint files cannot be previewed in the browser. Use the download button to open the deck.</p>
       ) : isPdf ? (
-        <iframe className="pdf-preview" src={fileUrl(run.run_id, file.name) + "?inline=true"} title={"PDF preview: " + file.name} />
+        loading ? (
+          <p className="loading" role="status"><LoaderCircle className="spin" size={16} />Loading PDF preview…</p>
+        ) : error ? (
+          <Notice tone="error" message={error} />
+        ) : pdfBlobUrl ? (
+          <div className="pdf-preview-wrap">
+            <iframe className="pdf-preview" src={pdfBlobUrl} title={"PDF preview: " + file.name} />
+            <p className="field-hint" style={{ marginTop: 8 }}>
+              <a href={fileUrl(run.run_id, file.name) + "?inline=true"} target="_blank" rel="noreferrer">Open PDF in new browser tab</a>
+            </p>
+          </div>
+        ) : (
+          <p className="loading" role="status">Preparing PDF preview…</p>
+        )
       ) : isImage ? (
         <div className="image-preview">
           <RunImage src={imageUrl(run.run_id, file.name)} alt={file.name} ready={ready} />
