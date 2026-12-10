@@ -49,6 +49,8 @@ class PackageContext:
     metrics_registry: dict[str, Any] = field(default_factory=dict)
     dashboard_cube: dict[str, Any] | None = field(default=None, repr=False)
     dashboard_cube_lock: Lock = field(default_factory=Lock, repr=False)
+    dashboard_payload: dict[str, Any] | None = field(default=None, repr=False)
+    dashboard_payload_lock: Lock = field(default_factory=Lock, repr=False)
 
     @property
     def currency(self) -> dict[str, Any] | None:
@@ -182,9 +184,10 @@ class PackageContext:
                     + ", ".join(map(str, incomplete)) + "."
                 )
             if metric_totals.get("net_merchandise_revenue") is not None:
+                nm_label = str(metric_totals.get("non_merchandise_label") or "shipping / non-merchandise fees").lower()
                 lines.append(
                     f"Net merchandise revenue: {float(metric_totals['net_merchandise_revenue']):,.2f}; "
-                    f"shipping / fees / manual adjustments: {float(metric_totals.get('shipping_fees_manual_adjustments') or 0):,.2f}; "
+                    f"{nm_label}: {float(metric_totals.get('shipping_fees_manual_adjustments') or 0):,.2f}; "
                     f"combined eligible revenue: {money_text(float(metric_totals['all_eligible_revenue']), cur)}."
                 )
             lines.append(unit_statement(cur))

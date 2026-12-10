@@ -26,6 +26,7 @@ class ExclusionImpact:
     rows: int
     metric_impact: float | int | None = None
     reason: str | None = None
+    display_impact: str | None = None
 
 
 @dataclass(frozen=True)
@@ -242,7 +243,8 @@ def verify_metric(
         if impact is not None:
             details["metric_impact"] = impact
             details["impact_quantified"] = True
-            message += f" Recorded metric impact: {impact}."
+            rendered_impact = item.display_impact if isinstance(item, ExclusionImpact) and item.display_impact else impact
+            message += f" Recorded metric impact: {rendered_impact}."
         else:
             details["metric_impact"] = None
             details["impact_quantified"] = False

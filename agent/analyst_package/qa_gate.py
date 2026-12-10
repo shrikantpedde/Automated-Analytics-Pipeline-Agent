@@ -52,12 +52,21 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
         audit["checks"]["formula_integrity"]["details"] = [f"Formula check failed: {e}"]
         all_pass = False
 
-    # 2. Full-Data Reconciliation
+    # 2. Full-Data Reconciliation (compute canonical revenue consistency once and reuse in #5)
+    canonical_revenue_issues: list[str] | None = None
+    canonical_revenue_error: Exception | None = None
+    try:
+        canonical_revenue_issues = _check_canonical_revenue_consistency(run_dir, context)
+    except Exception as e:
+        canonical_revenue_error = e
+
     try:
         recon_issues = list(dict.fromkeys([
             *_check_reconciliation(run_dir, fact_table, context),
-            *_check_canonical_revenue_consistency(run_dir, context),
+            *(canonical_revenue_issues or []),
         ]))
+        if canonical_revenue_error is not None:
+            raise canonical_revenue_error
         if recon_issues:
             audit["checks"]["reconciliation"]["status"] = "FAIL"
             audit["checks"]["reconciliation"]["details"] = recon_issues
@@ -99,7 +108,9 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
 
     # 5. The canonical primary metric must agree in every executive deliverable.
     try:
-        revenue_issues = _check_canonical_revenue_consistency(run_dir, context)
+        if canonical_revenue_error is not None:
+            raise canonical_revenue_error
+        revenue_issues = canonical_revenue_issues or []
         if revenue_issues:
             audit["checks"]["canonical_revenue_consistency"]["status"] = "FAIL"
             audit["checks"]["canonical_revenue_consistency"]["details"] = revenue_issues

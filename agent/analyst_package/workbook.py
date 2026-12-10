@@ -347,7 +347,7 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
             r += 1
         r += 1
     # KPI tiles
-    tiles = [k for k in a.kpis if k["key"] in ("records", "metric_total", "avg_per_record", "mom", "yoy", "t12m", "margin", "repeat_rate", "customers")][:8]
+    tiles = [k for k in a.kpis if k["key"] in ("records", "metric_total", "avg_per_record", "mom", "yoy", "t12m", "margin", "freight_to_revenue", "repeat_rate", "customers")][:8]
     from .metrics_registry import metrics_registry_for
     canonical = metrics_registry_for(ctx).get("canonical_revenue") or {}
     if canonical.get("value") is not None:
@@ -481,7 +481,7 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
     for key, label, definition, formula in (
         ("all_eligible_revenue", "All-eligible revenue", "Primary verified metric over all eligible fact rows, including tagged non-merchandise charges.", "SUM(primary metric) over eligible rows"),
         ("net_merchandise_revenue", "Net merchandise revenue", "Eligible metric excluding exact-matched non-merchandise accounting and fee codes.", "SUM(primary metric) where revenue class is not non_merchandise_charge"),
-        ("shipping_fees_manual_adjustments", "Shipping / fees / manual adjustments", "Eligible metric for exact-matched non-merchandise accounting and fee codes.", "SUM(primary metric) where revenue class is non_merchandise_charge"),
+        ("shipping_fees_manual_adjustments", str(totals.get("non_merchandise_label") or "Shipping / Non-Merchandise Fees"), "Eligible metric for exact-matched non-merchandise accounting and fee codes.", "SUM(primary metric) where revenue class is non_merchandise_charge"),
     ):
         if totals.get(key) is not None:
             rows.append({"KPI": label, "Value": f"{float(totals[key]):,.2f}", "Definition": definition, "Formula": formula, "Source columns": reconciliation.get("metric_column") or "Primary verified metric", "Grain": "Eligible fact row"})
@@ -1341,7 +1341,7 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
             ("gross_sales_value", "Gross Merchandise Sales"),
             ("matched_returns_value", "Matched Merchandise Returns"),
             ("unmatched_returns_value", "Unmatched Merchandise Credits"),
-            ("shipping_fees_manual_adjustments", "Non-Merchandise Fees / Adjustments (separate)"),
+            ("shipping_fees_manual_adjustments", f"{metric_totals.get('non_merchandise_label') or 'Non-Merchandise Fees / Adjustments'} (separate)"),
         )
         for key, label_text in bridge_fields:
             if metric_totals.get(key) is not None:

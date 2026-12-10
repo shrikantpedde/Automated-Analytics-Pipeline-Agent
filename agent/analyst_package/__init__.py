@@ -389,14 +389,19 @@ def _build_audit_context(
                 quarantined_by_reason[reason] = quarantined_by_reason.get(reason, 0) + rows
         if quarantined and not rules:
             quarantined_by_reason["business-rule exclusions"] = quarantined_by_reason.get("business-rule exclusions", 0) + quarantined
+        dup = int(item.get("duplicate_rows_removed", 0) or 0)
+        emp = int(item.get("empty_rows_removed", 0) or 0)
+        spr = int(item.get("sparse_rows_removed", 0) or 0)
+        pre_quarantine = max(0, raw - dup - emp - spr)
+        eligible = max(0, clean - quarantined) if (quarantined and clean >= pre_quarantine) else clean
         tables[str(name)] = {
             "raw_rows": raw,
             "cleaned_rows": clean,
-            "eligible_rows": clean,
+            "eligible_rows": eligible,
             "quarantined_rows": quarantined,
-            "duplicate_rows_removed": int(item.get("duplicate_rows_removed", 0) or 0),
-            "empty_rows_removed": int(item.get("empty_rows_removed", 0) or 0),
-            "sparse_rows_removed": int(item.get("sparse_rows_removed", 0) or 0),
+            "duplicate_rows_removed": dup,
+            "empty_rows_removed": emp,
+            "sparse_rows_removed": spr,
         }
     if not total_ingested:
         total_ingested = int(len(frame))
@@ -1143,7 +1148,7 @@ def _write_assumptions(run_dir: Path, ctx: PackageContext) -> Path:
                 f"Gross Merchandise Sales: {money_text(float(totals.get('gross_sales_value') or 0), ctx.currency, decimals=2)}.",
                 f"Matched Merchandise Returns: {money_text(float(totals.get('matched_returns_value') or 0), ctx.currency, decimals=2)}.",
                 f"Unmatched Merchandise Credits: {money_text(float(totals.get('unmatched_returns_value') or 0), ctx.currency, decimals=2)}.",
-                f"Non-Merchandise Fees / Adjustments (separate): {money_text(float(totals.get('shipping_fees_manual_adjustments') or 0), ctx.currency, decimals=2)}.",
+                f"{totals.get('non_merchandise_label') or 'Non-Merchandise Fees / Adjustments'} (separate): {money_text(float(totals.get('shipping_fees_manual_adjustments') or 0), ctx.currency, decimals=2)}.",
             ])
     lines.extend(["", *[f"{i}. {item}" for i, item in enumerate(ctx.assumptions, 1)], ""])
     path = run_dir / "assumptions_and_limitations.md"
@@ -1263,7 +1268,7 @@ def build_analyst_package(
             metric_verification=audit_context.get("metric_verification"),
             raw_status_counts=raw_status_counts,
         )
-        frame = detect_fields(
+        frame = analysis.analyzed_frame if analysis.analyzed_frame is not None else detect_fields(
             df, hints, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
         )[1]  # same parsed frame the analysis used

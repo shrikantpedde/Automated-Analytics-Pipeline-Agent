@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair, is_internal_column, verified_primary_metric
+from ..semantic_profile import is_non_cogs_charge_column, is_true_cost_column
 from .presentation import is_high_cardinality
 
 try:  # scipy is a declared dependency, but never let a stats failure kill the package
@@ -295,7 +296,7 @@ def detect_fields(
             continue
         if _ID_RE.search(nm):
             f.id_cols.append(col)
-        elif _is_numeric(s) and nn >= 15:
+        elif _is_numeric(s) and nn >= 15 and not (_semantic_name_tokens(col) & (set(_REVENUE_TOKENS) | set(_COST_TOKENS))):
             # Dynamic statistical uniqueness & integer sequence check
             is_int = pd.api.types.is_integer_dtype(s) or (s.dropna() % 1 == 0).all()
             uniq_ratio = s.nunique(dropna=True) / nn
@@ -326,7 +327,19 @@ def detect_fields(
     if f.entity:  # prefer the de-duplicated customer key when both exist
         unique_pref = next((c for c in df.columns if "unique" in snake(c) and _ENTITY_RE.search(snake(c))), None)
         f.entity = unique_pref or f.entity
-    f.order = next((c for c in profile_entities if re.search(r"order|invoice|transaction|event|encounter|visit|subscription", snake(c))), None)
+    order_non_key_suffix = re.compile(r"(?:^|_)(?:status|state|type|category|flag|reason|method|channel|stage|phase|mode|source|tier|date|time|at|amount|total|price|value)$")
+    f.order = next(
+        (c for c in profile_entities if _ORDER_RE.search(snake(c))),
+        None,
+    )
+    f.order = f.order or next(
+        (
+            c for c in profile_entities
+            if re.search(r"order|invoice|transaction|event|encounter|visit|subscription", snake(c))
+            and not order_non_key_suffix.search(snake(c))
+        ),
+        None,
+    )
     f.order = f.order or next((c for c in df.columns if _ORDER_RE.search(snake(c))), None)
 
     # ---- measures -------------------------------------------------------------------
@@ -396,9 +409,13 @@ def detect_fields(
             f.metric_agg = _measure_agg(f.metric)
 
     cost_hint, profit_hint = hints.get("cost"), hints.get("profit")
-    f.cost = cost_hint if cost_hint in measures and cost_hint != f.metric else next(
-        (c for c in measures if c != f.metric and re.search(r"(^|_)(cogs|cost|expense|freight)", snake(c))), None
-    )
+    if cost_hint in measures and cost_hint != f.metric and not is_non_cogs_charge_column(cost_hint):
+        f.cost = cost_hint
+    else:
+        f.cost = next(
+            (c for c in measures if c != f.metric and is_true_cost_column(c)),
+            None,
+        )
     f.profit = profit_hint if profit_hint in measures and profit_hint != f.metric else next(
         (c for c in measures if c != f.metric and "profit" in snake(c)), None
     )
@@ -1767,6 +1784,7 @@ class Analysis:
     classification_segments: pd.DataFrame = field(default_factory=pd.DataFrame)
     association_ranking: pd.DataFrame = field(default_factory=pd.DataFrame)
     risk_decile_lift: pd.DataFrame = field(default_factory=pd.DataFrame)
+    analyzed_frame: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 def _kpi(key: str, name: str, value: Any, display: str, definition: str, formula: str, source: str, unit: str = "", grain: str = "") -> dict[str, Any]:
@@ -1893,18 +1911,23 @@ def analyze(
                          "Middle row-level value; robust to outliers.", f"MEDIAN({f.metric})", f.metric, "amount"))
         kpis.append(_kpi("p90", f"90th Percentile {ml}", float(s.quantile(0.9)), fmt_num(s.quantile(0.9)),
                          "90% of rows are at or below this value.", f"PERCENTILE_CONT(0.9) OF {f.metric}", f.metric, "amount"))
-        if (f.profit and f.profit != f.metric) or (f.cost and f.cost != f.metric and not _is_cost_measure(f.metric)):
+        if (f.profit and f.profit != f.metric) or (
+            f.cost and f.cost != f.metric and not _is_cost_measure(f.metric) and is_true_cost_column(f.cost)
+        ):
             if f.profit and f.profit != f.metric and f.metric_agg == "sum":
                 prof = float(df[f.profit].sum())
                 src, formula = f.profit, f"SUM({f.profit}) / SUM({f.metric})"
-            elif f.cost and f.cost != f.metric and not _is_cost_measure(f.metric) and f.metric_agg == "sum":
+            elif (
+                f.cost and f.cost != f.metric and not _is_cost_measure(f.metric)
+                and is_true_cost_column(f.cost) and f.metric_agg == "sum"
+            ):
                 prof = float(df[f.metric].sum() - df[f.cost].sum())
                 src, formula = f"{f.metric}, {f.cost}", f"(SUM({f.metric}) - SUM({f.cost})) / SUM({f.metric})"
             else:
                 prof = None
             if prof is not None and total:
                 kpis.append(_kpi("margin", "Profit Margin", prof / total, fmt_pct(prof / total),
-                                 "Profit (or measure less cost) as a share of the primary measure.", formula, src, "ratio"))
+                                 "Profit (or measure less true product cost) as a share of the primary measure.", formula, src, "ratio"))
     if target_column and target_column in df.columns:
         usable_target = df[target_column].dropna()
         if len(usable_target):
@@ -2017,13 +2040,25 @@ def analyze(
             kpis.append(_kpi("top5_category_share", f"Top 5 {label(s0['dim'])} Share", top5_share, fmt_pct(top5_share),
                              f"Cumulative share of top 5 {label(s0['dim'])}.", "sum of top 5 segment shares / grand total", s0["dim"], "ratio"))
 
-    # Add total_freight if freight column exists
+    # Add total_freight and Freight-to-Revenue Ratio if a freight/shipping column exists
     freight_cols = [c for c in df.columns if ("freight" in str(c).casefold() or "shipping" in str(c).casefold()) and _is_numeric(df[c])]
     if freight_cols:
         freight_col = freight_cols[0]
         total_freight = float(pd.to_numeric(df[freight_col], errors="coerce").sum())
         kpis.append(_kpi("total_freight", "Total Freight Value", total_freight, fmt_num(total_freight),
-                         f"Total shipping and logistics fees.", f"SUM({freight_col})", freight_col, "amount"))
+                         "Total shipping and logistics fees.", f"SUM({freight_col})", freight_col, "amount"))
+        if f.metric and freight_col != f.metric and f.metric_agg == "sum" and not _is_cost_measure(f.metric) and total and total > 0:
+            freight_ratio = total_freight / total
+            kpis.append(_kpi(
+                "freight_to_revenue",
+                "Freight-to-Revenue Ratio",
+                freight_ratio,
+                fmt_pct(freight_ratio),
+                "Shipping / freight charges as a share of the primary revenue measure (reported instead of margin when true product cost/COGS is absent).",
+                f"SUM({freight_col}) / SUM({f.metric})",
+                f"{freight_col}, {f.metric}",
+                "ratio",
+            ))
 
     # Add quarterly_baseline and quarterly_variance_pct from time series
     if ts.get("available") and ts.get("t12m_growth") is not None:
@@ -2063,6 +2098,7 @@ def analyze(
         classification_target=target_column, classification_positive_value=positive_value,
         classification_segments=target_segments, association_ranking=association_ranking,
         risk_decile_lift=risk_deciles,
+        analyzed_frame=df,
     )
     analysis.insights = build_insights(analysis)
     analysis.recommendations = build_recommendations(analysis)

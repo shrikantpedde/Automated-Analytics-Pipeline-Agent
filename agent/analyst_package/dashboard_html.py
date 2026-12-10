@@ -722,6 +722,10 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--border);color
 .audit-callout h2,.audit-callout h3{color:var(--text);margin:0 0 8px}
 .audit-callout ul{margin:0;padding-left:22px}
 .audit-callout li{color:var(--text-2);font-size:12.5px;line-height:1.55}
+.caveats-accordion{margin-top:8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);padding:6px 12px}
+.caveats-accordion summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--border-focus);list-style:disclosure-closed;user-select:none}
+.caveats-accordion[open] summary{list-style:disclosure-open;margin-bottom:6px}
+.caveats-accordion ul{margin:6px 0 2px;padding-left:20px}
 .guardrails-list{list-style:none;padding:0;margin:0;display:grid;gap:8px}
 .guardrails-list li{font-size:12px;color:var(--text-2);padding-left:18px;position:relative}
 .guardrails-list li::before{content:'▸';position:absolute;left:0;color:var(--series-2);font-weight:600}
@@ -940,6 +944,24 @@ def _dimension_title(ctx: PackageContext, dimension: str, metric: str) -> str:
     return f"Review {metric} mix by {label(dimension)} and prioritize the leading group."
 
 
+def _collapsible_list_html(items: list[str], summary_prefix: str, preview_limit: int = 5) -> str:
+    """Render top summary bullets and collapse overflow caveats inside <details>."""
+    if not items:
+        return "<ul><li>None recorded.</li></ul>"
+    head = "".join(f"<li>{html.escape(item)}</li>" for item in items[:preview_limit])
+    tail = items[preview_limit:]
+    if not tail:
+        return f"<ul>{head}</ul>"
+    tail_html = "".join(f"<li>{html.escape(item)}</li>" for item in tail)
+    return (
+        f"<ul>{head}</ul>"
+        f"<details class='caveats-accordion'>"
+        f"<summary>{html.escape(summary_prefix)} ({len(tail)} more of {len(items)} total)</summary>"
+        f"<ul>{tail_html}</ul>"
+        f"</details>"
+    )
+
+
 def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     from .metrics_registry import metrics_registry_for
     metrics_registry = metrics_registry_for(ctx)
@@ -992,8 +1014,8 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         "<button type='button' id='export-png'>Export Dashboard / Chart PNG</button>"
         "<button type='button' onclick='window.print()'>Print / Save PDF</button></div></header>",
         ("<section class='audit-callout' aria-labelledby='audit-title'>"
-         "<h2 id='audit-title'>Data Model / Audit</h2><h3>Metric verification &amp; row eligibility</h3><ul>"
-         + "".join(f"<li>{html.escape(line)}</li>" for line in ctx.audit_lines()) + "</ul></section>"
+         "<h2 id='audit-title'>Data Model / Audit</h2><h3>Metric verification &amp; row eligibility</h3>"
+         + _collapsible_list_html(ctx.audit_lines(), "Show all metric verification & eligibility caveats") + "</section>"
          if ctx.audit_lines() else ""),
         _bluf_html(ctx),
         _executive_decisions_html(ctx),
@@ -1046,7 +1068,8 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     parts.append("</section>")
     definitions = "".join(f"<li><strong>{html.escape(item['label'])}:</strong> {html.escape(item['definition'])}</li>"
                           for item in structured_payload["metadata"]["kpi_definitions"])
-    caveats = "".join(f"<li>{html.escape(caveat)}</li>" for caveat in structured_payload["metadata"]["caveats"])
+    caveat_list = list(structured_payload["metadata"]["caveats"] or [])
+    caveats_html = _collapsible_list_html(caveat_list, "Show all governance caveats")
     parts.append(
         "<footer class='governance-footer'><h2>Governance &amp; Reconciliation</h2><ul class='governance'>"
         f"<li><strong>Last refresh (UTC):</strong> {html.escape(structured_payload['metadata']['generated_at'])}</li>"
@@ -1054,7 +1077,7 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         f"<li><strong>Sample size:</strong> n = {structured_payload['metadata']['row_count_clean']:,} cleaned rows"
         f" ({structured_payload['metadata']['row_count_raw']:,} raw rows)</li>"
         f"<li><strong>KPI definitions:</strong><ul>{definitions}</ul></li>"
-        f"<li><strong>Known caveats:</strong><ul>{caveats or '<li>None recorded.</li>'}</ul></li>"
+        f"<li><strong>Known caveats:</strong>{caveats_html}</li>"
         "</ul><p>Figures are computed from cleaned data. Compare against analysis_workbook.xlsx (Reconciliation tab).</p></footer>"
     )
     parts.append("<div class='tt' id='tt' role='tooltip'></div></div>")

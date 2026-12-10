@@ -45,10 +45,35 @@ _METRIC_TOKENS = {
     "income", "margin", "mrr", "price", "profit", "quantity", "qty", "rate", "revenue",
     "sales", "score", "spend", "total", "value", "volume", "weight",
 }
-_COST_EXPENSE_TOKENS = {
-    "cost", "cogs", "discount", "duty", "expense", "fee", "fees", "freight",
-    "penalty", "refund", "shipping", "tariff", "tax", "vat",
+_TRUE_COGS_TOKENS = {"cogs", "cost", "expense"}
+_NON_COGS_CHARGE_TOKENS = {
+    "carriage", "delivery", "discount", "duty", "fee", "fees", "freight",
+    "handling", "penalty", "postage", "refund", "shipping", "tariff", "tax", "vat",
 }
+_COST_EXPENSE_TOKENS = _TRUE_COGS_TOKENS | _NON_COGS_CHARGE_TOKENS
+
+
+def is_non_cogs_charge_column(name: Any) -> bool:
+    """Return True for freight, shipping, delivery, tax, fee, or discount fields."""
+    if not name:
+        return False
+    tokens = set(_tokens(name))
+    compact = _compact(tuple(tokens))
+    return (
+        bool(tokens & _NON_COGS_CHARGE_TOKENS)
+        or "costcenter" in compact
+        or {"cost", "center"}.issubset(tokens)
+    )
+
+
+def is_true_cost_column(name: Any) -> bool:
+    """Return True only for product cost / COGS / expense columns, never freight/tax/fee/discount."""
+    if not name or is_non_cogs_charge_column(name):
+        return False
+    tokens = set(_tokens(name))
+    if tokens & {"revenue", "sales", "gmv", "income", "profit", "mrr", "arr", "rate", "ratio", "pct", "percent", "percentage", "flag", "id", "code"}:
+        return False
+    return bool(tokens & _TRUE_COGS_TOKENS)
 _TOPLINE_METRIC_TOKENS = {
     "amount", "arr", "charge", "charges", "gmv", "income", "mrr", "payment",
     "price", "profit", "revenue", "salary", "sales", "spend", "total", "value",
@@ -325,8 +350,15 @@ def _looks_like_identifier(name: str, tokens: tuple[str, ...], sample: pd.Series
     evidence: list[str] = []
     name_tokens = set(tokens)
     strong_id_tokens = _ID_TOKENS - {"invoice", "order", "transaction", "sku"}
+    non_entity_attr_tokens = {
+        "status", "state", "type", "category", "method", "channel", "flag",
+        "reason", "stage", "phase", "mode", "source", "tier", "grade", "level", "priority",
+    }
     entity_id = bool(name_tokens & {"invoice", "order", "transaction", "sku"}) and not (
-        temporal_candidate or name_tokens & _DATE_NAME_TOKENS or name_tokens & _METRIC_TOKENS
+        temporal_candidate
+        or name_tokens & _DATE_NAME_TOKENS
+        or name_tokens & _METRIC_TOKENS
+        or name_tokens & non_entity_attr_tokens
     )
     token_id = bool(name_tokens & strong_id_tokens) or entity_id or any(
         compact.endswith(token) for token in ("id", "key", "uuid", "guid", "code", "ref")
@@ -606,6 +638,8 @@ def profile_dataset(
                 metric_evidence.append("numeric_distribution")
                 if is_cost_metric:
                     metric_evidence.append("cost_or_expense_polarity")
+                if is_non_cogs_charge_column(name):
+                    metric_evidence.append("non_cogs_charge_polarity")
                 if token_signal:
                     metric_evidence.append("metric_semantics_in_name")
                 metrics.append(MetricCandidate(name, metric_kind, unit, round(confidence, 4), aggregation, tuple(metric_evidence)))
@@ -712,5 +746,6 @@ def profile_tables(
 
 __all__ = [
     "ColumnProfile", "MetricCandidate", "SemanticProfile", "TimestampCandidate",
+    "is_non_cogs_charge_column", "is_true_cost_column",
     "profile_dataset", "profile_tables",
 ]

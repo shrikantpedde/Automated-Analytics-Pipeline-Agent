@@ -9,7 +9,7 @@ import {
   Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer,
   Tooltip, XAxis, YAxis, Area, AreaChart, Line, LineChart
 } from "recharts";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import ExecutiveDashboard from "./dashboard/ExecutiveDashboard";
 import type { MetricsRegistry } from "./dashboard/types";
 import remarkGfm from "remark-gfm";
@@ -490,6 +490,28 @@ export function renderInsightHighlights(value: string, currencyCode?: string | n
 
 const fileUrl = (runId: string, fileName: string) => apiUrl("/api/runs/" + encodeURIComponent(runId) + "/files/" + encodeURIComponent(fileName));
 const imageUrl = (runId: string, name: string) => apiUrl("/api/runs/" + encodeURIComponent(runId) + "/images/" + encodeURIComponent(name));
+
+export function rewriteMarkdownImageSrc(src: string | undefined, runId?: string | null): string | undefined {
+  const raw = (src || "").trim();
+  if (!raw || !runId) return src;
+  if (/^(?:https?:|data:|blob:|\/\/|\/api\/)/i.test(raw)) return src;
+  const pathPart = raw.split(/[?#]/)[0];
+  const fileName = (pathPart.replace(/^\.?\//, "").split(/[\\/]/).pop() || "").trim();
+  if (!/\.(?:png|jpe?g)$/i.test(fileName)) return src;
+  return imageUrl(runId, fileName);
+}
+
+export function markdownComponents(runId?: string | null): Components {
+  return {
+    img: ({ src, alt, node: _node, ...rest }) => (
+      <img
+        src={rewriteMarkdownImageSrc(typeof src === "string" ? src : undefined, runId)}
+        alt={alt ?? ""}
+        {...rest}
+      />
+    ),
+  };
+}
 const runImageRequests = new Map<string, Promise<string>>();
 const RUN_IMAGE_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 3_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000];
 
@@ -2188,7 +2210,7 @@ function AskAiDrawer({ open, onClose, runId, schema }: {
               {!response && !busy && <div className="ask-ai-starters"><h3>Start with a dataset question</h3>{starters.length ? starters.map((prompt) => <button key={prompt} type="button" onClick={() => selectStarter(prompt)}>{prompt}<ArrowRight size={13} /></button>) : <p>Dataset columns are still loading. You can enter a question below.</p>}</div>}
               {busy && <div className="ask-ai-loading" role="status"><LoaderCircle size={18} className="spin" /><div><strong>Analyzing the active dataset</strong><span>Computing DuckDB evidence and preparing a cited answer…</span></div><i /><i /><i /></div>}
               {error && <div className="ask-ai-error" role="alert"><AlertCircle size={15} /><span>{error}</span></div>}
-              {response && <article className="ask-ai-answer"><div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}</small></div><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{response.answer}</ReactMarkdown></div>{citedEvidence.length > 0 && <details className="ask-ai-sources"><summary>Dataset evidence ({citedEvidence.length})</summary>{citedEvidence.map((item) => <div key={item.id}><strong>[{item.id}] {item.label}</strong><pre>{JSON.stringify(item.facts, null, 2)}</pre></div>)}</details>}</article>}
+              {response && <article className="ask-ai-answer"><div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}</small></div><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents(runId)}>{response.answer}</ReactMarkdown></div>{citedEvidence.length > 0 && <details className="ask-ai-sources"><summary>Dataset evidence ({citedEvidence.length})</summary>{citedEvidence.map((item) => <div key={item.id}><strong>[{item.id}] {item.label}</strong><pre>{JSON.stringify(item.facts, null, 2)}</pre></div>)}</details>}</article>}
             </div>
             <form className="ask-ai-form" onSubmit={submit}>
               <label htmlFor="ask-ai-question">Ask about this dataset</label>
@@ -4049,7 +4071,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         </div>
       ) : (
         /\.(md|markdown)$/i.test(file.name)
-          ? <div className="markdown-preview"><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{data?.text || text || "This file is empty."}</ReactMarkdown></div></div>
+          ? <div className="markdown-preview"><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents(run.run_id)}>{data?.text || text || "This file is empty."}</ReactMarkdown></div></div>
           : <pre className="text-preview">{data?.text || text || "This file is empty."}</pre>
       )}
     </section>

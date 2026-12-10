@@ -211,6 +211,11 @@ def _bounded_records(
 
 def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     """Create the schema-validated payload with full rollups and bounded row samples."""
+    # Reuse the cached payload once assumptions/reconciliation are ready so
+    # dashboard_payload.json and interactive_dashboard.html avoid repeated full-table cube scans.
+    cache_ready = bool(getattr(ctx, "assumptions", None))
+    if cache_ready and getattr(ctx, "dashboard_payload", None) is not None:
+        return ctx.dashboard_payload
     # Interactive filters and drill-down records must describe the same source
     # population as the full-source cube, before statistical-only exclusions or
     # winsorization are applied to the analyst frame.
@@ -548,6 +553,10 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         details = "; ".join(f"{'/'.join(map(str, error.absolute_path)) or '<root>'}: {error.message}" for error in errors[:10])
         raise ValueError(f"dashboard_payload.json failed schema validation: {details}")
 
+    if cache_ready and hasattr(ctx, "dashboard_payload_lock"):
+        with ctx.dashboard_payload_lock:
+            if ctx.dashboard_payload is None:
+                ctx.dashboard_payload = payload
     return payload
 
 

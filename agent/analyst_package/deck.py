@@ -91,7 +91,19 @@ def _write_speaker_notes(prs, ctx) -> None:
             title = f"Slide {number}"
         numbers = []
         for line in lines:
-            note_numbers = re.sub(r"\b(?:19|20)\d{2}(?:-\d{2}){1,2}\b", "", line)
+            # Strip run IDs, ISO dates/datetimes (YYYY-MM-DDTHH:MM:SSZ), YYYY-MM periods, and standalone timestamps.
+            note_numbers = re.sub(r"\brun_[0-9A-Za-z_]+\b", "", line, flags=re.I)
+            note_numbers = re.sub(
+                r"\b\d{4}-\d{2}-\d{2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?(?![0-9])",
+                "",
+                note_numbers,
+            )
+            note_numbers = re.sub(r"\b(?:19|20)\d{2}-\d{2}\b", "", note_numbers)
+            note_numbers = re.sub(
+                r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?(?![0-9A-Za-z_])",
+                "",
+                note_numbers,
+            )
             numbers.extend(re.findall(r"[£$€]?-?\d[\d,]*(?:\.\d+)?%?", note_numbers))
         numbers = [token for token in dict.fromkeys(numbers) if len(re.sub(r"\D", "", token)) >= 2][:5]
         say = [line[:150] + ("…" if len(line) > 150 else "") for line in lines[:4]]
@@ -232,7 +244,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
 
     # 3 KPI tiles
     s = slide("Headline numbers", "Definitions are in kpi_definitions.csv")
-    tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "repeat_rate", "customers", "top_share")][:8]
+    tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "freight_to_revenue", "repeat_rate", "customers", "top_share")][:8]
     canonical_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
     if canonical_revenue.get("value") is not None:
         from ..currency import money_text
@@ -293,7 +305,8 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             note.append("\u2022 Bridge foots to the cent." if registry_bridge.get("foots") else f"\u2022 WARNING: bridge does not foot (difference {registry_bridge.get('difference')}).")
         fees = _mt.get("shipping_fees_manual_adjustments")
         if fees is not None:
-            note.append(f"\u2022 Non-merchandise fees / adjustments (separate): {money_text(float(fees), ctx.currency, decimals=2)}")
+            nm_label = str(_mt.get("non_merchandise_label") or "Non-merchandise fees / adjustments")
+            note.append(f"\u2022 {nm_label} (separate): {money_text(float(fees), ctx.currency, decimals=2)}")
         for item in (_mt.get("largest_reversals") or [])[:3]:
             note.append(f"\u2022 Reversed: {item.get('sku')} (invoice {item.get('invoice') or 'n/a'}) \u2013 {float(item.get('units') or 0):,.0f} units, {money_text(float(item.get('value') or 0), ctx.currency, decimals=0)}")
         tb(s, 0.8, 4.4, 11.8, 2.4, note, size=13)

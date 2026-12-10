@@ -522,7 +522,7 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             ("Matched Merchandise Returns", metric_totals.get("matched_returns_value"), "Deduct from gross merchandise sales"),
             ("Unmatched Merchandise Credits", metric_totals.get("unmatched_returns_value"), "Deduct separately; no matched original sale"),
             ("Net Merchandise Revenue", metric_totals.get("net_after_all_credits_value", metric_totals.get("net_merchandise_revenue")), "Canonical reconciled merchandise amount"),
-            ("Non-Merchandise Fees / Adjustments", metric_totals.get("shipping_fees_manual_adjustments"), "Reported separately; not merchandise revenue"),
+            (str(metric_totals.get("non_merchandise_label") or "Shipping / Non-Merchandise Fees"), metric_totals.get("shipping_fees_manual_adjustments"), "Reported separately; not merchandise revenue"),
         ]
         for component, value, treatment in bridge_rows:
             if value is not None:

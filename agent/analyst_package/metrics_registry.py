@@ -661,6 +661,26 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
     _apply_canonical_count_kpis(ctx, registry)
     _apply_canonical_revenue_kpis(ctx, registry)
     _apply_canonical_period_kpis(ctx, registry)
+    kpis_list = getattr(ctx.analysis, "kpis", None) or []
+    margin_kpi = next((item for item in kpis_list if item.get("key") == "margin"), None)
+    freight_ratio_kpi = next((item for item in kpis_list if item.get("key") == "freight_to_revenue"), None)
+    registry["profit_margin"] = (
+        {
+            "available": True,
+            "value": round(float(margin_kpi["value"]) * 100, 4) if margin_kpi.get("value") is not None else None,
+            "ratio": float(margin_kpi["value"]) if margin_kpi.get("value") is not None else None,
+            "source_columns": margin_kpi.get("source_columns"),
+        }
+        if margin_kpi is not None
+        else None
+    )
+    if freight_ratio_kpi is not None and freight_ratio_kpi.get("value") is not None:
+        registry["freight_to_revenue_ratio"] = {
+            "label": freight_ratio_kpi.get("name") or "Freight-to-Revenue Ratio",
+            "ratio": round(float(freight_ratio_kpi["value"]), 6),
+            "pct": round(float(freight_ratio_kpi["value"]) * 100, 4),
+            "source_columns": freight_ratio_kpi.get("source_columns"),
+        }
     return registry
 
 

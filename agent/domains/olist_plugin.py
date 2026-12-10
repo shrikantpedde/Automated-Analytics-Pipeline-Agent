@@ -389,6 +389,15 @@ class OlistPlugin:
         row = con.execute("SELECT COUNT(*),COUNT(*) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(gmv),COUNT(*) FILTER(WHERE gmv>0),AVG(delivery_days) FILTER(WHERE delivery_days IS NOT NULL),COUNT(*) FILTER(WHERE sla_breach IS NOT NULL),SUM(sla_breach) FROM _olist_order_analytics").fetchone()
         total_gmv = float(row[2]) if row[2] is not None else None
         cancelled_orders = max(0, int(row[0] or 0) - int(row[1] or 0))
+        cancelled_gmv = 0.0
+        if items and orders and price and status and not price_block_reason and cancelled_orders > 0:
+            cancelled_gmv_row = con.execute(
+                f"SELECT SUM({item_price_expr}) FROM {qi(items[1])} i "
+                f"JOIN {qi(orders[1])} o ON CAST(i.{qi(iorder)} AS VARCHAR) = CAST(o.{qi(oid)} AS VARCHAR) "
+                f"WHERE LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR), '')) IN ('canceled', 'cancelled', 'unavailable')"
+            ).fetchone()
+            if cancelled_gmv_row and cancelled_gmv_row[0] is not None and math.isfinite(float(cancelled_gmv_row[0])):
+                cancelled_gmv = float(cancelled_gmv_row[0])
         kpis = {
             "olist_total_orders": int(row[0] or 0),
             "olist_eligible_orders": int(row[1] or 0),
@@ -1082,6 +1091,16 @@ class OlistPlugin:
                     quarantine_reasons[reason] = quarantine_reasons.get(reason, 0) + count
         if quarantined_rows:
             metric_caveats.append(f"{quarantined_rows:,} source rows were quarantined by business eligibility rules; see the table-level quarantine audit.")
+        currency_code = "BRL" if self.domain_id == "olist" else ""
+        if not currency_code and currency_sym:
+            from agent.currency import SYMBOLS
+            currency_code = SYMBOLS.get(currency_sym, (currency_sym, "low"))[0]
+        signed_cancelled_impact = round(-cancelled_gmv, 2) if cancelled_orders > 0 else 0.0
+        impact_text = (
+            f"{currency_code} {signed_cancelled_impact:,.2f}".strip()
+            if cancelled_orders > 0 and not price_block_reason
+            else None
+        )
         price_verification = verify_metric(MetricEvidence(
             metric_name="gmv", value=total_gmv,
             unit=str(price_unit or "unknown"), expected_unit="currency",
@@ -1089,7 +1108,14 @@ class OlistPlugin:
             expected_numeric=True, numeric_parse_rate=float(price_parse_rate) if price_parse_rate is not None else None,
             formula=f"SUM({price})" if price else None,
             formula_assumptions=tuple(formula_assumptions),
-            exclusions={"cancelled_or_unavailable_orders": ExclusionImpact(cancelled_orders, reason="Excluded by explicit order-status eligibility rule.")},
+            exclusions={
+                "cancelled_or_unavailable_orders": ExclusionImpact(
+                    cancelled_orders,
+                    metric_impact=signed_cancelled_impact if not price_block_reason else None,
+                    reason="Excluded by explicit order-status eligibility rule.",
+                    display_impact=impact_text,
+                )
+            },
         )).to_dict()
         metric_audit_payload = {
             "metric_name": "gmv",

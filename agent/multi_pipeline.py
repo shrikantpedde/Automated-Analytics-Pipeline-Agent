@@ -310,16 +310,40 @@ _OLIST_KPI_LABELS = {
     "olist_top_20pct_category_gmv_share": "Top 20% category GMV share",
     "olist_historical_clv_proxy_mean": "Mean historical customer value (CLV proxy)",
     "olist_review_score_delivery_delay_correlation": "Review score / delivery-delay Pearson correlation",
+    "olist_month_1_cohort_retention": "Month 1 cohort retention",
+    "olist_freight_to_price_ratio": "Freight-to-price ratio",
+    "olist_product_revenue": "Product revenue",
+    "olist_shipping_revenue": "Shipping / Freight Revenue",
+    "shipping_fees_manual_adjustments": "Shipping / Freight Revenue",
+    "freight_to_revenue_pct": "Freight-to-Revenue Ratio",
 }
 
 
-def format_kpi_line(name: str, value: Any, currency_sym: str = "") -> str:
-    label = _OLIST_KPI_LABELS.get(name, name.replace("_", " ").title())
+def format_kpi_line(
+    name: str,
+    value: Any,
+    currency_sym: str = "",
+    *,
+    kpi_labels: dict[str, str] | None = None,
+) -> str:
+    label = (kpi_labels or {}).get(name) or _OLIST_KPI_LABELS.get(name, name.replace("_", " ").title())
     if value is None:
         rendered = "not available"
-    elif name.endswith("_rate") or name.endswith("_pct") or name.endswith("_share") or name == "profit_margin_pct" or name == "yoy_growth_pct":
+    elif (
+        name.endswith(("_rate", "_pct", "_share", "_ratio", "_retention"))
+        or name in {"profit_margin_pct", "yoy_growth_pct"}
+    ):
         rendered = f"{float(value):.1%}"
-    elif name in {"olist_gross_merchandise_value", "olist_average_order_value", "olist_historical_clv_proxy_mean"}:
+    elif name in {
+        "olist_gross_merchandise_value",
+        "olist_average_order_value",
+        "olist_historical_clv_proxy_mean",
+        "olist_product_revenue",
+        "olist_shipping_revenue",
+        "shipping_fees_manual_adjustments",
+        "all_eligible_revenue",
+        "net_merchandise_revenue",
+    }:
         rendered = f"{currency_sym} {float(value):,.2f}" if currency_sym else f"{float(value):,.2f}"
     elif "correlation" in name:
         rendered = f"{float(value):.3f}"
@@ -573,7 +597,14 @@ def analyze_joined_business_metrics(
         exclude=("profit", "cost", "cogs", "expense", "freight", "shipping", "tax", "vat", "fee", "discount"),
     )
     profit = pick(numeric, ("netprofit", "grossprofit", "operatingprofit", "profit"))
-    cost = pick(numeric, ("totalcost", "cogs", "cost", "expense"), exclude=("costcenter",))
+    cost = pick(
+        numeric,
+        ("totalcost", "cogs", "cost", "expense"),
+        exclude=(
+            "costcenter", "freight", "shipping", "delivery", "tax", "vat",
+            "fee", "fees", "discount", "duty", "tariff", "postage", "carriage", "handling",
+        ),
+    )
     order_date = pick(dates, ("orderdate", "orderdatetime", "purchasedate", "purchasetimestamp", "transactiondate", "saledate", "createdat", "createddate", "date"))
     ship_date = pick(dates, ("shipdate", "shippedat", "shippingdate", "dispatchdate", "dispatchtime"))
     region = pick(categorical, ("region", "state", "province", "country", "market", "territory", "city"))
@@ -3276,6 +3307,8 @@ def make_charts_pdf(
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+    plt.rcParams["axes.unicode_minus"] = False
     from matplotlib.backends.backend_pdf import PdfPages
 
     chart_count = 0
@@ -3369,29 +3402,26 @@ def make_charts_pdf(
             plt.close(fig)
             chart_count += 1
 
-        # Add category driver charts using SUM(primary_metric) on high-signal low/medium-cardinality dimensions (2..50 distinct).
+        # Add category driver charts using SUM(uncapped primary_metric) on high-signal low/medium-cardinality dimensions (2..50 distinct).
         fact_cols = chart_columns
-        analytical_companions = {
-            re.sub(r"[^a-z0-9]", "", str(column["name"]).casefold())[:-8]: str(column["name"])
-            for column in fact_cols
-            if re.sub(r"[^a-z0-9]", "", str(column["name"]).casefold()).endswith("analysis")
-        }
+        _non_accounting_suffixes = ("analysis", "missingflag", "outlierflag", "rawaudit")
         primary_metric_col = next(
             (
                 str(c["name"])
                 for c in fact_cols
                 if not is_internal_column(str(c.get("name", "")))
                 and not is_pii_column_name(str(c.get("name", "")))
+                and not re.sub(r"[^a-z0-9]", "", str(c["name"]).casefold()).endswith(_non_accounting_suffixes)
                 and any(t in str(c.get("type", "")).upper() for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL"))
                 and any(k in str(c["name"]).lower() for k in ("revenue", "sales", "amount", "gmv", "total", "profit", "mrr", "arr", "value"))
-                and re.sub(r"[^a-z0-9]", "", str(c["name"]).casefold()).endswith("analysis")
             ),
             next(
                 (
-                    analytical_companions.get(re.sub(r"[^a-z0-9]", "", str(c["name"]).casefold()), str(c["name"]))
+                    str(c["name"])
                     for c in fact_cols
                     if not is_internal_column(str(c.get("name", "")))
                     and not is_pii_column_name(str(c.get("name", "")))
+                    and not re.sub(r"[^a-z0-9]", "", str(c["name"]).casefold()).endswith(_non_accounting_suffixes)
                     and any(t in str(c.get("type", "")).upper() for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL"))
                     and classify_column_role(str(c["name"]), dtype=str(c.get("type", ""))) != "identifier"
                 ),
@@ -3459,7 +3489,6 @@ def make_charts_pdf(
                 chart_count += 1
                 if chart_count >= 12:
                     break
-                    break
 
         # Dataset-specific analytical charts use aggregates from the final joined grain.
         business_analysis = business_analysis or {}
@@ -3490,10 +3519,26 @@ def make_charts_pdf(
         if len(monthly) >= 2:
             labels = [str(item["period"]) for item in monthly]
             values = [float(item["value"] or 0) for item in monthly]
-            fig, axis = plt.subplots(figsize=(10, 5.4))
-            axis.plot(labels, values, color="#1B365D", marker="o", markersize=3, label="Observed")
-            for period, value in zip(labels, values):
-                axis.annotate(f"{value:,.2f}", (period, value), textcoords="offset points", xytext=(0, 5), ha="center", fontsize=7)
+            fig, axis = plt.subplots(figsize=(10.5, 5.4))
+            axis.plot(labels, values, color="#1B365D", marker="o", markersize=3.5, label="Observed")
+            peak_index = max(range(len(values)), key=values.__getitem__)
+            min_index = min(range(len(values)), key=values.__getitem__)
+            latest_index = len(values) - 1
+            key_points: dict[int, tuple[int, str]] = {}
+            for idx, offset, va in ((peak_index, 8, "bottom"), (latest_index, 8, "bottom"), (min_index, -12, "top")):
+                key_points.setdefault(idx, (offset, va))
+            for idx, (offset_y, va) in key_points.items():
+                axis.annotate(
+                    f"{values[idx]:,.2f}",
+                    (labels[idx], values[idx]),
+                    textcoords="offset points",
+                    xytext=(0, offset_y),
+                    ha="center",
+                    va=va,
+                    fontsize=7.5,
+                    fontweight="bold" if idx == peak_index else "normal",
+                )
+            all_x_labels = list(labels)
             if len(values) >= 6 and len(set(values)) > 1:
                 import numpy as np
                 x = np.arange(len(values), dtype=float)
@@ -3503,16 +3548,27 @@ def make_charts_pdf(
                 axis.plot(labels, (slope * x + intercept).tolist(), color="#B0B0B0", linestyle="--", label="Linear trend")
                 future_labels = [f"Forecast +{index}m" for index in range(1, 4)]
                 axis.plot(future_labels, forecast.tolist(), color="#1B365D", linestyle="--", marker="o", label="Naive 3-month trend")
-            peak_index = max(range(len(values)), key=values.__getitem__)
+                all_x_labels.extend(future_labels)
+            if len(all_x_labels) > 10:
+                step = max(1, len(all_x_labels) // 10)
+                tick_indices = list(range(0, len(all_x_labels), step))
+                if (len(all_x_labels) - 1) not in tick_indices:
+                    tick_indices.append(len(all_x_labels) - 1)
+                axis.set_xticks(tick_indices)
+                axis.set_xticklabels([all_x_labels[i] for i in tick_indices], rotation=45, ha="right", rotation_mode="anchor", fontsize=8)
+            else:
+                axis.tick_params(axis="x", rotation=45, labelsize=8)
+            max_m = max(values)
+            if max_m > 0:
+                axis.set_ylim(min(0.0, min(values) * 1.1), max_m * 1.15)
             excluded_partial = chart_data.get("excluded_partial_period")
             partial_note = f" · excluded incomplete trailing period {excluded_partial}" if excluded_partial else ""
             axis.set_title(f"Monthly total peaks at {values[peak_index]:,.2f} in {labels[peak_index]}{partial_note}")
             axis.set_ylabel("Sum")
-            axis.tick_params(axis="x", rotation=45)
             axis.grid(axis="y", alpha=0.15, linewidth=0.5)
             axis.spines["top"].set_visible(False)
             axis.spines["right"].set_visible(False)
-            axis.legend()
+            axis.legend(frameon=False, loc="upper left", fontsize=8)
             fig.tight_layout()
             save_page(fig)
             plt.close(fig)
@@ -3573,14 +3629,18 @@ def make_charts_pdf(
                 if left in name_index and right in name_index:
                     matrix[name_index[left], name_index[right]] = float(pair["pearson_r"])
                     matrix[name_index[right], name_index[left]] = float(pair["pearson_r"])
-            fig, axis = plt.subplots(figsize=(8.5, 7))
+            fig, axis = plt.subplots(figsize=(max(9.0, 0.8 * len(names) + 2.5), max(7.2, 0.72 * len(names) + 1.8)))
             from matplotlib.colors import LinearSegmentedColormap
             neutral_navy = LinearSegmentedColormap.from_list("neutral_navy", ["#B0B0B0", "#FFFFFF", "#1B365D"])
             image = axis.imshow(matrix, cmap=neutral_navy, vmin=-1, vmax=1, aspect="auto")
-            axis.set_xticks(range(len(names)), names, rotation=45, ha="right")
-            axis.set_yticks(range(len(names)), names)
+            pretty_names = [str(n).replace("_", " ").title() for n in names]
+            axis.set_xticks(range(len(names)))
+            axis.set_xticklabels(pretty_names, rotation=45, ha="right", rotation_mode="anchor", fontsize=8)
+            axis.set_yticks(range(len(names)))
+            axis.set_yticklabels(pretty_names, fontsize=8)
             axis.set_title("Pearson correlation heatmap (final joined dataset)")
-            fig.colorbar(image, ax=axis, label="Pearson r")
+            cbar = fig.colorbar(image, ax=axis, label="Pearson r", format=FuncFormatter(lambda v, _: f"{v:.2f}"))
+            cbar.ax.tick_params(labelsize=8.5)
             fig.tight_layout()
             save_page(fig)
             plt.close(fig)
@@ -3835,10 +3895,10 @@ def _business_rule_plan(columns: list[dict[str, Any]], *, domain: str | None = N
     for normalized_name, name in normalized.items():
         words = _semantic_words(name)
         cancellation_column = any(word in {"status", "void", "cancelled", "canceled", "cancellation"} for word in words)
-        if _is_sales_transaction(domain, normalized) and cancellation_column:
+        if _is_sales_transaction(domain, normalized, include_revenue=True) and cancellation_column:
             plan.append({
                 "rule": f"{name} indicates a cancelled or void record",
-                "predicate": f"regexp_matches(LOWER(TRIM(CAST({qi(name)} AS VARCHAR))), '(^|[^a-z])(cancelled|canceled|void)([^a-z]|$)')",
+                "predicate": f"regexp_matches(LOWER(TRIM(CAST({qi(name)} AS VARCHAR))), '(^|[^a-z])(cancelled|canceled|void|unavailable)([^a-z]|$)')",
             })
         if domain == "retail" and "invoice" in normalized_name and not any(token in normalized_name for token in ("date", "time", "amount", "total")):
             plan.append({
@@ -3902,13 +3962,17 @@ def _business_rule_plan(columns: list[dict[str, Any]], *, domain: str | None = N
     return plan
 
 
-def _is_sales_transaction(domain: str | None, normalized: dict[str, str]) -> bool:
-    """True for sales-transaction tables, where a zero/negative UNIT PRICE is not a valid sale line.
+def _is_sales_transaction(
+    domain: str | None,
+    normalized: dict[str, str],
+    *,
+    include_revenue: bool = False,
+) -> bool:
+    """True for sales-transaction tables, where a zero/negative UNIT PRICE or canceled status is not a valid sale line.
 
-    Retail and e-commerce qualify. An unclassified table also qualifies when it carries an ORDER key next to a price
-    column (e.g. ``orders.csv`` with ``order_id`` + ``price``). Ledgers, HR, clinical, SaaS-billing (``invoice_id`` with
-    free-tier zero prices and credit notes) and supply-chain tables do not: a zero or negative amount there is a
-    legitimate posting and is never quarantined.
+    Retail and e-commerce qualify. An unclassified table also qualifies when it carries an ORDER/INVOICE key next
+    to a price column (or, for status eligibility, a monetary revenue/sales/amount column). Ledgers, HR, clinical,
+    SaaS-billing and supply-chain tables are excluded unless explicitly typed as retail/ecommerce.
     """
     if domain in {"retail", "ecommerce"}:
         return True
@@ -3919,8 +3983,11 @@ def _is_sales_transaction(domain: str | None, normalized: dict[str, str]) -> boo
         "orderid", "ordernumber", "orderno", "invoice", "invoiceno", "invoicenumber",
         "transactionid", "transactionnumber",
     } for k in keys)
-    has_unit_price = any("price" in k for k in keys)
-    return has_unit_price and has_transaction_key
+    if any("price" in k for k in keys):
+        return has_transaction_key
+    if include_revenue and any(tok in k for k in keys for tok in ("revenue", "sales", "gmv", "linetotal")):
+        return has_transaction_key
+    return False
 
 
 def quarantine_business_rule_rows(
@@ -4160,6 +4227,9 @@ def _dataset_reconciliation(
             "all_eligible_revenue": eligible_metric_total,
             "net_merchandise_revenue": (canonical_net if canonical_net is not None else merchandise_total),
             "shipping_fees_manual_adjustments": charge_total,
+            "non_merchandise_label": (
+                "Shipping / Non-Merchandise Fees" if charge_total is not None else None
+            ),
             "non_merchandise_charge_rows": charge_rows,
             "net_reconciled_revenue_value": eligible_metric_total,
             "primary_revenue_label": primary_revenue_label,
@@ -4259,9 +4329,16 @@ def _olist_grain_reconciliation(
         f"COUNT(DISTINCT NULLIF(TRIM(CAST({qi(customer_column)} AS VARCHAR)), ''))"
         if customer_column else "0"
     )
-    mart_rows, customer_count = con.execute(
-        f"SELECT COUNT(*), {customer_expr} FROM {qi(analysis_table)}"
-    ).fetchone()
+    eligible_where = "TRUE"
+    if "orderstatus" in analysis_columns:
+        eligible_where = (
+            f"UPPER(TRIM(COALESCE(CAST({qi(analysis_columns['orderstatus'])} AS VARCHAR), ''))) "
+            f"NOT IN ('CANCELED','CANCELLED','UNAVAILABLE')"
+        )
+    mart_rows = con.execute(f"SELECT COUNT(*) FROM {qi(analysis_table)}").fetchone()[0]
+    customer_count = con.execute(
+        f"SELECT {customer_expr} FROM {qi(analysis_table)} WHERE {eligible_where}"
+    ).fetchone()[0]
     eligible_item_rows = con.execute(
         f"SELECT COUNT(*) FROM {qi(clean_tables[items_name])} i WHERE {order_match}"
     ).fetchone()[0]
@@ -4296,6 +4373,7 @@ def _olist_grain_reconciliation(
         "primary_revenue_label": "Net Merchandise Revenue",
         "primary_revenue_value": eligible_sales,
         "shipping_fees_manual_adjustments": json_safe(freight_value or 0.0),
+        "non_merchandise_label": "Shipping / Freight Revenue",
     })
     try:
         existing_q = int(con.execute(
@@ -4329,6 +4407,7 @@ def _olist_grain_reconciliation(
     totals["revenue_bridge_foots"] = bool(revenue_bridge["foots"])
     totals["revenue_bridge_difference"] = revenue_bridge.get("net_difference") if revenue_bridge.get("difference") == 0.0 else revenue_bridge.get("difference")
     return {
+        "orders_table": orders_name,
         "row_counts": {
             "eligible_rows": int(eligible_orders or 0),
             "business_rule_quarantined_rows": max(0, int(total_orders or 0) - int(eligible_orders or 0)),
@@ -4349,6 +4428,7 @@ def run_pipeline(
     output_dir: str | Path,
     memory_limit: str | None = None,
     min_retention: float = 0.80,
+    max_quarantine_rate: float | None = None,
     use_ai: bool = True,
     allow_pickle: bool = False,
     on_core_ready: Callable[[dict[str, Any]], None] | None = None,
@@ -5225,9 +5305,6 @@ def run_pipeline(
         business_analysis = analyze_joined_business_metrics(
             con, analysis_table, columns_for(con, analysis_table)
         )
-        business_chart_analysis = analyze_joined_business_metrics(
-            con, analysis_statistical_table, columns_for(con, analysis_statistical_table)
-        )
         kpis.update(business_analysis.get("kpis", {}))
         kpis.update(domain_analysis.get("kpis", {}))
 
@@ -5252,10 +5329,46 @@ def run_pipeline(
                     )
                     finalize_sidecar(quarantine_unmasked, quarantine_file, run_name)
                     quarantine_summary["rows_quarantined"] = quarantine_count
+                q_grouped = con.execute(
+                    "SELECT source_table, quarantine_reason, COUNT(*) FROM _datapilot_business_quarantine GROUP BY 1, 2 ORDER BY 1, 2"
+                ).fetchall()
+                by_table_reasons: dict[str, list[dict[str, Any]]] = {}
+                reason_totals: dict[str, int] = {}
+                for src_tbl, q_reason, q_cnt in q_grouped:
+                    tbl_name = str(src_tbl)
+                    cnt_int = int(q_cnt or 0)
+                    if cnt_int <= 0:
+                        continue
+                    reason_text = str(q_reason or "Business-rule exclusion")
+                    by_table_reasons.setdefault(tbl_name, []).append({"rule": reason_text, "rows": cnt_int})
+                    reason_totals[reason_text] = reason_totals.get(reason_text, 0) + cnt_int
+                orders_tbl = str(olist_reconciliation.get("orders_table") or "")
+                excluded_val = (olist_reconciliation.get("metric_totals") or {}).get("excluded_cancelled_sales_value")
+                for tbl_name, rules_list in by_table_reasons.items():
+                    tbl_total = sum(int(item["rows"]) for item in rules_list)
+                    existing_entry = quarantine_by_table.get(tbl_name) or {"rows": 0, "rules": [], "metric_impact": {}}
+                    if tbl_total > int(existing_entry.get("rows") or 0):
+                        impact_map = dict(existing_entry.get("metric_impact") or {})
+                        if tbl_name == orders_tbl and excluded_val is not None:
+                            impact_map["gmv"] = {"excluded_value": excluded_val}
+                        quarantine_by_table[tbl_name] = {
+                            "rows": tbl_total,
+                            "rules": rules_list,
+                            "metric_impact": impact_map,
+                        }
+                        if tbl_name in quality and isinstance(quality[tbl_name], dict):
+                            quality[tbl_name]["business_rule_quarantined"] = tbl_total
+                            quality[tbl_name]["business_rule_quarantine_rules"] = rules_list
+                            quality[tbl_name]["business_rule_metric_impact"] = impact_map
+                if isinstance(domain_analysis.get("eligibility"), dict):
+                    domain_analysis["eligibility"]["business_rule_quarantined_source_rows"] = quarantine_count
+                    if reason_totals:
+                        domain_analysis["eligibility"]["quarantined_by_reason"] = reason_totals
             except duckdb.Error:
                 pass
         row_reconciliation = dataset_reconciliation.get("row_counts") or {}
         metric_totals = dataset_reconciliation["metric_totals"]
+        non_merchandise_label = str(metric_totals.get("non_merchandise_label") or "Shipping / Non-Merchandise Fees")
         if metric_totals.get("all_eligible_revenue") is not None:
             kpis["all_eligible_revenue"] = metric_totals["all_eligible_revenue"]
         if metric_totals.get("net_merchandise_revenue") is not None:
@@ -5265,7 +5378,7 @@ def run_pipeline(
                 cards = joined_dataset.setdefault("kpi_cards", [])
                 cards.extend([
                     {"key": "net_merchandise_revenue", "label": "Net merchandise revenue", "display": _display_number(metric_totals["net_merchandise_revenue"], 2), "note": "Eligible primary metric excluding exact-matched non-merchandise charge codes."},
-                    {"key": "shipping_fees_manual_adjustments", "label": "Shipping / fees / manual adjustments", "display": _display_number(metric_totals["shipping_fees_manual_adjustments"], 2), "note": "Eligible primary metric for exact-matched non-merchandise charge codes."},
+                    {"key": "shipping_fees_manual_adjustments", "label": non_merchandise_label, "display": _display_number(metric_totals["shipping_fees_manual_adjustments"], 2), "note": "Eligible primary metric for non-merchandise shipping or charge codes."},
                 ])
 
         cohort_rfm_payload: dict[str, Any] = {"module": "cohort_rfm", "status": "skipped", "reason": "Customer, event date, or verified monetary fields were not available."}
@@ -5386,10 +5499,35 @@ def run_pipeline(
                 quality_warnings.append(f"{table_name}: retained {item['retention']:.1%}, below the {min_retention:.1%} review threshold.")
         # Retained sparse-row counts are informational and are already recorded in
         # the cleaning audit. Completeness alone is not evidence of a failed run.
+        if max_quarantine_rate is None:
+            try:
+                quarantine_anomaly_threshold = float(os.getenv("DATAPILOT_MAX_QUARANTINE_WARN_RATE", "0.05"))
+            except (TypeError, ValueError):
+                quarantine_anomaly_threshold = 0.05
+        else:
+            quarantine_anomaly_threshold = float(max_quarantine_rate)
+        quarantine_anomaly_threshold = min(max(quarantine_anomaly_threshold, 0.0), 1.0)
         if quarantine_count:
-            quality_warnings.append(
-                f"{quarantine_count:,} row(s) violated configured business rules and were excluded; inspect quarantined_rows.csv."
+            table_quarantine_shares = [
+                int(item.get("business_rule_quarantined", 0) or 0) / max(int(item.get("raw_rows", 0) or 0), 1)
+                for item in quality.values()
+                if isinstance(item, dict) and int(item.get("business_rule_quarantined", 0) or 0) > 0
+            ]
+            quarantine_share = (
+                max(table_quarantine_shares)
+                if table_quarantine_shares
+                else quarantine_count / max(int((quality.get(fact_name) or {}).get("raw_rows", 0) or 0), 1)
             )
+            if quarantine_share > quarantine_anomaly_threshold:
+                quality_warnings.append(
+                    f"{quarantine_count:,} row(s) ({quarantine_share:.2%}) violated configured business rules and were excluded "
+                    f"(exceeds {quarantine_anomaly_threshold:.1%} threshold); inspect quarantined_rows.csv."
+                )
+            else:
+                audit_records.append(
+                    f"INFO: {quarantine_count:,} row(s) ({quarantine_share:.2%}) excluded by expected business/domain eligibility rules "
+                    f"(within {quarantine_anomaly_threshold:.1%} anomaly threshold); inspect quarantined_rows.csv."
+                )
         if date_validation.get("invalid_timestamp_values", 0):
             quality_warnings.append(f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']}.")
         if date_validation.get("future_date_values", 0):
@@ -5649,8 +5787,17 @@ def run_pipeline(
         _bc = business_analysis.get("chart_data") or {}
         _bf = business_analysis.get("selected_fields") or {}
         _eligible_n = int(_dr_counts.get("eligible_rows") or quality.get(fact_name, {}).get("cleaned_rows") or 0)
-        _tot_m = _dr_metrics.get("all_eligible_revenue") or _bk.get("joined_metric_total") or (relational_analysis.get("kpis") or {}).get("measure_total")
-        _metric_lbl = str(_bf.get("metric") or (relational_analysis.get("kpis") or {}).get("primary_measure") or "primary metric").replace("_", " ").strip()
+        _tot_m = (
+            _dr_metrics.get("primary_revenue_value")
+            if _dr_metrics.get("primary_revenue_value") is not None
+            else (
+                _dr_metrics.get("net_merchandise_revenue")
+                if _dr_metrics.get("net_merchandise_revenue") is not None
+                else (_bk.get("joined_metric_total") or (relational_analysis.get("kpis") or {}).get("measure_total"))
+            )
+        )
+        _raw_lbl = str(_dr_metrics.get("primary_revenue_label") or _bf.get("metric") or (relational_analysis.get("kpis") or {}).get("primary_measure") or "primary metric").strip()
+        _metric_lbl = _raw_lbl.replace("_", " ") if "_" in _raw_lbl else _raw_lbl
         _yoy_pct = _bk.get("yoy_growth_pct")
         _yoy_txt = (
             f"; like-for-like performance moved {float(_yoy_pct):+.1%} ({_bk.get('yoy_months') or ''} {_bk.get('yoy_prior_year', '')} vs {_bk.get('yoy_latest_year', '')})"
@@ -5658,8 +5805,9 @@ def run_pipeline(
         )
         _ent_txt = f" across {int(_dr_cov['distinct_identified_entities']):,} unique identified entities" if _dr_cov.get("distinct_identified_entities") else ""
         if _eligible_n and isinstance(_tot_m, (int, float)) and math.isfinite(float(_tot_m)):
+            _exec_tot = f"{exec_currency or ''}{float(_tot_m):,.2f}"
             _exec_story_insights.append(
-                f"Business scale & trajectory: {_eligible_n:,} clean records{_ent_txt} delivered {_fmt_exec_val(_tot_m)} in {_metric_lbl}{_yoy_txt}."
+                f"Business scale & trajectory: {_eligible_n:,} clean records{_ent_txt} delivered {_exec_tot} in {_metric_lbl}{_yoy_txt}."
             )
         # Concentration risk across top business dimension
         if isinstance(_tot_m, (int, float)) and float(_tot_m) > 0:
@@ -6240,7 +6388,7 @@ def run_pipeline(
         if total_reconciliation.get("net_merchandise_revenue") is not None:
             dataset_reconciliation_lines.extend([
                 f"Net merchandise revenue: {_display_number(total_reconciliation['net_merchandise_revenue'], 2)}.",
-                f"Shipping / fees / manual adjustments: {_display_number(total_reconciliation.get('shipping_fees_manual_adjustments') or 0, 2)}.",
+                f"{non_merchandise_label}: {_display_number(total_reconciliation.get('shipping_fees_manual_adjustments') or 0, 2)}.",
             ])
         metric_definition = quality[fact_name].get("metric_definition") or {}
         if metric_definition.get("status") == "proposed" and metric_definition.get("exact_expression"):
@@ -6269,7 +6417,11 @@ def run_pipeline(
         (run_dir / "methodology.md").write_text("\n".join(methodology_md).strip() + "\n", encoding="utf-8")
 
         currency_sym = extract_currency_symbol(semantic_profiles)
-        kpi_lines = [f"KPI | {name} | {format_kpi_line(name, value, currency_sym)}" for name, value in kpis.items()]
+        _kpi_label_overrides = {"shipping_fees_manual_adjustments": non_merchandise_label}
+        kpi_lines = [
+            f"KPI | {name} | {format_kpi_line(name, value, currency_sym, kpi_labels=_kpi_label_overrides)}"
+            for name, value in kpis.items()
+        ]
         # Executive KPI callout cards from domain plugin (if detected)
         exec_kpi_lines = []
         if domain_analysis.get("detected") and domain_plugin:
@@ -6293,7 +6445,9 @@ def run_pipeline(
                 continue
             if str(name).casefold() in {"metric_total", "total_gmv"}:
                 continue
-            formatted = format_kpi_line(str(name), value, currency_sym)
+            if canonical_value is not None and str(name) == "net_merchandise_revenue" and canonical_label.casefold() == "net merchandise revenue":
+                continue
+            formatted = format_kpi_line(str(name), value, currency_sym, kpi_labels=_kpi_label_overrides)
             label, _, rendered = formatted.partition(": ")
             executive_kpi_table.append(f"| {label} | {rendered} |")
 
@@ -6369,7 +6523,7 @@ def run_pipeline(
             clean_tables,
             fact_name,
             extra_charts=domain_analysis.get("charts", []),
-            business_analysis=business_chart_analysis,
+            business_analysis=business_analysis,
             correlation_analysis=correlation_analysis,
             canonical_metric_value=total_reconciliation.get("primary_revenue_value"),
             analysis_table=analysis_table,
@@ -6447,7 +6601,7 @@ def run_pipeline(
                                 total_reconciliation.get("primary_revenue_value"),
                                 "Canonical primary metric: sum over eligible rows")]
             if total_reconciliation.get("shipping_fees_manual_adjustments") is not None and _steps:
-                bridge_rows.append(("Non-Merchandise Fees / Adjustments (separate)", total_reconciliation.get("shipping_fees_manual_adjustments"),
+                bridge_rows.append((f"{non_merchandise_label} (separate)", total_reconciliation.get("shipping_fees_manual_adjustments"),
                                     "Reported as a separate line item, not part of merchandise revenue"))
             bridge_rows = [(name, value, treatment) for name, value, treatment in bridge_rows if value is not None]
             if bridge_rows:
@@ -6456,32 +6610,34 @@ def run_pipeline(
                     "TABLE_HEADER | Component | Amount | Treatment",
                     *[f"TABLE | {name} | {_display_number(value, 2)} | {treatment}" for name, value, treatment in bridge_rows],
                 ])
-        pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_pdf_sections, report_images[:2])
-        md_lines = [
-            "# Executive Summary",
-            "",
-            f"Run: {run_name}",
-            "",
-            *summary_sections,
-            "",
-            "Detailed outputs: business_report.docx, business_report.pdf, visualizations.pdf, data_dictionary.md, methodology.md, master_join_query.sql, and measures.dax.",
-        ]
-        markdown_lines = []
-        for line in md_lines:
-            if line.startswith("KPI |"):
-                _, label, value = [part.strip() for part in line.split("|", 2)]
-                markdown_lines.append(f"- **{label}:** {value}")
-            elif line.startswith("CALLOUT |"):
-                markdown_lines.append("> " + line.split("|", 1)[1].strip())
-            elif line.startswith("CODE |"):
-                markdown_lines.append("    " + line.split("|", 1)[1].strip())
-            else:
-                markdown_lines.append(line)
-        safe_markdown_lines = [
-            str(line) for line in markdown_lines
-            if not re.search(r"(?<![A-Za-z0-9])_{1,2}[A-Za-z0-9][A-Za-z0-9_]*", str(line))
-        ]
-        (run_dir / "executive_summary.md").write_text("\n".join(safe_markdown_lines).strip() + "\n", encoding="utf-8")
+
+        def _write_executive_summary_outputs() -> None:
+            pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_pdf_sections, report_images[:2])
+            md_lines = [
+                "# Executive Summary",
+                "",
+                f"Run: {run_name}",
+                "",
+                *summary_sections,
+                "",
+                "Detailed outputs: business_report.docx, business_report.pdf, visualizations.pdf, data_dictionary.md, methodology.md, master_join_query.sql, and measures.dax.",
+            ]
+            markdown_lines = []
+            for line in md_lines:
+                if line.startswith("KPI |"):
+                    _, label, value = [part.strip() for part in line.split("|", 2)]
+                    markdown_lines.append(f"- **{label}:** {value}")
+                elif line.startswith("CALLOUT |"):
+                    markdown_lines.append("> " + line.split("|", 1)[1].strip())
+                elif line.startswith("CODE |"):
+                    markdown_lines.append("    " + line.split("|", 1)[1].strip())
+                else:
+                    markdown_lines.append(line)
+            safe_markdown_lines = [
+                str(line) for line in markdown_lines
+                if not re.search(r"(?<![A-Za-z0-9])_{1,2}[A-Za-z0-9][A-Za-z0-9_]*", str(line))
+            ]
+            (run_dir / "executive_summary.md").write_text("\n".join(safe_markdown_lines).strip() + "\n", encoding="utf-8")
 
         audit_pdf_lines = [
             "Audit rules applied:",
@@ -6493,38 +6649,6 @@ def run_pipeline(
             run_dir / "cleaning_audit.pdf",
             "Cleaning Audit",
             audit_pdf_lines,
-            report_images[:2],
-        )
-
-        quality_lines = [
-            f"Pipeline completed; data-quality gate status: {analysis_status}",
-            f"Data-quality checks: {quality_check_status}",
-            *[f"Review warning: {warning}" for warning in quality_warnings],
-            f"Retention review threshold: {min_retention:.1%}",
-            f"Pydantic schema contract: {'PASS' if schema_validation['valid'] else 'WARN'}; details={schema_validation['errors']}",
-            f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']}",
-            f"Future date values flagged: {date_validation['future_date_values']}",
-            f"Numeric/range exception values flagged (not removed): {outlier_summary['flagged_rows']}",
-            "Full-dataset reconciliation:",
-            *dataset_reconciliation_lines,
-        ]
-        for name, item in quality.items():
-            quality_lines.extend(
-                [
-                    f"{name}: before={item['raw_rows']}, "
-                    f"after={item['cleaned_rows']}, "
-                    f"retention={item['retention']:.1%}",
-                    f"{name}: blank rows removed="
-                    f"{item['empty_rows_removed']}; duplicates removed="
-                    f"{item['duplicate_rows_removed']}",
-                    f"{name}: nulls before={{{', '.join(f'{column}: {count}' for column, count in item['before_null_counts'].items() if not is_internal_column(str(column)))}}}",
-                    f"{name}: nulls after={{{', '.join(f'{column}: {count}' for column, count in item['after_null_counts'].items() if not is_internal_column(str(column)))}}}",
-                ]
-            )
-        pdf_report(
-            run_dir / "quality_report.pdf",
-            "Quality Report",
-            quality_lines,
             report_images[:2],
         )
 
@@ -6555,7 +6679,10 @@ def run_pipeline(
         eda_lines = [
             "## 3. Exploratory Data Analysis & Insights",
             *[f"- {line}" for line in eda_json["key_insights"]],
-            *[f"KPI | {name} | {format_kpi_line(name, value)}" for name, value in kpis.items()],
+            *[
+                f"KPI | {name} | {format_kpi_line(name, value, currency_sym, kpi_labels=_kpi_label_overrides)}"
+                for name, value in kpis.items()
+            ],
             f"Schema drift warnings: {drift}",
             *methodology_lines,
         ]
@@ -6619,27 +6746,7 @@ def run_pipeline(
             if headline_line:
                 summary_sections.insert(0, headline_line)
                 summary_pdf_sections.insert(0, headline_line)
-            pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_pdf_sections, report_images[:2])
-            md_lines = [
-                "# Executive Summary", "", f"Run: {run_name}", "", *summary_sections, "",
-                "Detailed outputs: business_report.docx, business_report.pdf, visualizations.pdf, data_dictionary.md, methodology.md, master_join_query.sql, and measures.dax.",
-            ]
-            markdown_lines = []
-            for line in md_lines:
-                if line.startswith("KPI |"):
-                    _, label, value = [part.strip() for part in line.split("|", 2)]
-                    markdown_lines.append(f"- **{label}:** {value}")
-                elif line.startswith("CALLOUT |"):
-                    markdown_lines.append("> " + line.split("|", 1)[1].strip())
-                elif line.startswith("CODE |"):
-                    markdown_lines.append("    " + line.split("|", 1)[1].strip())
-                else:
-                    markdown_lines.append(line)
-            safe_markdown_lines = [
-                str(line) for line in markdown_lines
-                if not re.search(r"(?<![A-Za-z0-9])_{1,2}[A-Za-z0-9][A-Za-z0-9_]*", str(line))
-            ]
-            (run_dir / "executive_summary.md").write_text("\n".join(safe_markdown_lines).strip() + "\n", encoding="utf-8")
+            _write_executive_summary_outputs()
 
             from .analyst_package.qa_gate import validate_executive_summary_registry
             summary_registry_issues = validate_executive_summary_registry(run_dir, metrics_registry)
@@ -6667,6 +6774,8 @@ def run_pipeline(
                     "QA Gate FAILED for the final Executive Summary: " + "; ".join(summary_registry_issues)
                 )
                 write_json(run_dir / "analyst_package_status.json", analyst_package_status)
+        else:
+            _write_executive_summary_outputs()
 
         if package_qa_context:
             try:
@@ -6727,6 +6836,94 @@ def run_pipeline(
                 analyst_package_status.setdefault("warnings", []).append(
                     f"QA Gate DID NOT RUN (deferred audit failed: {type(exc).__name__}: {exc})."
                 )
+
+        # Reconcile final gate status with pre-delivery QA & reconciliation signoff so no artifact shows split-brain.
+        final_qa_data: dict[str, Any] = {}
+        qa_audit_path = run_dir / "qa_audit_report.json"
+        if qa_audit_path.is_file():
+            try:
+                loaded_qa = json.loads(qa_audit_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_qa, dict):
+                    final_qa_data = loaded_qa
+            except (OSError, ValueError, TypeError):
+                final_qa_data = {}
+        final_qa_overall = str(final_qa_data.get("overall") or "").upper()
+        if final_qa_overall and final_qa_overall != "PASS":
+            qa_msg = f"Pre-delivery QA audit status is {final_qa_overall}: {'; '.join(final_qa_data.get('summary') or []) or 'check qa_audit_report.json'}."
+            if qa_msg not in quality_warnings:
+                quality_warnings.append(qa_msg)
+        signoff_csv_path = run_dir / "metric_reconciliation_signoff.csv"
+        if signoff_csv_path.is_file():
+            try:
+                import csv as _csv
+                with signoff_csv_path.open("r", encoding="utf-8-sig", newline="") as _sf:
+                    _first_row = next(_csv.DictReader(_sf), None)
+                if _first_row:
+                    _rec_st = str(_first_row.get("reconciliation_status") or "").strip().upper()
+                    _qa_st = str(_first_row.get("qa_status") or "").strip().upper()
+                    if _rec_st and _rec_st != "PASS":
+                        _msg = f"Metric reconciliation sign-off status is {_rec_st}."
+                        if _msg not in quality_warnings:
+                            quality_warnings.append(_msg)
+                    elif _qa_st and _qa_st != "PASS":
+                        _msg = f"Metric reconciliation sign-off QA status is {_qa_st}."
+                        if _msg not in quality_warnings:
+                            quality_warnings.append(_msg)
+            except (OSError, ValueError):
+                pass
+        reconciled_check_status = "WARN" if quality_warnings else "PASS"
+        reconciled_gate_status = "PASS" if reconciled_check_status == "PASS" else "REVIEW"
+        if reconciled_check_status != quality_check_status or reconciled_gate_status != analysis_status:
+            quality_check_status = reconciled_check_status
+            analysis_status = reconciled_gate_status
+            quality_report["gate_status"] = analysis_status
+            quality_report["quality_check_status"] = quality_check_status
+            quality_report["quality_warnings"] = quality_warnings
+            write_json(run_dir / "quality_report.json", _sanitize_ingestion_paths(quality_report))
+            analysis_summary_path = run_dir / "analysis_summary.json"
+            if analysis_summary_path.is_file():
+                try:
+                    existing_summary = json.loads(analysis_summary_path.read_text(encoding="utf-8"))
+                    if isinstance(existing_summary, dict):
+                        analysis_summary = existing_summary
+                except (OSError, ValueError, TypeError):
+                    pass
+            analysis_summary["gate_status"] = analysis_status
+            analysis_summary["quality_check_status"] = quality_check_status
+            write_json(analysis_summary_path, _sanitize_ingestion_paths(analysis_summary))
+
+        quality_lines = [
+            f"Pipeline completed; data-quality gate status: {analysis_status}",
+            f"Data-quality checks: {quality_check_status}",
+            *([f"Pre-delivery QA audit: {final_qa_overall}"] if final_qa_overall else []),
+            *[f"Review warning: {warning}" for warning in quality_warnings],
+            f"Retention review threshold: {min_retention:.1%}",
+            f"Pydantic schema contract: {'PASS' if schema_validation['valid'] else 'WARN'}; details={schema_validation['errors']}",
+            f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']}",
+            f"Future date values flagged: {date_validation['future_date_values']}",
+            f"Numeric/range exception values flagged (not removed): {outlier_summary['flagged_rows']}",
+            "Full-dataset reconciliation:",
+            *dataset_reconciliation_lines,
+        ]
+        for name, item in quality.items():
+            quality_lines.extend(
+                [
+                    f"{name}: before={item['raw_rows']}, "
+                    f"after={item['cleaned_rows']}, "
+                    f"retention={item['retention']:.1%}",
+                    f"{name}: blank rows removed="
+                    f"{item['empty_rows_removed']}; duplicates removed="
+                    f"{item['duplicate_rows_removed']}",
+                    f"{name}: nulls before={{{', '.join(f'{column}: {count}' for column, count in item['before_null_counts'].items() if not is_internal_column(str(column)))}}}",
+                    f"{name}: nulls after={{{', '.join(f'{column}: {count}' for column, count in item['after_null_counts'].items() if not is_internal_column(str(column)))}}}",
+                ]
+            )
+        pdf_report(
+            run_dir / "quality_report.pdf",
+            "Quality Report",
+            quality_lines,
+            report_images[:2],
+        )
 
         # Record generated artifacts and execution details. No ZIP is made.
         elapsed = round(time.time() - started, 2)
@@ -6877,9 +7074,9 @@ def run_pipeline(
             run_manifest = {
                 "run_id": run_name,
                 "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "gate_status": analysis_status,
-                "quality_check_status": quality_check_status,
             }
+        run_manifest["gate_status"] = analysis_status
+        run_manifest["quality_check_status"] = quality_check_status
         run_manifest["deliverables"] = deliverables
         run_manifest["column_count"] = len(actual_columns)
         run_manifest["cleaned_column_count"] = len(actual_columns)

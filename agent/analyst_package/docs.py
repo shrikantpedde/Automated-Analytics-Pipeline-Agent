@@ -668,7 +668,7 @@ def _mpl():
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    plt.rcParams.update({"font.family": "DejaVu Sans", "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#c3c2b7",
+    plt.rcParams.update({"font.family": "DejaVu Sans", "axes.unicode_minus": False, "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#c3c2b7",
                          "axes.labelcolor": "#52514e", "xtick.color": "#52514e", "ytick.color": "#52514e", "axes.grid": True, "grid.color": GRID,
                          "grid.linewidth": 0.8, "figure.facecolor": "white", "axes.facecolor": "white"})
     return plt
@@ -808,21 +808,23 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             return
         p = c["pearson"].loc[c_columns, c_columns]
         n = len(p)
-        width_in = max(0.7 * n + 2.5, MIN_WIDTH_PX / CHART_DPI)
-        height_in = max(0.7 * n + 1.5, MIN_WIDTH_PX / CHART_DPI)
+        width_in = max(0.8 * n + 2.8, MIN_WIDTH_PX / CHART_DPI)
+        height_in = max(0.75 * n + 2.0, MIN_WIDTH_PX / CHART_DPI * 0.85)
         fig, ax = new_figure((width_in, height_in))
         im = ax.imshow(p.to_numpy(dtype=float), cmap="RdBu", vmin=-1, vmax=1)
         ax.set_xticks(range(len(p)))
-        ax.set_xticklabels([label(x) for x in p.columns], rotation=45, ha="right", fontsize=8)
+        ax.set_xticklabels([label(x) for x in p.columns], rotation=45, ha="right", rotation_mode="anchor", fontsize=8.5)
         ax.set_yticks(range(len(p)))
-        ax.set_yticklabels([label(x) for x in p.index], fontsize=8)
+        ax.set_yticklabels([label(x) for x in p.index], fontsize=8.5)
         ax.grid(False)
         for i in range(len(p)):
             for j in range(len(p)):
                 v = p.iat[i, j]
-                ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=7, color="white" if abs(v) > 0.6 else INK)
+                ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=7.5, color="white" if abs(v) > 0.6 else INK)
         ax.set_title("Correlation matrix (Pearson)", loc="left", fontweight="bold", color=INK)
-        fig.colorbar(im, ax=ax, fraction=0.046)
+        cbar = fig.colorbar(im, ax=ax, fraction=0.046, format=FuncFormatter(lambda v, _: f"{v:.2f}"))
+        cbar.ax.tick_params(labelsize=8.5)
+        fig.tight_layout()
         save(fig, "chart_correlation.png")
 
     def render_quality() -> None:
@@ -933,6 +935,24 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         create_note_chart("category_pareto.png", "Category concentration availability",
                           "No eligible categorical dimension was detected for category concentration analysis.")
 
+    def _is_long_hash_id(text: str) -> bool:
+        cleaned = text.strip()
+        return (len(cleaned) >= 16 and bool(re.fullmatch(r"[0-9a-fA-F_-]+", cleaned))) or len(cleaned) >= 28
+
+    def _format_pareto_label(desc_val: Any, code_val: Any = None) -> str:
+        desc_text = "" if pd.isna(desc_val) else str(desc_val).strip()
+        code_text = "" if code_val is None or pd.isna(code_val) else str(code_val).strip()
+        if desc_text and desc_text != code_text and not _is_long_hash_id(desc_text):
+            short_desc = (desc_text[:16] + "…") if len(desc_text) > 17 else desc_text
+            if code_text:
+                short_code = (code_text[:8] + "…") if _is_long_hash_id(code_text) or len(code_text) > 10 else code_text
+                return f"{short_desc} ({short_code})"
+            return short_desc
+        target = code_text or desc_text or "(unknown)"
+        if _is_long_hash_id(target) or len(target) > 14:
+            return f"{target[:8]}…"
+        return target
+
     products = getattr(ctx, "product_revenue", pd.DataFrame())
     if products.empty:
         product_revenue_path = Path(ctx.run_dir) / "product_revenue.csv"
@@ -941,6 +961,19 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
                 candidate = pd.read_csv(product_revenue_path, encoding="utf-8-sig")
                 if {"Description", "Total Revenue"}.issubset(candidate.columns):
                     products = candidate
+                elif {"product_id", "total_revenue"}.issubset(candidate.columns):
+                    products = pd.DataFrame({
+                        "StockCode": candidate["product_id"].astype("string"),
+                        "Description": (
+                            candidate["product_category_name_english"].astype("string")
+                            if "product_category_name_english" in candidate.columns
+                            else candidate["product_id"].astype("string")
+                        ),
+                        "Total Revenue": pd.to_numeric(candidate["total_revenue"], errors="coerce"),
+                        "Cumulative Pareto %": pd.to_numeric(
+                            candidate.get("cumulative_pareto_pct"), errors="coerce"
+                        ),
+                    }).dropna(subset=["Total Revenue"]).sort_values("Total Revenue", ascending=False).head(20)
             except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
                 products = pd.DataFrame()
     if products.empty:
@@ -968,14 +1001,19 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
     if "product_pareto.png" not in present:
         if not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
             table = products.head(20).copy()
-            labels = table["Description"].fillna(table.get("StockCode", "")).astype(str)
-            if "StockCode" in table.columns:
-                labels = labels + " · " + table["StockCode"].astype(str)
+            stock_series = table["StockCode"] if "StockCode" in table.columns else pd.Series([None] * len(table), index=table.index)
+            formatted_labels = [
+                _format_pareto_label(desc_val, code_val)
+                for desc_val, code_val in zip(table["Description"], stock_series)
+            ]
             values = pd.to_numeric(table["Total Revenue"], errors="coerce").fillna(0).to_numpy(dtype=float)
             if len(values) and np.any(values):
-                fig, ax = plt.subplots(figsize=(12, 6.2))
+                fig, ax = plt.subplots(figsize=(12.5, 6.4))
                 positions = np.arange(len(values))
                 ax.bar(positions, values, color=BLUE, label="Merchandise revenue")
+                max_val = float(np.nanmax(values))
+                if max_val > 0:
+                    ax.set_ylim(0, max_val * 1.12)
                 total_base = float((getattr(products, "attrs", {}) or {}).get("merchandise_revenue_total") or 0.0)
                 if total_base <= 0:
                     total_base = float(values.sum())
@@ -989,13 +1027,18 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
                 ax2.set_ylim(0, max(105, float(np.nanmax(cumulative)) + 5 if len(cumulative) else 105))
                 ax2.set_ylabel("Cumulative merchandise revenue (%)")
                 ax2.yaxis.set_major_formatter(PercentFormatter(xmax=100))
-                ax.set_xticks(positions, [str(value)[:32] for value in labels], rotation=60, ha="right")
+                ax.set_xticks(positions)
+                ax.set_xticklabels(formatted_labels, rotation=45, ha="right", rotation_mode="anchor", fontsize=8)
                 ax.set_ylabel("Net merchandise revenue")
-                ax.set_title("Product / SKU Pareto", loc="left", fontweight="bold", color=INK)
+                ax.set_title("Product / SKU Pareto", loc="left", fontweight="bold", color=INK, pad=26)
                 ax.grid(axis="y", alpha=0.2)
                 handles, names = ax.get_legend_handles_labels()
                 handles2, names2 = ax2.get_legend_handles_labels()
-                ax.legend(handles + handles2, names + names2, loc="upper left", fontsize=8, frameon=False)
+                ax.legend(
+                    handles + handles2, names + names2,
+                    loc="lower right", bbox_to_anchor=(1.0, 1.02), ncol=3, fontsize=8, frameon=False,
+                )
+                fig.tight_layout()
                 save(fig, "product_pareto.png", pyplot_managed=True)
                 present.add("product_pareto.png")
         if "product_pareto.png" not in present:
@@ -1124,7 +1167,7 @@ def reconciliation_markdown(ctx: PackageContext) -> str:
                   f"| less: Matched Merchandise Returns | {money_text(-m, cur)} |",
                   f"| less: Unmatched Merchandise Credits | {money_text(-u, cur)} |",
                   f"| **Net Merchandise Revenue** | **{money_text(na, cur)}** |",
-                  f"| Non-Merchandise Fees / Adjustments (separate) | {money_text(float(totals.get('shipping_fees_manual_adjustments') or 0), cur)} |", ""]
+                  f"| {totals.get('non_merchandise_label') or 'Shipping / Non-Merchandise Fees'} (separate) | {money_text(float(totals.get('shipping_fees_manual_adjustments') or 0), cur)} |", ""]
         top = totals.get("largest_reversals") or []
         if top:
             lines += ["Largest matched merchandise returns:", ""]
