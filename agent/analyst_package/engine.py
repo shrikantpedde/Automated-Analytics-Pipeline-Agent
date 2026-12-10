@@ -165,6 +165,14 @@ _ENTITY_RE = re.compile(r"(customer|client|user|account|member|buyer|shopper|pat
 _ORDER_RE = re.compile(r"(order|invoice|transaction|txn|ticket|booking|receipt|basket|claim|encounter|subscription|shipment|case|loan|payment|application|visit|service)_?(id|key|no|number|code)$")
 
 
+_COST_TOKENS = ("profit", "cost", "cogs", "expense", "tax", "vat", "fee", "fees", "discount", "freight", "shipping", "duty", "tariff")
+
+
+def _is_cost_measure(name: str | None) -> bool:
+    if not name:
+        return False
+    tokens = _semantic_name_tokens(name)
+    return bool(tokens & set(_COST_TOKENS)) and not bool(tokens & {"revenue", "sales", "gmv", "income", "profit", "mrr", "arr"})
 def _is_numeric(s: pd.Series) -> bool:
     return pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
 
@@ -352,33 +360,48 @@ def detect_fields(
 
     def metric_rank(col: str) -> tuple[int, float]:
         c = compact(col)
+        is_cost = _is_cost_measure(col)
         for i, tok in enumerate(_REVENUE_TOKENS):
-            if tok in c and not any(b in c for b in ("profit", "cost", "tax", "discount", "freight", "shipping")):
+            if tok in c and not is_cost and not any(b in c for b in _COST_TOKENS):
                 return (i, -float(df[col].notna().mean()))
-        return (len(_REVENUE_TOKENS) + 1, -float(df[col].notna().mean()))
+        if is_cost:
+            return (len(_REVENUE_TOKENS) + 1, -float(df[col].notna().mean()))
+        return (len(_REVENUE_TOKENS) + 10, -float(df[col].notna().mean()))
 
     hinted_metric = hints.get("metric")
     if metric_reportable is False:
         f.metric = None
-    elif profiled_metric in measures:
+    elif hinted_metric in measures:
+        f.metric = hinted_metric
+    elif profiled_metric in measures and (
+        not _is_cost_measure(profiled_metric)
+        or all(_is_cost_measure(m) or any(tok in snake(m) for tok in ("age", "tenure", "year")) for m in measures)
+    ):
         f.metric = profiled_metric
         if profile_metric.get("aggregation") in {"sum", "mean"}:
             f.metric_agg = profile_metric["aggregation"]
-    elif hinted_metric in measures:
-        f.metric = hinted_metric
     elif measures:
         ranked = sorted(measures, key=metric_rank)
+        best_tier = metric_rank(ranked[0])[0]
         f.metric = ranked[0]
-        if metric_rank(f.metric)[0] > len(_REVENUE_TOKENS):  # nothing revenue-like: take widest-coverage, most variable
+        if best_tier > len(_REVENUE_TOKENS) + 1:  # neither revenue nor cost: take widest-coverage, most variable
             f.notes.append("No revenue-like measure found; the measure with the best coverage and variability was used.")
             f.metric = max(measures, key=lambda c: (float(df[c].notna().mean()), float(df[c].std() or 0)))
+        elif best_tier == len(_REVENUE_TOKENS) + 1:
+            # Among multiple cost/expense columns, pick the one with highest coverage & variability
+            cost_pool = [m for m in measures if _is_cost_measure(m)]
+            f.metric = max(cost_pool, key=lambda c: (float(df[c].notna().mean()), float(df[c].std() or 0)))
     if f.metric:
         if f.metric != profiled_metric or not profile_metric.get("aggregation"):
             f.metric_agg = _measure_agg(f.metric)
 
     cost_hint, profit_hint = hints.get("cost"), hints.get("profit")
-    f.cost = cost_hint if cost_hint in measures else next((c for c in measures if re.search(r"(^|_)(cogs|cost|expense)", snake(c))), None)
-    f.profit = profit_hint if profit_hint in measures else next((c for c in measures if "profit" in snake(c)), None)
+    f.cost = cost_hint if cost_hint in measures and cost_hint != f.metric else next(
+        (c for c in measures if c != f.metric and re.search(r"(^|_)(cogs|cost|expense|freight)", snake(c))), None
+    )
+    f.profit = profit_hint if profit_hint in measures and profit_hint != f.metric else next(
+        (c for c in measures if c != f.metric and "profit" in snake(c)), None
+    )
     f.secondary = [c for c in sorted(measures, key=lambda c: (-float(df[c].notna().mean()), c)) if c != f.metric][:6]
 
     # ---- dimensions -----------------------------------------------------------------
@@ -392,7 +415,16 @@ def detect_fields(
     domain_dims = DOMAIN_INDICATORS.get(domain, {}).get("dimensions", [])
 
     for col in df.columns:
-        if is_internal_column(str(col)) or _is_analysis_diagnostic(str(col)) or col in f.id_cols or col in date_cols or col == f.metric or is_sensitive(col):
+        if (
+            is_internal_column(str(col))
+            or _is_analysis_diagnostic(str(col))
+            or compact(col) == "entityvaluetier"
+            or re.fullmatch(r"(?:order_?|event_?|sale_?|invoice_?|transaction_?)?period", snake(col))
+            or col in f.id_cols
+            or col in date_cols
+            or col == f.metric
+            or is_sensitive(col)
+        ):
             continue
         s = df[col]
         nn = int(s.notna().sum())
@@ -405,7 +437,7 @@ def detect_fields(
         if not (textual or small_int or boolean) or nu < 2 or nu > max_card:
             continue
         col_role = _guardrail_role(str(col), s.dropna().head(50).tolist(), str(s.dtype))
-        if col_role in {"free_text", "identifier", "internal_metadata", "pii", "sensitive"}:
+        if col_role in {"free_text", "identifier", "internal_metadata", "pii", "sensitive", "datetime"}:
             continue
         c = compact(col)
         score = 0.0
@@ -1093,26 +1125,41 @@ def feature_importance(df: pd.DataFrame, f: Fields, max_features: int = 20) -> d
     if not f.metric or f.metric not in df.columns:
         return {"available": False}
 
-    # Prepare features
+    # Prepare features, excluding target, identifiers, dates, and derived/synthetic leakage columns
     exclude_cols = {f.metric, f.date, f.order, f.entity} if f.date else {f.metric, f.order, f.entity}
-    feature_cols = [c for c in df.columns if c not in exclude_cols and not pd.api.types.is_datetime64_any_dtype(df[c])]
+    feature_cols = [
+        c for c in df.columns
+        if c not in exclude_cols
+        and not is_internal_column(str(c))
+        and not _is_analysis_diagnostic(str(c))
+        and compact(c) != "entityvaluetier"
+        and not pd.api.types.is_datetime64_any_dtype(df[c])
+        and (not f.metric or not is_derived_pair(str(c), str(f.metric)))
+    ]
 
     if len(feature_cols) < 2:
         return {"available": False, "reason": "insufficient features"}
 
     # Build feature matrix
     X = df[feature_cols].copy()
-    y = df[f.metric].astype(float)
+    y = pd.to_numeric(df[f.metric], errors="coerce").astype(float)
+    valid_target = y.notna() & np.isfinite(y)
+    if int(valid_target.sum()) < 10:
+        return {"available": False, "reason": "insufficient finite target values"}
+    X = X.loc[valid_target].copy()
+    y = y.loc[valid_target].copy()
 
-    # Encode categorical features
+    # Encode categorical features and impute each column using its own type
     for col in X.columns:
-        if not pd.api.types.is_numeric_dtype(X[col]):
-            X[col] = X[col].astype("category").cat.codes
-
-    X = X.fillna(X.median() if pd.api.types.is_numeric_dtype(X[col]) else 0)
+        if pd.api.types.is_numeric_dtype(X[col]):
+            med = float(X[col].median()) if X[col].notna().any() else 0.0
+            X[col] = X[col].fillna(med if math.isfinite(med) else 0.0)
+        else:
+            X[col] = X[col].astype("category").cat.codes.astype(float)
 
     # Remove zero-variance features
-    X = X.loc[:, X.var() > 0]
+    variances = X.var(numeric_only=True)
+    X = X.loc[:, [c for c in X.columns if float(variances.get(c, 0.0) or 0.0) > 0]]
     if X.shape[1] < 2:
         return {"available": False, "reason": "no variance in features"}
 
@@ -1127,13 +1174,17 @@ def feature_importance(df: pd.DataFrame, f: Fields, max_features: int = 20) -> d
     try:
         from sklearn.ensemble import RandomForestRegressor
         from sklearn.inspection import permutation_importance
+        from sklearn.model_selection import train_test_split
 
         n_repeats = 3
         rf = RandomForestRegressor(n_estimators=40, max_depth=6, random_state=42, n_jobs=1)
-        rf.fit(X, y)
-
-        # Permutation importance with confidence intervals
-        perm = permutation_importance(rf, X, y, n_repeats=n_repeats, random_state=42, n_jobs=1)
+        if len(X) >= 40:
+            X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.25, random_state=42)
+            rf.fit(X_train, y_train)
+            perm = permutation_importance(rf, X_val, y_val, n_repeats=n_repeats, random_state=42, n_jobs=1)
+        else:
+            rf.fit(X, y)
+            perm = permutation_importance(rf, X, y, n_repeats=n_repeats, random_state=42, n_jobs=1)
 
         importances = pd.DataFrame({
             "feature": X.columns,
@@ -1834,19 +1885,19 @@ def analyze(
                              fmt_num(avg_order_value), f"Total measure divided by distinct {ord_label.lower()} count.",
                              f"SUM({f.metric}) / COUNT(DISTINCT {f.order})", f.metric, "amount"))
         elif f.metric_agg == "sum":
-            avg = total / total_rows if total_rows else None
+            avg = float(s.mean()) if len(s) else None
             kpis.append(_kpi("avg_per_record", f"Average {ml} per {entity_label(f.order, False) if f.order else 'Record'}", avg,
-                             fmt_num(avg), "Total measure divided by the number of records.", f"SUM({f.metric}) / {total_rows:,}",
+                             fmt_num(avg), "Mean over non-missing records.", f"AVG({f.metric})",
                              f.metric, "amount"))
         kpis.append(_kpi("median", f"Median {ml}", float(s.median()), fmt_num(s.median()),
                          "Middle row-level value; robust to outliers.", f"MEDIAN({f.metric})", f.metric, "amount"))
         kpis.append(_kpi("p90", f"90th Percentile {ml}", float(s.quantile(0.9)), fmt_num(s.quantile(0.9)),
                          "90% of rows are at or below this value.", f"PERCENTILE_CONT(0.9) OF {f.metric}", f.metric, "amount"))
-        if f.profit or f.cost:
-            if f.profit and f.metric_agg == "sum":
+        if (f.profit and f.profit != f.metric) or (f.cost and f.cost != f.metric and not _is_cost_measure(f.metric)):
+            if f.profit and f.profit != f.metric and f.metric_agg == "sum":
                 prof = float(df[f.profit].sum())
                 src, formula = f.profit, f"SUM({f.profit}) / SUM({f.metric})"
-            elif f.cost and f.metric_agg == "sum":
+            elif f.cost and f.cost != f.metric and not _is_cost_measure(f.metric) and f.metric_agg == "sum":
                 prof = float(df[f.metric].sum() - df[f.cost].sum())
                 src, formula = f"{f.metric}, {f.cost}", f"(SUM({f.metric}) - SUM({f.cost})) / SUM({f.metric})"
             else:
@@ -1854,6 +1905,17 @@ def analyze(
             if prof is not None and total:
                 kpis.append(_kpi("margin", "Profit Margin", prof / total, fmt_pct(prof / total),
                                  "Profit (or measure less cost) as a share of the primary measure.", formula, src, "ratio"))
+    if target_column and target_column in df.columns:
+        usable_target = df[target_column].dropna()
+        if len(usable_target):
+            event_rate = float(usable_target.eq(positive_value).mean())
+            t_label = label(target_column)
+            kpis.append(_kpi(
+                "target_event_rate", f"{t_label} Rate ({positive_value})", event_rate, fmt_pct(event_rate),
+                f"Proportion of non-missing rows where {target_column} equals {positive_value!r}.",
+                f"COUNT(*) FILTER (WHERE {target_column} = {positive_value!r}) / COUNT({target_column})",
+                target_column, "ratio", grain_txt,
+            ))
     if f.entity:
         cu = int(df[f.entity].nunique())
         kpis.append(_kpi("customers", f"Distinct {entity_label(f.entity)}", cu, f"{cu:,}", "Unique entities in the analysis table.",

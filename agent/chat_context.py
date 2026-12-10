@@ -1461,7 +1461,12 @@ def _plan_multitable_category_revenue(
         dim_expr = f"COALESCE(NULLIF(TRIM(CAST({dim_alias}.{_q_ident(dim_name)} AS VARCHAR)), ''), 'Uncategorized')"
     eligibility_join = ""
     eligibility_where = ""
-    if order_column and re.search(r"\b(?:eligible|excluding|exclude|delivered|non[- ]cancelled|non[- ]canceled)\b", question, re.I):
+    wants_gross_unfiltered = bool(re.search(
+        r"\b(?:gross|including\s+cancel(?:ed|led)|all\s+statuses|before\s+exclusions|unfiltered|raw)\b",
+        question,
+        re.I,
+    ))
+    if order_column and not wants_gross_unfiltered:
         orders_key = next(
             (
                 key for key, cols in columns_by_table.items()

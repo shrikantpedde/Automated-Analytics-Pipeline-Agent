@@ -60,6 +60,17 @@ def _field(columns: list[dict[str, str]], candidates: tuple[str, ...]) -> str | 
     return None
 
 
+_COST_MEASURE_TERMS = ("cost", "cogs", "expense", "freight", "shipping", "tax", "vat", "fee", "discount")
+
+
+def _is_diagnostic_or_cost(name: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]", "", name.casefold())
+    if norm == "entityvaluetier" or re.search(r"_(?:raw_audit|analysis|missing_flag|outlier_flag)(?:_\d+)?$", name, re.I):
+        return True
+    tokens = set(re.findall(r"[a-z0-9]+", name.casefold()))
+    return bool(tokens & set(_COST_MEASURE_TERMS)) and not bool(tokens & {"revenue", "gmv", "sales", "income", "profit", "mrr", "arr"})
+
+
 def _is_identifier(name: str) -> bool:
     normalized = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
     return bool(re.search(r"(^|_)(id|key|code|zip|postal|phone|index|rank|number)(_|$)", normalized))
@@ -591,8 +602,15 @@ def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
         connection.execute(f"CREATE VIEW _hive_fact AS SELECT * FROM {reader_sql}")
         schema_rows = connection.execute("DESCRIBE SELECT * FROM _hive_fact").fetchall()
         columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in schema_rows]
-        numeric_columns = [column for column in columns if _is_numeric_type(column["type"]) and not _is_identifier(column["name"])]
+        numeric_columns = [
+            column for column in columns
+            if _is_numeric_type(column["type"])
+            and not _is_identifier(column["name"])
+            and not re.search(r"_(?:raw_audit|analysis|missing_flag|outlier_flag)(?:_\d+)?$", column["name"], re.I)
+            and re.sub(r"[^a-z0-9]", "", column["name"].casefold()) != "entityvaluetier"
+        ]
         numeric_columns.sort(key=lambda column: (
+            1 if _is_diagnostic_or_cost(column["name"]) else 0,
             next((index for index, term in enumerate(_PRIMARY_MEASURE_TERMS) if term in column["name"].casefold()), len(_PRIMARY_MEASURE_TERMS))
             if any(term in column["name"].casefold() for term in _PRIMARY_MEASURE_TERMS)
             else len(_MEASURE_TERMS) + next((index for index, term in enumerate(_MEASURE_TERMS) if term in column["name"].casefold()), len(_MEASURE_TERMS)),

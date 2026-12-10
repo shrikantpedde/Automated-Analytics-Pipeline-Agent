@@ -45,6 +45,14 @@ _METRIC_TOKENS = {
     "income", "margin", "mrr", "price", "profit", "quantity", "qty", "rate", "revenue",
     "sales", "score", "spend", "total", "value", "volume", "weight",
 }
+_COST_EXPENSE_TOKENS = {
+    "cost", "cogs", "discount", "duty", "expense", "fee", "fees", "freight",
+    "penalty", "refund", "shipping", "tariff", "tax", "vat",
+}
+_TOPLINE_METRIC_TOKENS = {
+    "amount", "arr", "charge", "charges", "gmv", "income", "mrr", "payment",
+    "price", "profit", "revenue", "salary", "sales", "spend", "total", "value",
+}
 _CURRENCY_TOKENS = {
     "amount", "arr", "balance", "cost", "credit", "debit", "expense", "fee", "income",
     "mrr", "payment", "price", "profit", "revenue", "salary", "sales", "spend", "value",
@@ -585,16 +593,26 @@ def profile_dataset(
                 role, confidence = "dimension", 0.76
             else:
                 role = "metric"
-                token_signal = bool(set(tokens) & _METRIC_TOKENS)
+                token_set = set(tokens)
+                token_signal = bool(token_set & _METRIC_TOKENS)
+                is_cost_metric = bool(token_set & _COST_EXPENSE_TOKENS) and not bool(
+                    token_set & {"revenue", "sales", "gmv", "income", "profit", "mrr", "arr"}
+                )
+                is_topline_metric = bool(token_set & _TOPLINE_METRIC_TOKENS) and not is_cost_metric
                 confidence = min(0.99, 0.50 + 0.18 * token_signal + 0.17 * (numeric_parse_rate or 0.0) + 0.14 * coverage)
                 metric_kind = "currency" if unit == "currency" else "percentage" if unit == "percent" else "count" if unit == "count" else "numeric"
-                aggregation = "mean" if unit == "percent" or set(tokens) & _RATE_TOKENS else "sum"
+                aggregation = "mean" if unit == "percent" or token_set & _RATE_TOKENS else "sum"
                 metric_evidence = list(evidence)
                 metric_evidence.append("numeric_distribution")
+                if is_cost_metric:
+                    metric_evidence.append("cost_or_expense_polarity")
                 if token_signal:
                     metric_evidence.append("metric_semantics_in_name")
                 metrics.append(MetricCandidate(name, metric_kind, unit, round(confidence, 4), aggregation, tuple(metric_evidence)))
-                metric_ranks.append((confidence, name))
+                # Rank true top-line/value metrics cleanly above expense/freight/tax metrics,
+                # falling back to expense metrics only when no non-cost measure exists.
+                rank_score = confidence + (0.35 if is_topline_metric else (-0.35 if is_cost_metric else 0.0))
+                metric_ranks.append((rank_score, name))
         else:
             if not pd.api.types.is_numeric_dtype(series.dtype) and distinct <= max(30, int(len(frame) * 0.2)):
                 role, confidence = "dimension", 0.70 if distinct > 1 else 0.40

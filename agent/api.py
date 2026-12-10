@@ -310,6 +310,25 @@ _archive_lock = threading.RLock()
 _run_retention_lock = threading.RLock()
 
 _active_job_id: str | None = None
+_active_job_ids: set[str] = set()
+
+
+def _max_concurrent_jobs() -> int:
+    from .config import CONSTRAINED_MEMORY_LIMIT_BYTES, available_memory_bytes
+    mem = available_memory_bytes()
+    if mem is not None and mem <= CONSTRAINED_MEMORY_LIMIT_BYTES:
+        return 1
+    try:
+        return max(1, int(os.environ.get("DATAPILOT_MAX_CONCURRENT_JOBS", "2") or 2))
+    except ValueError:
+        return 2
+
+
+def _clear_active_job_locked(job_id: str) -> None:
+    global _active_job_id
+    _active_job_ids.discard(job_id)
+    if _active_job_id == job_id:
+        _active_job_id = next(iter(_active_job_ids), None)
 
 
 def _job_blocks_new_run(job: dict[str, Any]) -> bool:
@@ -2628,6 +2647,7 @@ def _cleanup_orphaned_work_dirs() -> int:
         }
     if _active_job_id:
         protected_ids.add(_active_job_id)
+    protected_ids.update(_active_job_ids)
     active_job_present = bool(protected_ids)
 
     removed = 0
@@ -3044,9 +3064,7 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
         with _jobs_lock:
 
-            if _active_job_id == job_id:
-
-                _active_job_id = None
+            _clear_active_job_locked(job_id)
 
         _cleanup_generated_storage()
 
@@ -3295,14 +3313,23 @@ async def start_run(
 
     with _jobs_lock:
 
-        if _active_job_id is not None:
+        stale_ids = [jid for jid in _active_job_ids if not _job_blocks_new_run(_jobs.get(jid, {}))]
+        for jid in stale_ids:
+            _active_job_ids.discard(jid)
+        if _active_job_id is not None and not _job_blocks_new_run(_jobs.get(_active_job_id, {})):
+            _active_job_id = next(iter(_active_job_ids), None)
 
-            active = _jobs.get(_active_job_id, {})
+        blocking_count = len(_active_job_ids)
+        if _active_job_id and _active_job_id not in _active_job_ids and _job_blocks_new_run(_jobs.get(_active_job_id, {})):
+            blocking_count += 1
+        max_jobs = _max_concurrent_jobs()
+        if blocking_count >= max_jobs:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Analysis concurrency limit reached ({max_jobs} active run(s)). Wait for an active run to finish before starting another.",
+            )
 
-            if _job_blocks_new_run(active):
-
-                raise HTTPException(status_code=409, detail="An analysis is already running. Wait for it to finish before starting another.")
-
+        _active_job_ids.add(job_id)
         _active_job_id = job_id
 
     input_dir = UPLOAD_ROOT / job_id
@@ -3514,9 +3541,7 @@ async def start_run(
 
         with _jobs_lock:
 
-            if _active_job_id == job_id:
-
-                _active_job_id = None
+            _clear_active_job_locked(job_id)
 
         raise
 
@@ -3526,9 +3551,7 @@ async def start_run(
 
         with _jobs_lock:
 
-            if _active_job_id == job_id:
-
-                _active_job_id = None
+            _clear_active_job_locked(job_id)
 
         raise
 

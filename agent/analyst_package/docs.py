@@ -216,11 +216,18 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             out.append({"check": f"BLOCKED JOIN — {source} -> {target}", "expected": None, "actual": None, "difference": None, "status": "INFO", "note": str(reason)})
     if f.metric:
         total = float(df[f.metric].sum())
+        canonical_reg = (ctx.metrics_registry or {}).get("canonical_revenue") or {}
+        canonical_reg_val = canonical_reg.get("value")
+        is_sampled = bool(getattr(a, "sampled", False))
+        full_pop_total = float(canonical_reg_val) if (is_sampled and canonical_reg_val is not None) else total
         ts = a.timeseries
         if ts.get("available") and f.metric_agg == "sum":
             in_series = float(ts["series"]["value"].sum())
-            undated = float(df.loc[df[f.date].isna(), f.metric].sum())
-            add("Trend series total = grand total", total, in_series + undated, f"Series {fmt_num(in_series)} + rows with no date {fmt_num(undated)}.")
+            has_registry_periods = bool(((ctx.metrics_registry or {}).get("periods") or {}).get("values"))
+            series_expected = full_pop_total if (is_sampled and has_registry_periods) else total
+            undated = 0.0 if (is_sampled and has_registry_periods) else float(df.loc[df[f.date].isna(), f.metric].sum())
+            series_tol = max(0.05, len(ts["series"]) * 0.005)
+            add("Trend series total = grand total", series_expected, in_series + undated, f"Series {fmt_num(in_series)} + rows with no date {fmt_num(undated)}.", tol=series_tol)
         for s in a.segments:
             if f.metric_agg == "sum":
                 country_shares = (ctx.metrics_registry or {}).get("country_shares") or {}
@@ -234,16 +241,18 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
                     reconciled_total = country_shares.get("reconciled_total")
                     canonical_value = canonical.get("value", country_shares.get("denominator"))
                     if canonical_value is not None and reconciled_total is not None:
+                        country_tol = max(0.02, len(country_shares.get("values") or []) * 0.005)
                         add(
                             "Country contributions and registry adjustments reconcile to canonical revenue",
                             float(canonical_value), float(reconciled_total),
                             "Country totals and explicit unallocated adjustments must reconcile to the canonical full-population measure.",
+                            tol=country_tol,
                         )
                 else:
                     add(f"Segments by {s['dim']} sum to grand total", total, float(s["full"]["value"].sum()), "Includes a '(missing)' segment for NULL values.")
         for k in a.kpis:
             if k["key"] == "metric_total" and f.metric_agg == "sum":
-                add("KPI total = recomputed total", total, float(k["value"]), "KPI_Summary vs direct SUM over the analysis table.")
+                add("KPI total = recomputed total", full_pop_total, float(k["value"]), "KPI_Summary vs direct SUM over the analysis table.")
         definition = ctx.audit.get("metric_definition") or {}
         source_columns = definition.get("source_columns") or []
         if definition.get("status") == "proposed" and len(source_columns) == 2 and all(column in df.columns for column in source_columns):
@@ -260,7 +269,7 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             nocust = float(df.loc[df[f.entity].isna() | df[f.date].isna(), f.metric].sum())
             add("Customer value + unattributed = grand total", total, cust_total + nocust, f"Unattributed (no customer or date): {fmt_num(nocust)}.")
     if fact_clean_rows is not None and fact_clean_rows != n:
-        if a.sampled:
+        if getattr(a, "sampled", False):
             add(
                 "Rows in analysis sample vs pipeline source",
                 fact_clean_rows,

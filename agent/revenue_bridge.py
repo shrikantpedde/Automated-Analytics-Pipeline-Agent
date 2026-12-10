@@ -23,6 +23,7 @@ def build_revenue_bridge(totals: dict[str, Any]) -> dict[str, Any]:
     quarantined = _f(totals.get("quarantined_metric_value"))        # signed sum of the quarantined rows
     nm_gross = _f(totals.get("non_merchandise_gross_value"))
     gross = _f(totals.get("gross_sales_value"))
+    excluded_cancelled = _f(totals.get("excluded_cancelled_sales_value")) or 0.0
     matched = _f(totals.get("matched_returns_value"))
     unmatched = _f(totals.get("unmatched_returns_value")) or 0.0
     net = _f(totals.get("net_after_all_credits_value", totals.get("net_revenue_value")))
@@ -52,12 +53,16 @@ def build_revenue_bridge(totals: dict[str, Any]) -> dict[str, Any]:
         gross_step_total = running
     else:
         gross_step_total = gross
-        add("gross", "Gross Merchandise Sales", gross, "total", "Sale lines that passed eligibility")
+        add("gross", "Gross Merchandise Sales", gross, "total", "Sale lines before exclusions and returns")
+        if abs(excluded_cancelled) >= TOL:
+            add("excluded_cancelled", "Cancelled / unavailable orders excluded", -excluded_cancelled, "delta",
+                "Orders marked canceled or unavailable excluded from eligible sales")
     add("matched", "Matched returns / cancellations", -matched, "delta", "Reversals traced to an earlier sale")
     add("unmatched", "Unmatched merchandise credits", -unmatched, "delta", "Merchandise reversals with no sale in the data")
     add("net", label, net, "total", "Canonical revenue used in every deliverable")
 
     difference = round(gross_step_total - gross, 2) if complete else 0.0
-    net_difference = round((gross - matched - unmatched) - net, 2)
+    net_expected = gross - (0.0 if complete else excluded_cancelled) - matched - unmatched
+    net_difference = round(net_expected - net, 2)
     foots = abs(difference) <= TOL and abs(net_difference) <= TOL
     return {"steps": steps, "foots": foots, "difference": difference, "net_difference": net_difference, "complete": complete}

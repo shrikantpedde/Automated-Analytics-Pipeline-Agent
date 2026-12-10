@@ -11,6 +11,7 @@ import ntpath
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -566,7 +567,11 @@ def analyze_joined_business_metrics(
                 return match
         return None
 
-    revenue = pick(numeric, ("revenue", "gmv", "grosssales", "salesamount", "sales", "amount", "paymentvalue", "price", "total"), exclude=("profit", "cost", "tax"))
+    revenue = pick(
+        numeric,
+        ("revenue", "gmv", "grosssales", "salesamount", "sales", "amount", "paymentvalue", "price", "total"),
+        exclude=("profit", "cost", "cogs", "expense", "freight", "shipping", "tax", "vat", "fee", "discount"),
+    )
     profit = pick(numeric, ("netprofit", "grossprofit", "operatingprofit", "profit"))
     cost = pick(numeric, ("totalcost", "cogs", "cost", "expense"), exclude=("costcenter",))
     order_date = pick(dates, ("orderdate", "orderdatetime", "purchasedate", "purchasetimestamp", "transactiondate", "saledate", "createdat", "createddate", "date"))
@@ -3346,9 +3351,14 @@ def make_charts_pdf(
                 preview_images.append(str(preview))
 
         workers = min(4, len(numeric_specs), os.cpu_count() or 1)
-        if len(numeric_specs) >= 4 and row_count >= 50_000 and workers >= 2:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                rendered = list(pool.map(_render_numeric_distribution, numeric_specs))
+        main_has_file = bool(getattr(sys.modules.get("__main__"), "__file__", None))
+        if len(numeric_specs) >= 4 and row_count >= 50_000 and workers >= 2 and main_has_file:
+            try:
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    rendered = list(pool.map(_render_numeric_distribution, numeric_specs))
+            except Exception as exc:
+                log.warning("Chart worker pool unavailable (%s); rendering charts in-process.", type(exc).__name__)
+                rendered = [_render_numeric_distribution(spec) for spec in numeric_specs]
         else:
             rendered = [_render_numeric_distribution(spec) for spec in numeric_specs]
         for png_bytes in rendered:
@@ -4287,6 +4297,37 @@ def _olist_grain_reconciliation(
         "primary_revenue_value": eligible_sales,
         "shipping_fees_manual_adjustments": json_safe(freight_value or 0.0),
     })
+    try:
+        existing_q = int(con.execute(
+            "SELECT COUNT(*) FROM _datapilot_business_quarantine WHERE source_table = ?",
+            [orders_name],
+        ).fetchone()[0] or 0)
+    except duckdb.Error:
+        con.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS _datapilot_business_quarantine ("
+            "source_table VARCHAR, source_row_number BIGINT, quarantine_reason VARCHAR, source_values_json JSON)"
+        )
+        existing_q = 0
+    if existing_q == 0 and int(total_orders or 0) > int(eligible_orders or 0):
+        order_cols = columns_for(con, clean_tables[orders_name])
+        row_id_col = qi("__agent_source_row__") if any(c["name"] == "__agent_source_row__" for c in order_cols) else "rowid"
+        json_args = ", ".join(
+            f"{ql(str(c['name']))}, o.{qi(str(c['name']))}"
+            for c in order_cols
+            if not is_internal_column(str(c["name"]))
+        )
+        con.execute(
+            f"INSERT INTO _datapilot_business_quarantine "
+            f"SELECT ?, CAST(o.{row_id_col} AS BIGINT), "
+            f"'Order status canceled or unavailable (excluded from eligible revenue)', "
+            f"json_object({json_args}) "
+            f"FROM {qi(clean_tables[orders_name])} o WHERE NOT ({eligible_status})",
+            [orders_name],
+        )
+    revenue_bridge = build_revenue_bridge(totals)
+    totals["revenue_bridge"] = revenue_bridge["steps"]
+    totals["revenue_bridge_foots"] = bool(revenue_bridge["foots"])
+    totals["revenue_bridge_difference"] = revenue_bridge.get("net_difference") if revenue_bridge.get("difference") == 0.0 else revenue_bridge.get("difference")
     return {
         "row_counts": {
             "eligible_rows": int(eligible_orders or 0),
@@ -4979,6 +5020,8 @@ def run_pipeline(
                     candidate["block_reason"] = "Pre/post join row counts or metric totals failed reconciliation."
                     continue
 
+                candidate["join_allowed"] = True
+                candidate.pop("block_reason", None)
                 master_select = proposed_select
                 join_sql.append(proposed_join)
                 used_dimensions.add(dim_name)
@@ -5196,6 +5239,21 @@ def run_pipeline(
             dataset_reconciliation.setdefault("row_counts", {}).update(olist_reconciliation.get("row_counts") or {})
             dataset_reconciliation.setdefault("metric_totals", {}).update(olist_reconciliation.get("metric_totals") or {})
             dataset_reconciliation.setdefault("entity_coverage", {}).update(olist_reconciliation.get("entity_coverage") or {})
+            try:
+                updated_q_count = int(con.execute("SELECT COUNT(*) FROM _datapilot_business_quarantine").fetchone()[0] or 0)
+                if updated_q_count > quarantine_count:
+                    quarantine_count = updated_q_count
+                    quarantine_unmasked = protected_output_path(quarantine_file)
+                    con.execute(
+                        f"COPY (SELECT source_table, source_row_number, quarantine_reason, "
+                        f"CAST(source_values_json AS VARCHAR) AS source_values_json "
+                        f"FROM _datapilot_business_quarantine ORDER BY source_table, source_row_number) "
+                        f"TO {ql(str(quarantine_unmasked))} (HEADER, DELIMITER ',')"
+                    )
+                    finalize_sidecar(quarantine_unmasked, quarantine_file, run_name)
+                    quarantine_summary["rows_quarantined"] = quarantine_count
+            except duckdb.Error:
+                pass
         row_reconciliation = dataset_reconciliation.get("row_counts") or {}
         metric_totals = dataset_reconciliation["metric_totals"]
         if metric_totals.get("all_eligible_revenue") is not None:

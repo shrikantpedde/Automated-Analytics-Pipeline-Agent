@@ -56,11 +56,16 @@ def verified_primary_metric(
     blocks = [item for item in (verification.get("findings", []) if isinstance(verification, dict) else [])
               if isinstance(item, dict) and item.get("kind") == "hard_block"]
     reportable = bool(verification.get("reportable", True)) if isinstance(verification, dict) else True
-    columns = None if available_columns is None else {str(column) for column in available_columns}
+    columns = None if available_columns is None else [str(column) for column in available_columns]
     if metric and columns is not None and str(metric) not in columns:
-        reportable = False
-        blocks = [*blocks, {"code": "metric_column_missing", "kind": "hard_block",
-                            "message": f"The verified primary metric {metric!r} is not present in the analysis table."}]
+        norm_lookup = {normalized_name(col): col for col in columns}
+        aliased = norm_lookup.get(normalized_name(str(metric)))
+        if aliased:
+            metric = aliased
+        else:
+            reportable = False
+            blocks = [*blocks, {"code": "metric_column_missing", "kind": "hard_block",
+                                "message": f"The verified primary metric {metric!r} is not present in the analysis table."}]
     reasons = [str(item.get("message")) for item in blocks if item.get("message")]
     return {
         "metric_name": str(metric) if metric else None,

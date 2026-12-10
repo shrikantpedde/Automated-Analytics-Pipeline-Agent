@@ -2213,6 +2213,10 @@ function finiteNumber(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function isAuditCompanionColumn(columnName: string): boolean {
+  return /(?:_raw_audit|_analysis|_missing_flag|_outlier_flag)$/i.test(columnName.trim());
+}
+
 function formatPreviewValue(value: string | null | undefined, columnName = ""): string {
   if (value == null || value === "") return "";
   if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return value;
@@ -3341,7 +3345,7 @@ function MasterTablePreview({
           <table>
             <thead>
               <tr>
-                {preview.columns.slice(0, 7).map((col) => (
+                {preview.columns.filter((col) => !isGenericColumnHeader(col) && !isAuditCompanionColumn(col)).slice(0, 7).map((col) => (
                   <th key={col}>{formatColumnHeader(col)}</th>
                 ))}
               </tr>
@@ -3349,7 +3353,7 @@ function MasterTablePreview({
             <tbody>
               {preview.rows.slice(0, 5).map((row, idx) => (
                 <tr key={idx}>
-                  {preview.columns.slice(0, 7).map((col, cIdx) => {
+                  {preview.columns.filter((col) => !isGenericColumnHeader(col) && !isAuditCompanionColumn(col)).slice(0, 7).map((col, cIdx) => {
                     const val = row[col];
                     const isId = cIdx === 0 || col.toLowerCase().includes("id");
                     return (
@@ -3406,7 +3410,13 @@ function PreviewPanel({
   const pageCount = preview?.page_count || 1;
   const shownPage = preview?.page || page;
   const [pageInput, setPageInput] = useState(String(page));
+  const [showAuditCols, setShowAuditCols] = useState(false);
   useEffect(() => setPageInput(String(page)), [page]);
+  const basePreviewColumns = (preview?.columns || []).filter((col) => !isGenericColumnHeader(col));
+  const auditCompanionCount = basePreviewColumns.filter((col) => isAuditCompanionColumn(col)).length;
+  const visiblePreviewColumns = showAuditCols
+    ? basePreviewColumns
+    : basePreviewColumns.filter((col) => !isAuditCompanionColumn(col));
 
   if (!files.length) {
     return (
@@ -3444,7 +3454,18 @@ function PreviewPanel({
             <option value={250}>250</option>
           </select>
         </label>
-        {preview && <span className="preview-count">{n(preview.total_rows)} rows · {preview.columns.length} columns</span>}
+        {preview && (
+          <span className="preview-count">
+            {n(preview.total_rows)} rows · {visiblePreviewColumns.length} columns
+            {!showAuditCols && auditCompanionCount > 0 ? ` (${auditCompanionCount} audit hidden)` : ""}
+          </span>
+        )}
+        {auditCompanionCount > 0 && (
+          <label className="preview-audit-toggle" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}>
+            <input type="checkbox" checked={showAuditCols} onChange={(e) => setShowAuditCols(e.target.checked)} />
+            Show audit columns ({auditCompanionCount})
+          </label>
+        )}
         {preview && (
           <a href={fileUrl(run.run_id, preview.filename)} download>
             <ArrowDownToLine size={13} />Download full file
@@ -3462,13 +3483,13 @@ function PreviewPanel({
             <table aria-label={preview.filename}>
               <thead>
                 <tr>
-                  {preview.columns.filter((col) => !isGenericColumnHeader(col)).map((column) => <th key={column}>{formatColumnHeader(column)}</th>)}
+                  {visiblePreviewColumns.map((column) => <th key={column}>{formatColumnHeader(column)}</th>)}
                 </tr>
               </thead>
               <tbody>
                 {preview.rows.map((row, index) => (
                   <tr key={(shownPage - 1) * pageSize + index}>
-                    {preview.columns.filter((col) => !isGenericColumnHeader(col)).map((column) => {
+                    {visiblePreviewColumns.map((column) => {
                       const value = row[column];
                       return (
                         <td key={column} title={value ?? ""}>

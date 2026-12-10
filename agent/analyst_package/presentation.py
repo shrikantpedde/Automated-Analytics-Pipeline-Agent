@@ -43,7 +43,9 @@ def analytical_dimensions(frame: pd.DataFrame, dimensions: list[str]) -> list[st
             continue
         series = frame[name]
         role = classify_column_role(str(name), series.dropna().head(100).tolist(), str(series.dtype))
-        if role in {"identifier", "internal_metadata", "free_text", "lifecycle_status", "pii", "sensitive"}:
+        if role in {"identifier", "internal_metadata", "free_text", "lifecycle_status", "pii", "sensitive", "datetime"}:
+            continue
+        if re.fullmatch(r"(?:order_?|event_?|sale_?|invoice_?|transaction_?)?period", str(name), re.I):
             continue
         if is_high_cardinality(series, str(name)):
             continue
@@ -78,7 +80,9 @@ def dashboard_dimensions(frame: pd.DataFrame, preferred: list[str], *, limit: in
             return lifecycle_status and (normalized[name].endswith("orderstatus") or normalized[name] == "status")
         if pd.api.types.is_numeric_dtype(series) and role == "numeric_measure":
             return False
-        return role not in {"identifier", "internal_metadata", "free_text", "pii", "sensitive"}
+        if re.fullmatch(r"(?:order|event|sale|invoice|transaction)?period", normalized[name]):
+            return False
+        return role not in {"identifier", "internal_metadata", "free_text", "pii", "sensitive", "datetime"}
 
     selected: list[str] = []
     for family, matches in families:
@@ -166,7 +170,9 @@ def presentation_columns(
         if is_high_cardinality(series, str(name)):
             continue
         role = classify_column_role(str(name), series.dropna().head(100).tolist(), str(series.dtype))
-        if role in {"identifier", "internal_metadata", "free_text", "lifecycle_status", "pii", "sensitive"}:
+        if role in {"identifier", "internal_metadata", "free_text", "lifecycle_status", "pii", "sensitive", "datetime"}:
+            continue
+        if re.fullmatch(r"(?:order_?|event_?|sale_?|invoice_?|transaction_?)?period", str(name), re.I):
             continue
         if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
             promote(name, 4_000.0 - len(priority) / 10_000)

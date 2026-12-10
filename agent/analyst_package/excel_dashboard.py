@@ -24,7 +24,7 @@ from src.analytics_guardrails import classify_column_role
 
 TOP_VALUES = 12
 MAX_CUBE_ROWS = 30_000
-MAX_EXCEL_DATA_ROWS = 100_000
+MAX_EXCEL_DATA_ROWS = 10_000
 MAX_LEN = 100
 NAVY, SLATE, BLUE, LIGHT, INPUT = "#1B365D", "#4A5568", "#2A78D6", "#EFF6FF", "#FFF4C2"
 

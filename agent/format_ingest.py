@@ -654,6 +654,48 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
     encoding = detect_file_encoding(source)
     delimiter = "\t" if source.suffix.casefold() == ".tsv" else detect_delimiter(source)
     token = _staging_token(source)
+    if encoding.casefold().replace("_", "-") in {"utf-8", "utf-8-sig"}:
+        try:
+            fast_rows = 0
+            fast_data_rows = 0
+            fast_header: list[str] | None = None
+            fast_ragged = False
+            with source.open("r", encoding=encoding, errors="strict", newline="") as fast_stream:
+                sample_head = fast_stream.read(128_000)
+                if sample_head:
+                    ctrl = sum(unicodedata.category(ch) == "Cc" and ch not in "\r\n\t\f" for ch in sample_head)
+                    if ctrl / len(sample_head) > 0.02:
+                        raise ValueError(f"CSV file {source.name} contains binary/control data near line 1.")
+                fast_stream.seek(0)
+                fast_reader = csv.reader(fast_stream, delimiter=delimiter, strict=True)
+                for row in fast_reader:
+                    fast_rows += 1
+                    if not row:
+                        continue
+                    if fast_header is None:
+                        fast_header = row
+                        continue
+                    fast_data_rows += 1
+                    if len(row) != len(fast_header):
+                        fast_ragged = True
+                        break
+            if fast_header is not None and not fast_ragged:
+                if encoding.casefold().replace("_", "-") == "utf-8-sig":
+                    # BOM-prefixed UTF-8 is natively handled by DuckDB/Python utf-8-sig,
+                    # but strip BOM on line 1 into repaired_path only if needed downstream.
+                    pass
+                return source, {
+                    "encoding": encoding,
+                    "delimiter": delimiter,
+                    "rows": fast_rows,
+                    "data_rows": fast_data_rows,
+                    "columns": len(fast_header),
+                    "repaired_quotes": 0,
+                    "ragged_rows_normalized": False,
+                }
+        except (csv.Error, UnicodeDecodeError):
+            pass
+
     repaired_path = target_dir / f"{safe_name(source.stem)}_{token}_preflight.csv"
     control_count = 0
     sample_chars = 0

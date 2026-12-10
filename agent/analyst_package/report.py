@@ -291,7 +291,18 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         for line in audit_lines:
             story.append(Paragraph(esc(line), SM))
 
-    krows = [["Measure", "Value", "Definition"]] + [[k["name"], k["display"], k["definition"]] for k in a.kpis[:8]]
+    def _unique_kpis(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen_sig: set[tuple[str, str]] = set()
+        out_kpis: list[dict[str, Any]] = []
+        for item in items:
+            sig = (str(item.get("name") or ""), str(item.get("display") or ""))
+            if sig in seen_sig:
+                continue
+            seen_sig.add(sig)
+            out_kpis.append(item)
+        return out_kpis
+
+    krows = [["Measure", "Value", "Definition"]] + [[k["name"], k["display"], k["definition"]] for k in _unique_kpis(a.kpis)]
     if o.get("after") is not None:
         krows.append(["Data Quality Score", f"{o['after']:.1f}/100 ({o['rag']})", f"Was {o['before']:.1f} prior to cleaning."])
     story.append(table(krows, [W * 0.28, W * 0.18, W * 0.54]))
@@ -405,7 +416,12 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     audit_lines = ctx.audit_lines()
     if audit_lines:
         lines.extend(["", "## Metric verification & row eligibility", *[f"- {line}" for line in audit_lines], ""])
-    for kpi in a.kpis[:8]:
+    seen_kpi_sig: set[tuple[str, str]] = set()
+    for kpi in a.kpis:
+        sig = (str(kpi.get("name") or ""), str(kpi.get("display") or ""))
+        if sig in seen_kpi_sig:
+            continue
+        seen_kpi_sig.add(sig)
         metric_line = f"- **{kpi['name']}**: {kpi['display']} — {kpi['definition']}"
         if not lines or lines[-1] != metric_line:
             lines.append(metric_line)

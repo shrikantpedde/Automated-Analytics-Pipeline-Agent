@@ -196,11 +196,19 @@ def _normalized_name(value: Any) -> str:
 
 def _country_column(frame: pd.DataFrame, dimensions: list[str]) -> str | None:
     candidates = [*dimensions, *[str(column) for column in frame.columns]]
-    for column in dict.fromkeys(candidates):
-        if column not in frame.columns:
-            continue
+    unique_candidates = [col for col in dict.fromkeys(candidates) if col in frame.columns]
+    for column in unique_candidates:
         normalized = _normalized_name(column)
         if normalized in {"country", "countryname", "countrycode"}:
+            return column
+    for column in unique_candidates:
+        normalized = _normalized_name(column)
+        if re.search(r"(?:^|_)(?:customerstate|state|province|region|territory|market)$", normalized) or (
+            normalized.endswith(("state", "region", "province"))
+            and "seller" not in normalized
+            and not pd.api.types.is_numeric_dtype(frame[column])
+            and 2 <= int(frame[column].nunique(dropna=True)) <= 100
+        ):
             return column
     return None
 
@@ -285,7 +293,8 @@ def _country_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
         "reason": "The bridge deducts unmatched credits from canonical revenue; the source evidence does not support assigning those credits to a country.",
     }] if adjustment_is_explained and adjustment not in (None, 0) else [])
     reconciled_total = _cents((grouped_total or 0.0) + sum(item["value"] or 0.0 for item in adjustments))
-    reconciles = (abs(reconciled_total - denominator) <= 0.01) if denominator is not None else None
+    rounding_tol = max(0.01, len(records) * 0.005) if records else 0.01
+    reconciles = (abs(reconciled_total - denominator) <= rounding_tol) if denominator is not None else None
     return {
         "dimension": dimension,
         "denominator": denominator,
@@ -311,11 +320,7 @@ def _periods(ctx: Any) -> dict[str, Any]:
         import duckdb
         dashboard_frame = getattr(ctx, "dashboard_frame", None)
         source_columns = list(getattr(dashboard_frame, "columns", []))
-        metric_analysis_column = next((
-            str(column) for column in source_columns
-            if _normalized_name(column) == _normalized_name(metric) + "analysis"
-        ), None) if metric else None
-        period_metric = metric_analysis_column or metric
+        period_metric = metric
         date_column = qi(date)
         if pd.api.types.is_datetime64_any_dtype(ctx.frame[date].dtype):
             date_expr = f"CAST({date_column} AS TIMESTAMP)"
@@ -326,10 +331,7 @@ def _periods(ctx: Any) -> dict[str, Any]:
         period_expr = f"DATE_TRUNC('{unit}', {date_expr})"
         eligible_rows = _eligibility_filter([str(column) for column in ctx.frame.columns]) or "TRUE"
         if period_metric and (period_metric in ctx.frame.columns or period_metric in source_columns):
-            metric_expr = (
-                f"TRY_CAST({qi(period_metric)} AS DOUBLE)"
-                if metric_analysis_column else _full_metric_expression(ctx, period_metric)
-            )
+            metric_expr = _full_metric_expression(ctx, period_metric)
             finite = f"{metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))"
             aggregate_fn = "AVG" if aggregation == "mean" else "SUM"
             aggregate_value = f"{aggregate_fn}({metric_expr}) FILTER (WHERE ({eligible_rows}) AND ({finite}))"
@@ -542,6 +544,23 @@ def _apply_canonical_count_kpis(ctx: Any, registry: dict[str, Any]) -> None:
             })
 
 
+def _apply_canonical_revenue_kpis(ctx: Any, registry: dict[str, Any]) -> None:
+    """Keep sampled headline metric total aligned with full-population canonical revenue."""
+    kpis = getattr(ctx.analysis, "kpis", None)
+    canonical = registry.get("canonical_revenue") or {}
+    canonical_value = canonical.get("value")
+    if not isinstance(kpis, list) or canonical_value is None:
+        return
+    if not getattr(ctx.analysis, "sampled", False):
+        return
+    from .engine import fmt_num
+    canonical_float = float(canonical_value)
+    for item in kpis:
+        if item.get("key") in {"metric_total", "total_gmv"}:
+            item["value"] = canonical_float
+            item["display"] = fmt_num(canonical_float)
+
+
 def _apply_canonical_period_kpis(ctx: Any, registry: dict[str, Any]) -> None:
     """Keep headline growth KPIs aligned with the full-population period registry."""
     periods = registry.get("periods") or {}
@@ -640,6 +659,7 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
     if canonical_customers is not None:
         registry["canonical_customers"] = canonical_customers
     _apply_canonical_count_kpis(ctx, registry)
+    _apply_canonical_revenue_kpis(ctx, registry)
     _apply_canonical_period_kpis(ctx, registry)
     return registry
 

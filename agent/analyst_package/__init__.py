@@ -346,10 +346,15 @@ def _build_audit_context(
         verification = verification.get("verification") or {}
 
     metric_name = verification.get("metric_name") or definition.get("metric_name") or semantic.get("primary_metric")
-    if metric_name not in frame.columns:
-        metric_name = semantic.get("primary_metric")
+    if metric_name and metric_name not in frame.columns:
+        from src.analytics_guardrails import normalized_name as _norm_name
+        norm_lookup = {_norm_name(col): str(col) for col in frame.columns}
+        resolved = norm_lookup.get(_norm_name(str(metric_name)))
+        metric_name = resolved or semantic.get("primary_metric")
     if metric_name:
         semantic["primary_metric"] = metric_name
+        if isinstance(verification, dict) and verification.get("metric_name"):
+            verification = {**verification, "metric_name": metric_name}
 
     hard_blocks = [item for item in verification.get("findings", []) if isinstance(item, dict) and item.get("kind") == "hard_block"]
     soft_caveats = [item for item in verification.get("findings", []) if isinstance(item, dict) and item.get("kind") == "soft_caveat"]
@@ -582,6 +587,15 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
     df.attrs["sampled"] = sampled
     df.attrs["columns_limited"] = columns_limited
     return df, sampled
+
+
+def _drop_analysis_diagnostics(frame: pd.DataFrame) -> pd.DataFrame:
+    """Drop diagnostic audit/companion columns without mutating accounting base measures."""
+    diagnostics = [
+        str(column) for column in frame.columns
+        if re.search(r"_(?:raw_audit|analysis|missing_flag|outlier_flag)(?:_\d+)?$", str(column), re.IGNORECASE)
+    ]
+    return frame.drop(columns=diagnostics) if diagnostics else frame
 
 
 def _use_winsorized_analysis_columns(frame: pd.DataFrame) -> pd.DataFrame:
@@ -1181,9 +1195,9 @@ def build_analyst_package(
         # Load sampled data for visualizations
         df, sampled = _load_frame(src)
         dashboard_frame = df.copy()
-        # Statistical outputs use capped companions while accounting source values
-        # and raw audit bridges remain unchanged in master_analytics.csv.
-        df = _use_winsorized_analysis_columns(df)
+        # Keep uncapped accounting columns for totals, AOV, segment sums, and period trends
+        # so headline metrics foot deterministically to master_analytics.parquet.
+        df = _drop_analysis_diagnostics(df)
         source_row_count = int(df.attrs.get("source_row_count", len(df)))
         if not profiles or not quality:
             profile_name = fact_table or src.stem

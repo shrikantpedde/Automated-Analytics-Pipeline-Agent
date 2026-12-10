@@ -146,8 +146,13 @@ def enforce_iso_formats(frame: pd.DataFrame) -> pd.DataFrame:
         valid = converted.notna()
         if not valid.any():
             continue
+        has_time_component = bool(
+            (converted.loc[valid].dt.hour != 0).any()
+            or (converted.loc[valid].dt.minute != 0).any()
+            or (converted.loc[valid].dt.second != 0).any()
+        )
         formatted = original.astype(object).copy()
-        if re.search(r"(timestamp|datetime|time|_at$)", name):
+        if has_time_component or re.search(r"(timestamp|datetime|time|_at$)", name):
             formatted.loc[valid] = converted.loc[valid].dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         else:
             formatted.loc[valid] = converted.loc[valid].dt.strftime("%Y-%m-%d")
@@ -165,7 +170,14 @@ _PII_STRONG_NAME = re.compile(
     r"|(?:^|_)(?:customer|cust|client|person|employee|patient|student|user|member)_?(?:unique_)?id(?:_|$)"
     r"|(?:^|_)address(?:_line_?\d?|_1|_2)?$|^address(?:_|$)"
 )
-_MACRO_GEOGRAPHY_COLUMNS = {"customer_city", "geolocation_city"}
+_MACRO_GEOGRAPHY_COLUMNS = {
+    "customer_city", "geolocation_city", "seller_city", "supplier_city",
+    "vendor_city", "store_city", "warehouse_city", "branch_city",
+    "origin_city", "destination_city", "shipping_city", "billing_city",
+}
+_MACRO_GEOGRAPHY_RE = re.compile(
+    r"(?:^|_)(?:customer|geolocation|seller|supplier|vendor|store|warehouse|branch|origin|destination|shipping|billing)_city$"
+)
 # Descriptors of a PII-ish word are not PII themselves (address_type, email_domain, phone_flag ...).
 _PII_NAME_EXEMPT = re.compile(r"(?:_type|_flag|_count|_status|_category|_domain|_valid|_verified|_present|_length|_hash|_masked|_kind)$")
 _PHONE_STRICT = re.compile(r"^\s*(?:(?:\+\d{1,3}[ .-]?)?(?:\(?\d{2,4}\)?[ .-]?)\d{3,4}[ .-]?\d{3,4}|\+?\d{1,3}[ .-]?\d{5}[ .-]?\d{5})\s*$")
@@ -219,7 +231,7 @@ def pii_column_report(frame: pd.DataFrame) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
     for column in frame.columns:
         name = snake_case(column).lower()
-        if name in _MACRO_GEOGRAPHY_COLUMNS:
+        if name in _MACRO_GEOGRAPHY_COLUMNS or _MACRO_GEOGRAPHY_RE.search(name):
             continue
         if _PII_NAME_EXEMPT.search(name):
             continue
@@ -256,23 +268,29 @@ def _retained_unmasked_identifier_columns(frame: pd.DataFrame, pii: list[str]) -
     return [str(c) for c in frame.columns if str(c) not in pii and pattern.search(snake_case(c))]
 
 
-def mask_pii_value(value: object, salt: str) -> object:
+def mask_pii_value(value: object, salt: str, *, kind: str | None = None) -> object:
     if value is None or pd.isna(value):
         return ""
     if not isinstance(value, str):
         return value
     text = str(value)
+    stripped = text.strip()
+    if kind in {"phone", "card"} or (
+        kind in {None, "name-pattern"}
+        and (PHONE_RE.fullmatch(stripped) or CARD_RE.fullmatch(stripped))
+    ):
+        digits = "".join(re.findall(r"\d", stripped))
+        return "***" + digits[-4:] if digits else "***"
     email = EMAIL_RE.search(text)
-    if email:
+    if email and kind in {None, "email", "email-in-text"}:
         local = email.group(0).split("@", 1)[0]
         digest = hashlib.sha256((salt + text).encode("utf-8")).hexdigest()[:16]
         return f"{local[:1]}***@***sha256-{digest}"
-    if PHONE_RE.search(text) or CARD_RE.search(text):
-        digits = "".join(re.findall(r"\d", text))
-        return "***" + digits[-4:] if digits else "***"
-    if SSN_RE.search(text) or AADHAAR_RE.search(text) or PAN_RE.search(text):
+    if kind in {None, "ssn", "pan", "aadhaar"} and (
+        SSN_RE.fullmatch(stripped) or AADHAAR_RE.fullmatch(stripped) or PAN_RE.fullmatch(stripped)
+    ):
         return hashlib.sha256((salt + text).encode("utf-8")).hexdigest()
-    if IP_RE.search(text):
+    if kind in {None, "ip"} and IP_RE.fullmatch(stripped):
         return "0.0.0.0"
     digest = hashlib.sha256((salt + text).encode("utf-8")).hexdigest()
     return f"sha256:{digest[:16]}"
@@ -321,17 +339,18 @@ def apply_governance_outputs(
     frame = enforce_iso_formats(frame)
     frame = frame.loc[:, [column for column in frame.columns if not is_internal_column(str(column))]]
 
-    pii_columns = detect_pii_columns(frame)
+    pii_report = pii_column_report(frame)
+    pii_columns = [item["column"] for item in pii_report]
+    pii_kind_by_col = {item["column"]: item.get("kind") for item in pii_report}
     # run_id alone is public (it is in file names and the manifest), so on its own it is a weak salt.
     salt, salt_source = pii_salt(run_id)
-    pii_report = pii_column_report(frame)
     retained_unmasked_ids = _retained_unmasked_identifier_columns(frame, pii_columns)
-    masked = frame.copy(deep=True)
+    masked = frame
 
-    def _mask_any(value: object, s: str = salt) -> object:
+    def _mask_any(value: object, s: str = salt, k: str | None = None) -> object:
         if value is None or pd.isna(value):
             return ""
-        return mask_pii_value(value if isinstance(value, str) else str(value), s)
+        return mask_pii_value(value if isinstance(value, str) else str(value), s, kind=k)
 
     scrub_cols = {item["column"] for item in pii_report if item["kind"] in {"email-in-text", "phone-in-text"}}
 
@@ -341,7 +360,11 @@ def apply_governance_outputs(
         return _scrub_text(value if isinstance(value, str) else str(value), s)
 
     for column in pii_columns:
-        masked[column] = masked[column].map(_scrub_any if column in scrub_cols else _mask_any)
+        col_kind = pii_kind_by_col.get(column)
+        if column in scrub_cols:
+            masked[column] = masked[column].map(_scrub_any)
+        else:
+            masked[column] = masked[column].map(lambda v, k=col_kind: _mask_any(v, salt, k))
 
     if not masked.empty:
         # Atomic replace: never truncate the only copy of the master export before the new one is on disk.
@@ -371,7 +394,7 @@ def apply_governance_outputs(
             export = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", low_memory=False))
         except Exception:
             continue
-        protected = export.copy(deep=True)
+        protected = export
         # Restore strict numeric types in canonical exports after DuckDB/CSV round trips.
         for column in protected.columns:
             if column not in pii_columns and pd.api.types.is_object_dtype(protected[column]):
@@ -381,9 +404,14 @@ def apply_governance_outputs(
                     protected[column] = parsed
         export_report = pii_column_report(protected)
         export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
-        for column in [item["column"] for item in export_report]:
+        for item in export_report:
+            column = item["column"]
             if column in protected.columns:
-                protected[column] = protected[column].map(_scrub_any if column in export_scrub else _mask_any)
+                if column in export_scrub:
+                    protected[column] = protected[column].map(_scrub_any)
+                else:
+                    col_kind = item.get("kind")
+                    protected[column] = protected[column].map(lambda v, k=col_kind: _mask_any(v, salt, k))
                 if column not in pii_columns:
                     pii_columns.append(column)
         protected.to_csv(export_path, index=False, encoding="utf-8")
@@ -706,7 +734,7 @@ def pii_salt(run_id: str) -> tuple[str, str]:
 
 def is_pii_column_name(name: object) -> bool:
     key = snake_case(name)
-    if key in _MACRO_GEOGRAPHY_COLUMNS:
+    if key in _MACRO_GEOGRAPHY_COLUMNS or _MACRO_GEOGRAPHY_RE.search(key):
         return False
     return (key == "city" or bool(_PII_STRONG_NAME.search(key))) and not _PII_NAME_EXEMPT.search(key)
 

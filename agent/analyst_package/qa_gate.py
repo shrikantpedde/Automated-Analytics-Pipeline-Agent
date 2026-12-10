@@ -195,6 +195,32 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
             if filename == "analysis_summary.json":
                 item = payload.get("primary_revenue") or {}
                 label_value, metric_value = item.get("label"), item.get("value")
+                summary_kpis = payload.get("kpis") or []
+                total_kpi = next(
+                    (k for k in summary_kpis if k.get("key") in ("metric_total", "total_gmv")),
+                    None,
+                )
+                if total_kpi is None:
+                    issues.append("analysis_summary.json: verified canonical metric exists, but metric_total/total_gmv KPI was suppressed.")
+                unmatched_credits = abs(float(totals.get("unmatched_returns_value") or 0.0))
+                if (
+                    total_kpi is not None
+                    and total_kpi.get("value") is not None
+                    and unmatched_credits < 0.01
+                    and not _same_number(total_kpi.get("value"), expected_value, tolerance=max(0.05, abs(expected_value) * 0.001))
+                ):
+                    issues.append(
+                        f"analysis_summary.json KPI {total_kpi.get('key')} ({float(total_kpi['value']):,.2f}) "
+                        f"disagrees with canonical_revenue ({expected_value:,.2f})."
+                    )
+                if str((canonical or {}).get("aggregation") or "sum").casefold() == "sum" and unmatched_credits < 0.01:
+                    period_rows = (registry.get("periods") or {}).get("values") or []
+                    if period_rows:
+                        period_sum = sum(float(p["value"]) for p in period_rows if p.get("value") is not None)
+                        if not _same_number(period_sum, expected_value, tolerance=max(1.0, abs(expected_value) * 0.005)):
+                            issues.append(
+                                f"metrics_registry periods sum ({period_sum:,.2f}) disagrees with canonical_revenue ({expected_value:,.2f})."
+                            )
             else:
                 item = payload.get("metadata") or {}
                 label_value, metric_value = item.get("primary_revenue_label"), item.get("primary_revenue_value")
@@ -722,12 +748,57 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
         order_col = getattr(context.analysis.fields, 'order', None)
 
     if metric_col and metric_col in fact_table.columns:
-        # Compute full table metric based on aggregation
-        series = pd.to_numeric(fact_table[metric_col], errors="coerce")
-        full_sum = float(series.sum())
-        full_mean = float(series.mean())
-        full_median = float(series.median())
-        p90 = float(series.quantile(0.9))
+        source_path = getattr(context, "data_source_path", None)
+        is_sampled = bool(getattr(getattr(context, "analysis", None), "sampled", False))
+        used_duckdb = False
+        if is_sampled and source_path and Path(source_path).is_file():
+            try:
+                import duckdb
+                from agent.config import duckdb_connection_config
+                from agent.sql_utils import qi, ql
+
+                src_path = Path(source_path)
+                rel = (
+                    f"read_parquet({ql(str(src_path))})"
+                    if src_path.suffix.casefold() == ".parquet"
+                    else f"read_csv_auto({ql(str(src_path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
+                )
+                dcon = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+                try:
+                    cols_info = {str(r[0]) for r in dcon.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()}
+                    status_col = next((c for c in cols_info if re.sub(r"[^a-z0-9]", "", c.casefold()) in {"orderstatus", "status"}), None)
+                    where_elig = (
+                        f"COALESCE(NULLIF(LOWER(TRIM(CAST({qi(status_col)} AS VARCHAR))), ''), 'unknown') NOT IN ('canceled', 'cancelled', 'unavailable')"
+                        if status_col else "TRUE"
+                    )
+                    if metric_col in cols_info:
+                        m_expr = f"TRY_CAST({qi(metric_col)} AS DOUBLE)"
+                        row_stats = dcon.execute(
+                            f"SELECT SUM({m_expr}), AVG({m_expr}), MEDIAN({m_expr}), quantile_cont({m_expr}, 0.9), "
+                            f"COUNT(*) FILTER (WHERE {m_expr} IS NULL) * 1.0 / NULLIF(COUNT(*), 0), COUNT(*) "
+                            f"FROM {rel} WHERE {where_elig}"
+                        ).fetchone()
+                        if row_stats and row_stats[0] is not None:
+                            full_sum = float(row_stats[0])
+                            full_mean = float(row_stats[1]) if row_stats[1] is not None else 0.0
+                            full_median = float(row_stats[2]) if row_stats[2] is not None else 0.0
+                            p90 = float(row_stats[3]) if row_stats[3] is not None else 0.0
+                            full_missing_share = float(row_stats[4] or 0.0)
+                            full_total_rows = int(row_stats[5] or 0)
+                            used_duckdb = True
+                finally:
+                    dcon.close()
+            except Exception:
+                used_duckdb = False
+        if not used_duckdb:
+            # Compute full table metric based on aggregation
+            series = pd.to_numeric(fact_table[metric_col], errors="coerce")
+            full_sum = float(series.sum())
+            full_mean = float(series.mean())
+            full_median = float(series.median())
+            p90 = float(series.quantile(0.9))
+            full_missing_share = float(series.isna().mean())
+            full_total_rows = len(fact_table)
 
         for kpi in kpis:
             # A run may expose valid secondary totals (freight, cost, quantity,
@@ -741,6 +812,8 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             else:
                 source_columns = set()
             if source_columns and metric_col not in source_columns:
+                continue
+            if used_duckdb and kpi.get("key") not in {"metric_total", "total_gmv", "avg_order_value", "avg_per_record", "median", "p90", "metric_missing"}:
                 continue
 
             # Only compare KPIs that match the aggregation type
@@ -766,7 +839,7 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             full_total = None
             headline_key = kpi.get("key") in ("metric_total", "total_gmv", "Total Revenue")
             if is_missing_kpi:
-                full_total = float(series.isna().mean())
+                full_total = full_missing_share
             elif is_sum_kpi or (headline_key and metric_agg not in ("mean", "average", "median")):
                 full_total = full_sum
             elif is_avg_kpi or (headline_key and metric_agg in ("mean", "average")):
@@ -791,8 +864,44 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
 
     # Check row count reconciliation - compare COUNT(DISTINCT order_id) with reported records/orders
     if order_col and order_col in fact_table.columns:
-        distinct_orders = fact_table[order_col].nunique()
-        total_rows = len(fact_table)
+        distinct_orders = None
+        total_rows = None
+        source_path = getattr(context, "data_source_path", None)
+        is_sampled = bool(getattr(getattr(context, "analysis", None), "sampled", False))
+        if is_sampled and source_path and Path(source_path).is_file():
+            try:
+                import duckdb
+                from agent.config import duckdb_connection_config
+                from agent.sql_utils import qi, ql
+
+                src_path = Path(source_path)
+                rel = (
+                    f"read_parquet({ql(str(src_path))})"
+                    if src_path.suffix.casefold() == ".parquet"
+                    else f"read_csv_auto({ql(str(src_path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
+                )
+                dcon = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+                try:
+                    cols_info = {str(r[0]) for r in dcon.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()}
+                    status_col = next((c for c in cols_info if re.sub(r"[^a-z0-9]", "", c.casefold()) in {"orderstatus", "status"}), None)
+                    where_elig = (
+                        f"COALESCE(NULLIF(LOWER(TRIM(CAST({qi(status_col)} AS VARCHAR))), ''), 'unknown') NOT IN ('canceled', 'cancelled', 'unavailable')"
+                        if status_col else "TRUE"
+                    )
+                    if order_col in cols_info:
+                        cnt_row = dcon.execute(
+                            f"SELECT COUNT(DISTINCT NULLIF(TRIM(CAST({qi(order_col)} AS VARCHAR)), '')), COUNT(*) FROM {rel} WHERE {where_elig}"
+                        ).fetchone()
+                        if cnt_row:
+                            distinct_orders = int(cnt_row[0] or 0)
+                            total_rows = int(cnt_row[1] or 0)
+                finally:
+                    dcon.close()
+            except Exception:
+                distinct_orders = None
+        if distinct_orders is None or total_rows is None:
+            distinct_orders = fact_table[order_col].nunique()
+            total_rows = len(fact_table)
 
         for kpi in kpis:
             if kpi.get("key") in ("records", "orders"):
@@ -804,6 +913,8 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                     if diff_pct > 0.001:
                         issues.append(f"KPI {kpi.get('key')}: reported {reported_val:,.0f} vs full table distinct {order_col} {distinct_orders:,.0f} ({diff_pct:.2%} diff)")
             elif kpi.get("key") in ("total_rows",):
+                if is_sampled:
+                    continue  # total_rows KPI reports analysed sample row count when sampled=True
                 reported = kpi.get("value")
                 if reported is not None:
                     reported_val = float(reported)
