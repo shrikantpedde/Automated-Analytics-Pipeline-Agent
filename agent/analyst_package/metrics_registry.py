@@ -9,8 +9,9 @@ from typing import Any
 
 import pandas as pd
 
-from .engine import fmt_pct, label
+from .engine import entity_label, fmt_pct, label
 from agent.config import duckdb_connection_config
+from agent.semantic_profile import is_order_eligibility_applicable
 from agent.sql_utils import qi, ql
 from src.analytics_guardrails import detect_boundary_cutoffs
 
@@ -34,10 +35,12 @@ def _full_metric_expression(ctx: Any, metric: str) -> str:
     return f"TRY_CAST({column} AS DOUBLE)"
 
 
-def _eligibility_filter(columns: list[str], *, alias: str = "") -> str:
-    """Exclude canceled/unavailable records wherever a source exposes order status."""
+def _eligibility_filter(columns: list[str], *, alias: str = "", domain: str = "") -> str:
+    """Exclude canceled/unavailable records only when domain/schema represents order records."""
+    if not is_order_eligibility_applicable(columns, domain):
+        return ""
     status_column = next((
-        name for name in columns if _normalized_name(name) in {"orderstatus", "status"}
+        name for name in columns if _normalized_name(name) in {"orderstatus", "orderstate", "status"}
     ), None)
     if not status_column:
         return ""
@@ -78,12 +81,45 @@ def _full_population_metric_value(ctx: Any, metric: str, aggregation: str) -> An
     import duckdb
 
     connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-    eligibility = _eligibility_filter([str(column) for column in ctx.frame.columns])
+    domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+    eligibility = _eligibility_filter([str(column) for column in ctx.frame.columns], domain=domain)
     where = f" WHERE {eligibility}" if eligibility else ""
     try:
         return connection.execute(f"SELECT {select_expression} FROM {source}{where}").fetchone()[0]
     finally:
         connection.close()
+
+
+def _full_population_metric_stats(ctx: Any, metric: str) -> dict[str, Any] | None:
+    """Compute exact full-population summary statistics via DuckDB for sampled runs."""
+    source = _duckdb_source(ctx)
+    if not source or metric not in ctx.frame.columns:
+        return None
+    import duckdb
+
+    expression = _full_metric_expression(ctx, metric)
+    domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+    eligibility = _eligibility_filter([str(column) for column in ctx.frame.columns], domain=domain)
+    where = f" WHERE {eligibility}" if eligibility else ""
+    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+    try:
+        row = connection.execute(
+            f"SELECT SUM({expression}), AVG({expression}), MEDIAN({expression}), quantile_cont({expression}, 0.9), "
+            f"COUNT(*) FILTER (WHERE {expression} IS NULL) * 1.0 / NULLIF(COUNT(*), 0), COUNT(*) "
+            f"FROM {source}{where}"
+        ).fetchone()
+    finally:
+        connection.close()
+    if not row or row[0] is None:
+        return None
+    return {
+        "sum": float(row[0]),
+        "mean": float(row[1]) if row[1] is not None else None,
+        "median": float(row[2]) if row[2] is not None else None,
+        "p90": float(row[3]) if row[3] is not None else None,
+        "missing_share": float(row[4] or 0.0),
+        "count": int(row[5] or 0),
+    }
 
 
 def _raw_analysis_metric_value(ctx: Any, metric: str, aggregation: str) -> float | None:
@@ -92,15 +128,17 @@ def _raw_analysis_metric_value(ctx: Any, metric: str, aggregation: str) -> float
     if not isinstance(frame, pd.DataFrame) or metric not in frame.columns:
         return None
     values = pd.to_numeric(frame[metric], errors="coerce")
-    status_column = next((
-        str(column) for column in frame.columns
-        if _normalized_name(column) in {"orderstatus", "status"}
-    ), None)
-    if status_column:
-        eligible = ~frame[status_column].astype("string").str.strip().str.casefold().isin(
-            {"canceled", "cancelled", "unavailable"}
-        )
-        values = values.loc[eligible]
+    domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+    if is_order_eligibility_applicable([str(column) for column in frame.columns], domain):
+        status_column = next((
+            str(column) for column in frame.columns
+            if _normalized_name(column) in {"orderstatus", "orderstate", "status"}
+        ), None)
+        if status_column:
+            eligible = ~frame[status_column].astype("string").str.strip().str.casefold().isin(
+                {"canceled", "cancelled", "unavailable"}
+            )
+            values = values.loc[eligible]
     values = values.loc[values.map(lambda value: pd.notna(value) and math.isfinite(float(value)))]
     if values.empty:
         return 0.0
@@ -112,21 +150,30 @@ def _raw_analysis_metric_value(ctx: Any, metric: str, aggregation: str) -> float
 
 
 def _full_population_order_count(ctx: Any) -> dict[str, Any] | None:
-    """Register the distinct eligible order denominator from the complete source."""
+    """Register the distinct eligible order/event key denominator matching analysis.fields.order."""
     source = _duckdb_source(ctx)
     if not source:
         return None
     candidates = [str(column) for column in ctx.frame.columns]
-    order_columns = [
-        column for column in candidates
-        if re.search(r"order", _normalized_name(column))
-        and re.search(r"(?:id|key|number)$", _normalized_name(column))
-    ]
-    if not order_columns:
-        return None
-    column = next((name for name in order_columns if _normalized_name(name) == "orderid"), order_columns[0])
-    status_column = next((name for name in candidates if _normalized_name(name) in {"orderstatus", "status"}), None)
-    eligibility = _eligibility_filter(candidates)
+    fields_order = getattr(getattr(ctx.analysis, "fields", None), "order", None)
+    if fields_order and fields_order in candidates:
+        column = fields_order
+    else:
+        order_columns = [
+            column for column in candidates
+            if re.search(r"order", _normalized_name(column))
+            and re.search(r"(?:id|key|number)$", _normalized_name(column))
+        ]
+        if not order_columns:
+            return None
+        column = next((name for name in order_columns if _normalized_name(name) == "orderid"), order_columns[0])
+    domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+    elig_applicable = is_order_eligibility_applicable(candidates, domain)
+    status_column = (
+        next((name for name in candidates if _normalized_name(name) in {"orderstatus", "orderstate", "status"}), None)
+        if elig_applicable else None
+    )
+    eligibility = _eligibility_filter(candidates, domain=domain)
     where = f" WHERE {eligibility}" if eligibility else ""
     import duckdb
 
@@ -140,8 +187,9 @@ def _full_population_order_count(ctx: Any) -> dict[str, Any] | None:
         connection.close()
     if value is None:
         return None
+    col_label = entity_label(column) if _normalized_name(column) != "orderid" else "Orders"
     return {
-        "label": "Eligible Orders" if status_column else "Distinct Orders",
+        "label": f"Eligible {col_label}" if status_column else f"Distinct {col_label}",
         "value": int(value),
         "source_column": column,
         "aggregation": "count_distinct",
@@ -173,7 +221,8 @@ def _full_population_customer_count(ctx: Any) -> dict[str, Any] | None:
         return None
     import duckdb
 
-    eligibility = _eligibility_filter(candidates)
+    domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+    eligibility = _eligibility_filter(candidates, domain=domain)
     where = f" WHERE {eligibility}" if eligibility else ""
     connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     try:
@@ -241,11 +290,13 @@ def _country_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
         metric_expr = _full_metric_expression(ctx, metric)
         dimension_expr = f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
         connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+        domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+        elig = _eligibility_filter([str(column) for column in ctx.frame.columns], domain=domain) or "TRUE"
         try:
             grouped_rows = connection.execute(
                 f"SELECT {dimension_expr} AS label, COUNT(*) AS records, "
                 f"SUM({metric_expr}) FILTER (WHERE {metric_expr} IS NOT NULL AND isfinite({metric_expr})) AS value "
-                f"FROM {source} WHERE ({_eligibility_filter([str(column) for column in ctx.frame.columns]) or 'TRUE'}) "
+                f"FROM {source} WHERE ({elig}) "
                 f"GROUP BY 1 HAVING value IS NOT NULL ORDER BY ABS(value) DESC, label"
             ).fetchall()
         finally:
@@ -329,7 +380,8 @@ def _periods(ctx: Any) -> dict[str, Any]:
         grain_units = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year", "A": "year"}
         unit = grain_units.get(grain.upper(), "month")
         period_expr = f"DATE_TRUNC('{unit}', {date_expr})"
-        eligible_rows = _eligibility_filter([str(column) for column in ctx.frame.columns]) or "TRUE"
+        domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+        eligible_rows = _eligibility_filter([str(column) for column in ctx.frame.columns], domain=domain) or "TRUE"
         if period_metric and (period_metric in ctx.frame.columns or period_metric in source_columns):
             metric_expr = _full_metric_expression(ctx, period_metric)
             finite = f"{metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))"
@@ -341,6 +393,8 @@ def _periods(ctx: Any) -> dict[str, Any]:
             )
         else:
             aggregate = f"COUNT(*) FILTER (WHERE {eligible_rows})"
+        undated_value: float | None = 0.0
+        undated_records = 0
         connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
         try:
             period_rows = connection.execute(
@@ -350,6 +404,13 @@ def _periods(ctx: Any) -> dict[str, Any]:
                 f"MAX(EXTRACT(DAY FROM {date_expr})) AS max_day "
                 f"FROM {source} WHERE {date_expr} IS NOT NULL GROUP BY 1 ORDER BY 1"
             ).fetchall()
+            undated_row = connection.execute(
+                f"SELECT {aggregate}, COUNT(*) FILTER (WHERE {eligible_rows}) "
+                f"FROM {source} WHERE {date_expr} IS NULL"
+            ).fetchone()
+            if undated_row:
+                undated_value = _cents(undated_row[0]) if undated_row[0] is not None else 0.0
+                undated_records = int(undated_row[1] or 0)
         finally:
             connection.close()
         raw_periods: list[dict[str, Any]] = []
@@ -460,6 +521,8 @@ def _periods(ctx: Any) -> dict[str, Any]:
             "yoy_growth_pct": round(yoy * 100, 4) if yoy is not None else None,
             "yoy_comparison_period": yoy_period,
             "yoy_definition": f"Latest complete {grain} versus the same {grain} one year earlier" if yoy is not None else None,
+            "undated_value": undated_value,
+            "undated_records": undated_records,
         }
     if isinstance(series, pd.DataFrame) and not series.empty and "value" in series.columns:
         for period, row in series.iterrows():
@@ -510,7 +573,7 @@ def _apply_canonical_count_kpis(ctx: Any, registry: dict[str, Any]) -> None:
     if not isinstance(kpis, list):
         return
     for registry_key, aliases, grain in (
-        ("canonical_orders", {"orders", "totalorders", "uniqueorders", "ordercount", "distinctorders", "eligibleorders"}, "order"),
+        ("canonical_orders", {"orders", "totalorders", "uniqueorders", "ordercount", "distinctorders", "eligibleorders", "records"}, "order"),
         ("canonical_customers", {"customers", "uniquecustomers", "totalcustomers", "customercount", "distinctcustomers", "uniqueentities"}, "entity"),
     ):
         canonical = registry.get(registry_key) or {}
@@ -526,8 +589,10 @@ def _apply_canonical_count_kpis(ctx: Any, registry: dict[str, Any]) -> None:
             matching = [{"key": registry_key, "name": canonical.get("label") or "Count", "source_columns": ""}]
             kpis.append(matching[0])
         for item in matching:
+            key_norm = re.sub(r"[^a-z0-9]", "", str(item.get("key") or "").casefold())
+            keep_records_label = (key_norm == "records" and str(item.get("name") or "").startswith("Total "))
             item.update({
-                "name": str(canonical.get("label") or item.get("name") or "Count"),
+                "name": str(item.get("name")) if keep_records_label else str(canonical.get("label") or item.get("name") or "Count"),
                 "value": int(value),
                 "display": f"{int(value):,}",
                 "unit": "count",
@@ -537,15 +602,23 @@ def _apply_canonical_count_kpis(ctx: Any, registry: dict[str, Any]) -> None:
                 "definition": (
                     "Distinct non-cancelled and non-unavailable orders from the full source population."
                     if registry_key == "canonical_orders" and canonical.get("eligibility_column")
-                    else "Distinct eligible order keys from the full source population."
+                    else "Distinct eligible keys from the full source population."
                     if registry_key == "canonical_orders"
                     else "Distinct identified customer/entity keys from the full source population."
                 ),
             })
+    if not (registry.get("canonical_orders") or {}).get("value") and getattr(ctx.analysis, "sampled", False):
+        source_rows = int(getattr(ctx, "source_row_count", 0) or 0)
+        if source_rows > len(ctx.frame):
+            for item in kpis:
+                if str(item.get("key") or "").casefold() == "records":
+                    item["value"] = source_rows
+                    item["display"] = f"{source_rows:,}"
+                    item["definition"] = "Total eligible rows in the full source population (detailed diagnostics sampled)."
 
 
 def _apply_canonical_revenue_kpis(ctx: Any, registry: dict[str, Any]) -> None:
-    """Keep sampled headline metric total aligned with full-population canonical revenue."""
+    """Keep sampled headline metric total and distribution KPIs aligned with full DuckDB results."""
     kpis = getattr(ctx.analysis, "kpis", None)
     canonical = registry.get("canonical_revenue") or {}
     canonical_value = canonical.get("value")
@@ -553,12 +626,35 @@ def _apply_canonical_revenue_kpis(ctx: Any, registry: dict[str, Any]) -> None:
         return
     if not getattr(ctx.analysis, "sampled", False):
         return
-    from .engine import fmt_num
+    from .engine import fmt_num, fmt_pct
+
     canonical_float = float(canonical_value)
+    metric = getattr(getattr(ctx.analysis, "fields", None), "metric", None)
+    stats = _full_population_metric_stats(ctx, metric) if metric else None
+    canonical_orders = (registry.get("canonical_orders") or {}).get("value")
     for item in kpis:
-        if item.get("key") in {"metric_total", "total_gmv"}:
+        key = item.get("key")
+        if key in {"metric_total", "total_gmv"}:
             item["value"] = canonical_float
             item["display"] = fmt_num(canonical_float)
+        elif key == "avg_order_value" and stats and stats.get("sum") is not None:
+            denom = int(canonical_orders) if canonical_orders else int(stats.get("count") or 0)
+            if denom > 0:
+                aov = float(stats["sum"]) / denom
+                item["value"] = aov
+                item["display"] = fmt_num(aov)
+        elif key == "avg_per_record" and stats and stats.get("mean") is not None:
+            item["value"] = stats["mean"]
+            item["display"] = fmt_num(stats["mean"])
+        elif key == "median" and stats and stats.get("median") is not None:
+            item["value"] = stats["median"]
+            item["display"] = fmt_num(stats["median"])
+        elif key == "p90" and stats and stats.get("p90") is not None:
+            item["value"] = stats["p90"]
+            item["display"] = fmt_num(stats["p90"])
+        elif key == "metric_missing" and stats is not None:
+            item["value"] = stats["missing_share"]
+            item["display"] = fmt_pct(stats["missing_share"])
 
 
 def _apply_canonical_period_kpis(ctx: Any, registry: dict[str, Any]) -> None:
@@ -638,10 +734,15 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
         raw_value = full_value
     canonical_value = _cents(raw_value)
     currency = ctx.currency or {}
+    raw_label = str(totals.get("primary_revenue_label") or "").strip()
+    if raw_label in {"", "Primary Metric", "primary metric"}:
+        resolved_label = label(metric) if metric else "Primary Metric"
+    else:
+        resolved_label = raw_label
     registry = {
         "version": 1,
         "canonical_revenue": {
-            "label": str(totals.get("primary_revenue_label") or (label(metric) if metric else "Primary Metric")),
+            "label": resolved_label,
             "value": canonical_value,
             "source_column": totals.get("metric_column") or metric,
             "aggregation": aggregation,

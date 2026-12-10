@@ -575,7 +575,13 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
         connection.close()
 
 
-def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
+def run_hive_analytics(
+    parquet_path: Path,
+    output_dir: Path,
+    *,
+    preferred_metric: str | None = None,
+    preferred_agg: str = "sum",
+) -> dict[str, Any]:
     """Execute deterministic DuckDB analytics over an exported Hive Parquet relation."""
     parquet_path = Path(parquet_path).resolve()
     output_dir = Path(output_dir).resolve()
@@ -626,9 +632,21 @@ def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
         fact_rows = int(summary_rows[0]["fact_rows"]) if summary_rows else 0
 
         metric = numeric_columns[0] if numeric_columns else None
+        if preferred_metric:
+            pref_norm = re.sub(r"[^a-z0-9]", "", str(preferred_metric).casefold())
+            matched = next(
+                (
+                    col for col in numeric_columns
+                    if re.sub(r"[^a-z0-9]", "", col["name"].casefold()) == pref_norm
+                ),
+                None,
+            )
+            if matched is not None:
+                metric = matched
         kpis: dict[str, Any] = {"fact_rows": fact_rows, "parquet_files": len(parquet_files)}
         if metric:
             field = _qi(metric["name"])
+            agg_mode = str(preferred_agg or "sum").casefold()
             summary = execute(
                 "measure_summary",
                 f"{metric['name']} summary",
@@ -640,8 +658,13 @@ def run_hive_analytics(parquet_path: Path, output_dir: Path) -> dict[str, Any]:
                 1,
             )
             kpis["primary_measure"] = metric["name"]
+            kpis["primary_measure_agg"] = agg_mode
             if summary:
                 kpis.update({f"measure_{key}": value for key, value in summary[0].items()})
+                if agg_mode == "mean" and summary[0].get("average") is not None:
+                    kpis["measure_headline_value"] = summary[0]["average"]
+                elif summary[0].get("total") is not None:
+                    kpis["measure_headline_value"] = summary[0]["total"]
 
         date_column = _field(columns, (
             "orderpurchasetimestamp", "orderpurchaseat", "transactiontimestamp",

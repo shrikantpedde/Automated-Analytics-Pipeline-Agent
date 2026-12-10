@@ -1064,9 +1064,14 @@ def _ask_schema_columns(compact_context: dict[str, Any]) -> list[dict[str, str]]
     ]
 
 
-def _ask_missing_metric(question: str, columns: list[dict[str, str]]) -> str | None:
+def _ask_missing_metric(
+    question: str,
+    columns: list[dict[str, str]],
+    *,
+    has_forecast: bool = False,
+) -> str | None:
     """Refuse the common derived business metrics when their source fields are absent."""
-    missing = missing_schema_capability(question, columns)
+    missing = missing_schema_capability(question, columns, has_forecast=has_forecast)
     if missing:
         return missing
     folded = question.casefold()
@@ -1915,6 +1920,88 @@ def _persisted_artifact_query_result(
                     "primary_metric_column": "total_gmv" if "total_gmv" in row_data else list(row_data.keys())[0],
                 },
             }
+
+    # 6. Precomputed short-horizon forecast, ML driver importance, and hypothesis tests
+    summary_doc = _read_json(run_dir / "analysis_summary.json", {})
+    if isinstance(summary_doc, dict):
+        if (q_words & {"forecast", "forecasting", "predict", "prediction", "projection", "projections"}) and not re.search(
+            r"\b(beyond\s+the\s+observed|next\s+year|long[-\s]*term|20\d{2})\b", q_lower
+        ):
+            fc = summary_doc.get("forecast")
+            if isinstance(fc, dict) and fc.get("available") and isinstance(fc.get("forecast"), list) and fc["forecast"]:
+                fc_rows = [
+                    {
+                        "period": str(pt.get("period") or ""),
+                        "forecast": round(float(pt.get("value") or 0), 2),
+                        "ci_lower_95": round(float(pt.get("ci_lower") or 0), 2),
+                        "ci_upper_95": round(float(pt.get("ci_upper") or 0), 2),
+                        "method": str(pt.get("method") or fc.get("method") or "Time-series"),
+                    }
+                    for pt in fc["forecast"]
+                    if isinstance(pt, dict)
+                ]
+                if fc_rows:
+                    return {
+                        "status": "ok",
+                        "columns": ["period", "forecast", "ci_lower_95", "ci_upper_95", "method"],
+                        "rows": fc_rows,
+                        "truncated": False,
+                        "plan": {
+                            "intent": "forecast_summary",
+                            "title": "Short-Horizon Time-Series Forecast",
+                            "primary_metric_column": "forecast",
+                        },
+                    }
+        if q_words & {"driver", "drivers", "importance", "predictor", "predictors", "feature", "features"}:
+            drv = summary_doc.get("target_drivers") if isinstance(summary_doc.get("target_drivers"), dict) and (summary_doc.get("target_drivers") or {}).get("available") else summary_doc.get("feature_importance")
+            if isinstance(drv, dict) and drv.get("available") and isinstance(drv.get("features"), list) and drv["features"]:
+                drv_rows = [
+                    {
+                        "feature": str(ft.get("feature") or ""),
+                        "importance": round(float(ft.get("importance") or 0), 4),
+                        "method": str(ft.get("method") or ""),
+                    }
+                    for ft in drv["features"][:10]
+                    if isinstance(ft, dict)
+                ]
+                if drv_rows:
+                    return {
+                        "status": "ok",
+                        "columns": ["feature", "importance", "method"],
+                        "rows": drv_rows,
+                        "truncated": False,
+                        "plan": {
+                            "intent": "feature_importance_summary",
+                            "title": f"Predictive Drivers ({drv.get('metric', 'Target')})",
+                            "primary_metric_column": "importance",
+                        },
+                    }
+        if q_words & {"hypothesis", "anova", "kruskal", "chi", "ttest", "significant", "significance"}:
+            ht = summary_doc.get("hypothesis_tests")
+            if isinstance(ht, dict) and ht.get("available") and isinstance(ht.get("tests"), list) and ht["tests"]:
+                ht_rows = [
+                    {
+                        "dimension": str(item.get("dimension") or ""),
+                        "test": str(item.get("test") or ""),
+                        "p_value_adjusted": round(float(item.get("p_value_adjusted", item.get("p_value")) or 1.0), 6),
+                        "effect_size": round(float(item.get("effect_size") or 0), 4) if isinstance(item.get("effect_size"), (int, float)) else None,
+                        "significant": bool(item.get("significant")),
+                    }
+                    for item in ht["tests"][:10]
+                    if isinstance(item, dict)
+                ]
+                if ht_rows:
+                    return {
+                        "status": "ok",
+                        "columns": ["dimension", "test", "p_value_adjusted", "effect_size", "significant"],
+                        "rows": ht_rows,
+                        "truncated": False,
+                        "plan": {
+                            "intent": "hypothesis_summary",
+                            "title": "Statistical Hypothesis Tests (FDR-Adjusted)",
+                            "primary_metric_column": "p_value_adjusted",
+                        },
+                    }
     return None
 
 
@@ -1980,6 +2067,30 @@ def _ask_live_query(
         planned = None
     if planned and planned.get("intent") == "schema_refusal":
         return {"status": "schema_refusal", "message": planned.get("refusal", "The active dataset does not support this request.")}
+    if planned and planned.get("intent") == "forecast_summary":
+        fc = planned.get("forecast") if isinstance(planned.get("forecast"), dict) else {}
+        pts = [pt for pt in (fc.get("forecast") or []) if isinstance(pt, dict)]
+        if pts:
+            fc_rows = [
+                {
+                    "period": str(pt.get("period") or ""),
+                    "forecast": round(float(pt.get("value") or 0), 2),
+                    "ci_lower_95": round(float(pt.get("ci_lower") or 0), 2),
+                    "ci_upper_95": round(float(pt.get("ci_upper") or 0), 2),
+                    "method": str(pt.get("method") or fc.get("method") or "Time-series"),
+                }
+                for pt in pts
+            ]
+            return {
+                "status": "ok",
+                "sql": "-- Deterministic forecast computed from complete historical periods",
+                "plan": planned,
+                "columns": ["period", "forecast", "ci_lower_95", "ci_upper_95", "method"],
+                "rows": fc_rows,
+                "truncated": False,
+                "canonical_metrics": {},
+                "rate_limited": False,
+            }
     is_complex_query = bool(_ASK_COMPLEX_QUERY_INTENT.search(question))
     if is_complex_query and not llm_sql_configured and not (planned and planned.get("sql")):
         return {"status": "unavailable"}
@@ -4399,7 +4510,8 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
         compact_context = copy.deepcopy(compact_context)
         compact_context.setdefault("context", {})["run_id"] = run_dir.name
         columns = _ask_schema_columns(compact_context)
-        unsupported_metric = _ask_missing_metric(question, columns)
+        has_forecast_ctx = bool((((compact_context.get("context") or {}).get("summary") or {}).get("forecast") or {}).get("available"))
+        unsupported_metric = _ask_missing_metric(question, columns, has_forecast=has_forecast_ctx)
         if unsupported_metric:
             return {
                 "answer": _ask_out_of_schema_answer(unsupported_metric, columns),
@@ -4508,7 +4620,8 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             query_schema = compact_context.get("query_schema", {})
             categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
             query_required = _ask_requires_dynamic_sql(question, columns, categorical_samples, evidence)
-            unsupported_metric = _ask_missing_metric(question, columns)
+            has_forecast_ctx = bool((((compact_context.get("context") or {}).get("summary") or {}).get("forecast") or {}).get("available"))
+            unsupported_metric = _ask_missing_metric(question, columns, has_forecast=has_forecast_ctx)
             if unsupported_metric:
                 answer = _ask_out_of_schema_answer(unsupported_metric, columns)
                 return {

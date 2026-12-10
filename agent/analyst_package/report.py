@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .context import PackageContext
-from .engine import entity_label, fmt_num, label
+from .engine import entity_label, fmt_num, fmt_p, label
 from .presentation_format import source_currency_text
 from ..report_styling import build_executive_presentation, clean_display, protect_headings
 
@@ -71,8 +71,14 @@ def _headline(ctx: PackageContext) -> str:
     entity_col = getattr(f, "entity", None)
     metric_name_lower = str(metric_col or "").lower()
     is_commerce_metric = not metric_col or any(tok in metric_name_lower for tok in ("revenue", "sales", "gmv", "turnover"))
-    metric_phrase = primary_label if primary_revenue is not None else ("revenue" if is_commerce_metric else label(metric_col).lower())
-    order_phrase = str(canonical_orders.get("label") or (entity_label(order_col) if order_col else "orders")).lower()
+    if canonical_revenue.get("value") is not None:
+        raw_lbl = str(canonical_revenue.get("label") or (label(f.metric) if f.metric else "Primary Metric"))
+        metric_phrase = label(f.metric) if (raw_lbl in {"Primary Metric", "primary metric"} and f.metric) else raw_lbl
+    elif is_commerce_metric:
+        metric_phrase = "revenue"
+    else:
+        metric_phrase = label(metric_col).lower()
+    order_phrase = str(canonical_orders.get("label") or (entity_label(order_col) if order_col else "records")).lower()
     entity_phrase = "customers" if "customer" in str(canonical_customers.get("source_column") or "").casefold() else (
         entity_label(entity_col).lower() if entity_col else "entities"
     )
@@ -120,6 +126,16 @@ def _headline(ctx: PackageContext) -> str:
         if "partial" in series and bool(series["partial"].iloc[-1]):
             result += f" The incomplete trailing period ({series.index[-1]}) is excluded from the main trend."
     return result
+
+
+def _impact_field_label(ctx: PackageContext) -> str:
+    """Use domain-appropriate impact label instead of forcing Financial Impact on clinical/survey data."""
+    domain_text = str(getattr(ctx, "domain", "") or "").casefold()
+    metric_text = str(getattr(getattr(ctx.analysis, "fields", None), "metric", "") or "").casefold()
+    finance_tokens = ("revenue", "sales", "gmv", "mrr", "arr", "profit", "margin", "cost", "price", "salary", "income", "spend", "budget", "payment", "amount", "fee")
+    if ctx.currency or any(tok in domain_text or tok in metric_text for tok in finance_tokens) or domain_text in {"ecommerce", "retail", "olist", "saas", "finance", "supply_chain"}:
+        return "Financial Impact"
+    return "Operational Impact"
 
 
 def _executive_decisions(ctx: PackageContext) -> list[dict[str, Any]]:
@@ -238,6 +254,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     story.append(callout)
     story.append(Spacer(1, 8))
 
+    impact_label = _impact_field_label(ctx)
     # Grounded Strategic Insights Section with Bulleted Bold Lead-Ins
     if ctx.strategic_insights:
         story.append(Paragraph("Key Strategic Insights & Recommendations", H2))
@@ -251,7 +268,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
             fields = [
                 Paragraph(f"<b>• Headline:</b> {headline}", B),
                 Paragraph(f"<b>• Observation:</b> {obs}", B),
-                Paragraph(f"<b>• Financial Impact:</b> {impact}", B),
+                Paragraph(f"<b>• {impact_label}:</b> {impact}", B),
                 Paragraph(f"<b>• Actionable Recommendation:</b> {action}", B),
                 Paragraph(f"<b>• Statistical Proof:</b> {proof}", SM),
                 Spacer(1, 6)
@@ -335,6 +352,37 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
                 ])
             story.append(table(prows, [W * 0.43, W * 0.22, W * 0.16, W * 0.19]))
             story.append(Spacer(1, 6))
+
+    ht_items = (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []
+    if ht_items:
+        story.append(Paragraph("Statistical Hypothesis Tests (FDR-Adjusted)", H2))
+        hrows = [["Dimension", "Test", "Adj p (FDR)", "Effect Size"]]
+        for ht in ht_items[:8]:
+            es_txt = f"{float(ht['effect_size']):.3f} ({ht.get('effect_size_name', '')})" if isinstance(ht.get("effect_size"), (int, float)) else "n/a"
+            hrows.append([str(ht.get("dimension") or ""), str(ht.get("test") or ""), fmt_p(ht.get("p_value_adjusted", ht.get("p_value"))), es_txt])
+        story.append(table(hrows, [W * 0.25, W * 0.30, W * 0.17, W * 0.28]))
+        story.append(Spacer(1, 6))
+
+    for drv_title, drv in (("Outcome Drivers (Feature Importance)", getattr(a, "target_drivers", None)),
+                           ("Primary Metric Drivers (Feature Importance)", getattr(a, "feature_importance", None))):
+        if isinstance(drv, dict) and drv.get("available") and drv.get("features"):
+            story.append(Paragraph(f"{esc(drv_title)}: {esc(label(str(drv.get('metric') or '')))}", H2))
+            drows = [["Feature", "Importance", "Method"]] + [
+                [str(feat.get("feature") or ""), f"{float(feat.get('importance') or 0):.4f}", str(feat.get("method") or "")]
+                for feat in (drv.get("features") or [])[:6]
+            ]
+            story.append(table(drows, [W * 0.42, W * 0.20, W * 0.38]))
+            story.append(Spacer(1, 6))
+
+    fc_block = getattr(a, "forecast", None) or {}
+    if fc_block.get("available") and fc_block.get("forecast"):
+        story.append(Paragraph("Short-Horizon Time-Series Forecast", H2))
+        frows = [["Period", "Forecast", "95% CI Lower", "95% CI Upper"]] + [
+            [str(pt["period"]), fmt_num(pt["value"]), fmt_num(pt["ci_lower"]), fmt_num(pt["ci_upper"])]
+            for pt in fc_block["forecast"]
+        ]
+        story.append(table(frows, [W * 0.25, W * 0.25, W * 0.25, W * 0.25]))
+        story.append(Spacer(1, 6))
 
     shown = [c for c in charts if c in set(ctx.chart_files) and (run_dir / c).is_file()]
     if shown:
@@ -453,16 +501,58 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             )
         lines.append("")
 
+    impact_label = _impact_field_label(ctx)
     lines.append(_sec("What we found"))
     for insight in ctx.strategic_insights:
         lines.extend([
             f"### {insight.get('executive_headline') or 'Executive Finding'}",
             f"**Observation:** {insight.get('observation') or ''}",
-            f"**Financial Impact:** {insight.get('financial_impact') or ''}",
+            f"**{impact_label}:** {insight.get('financial_impact') or ''}",
             f"**Actionable Recommendation:** {insight.get('actionable_recommendation') or ''}",
             f"**Statistical Proof:** {insight.get('statistical_proof') or 'Deterministic metric'}",
             "",
         ])
+
+    ht_items = (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []
+    if ht_items:
+        lines.extend([
+            "### Statistical Hypothesis Tests (FDR-Adjusted)",
+            "| Dimension | Target | Test | Statistic | Raw p | Adj p (FDR) | Effect Size |",
+            "| --- | --- | --- | ---: | ---: | ---: | --- |",
+        ])
+        for ht in ht_items[:10]:
+            es_val = f"{float(ht['effect_size']):.3f} ({ht.get('effect_size_name', '')})" if isinstance(ht.get("effect_size"), (int, float)) else "n/a"
+            adj_p = ht.get("p_value_adjusted", ht.get("p_value"))
+            lines.append(
+                f"| {ht.get('dimension', '')} | {ht.get('metric', '')} | {ht.get('test', '')} | "
+                f"{float(ht.get('statistic') or 0):.2f} | {fmt_p(ht.get('p_value'))} | {fmt_p(adj_p)} | {es_val} |"
+            )
+        lines.append("")
+
+    for heading, drv in (("Outcome Drivers (ML Permutation Importance)", getattr(a, "target_drivers", None)),
+                         ("Primary Metric Drivers (ML Permutation Importance)", getattr(a, "feature_importance", None))):
+        if isinstance(drv, dict) and drv.get("available") and drv.get("features"):
+            val_m = drv.get("validation") or {}
+            metrics_str = ", ".join(f"{k}={v}" for k, v in val_m.items() if v is not None)
+            lines.append(f"### {heading}: {label(str(drv.get('metric') or ''))}")
+            if metrics_str:
+                lines.append(f"Validation ({drv.get('task_type', 'model')}): {metrics_str}.")
+            lines.extend(["| Feature | Importance | Method |", "| --- | ---: | --- |"])
+            for feat in (drv.get("features") or [])[:8]:
+                lines.append(f"| {feat.get('feature', '')} | {float(feat.get('importance') or 0):.4f} | {feat.get('method', '')} |")
+            lines.append("")
+
+    fc = getattr(a, "forecast", None) or {}
+    if fc.get("available") and fc.get("forecast"):
+        lines.append("### Short-Horizon Time-Series Forecast")
+        val_fc = fc.get("validation") or {}
+        if val_fc:
+            mape_str = f"{val_fc['mape'] * 100:.1f}%" if isinstance(val_fc.get("mape"), (int, float)) else "n/a"
+            lines.append(f"Method: {fc.get('method', 'Time-series')} | Holdout ({val_fc.get('holdout_periods', 0)} periods) RMSE={val_fc.get('rmse')}, MAPE={mape_str}.")
+        lines.extend(["| Period | Forecast | 95% CI Lower | 95% CI Upper |", "| --- | ---: | ---: | ---: |"])
+        for pt in fc["forecast"]:
+            lines.append(f"| {pt['period']} | {fmt_num(pt['value'])} | {fmt_num(pt['ci_lower'])} | {fmt_num(pt['ci_upper'])} |")
+        lines.append("")
 
     # Top-3 Executive Decision Synthesizer
     decisions = _executive_decisions(ctx)
@@ -556,7 +646,7 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         docx_lines.extend([
             f"### {insight.get('executive_headline') or 'Executive Finding'}",
             f"**Observation:** {insight.get('observation') or ''}",
-            f"**Financial Impact:** {insight.get('financial_impact') or ''}",
+            f"**{impact_label}:** {insight.get('financial_impact') or ''}",
             f"**Actionable Recommendation:** {insight.get('actionable_recommendation') or ''}",
             f"**Statistical Proof:** {insight.get('statistical_proof') or 'Deterministic metric'}",
         ])

@@ -1249,9 +1249,11 @@ export default function App() {
           value: Number(segChart.values[idx] || 0),
         })).sort((a, b) => b.value - a.value).slice(0, 10);
         const total = segChart.total_value > 0 ? segChart.total_value : rows.reduce((s, r) => s + Math.max(0, r.value), 0);
+        const primaryKpiMeta = dashboardPayload.kpis?.find((item) => item.key === "primary_metric") || dashboardPayload.kpis?.[0];
+        const isMeanAgg = primaryKpiMeta?.aggregation === "mean";
         return rows.map((row) => ({
           ...row,
-          share: total > 0 ? (row.value / total) * 100 : 0,
+          share: !isMeanAgg && total > 0 ? (row.value / total) * 100 : 0,
           dimension: dimLabel,
           total,
           metricLabel: primaryMetricLabel,
@@ -2702,6 +2704,9 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
         ? metricValue(rowsForChart(chart.dimension), chart.metric_key || primaryMetric?.metric_key, primaryMetric?.aggregation)
         : chart.total_value;
       const dimension = payload.filters.dimensions.find((item) => item.key === chart.dimension)?.label || prettify(chart.dimension);
+      if (primaryMetric?.aggregation === "mean") {
+        return values.length ? `${values[0].label} leads ${metricLabel} by ${dimension}` : `${metricLabel} by ${dimension}`;
+      }
       const share = total ? (values[0]?.value || 0) / total * 100 : 0;
       return values.length ? `${values[0].label} contributes ${share.toFixed(1)}% of ${metricLabel} by ${dimension}` : `${metricLabel} by ${dimension}`;
     }

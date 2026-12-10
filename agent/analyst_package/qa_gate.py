@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 import pandas as pd
+from agent.semantic_profile import is_order_eligibility_applicable
 from ..excel_warnings import suppress_openpyxl_extension_warnings
 from .engine import as_jsonable
 from .quality import ISSUE_REGISTER_COLUMNS
@@ -228,9 +229,11 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                     period_rows = (registry.get("periods") or {}).get("values") or []
                     if period_rows:
                         period_sum = sum(float(p["value"]) for p in period_rows if p.get("value") is not None)
-                        if not _same_number(period_sum, expected_value, tolerance=max(1.0, abs(expected_value) * 0.005)):
+                        undated_val = float((registry.get("periods") or {}).get("undated_value") or 0.0)
+                        reconciled_period_total = period_sum + undated_val
+                        if not _same_number(reconciled_period_total, expected_value, tolerance=max(1.0, abs(expected_value) * 0.005)):
                             issues.append(
-                                f"metrics_registry periods sum ({period_sum:,.2f}) disagrees with canonical_revenue ({expected_value:,.2f})."
+                                f"metrics_registry periods sum ({period_sum:,.2f} + undated {undated_val:,.2f}) disagrees with canonical_revenue ({expected_value:,.2f})."
                             )
             else:
                 item = payload.get("metadata") or {}
@@ -577,19 +580,23 @@ def _compare_registry_sections(name: str, expected: dict[str, Any], actual: dict
 def _check_dashboard_registry_artifacts(payload: dict[str, Any], registry: dict[str, Any], issues: list[str]) -> None:
     country = registry.get("country_shares") or {}
     dimension = re.sub(r"[^a-zA-Z0-9]+", "_", str(country.get("dimension") or "")).strip("_").lower()
+    primary = registry.get("canonical_revenue") or {}
+    agg_mode = str(primary.get("aggregation") or "sum").casefold()
     if dimension:
         chart = next((item for item in payload.get("charts", []) if item.get("dimension") == dimension), None)
         if country.get("values") and chart is None:
             issues.append(f"dashboard_payload.json: canonical {country.get('dimension')} chart is missing.")
-        elif chart is not None:
+        elif chart is not None and agg_mode != "mean" and country.get("values"):
             values = dict(zip(chart.get("labels") or [], chart.get("values") or []))
             for item in (country.get("values") or [])[:10]:
                 if item.get("label") not in values or not _same_number(values[item["label"]], item.get("value")):
                     issues.append(f"dashboard_payload.json: country chart disagrees for {item.get('label')}.")
                     break
-            primary = registry.get("canonical_revenue") or {}
             if not _same_number(chart.get("total_value"), primary.get("value")):
                 issues.append("dashboard_payload.json: country chart denominator differs from canonical revenue.")
+        elif chart is not None and agg_mode == "mean" and primary.get("value") is not None:
+            if not _same_number(chart.get("total_value"), primary.get("value")):
+                issues.append("dashboard_payload.json: country chart overall mean disagrees with canonical metric mean.")
 
     expected_periods = (registry.get("periods") or {}).get("values") or []
     trend = next((item for item in payload.get("charts", []) if item.get("key") == "metric_trend"), None)
@@ -761,6 +768,10 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
     if metric_col and metric_col in fact_table.columns:
         source_path = getattr(context, "data_source_path", None)
         is_sampled = bool(getattr(getattr(context, "analysis", None), "sampled", False))
+        domain = str(
+            getattr(context, "domain", "")
+            or ((getattr(context, "audit", {}) or {}).get("semantic_profile") or {}).get("domain", "")
+        )
         used_duckdb = False
         if is_sampled and source_path and Path(source_path).is_file():
             try:
@@ -777,7 +788,11 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                 dcon = duckdb.connect(database=":memory:", config=duckdb_connection_config())
                 try:
                     cols_info = {str(r[0]) for r in dcon.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()}
-                    status_col = next((c for c in cols_info if re.sub(r"[^a-z0-9]", "", c.casefold()) in {"orderstatus", "status"}), None)
+                    elig_applicable = is_order_eligibility_applicable(list(cols_info), domain)
+                    status_col = (
+                        next((c for c in cols_info if re.sub(r"[^a-z0-9]", "", c.casefold()) in {"orderstatus", "orderstate", "status"}), None)
+                        if elig_applicable else None
+                    )
                     where_elig = (
                         f"COALESCE(NULLIF(LOWER(TRIM(CAST({qi(status_col)} AS VARCHAR))), ''), 'unknown') NOT IN ('canceled', 'cancelled', 'unavailable')"
                         if status_col else "TRUE"
@@ -799,7 +814,8 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                             used_duckdb = True
                 finally:
                     dcon.close()
-            except Exception:
+            except Exception as exc:
+                issues.append(f"Full-table DuckDB metric reconciliation failed ({type(exc).__name__}: {exc}).")
                 used_duckdb = False
         if not used_duckdb:
             # Compute full table metric based on aggregation
@@ -894,7 +910,15 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                 dcon = duckdb.connect(database=":memory:", config=duckdb_connection_config())
                 try:
                     cols_info = {str(r[0]) for r in dcon.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()}
-                    status_col = next((c for c in cols_info if re.sub(r"[^a-z0-9]", "", c.casefold()) in {"orderstatus", "status"}), None)
+                    domain = str(
+                        getattr(context, "domain", "")
+                        or ((getattr(context, "audit", {}) or {}).get("semantic_profile") or {}).get("domain", "")
+                    )
+                    elig_applicable = is_order_eligibility_applicable(list(cols_info), domain)
+                    status_col = (
+                        next((c for c in cols_info if re.sub(r"[^a-z0-9]", "", c.casefold()) in {"orderstatus", "orderstate", "status"}), None)
+                        if elig_applicable else None
+                    )
                     where_elig = (
                         f"COALESCE(NULLIF(LOWER(TRIM(CAST({qi(status_col)} AS VARCHAR))), ''), 'unknown') NOT IN ('canceled', 'cancelled', 'unavailable')"
                         if status_col else "TRUE"
@@ -908,7 +932,8 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                             total_rows = int(cnt_row[1] or 0)
                 finally:
                     dcon.close()
-            except Exception:
+            except Exception as exc:
+                issues.append(f"Full-table DuckDB count reconciliation failed ({type(exc).__name__}: {exc}).")
                 distinct_orders = None
         if distinct_orders is None or total_rows is None:
             distinct_orders = fact_table[order_col].nunique()

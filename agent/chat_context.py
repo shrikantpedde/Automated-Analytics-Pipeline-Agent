@@ -380,11 +380,11 @@ def execute_read_only_analytical_query(
         connection = duckdb.connect(database=str(database_path))
         connection_holder.append(connection)
         check_deadline("session startup")
-        connection.execute("SET threads=4")
-        connection.execute("SET memory_limit='2GB'")
         spill_directory = Path(temp_root.name) / "spill"
         spill_directory.mkdir(parents=True, exist_ok=True)
-        connection.execute(f"SET temp_directory={_ql(spill_directory.as_posix())}")
+        duck_cfg = duckdb_connection_config(temp_directory=spill_directory)
+        connection.execute(f"SET memory_limit={_ql(duck_cfg['memory_limit'])}")
+        connection.execute(f"SET temp_directory={_ql(duck_cfg['temp_directory'])}")
         folded_schema_lookup = {name.casefold(): item for name, item in schemas_by_name.items()}
         schema_lookup = {
             name.casefold(): (
@@ -434,12 +434,12 @@ def execute_read_only_analytical_query(
             )
             check_deadline("table snapshot setup")
         connection.execute("SET enable_external_access=false")
-        connection.execute("SET memory_limit='2GB'")
-        connection.execute("SET threads=4")
+        connection.execute(f"SET memory_limit={_ql(duck_cfg['memory_limit'])}")
         connection.execute("SET lock_configuration=true")
         check_deadline("session setup")
+        capped_limit = max(1, min(int(row_limit), 500))
         cursor = connection.execute(
-            f"SELECT * FROM ({statement}) AS _ask_result LIMIT {max(1, min(int(row_limit), 50))}"
+            f"SELECT * FROM ({statement}) AS _ask_result LIMIT {capped_limit}"
         )
         check_deadline("query execution")
         columns = [str(column[0]) for column in cursor.description or []]
@@ -463,7 +463,7 @@ def execute_read_only_analytical_query(
         return {
             "columns": columns,
             "rows": rows,
-            "truncated": len(rows) >= min(max(1, int(row_limit)), 50),
+            "truncated": len(rows) >= capped_limit,
         }
     except duckdb.Error as exc:
         if timed_out.is_set() or time.monotonic() >= deadline:
@@ -573,6 +573,7 @@ def missing_schema_capability(
     columns: list[dict[str, Any]],
     *,
     table_schemas: list[dict[str, Any]] | None = None,
+    has_forecast: bool = False,
 ) -> str | None:
     """Return the semantic input missing for a requested analysis, if any."""
     folded = str(question or "").casefold()
@@ -606,7 +607,9 @@ def missing_schema_capability(
         if "_" in identifier and normalized_identifier and normalized_identifier not in known_identifiers:
             return identifier.strip()
     if re.search(r"\b(forecast|forecasting|predict|prediction|project(?:ion)?)\b", folded):
-        return "a verified forecasting model or future observed data"
+        beyond_horizon = bool(re.search(r"\b(beyond\s+the\s+observed|next\s+year|long[-\s]*term|20\d{2})\b", folded))
+        if not has_forecast or beyond_horizon:
+            return "a verified forecasting model or future observed data"
     if re.search(r"\b(sentiment|sentiment\s+score|polarity)\b", folded) and not any(
         re.search(r"\b(sentiment|polarity|review\s+text|feedback\s+text)\b", name)
         for name in names
@@ -1914,12 +1917,33 @@ def plan_deterministic_analytical_sql(
 
     query_schema = compact_context.get("query_schema") if isinstance(compact_context, dict) else None
     table_schemas = query_schema.get("tables") if isinstance(query_schema, dict) else None
-    missing = missing_schema_capability(q_clean, columns, table_schemas=table_schemas)
+    summary_ctx = ((compact_context.get("context") or {}).get("summary") or compact_context.get("summary") or {}) if isinstance(compact_context, dict) else {}
+    forecast_artifact = summary_ctx.get("forecast") if isinstance(summary_ctx, dict) else None
+    has_forecast = bool(isinstance(forecast_artifact, dict) and forecast_artifact.get("available") and forecast_artifact.get("forecast"))
+    missing = missing_schema_capability(q_clean, columns, table_schemas=table_schemas, has_forecast=has_forecast)
     if missing:
         return {
             "intent": "schema_refusal",
             "refusal": f"The active dataset is missing {missing}, so I cannot compute this request.",
             "missing": missing,
+        }
+    if has_forecast and re.search(r"\b(forecast|forecasting|predict|prediction|project(?:ion)?)\b", q_lower):
+        pts = forecast_artifact.get("forecast") or []
+        val_fc = forecast_artifact.get("validation") or {}
+        pts_text = "; ".join(
+            f"{pt.get('period')}: {float(pt.get('value') or 0):,.2f} (95% CI {float(pt.get('ci_lower') or 0):,.2f}–{float(pt.get('ci_upper') or 0):,.2f})"
+            for pt in pts
+        )
+        val_text = (
+            f" Holdout validation ({val_fc.get('holdout_periods', 0)} periods): RMSE={val_fc.get('rmse')}, MAPE={float(val_fc['mape']) * 100:.1f}%."
+            if isinstance(val_fc.get("mape"), (int, float))
+            else ""
+        )
+        return {
+            "intent": "forecast_summary",
+            "artifact_answer": f"Deterministic short-horizon {forecast_artifact.get('method', 'time-series')} forecast ({forecast_artifact.get('grain', 'M')}): {pts_text}.{val_text}",
+            "forecast": forecast_artifact,
+            "sql": None,
         }
     if has_unmapped_requested_concepts(q_clean, columns, table_schemas=table_schemas):
         return None
@@ -4271,13 +4295,37 @@ def build_compact_dataset_context(
                     msg = str(item or "").strip()
                 if msg:
                     clean_insights.append(msg[:180])
-        summary_context = {
+        summary_context: dict[str, Any] = {
             "run_id": summary_data.get("run_id"),
             "rows_analyzed": summary_data.get("rows_analyzed", summary_data.get("rows_analysed")),
             "fact_table": summary_data.get("fact_table") or (summary_data.get("fields") or {}).get("fact_table"),
             "kpis": summary_kpis,
             "key_insights": clean_insights,
         }
+        fc_summary = summary_data.get("forecast")
+        if isinstance(fc_summary, dict) and fc_summary.get("available"):
+            summary_context["forecast"] = {
+                "available": True,
+                "method": fc_summary.get("method"),
+                "grain": fc_summary.get("grain"),
+                "horizon": fc_summary.get("horizon"),
+                "validation": fc_summary.get("validation"),
+                "forecast": list((fc_summary.get("forecast") or [])[:5]),
+            }
+        fi_summary = summary_data.get("target_drivers") if isinstance(summary_data.get("target_drivers"), dict) and (summary_data.get("target_drivers") or {}).get("available") else summary_data.get("feature_importance")
+        if isinstance(fi_summary, dict) and fi_summary.get("available"):
+            summary_context["feature_importance"] = {
+                "metric": fi_summary.get("metric"),
+                "task_type": fi_summary.get("task_type"),
+                "validation": fi_summary.get("validation"),
+                "features": [{"feature": x.get("feature"), "importance": x.get("importance")} for x in (fi_summary.get("features") or [])[:5]],
+            }
+        ht_summary = summary_data.get("hypothesis_tests")
+        if isinstance(ht_summary, dict) and ht_summary.get("available"):
+            summary_context["hypothesis_tests"] = [
+                {k: item.get(k) for k in ("test", "dimension", "metric", "p_value_adjusted", "effect_size", "effect_size_name", "significant") if item.get(k) is not None}
+                for item in (ht_summary.get("tests") or [])[:4]
+            ]
         schema_data = model_schema or {}
         relational_schema = {
             "model_name": schema_data.get("modelName") or schema_data.get("model_name"),

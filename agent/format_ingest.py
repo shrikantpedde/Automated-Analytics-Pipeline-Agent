@@ -145,11 +145,26 @@ def _is_excel_footer(row: Iterable[Any]) -> bool:
     return bool(_EXCEL_FOOTER.search(first))
 
 
-def csv_identifier_type_overrides(path: str | Path, delimiter: str) -> dict[str, str]:
+def csv_identifier_type_overrides(
+    path: str | Path,
+    delimiter: str,
+    encoding: str | None = None,
+) -> dict[str, str]:
     """Keep identifier-looking CSV headers as text so leading zeroes survive inference."""
     source = Path(path)
-    with source.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
-        headers = next(csv.reader(stream, delimiter=delimiter, quotechar='"'), [])
+    resolved_encoding = encoding or detect_file_encoding(source)
+    sample_lines: list[str] = []
+    with source.open("r", encoding=resolved_encoding, errors="replace", newline="") as stream:
+        for _ in range(30):
+            line = stream.readline()
+            if not line:
+                break
+            sample_lines.append(line)
+        header_offset = _find_csv_header_offset(sample_lines, delimiter)
+        headers: list[str] = []
+        if sample_lines:
+            tail = "".join(sample_lines[header_offset:])
+            headers = next(csv.reader(io.StringIO(tail, newline=""), delimiter=delimiter, quotechar='"'), [])
 
     overrides: dict[str, str] = {}
     preserved_tokens = {"zip", "postal", "postcode", "code", "account", "phone", "sku", "invoice"}
@@ -605,42 +620,159 @@ def _extract_zip_sources(path: Path, staging: Path) -> list[Path]:
     return extracted
 
 
-def detect_delimiter(path: Path, candidates: tuple[str, ...] = (",", ";", "\t", "|")) -> str:
-    """Pick the field delimiter of a UTF-8 text table by how consistently it splits rows.
+_CSV_BANNER_PREFIX = re.compile(
+    r"^(?:generated|exported|prepared|created|report|summary|confidential|notes?|title|as of)\b\s*[:\-–—]",
+    re.IGNORECASE,
+)
 
-    A hardcoded ``,`` turns every semicolon-separated export (the default of Excel in many
-    locales) into a single giant column, so nothing downstream can clean or analyse it.
-    Each candidate is scored on the first rows with the csv module (so quoted fields that
-    contain the delimiter are respected): it must yield 2+ fields, and the modal field count
-    must occur on at least half the records. This tolerates ragged rows without accepting a
-    one-column interpretation. Ties keep the order of ``candidates``; no signal means ``,``.
-    """
-    limit = 256_000
-    with path.open("r", encoding=detect_file_encoding(path), errors="strict", newline="") as handle:
-        sample = handle.read(limit)
-    if len(sample) >= limit and "\n" in sample:
-        sample = sample[: sample.rindex("\n")]  # drop a record cut in half by the read limit
 
-    best, best_score = ",", 0.0
-    for delimiter in candidates:
+def _looks_like_banner_line(raw_line: str) -> bool:
+    stripped = raw_line.strip()
+    if not stripped:
+        return True
+    if stripped.startswith(("# ", "##", "//", "--")):
+        return True
+    if stripped == "#":
+        return True
+    return bool(_CSV_BANNER_PREFIX.match(stripped))
+
+
+def _find_csv_header_offset(
+    raw_lines: list[str],
+    delimiter: str,
+    *,
+    max_skip: int = 25,
+) -> int:
+    """Identify the 0-based physical line index of the true header, skipping banner/metadata lines."""
+    if not raw_lines:
+        return 0
+    limit = min(max_skip, max(0, len(raw_lines) - 1))
+    first_nonempty = next((idx for idx, line in enumerate(raw_lines[: limit + 1]) if line.strip()), 0)
+
+    best_offset: int | None = None
+    best_score = -1.0
+    for start in range(first_nonempty, limit + 1):
+        line = raw_lines[start]
+        if not line.strip():
+            continue
+        tail = "".join(raw_lines[start : min(len(raw_lines), start + 120)])
         try:
-            rows = [r for r in csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter) if r][:300]
+            parsed = [
+                row
+                for row in csv.reader(io.StringIO(tail, newline=""), delimiter=delimiter)
+                if any(str(cell).strip() for cell in row)
+            ]
         except csv.Error:
             continue
-        if len(rows) < 1:
+        if not parsed:
+            continue
+        header = parsed[0]
+        if len(header) < 2:
+            continue
+        body_rows = parsed[1:60]
+        header_nonempty = sum(bool(str(cell).strip()) for cell in header)
+        body_nonempty = [sum(bool(str(cell).strip()) for cell in row) for row in body_rows]
+        if body_rows and header_nonempty < max(2, int(max(body_nonempty or [0]) * 0.5)):
+            continue
+        if _looks_like_banner_line(line) and (len(body_rows) > 0 and header_nonempty < 3):
+            continue
+        if body_rows:
+            consistency = sum(len(row) == len(header) for row in body_rows) / len(body_rows)
+            # If line 0 already forms a valid multi-column header with body rows, preserve start immediately
+            # so legitimate ragged CSVs do not accidentally skip row 0.
+            if start == first_nonempty and not _looks_like_banner_line(line) and consistency >= 0.5:
+                return start
+            if consistency < 0.5:
+                continue
+        else:
+            if _looks_like_banner_line(line):
+                continue
+            consistency = 0.5
+
+        nonempty_cells = [str(cell).strip() for cell in header if str(cell).strip()]
+        alpha_ratio = sum(any(ch.isalpha() for ch in cell) for cell in nonempty_cells) / max(1, len(nonempty_cells))
+        uniq_ratio = len({re.sub(r"\W+", "", cell.casefold()) for cell in nonempty_cells}) / max(1, len(nonempty_cells))
+        score = consistency * 0.65 + alpha_ratio * 0.25 + uniq_ratio * 0.10
+        if start == first_nonempty and not _looks_like_banner_line(line):
+            score += 0.15
+        if score > best_score:
+            best_score = score
+            best_offset = start
+
+    if best_offset is not None:
+        return best_offset
+
+    # Single-column or no consistent multi-column header: skip only unambiguous blank/# banner lines
+    for idx in range(first_nonempty, limit + 1):
+        line = raw_lines[idx]
+        if line.strip() and not _looks_like_banner_line(line):
+            return idx
+    return first_nonempty
+
+
+def _detect_csv_layout(
+    path: Path,
+    candidates: tuple[str, ...] = (",", ";", "\t", "|"),
+    *,
+    encoding: str | None = None,
+) -> tuple[str, int]:
+    """Return ``(delimiter, header_offset)`` tolerating leading banner/metadata rows."""
+    limit = 256_000
+    resolved_encoding = encoding or detect_file_encoding(path)
+    with path.open("r", encoding=resolved_encoding, errors="replace", newline="") as handle:
+        sample = handle.read(limit)
+    if len(sample) >= limit and "\n" in sample:
+        sample = sample[: sample.rindex("\n")]
+    raw_lines = sample.splitlines(keepends=True)
+
+    best_delim, best_offset, best_score = ",", 0, -1.0
+    for delimiter in candidates:
+        offset = _find_csv_header_offset(raw_lines, delimiter)
+        tail = "".join(raw_lines[offset:])
+        try:
+            rows = [
+                r
+                for r in csv.reader(io.StringIO(tail, newline=""), delimiter=delimiter)
+                if any(str(c).strip() for c in r)
+            ][:300]
+        except csv.Error:
+            continue
+        if not rows:
             continue
         counts: dict[int, int] = {}
         for row in rows:
             counts[len(row)] = counts.get(len(row), 0) + 1
         modal_fields, modal_rows = max(counts.items(), key=lambda item: (item[1], item[0]))
         consistency = modal_rows / len(rows)
-        if modal_fields >= 2 and consistency >= 0.5 and consistency > best_score:
-            best, best_score = delimiter, consistency
-    return best
+        if modal_fields >= 2 and consistency >= 0.5:
+            header_cells = [str(c).strip() for c in rows[0] if str(c).strip()]
+            alpha_ratio = sum(any(ch.isalpha() for ch in c) for c in header_cells) / max(1, len(header_cells))
+            score = (
+                consistency * 0.60
+                + (min(modal_fields, 12) / 12.0) * 0.25
+                + alpha_ratio * 0.20
+                - offset * 0.03
+            )
+            if score > best_score + 1e-9:
+                best_delim, best_offset, best_score = delimiter, offset, score
+
+    if best_score < 0.0:
+        best_offset = _find_csv_header_offset(raw_lines, best_delim)
+    return best_delim, best_offset
+
+
+def detect_delimiter(path: Path, candidates: tuple[str, ...] = (",", ";", "\t", "|")) -> str:
+    """Pick the field delimiter of a delimited text table by how consistently it splits rows.
+
+    Skips leading banner/metadata lines before scoring delimiters so exports with
+    comment or report-title preambles split cleanly on their true table delimiter.
+    """
+    delimiter, _offset = _detect_csv_layout(path, candidates=candidates)
+    return delimiter
 
 
 def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str, Any]]:
-    """Validate a delimited text file and repair only unescaped interior quotes.
+    """Validate a delimited text file, strip leading banners, and repair unescaped interior quotes.
 
     The input is streamed into UTF-8 staging. Ragged records are retained by
     padding short rows and assigning deterministic names to extra fields.
@@ -652,14 +784,19 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
         raise ValueError(f"CSV file {source.name} is empty (line 1: no header row).")
 
     encoding = detect_file_encoding(source)
-    delimiter = "\t" if source.suffix.casefold() == ".tsv" else detect_delimiter(source)
+    if source.suffix.casefold() == ".tsv":
+        delimiter, header_offset = _detect_csv_layout(source, candidates=("\t",), encoding=encoding)
+        delimiter = "\t"
+    else:
+        delimiter, header_offset = _detect_csv_layout(source, encoding=encoding)
     token = _staging_token(source)
-    if encoding.casefold().replace("_", "-") in {"utf-8", "utf-8-sig"}:
+    if header_offset == 0 and encoding.casefold().replace("_", "-") in {"utf-8", "utf-8-sig"}:
         try:
             fast_rows = 0
             fast_data_rows = 0
             fast_header: list[str] | None = None
             fast_ragged = False
+            fast_limit = 25_000 if source.stat().st_size > 25 * 1024 * 1024 else None
             with source.open("r", encoding=encoding, errors="strict", newline="") as fast_stream:
                 sample_head = fast_stream.read(128_000)
                 if sample_head:
@@ -679,11 +816,9 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
                     if len(row) != len(fast_header):
                         fast_ragged = True
                         break
+                    if fast_limit is not None and fast_data_rows >= fast_limit:
+                        break
             if fast_header is not None and not fast_ragged:
-                if encoding.casefold().replace("_", "-") == "utf-8-sig":
-                    # BOM-prefixed UTF-8 is natively handled by DuckDB/Python utf-8-sig,
-                    # but strip BOM on line 1 into repaired_path only if needed downstream.
-                    pass
                 return source, {
                     "encoding": encoding,
                     "delimiter": delimiter,
@@ -692,6 +827,7 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
                     "columns": len(fast_header),
                     "repaired_quotes": 0,
                     "ragged_rows_normalized": False,
+                    "skipped_banner_lines": 0,
                 }
         except (csv.Error, UnicodeDecodeError):
             pass
@@ -706,6 +842,8 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
     with source.open("r", encoding=encoding, errors="strict", newline="") as input_stream, \
             repaired_path.open("w", encoding="utf-8", newline="") as output_stream:
         for physical_line, line in enumerate(input_stream, start=1):
+            if physical_line <= header_offset:
+                continue
             inspected = line[:128_000]
             sample_chars += len(inspected)
             control_count += sum(
@@ -812,7 +950,7 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
                     writer.writerow([*row, *([""] * (maximum_width - len(row)))])
         repaired_path.unlink(missing_ok=True)
         repaired_path = normalized_path
-    elif encoding.casefold().replace("_", "-") in {"utf-8", "utf-8-sig"} and repaired_quotes == 0:
+    elif header_offset == 0 and encoding.casefold().replace("_", "-") in {"utf-8", "utf-8-sig"} and repaired_quotes == 0:
         repaired_path.unlink(missing_ok=True)
         repaired_path = source
 
@@ -824,6 +962,7 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
         "columns": maximum_width,
         "repaired_quotes": repaired_quotes,
         "ragged_rows_normalized": ragged_rows,
+        "skipped_banner_lines": header_offset,
     }
 
 
@@ -832,8 +971,8 @@ def _ensure_utf8_text(path: Path, staging: Path) -> Path:
 
     DuckDB's CSV reader is strict UTF-8 and raises InvalidInputException on cp1252 /
     latin-1 / UTF-16 files (e.g. Northwind's customers.csv). Files that are already valid
-    UTF-8 are used in place; anything else is streamed into a UTF-8 copy in ``staging``.
-    Line endings are preserved byte-for-byte (newline="").
+    UTF-8 without leading banner rows are used in place; anything else is streamed into
+    a UTF-8 copy in ``staging``. Line endings are preserved byte-for-byte (newline="").
     """
     target, report = preflight_csv(path, staging)
     source = Path(path)
@@ -843,6 +982,7 @@ def _ensure_utf8_text(path: Path, staging: Path) -> Path:
         and encoding not in {"utf-8", "utf-8-sig"}
         and not report.get("ragged_rows_normalized")
         and not report.get("repaired_quotes")
+        and not report.get("skipped_banner_lines")
     ):
         utf8_target = Path(staging) / f"{safe_name(source.stem)}_{_staging_token(source)}_utf8{source.suffix.lower()}"
         target.replace(utf8_target)

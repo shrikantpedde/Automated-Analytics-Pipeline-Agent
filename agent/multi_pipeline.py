@@ -34,7 +34,7 @@ from .excel_cache import (
     write_workbook_cache_manifest,
 )
 from .ingest import _configure_duckdb_pragmas
-from .semantic_profile import profile_dataset
+from .semantic_profile import is_order_eligibility_applicable, profile_dataset, resolve_semantic_contract
 from .verification import ExclusionImpact, MetricEvidence, verify_metric
 from .dataset_kpis import build_dataset_kpi_cards
 from .standardize import plan_value_standardization
@@ -375,6 +375,8 @@ def _generic_joined_dataset(
     metric_definition: dict[str, Any] | None = None,
     fact_quality: dict[str, Any] | None = None,
     applied_relationships: list[dict[str, Any]] | None = None,
+    preferred_metric: str | None = None,
+    preferred_agg: str = "sum",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Summarize the actual exported master join without loading it into Python memory."""
     names = [str(column.get("name", "")) for column in table_columns]
@@ -425,6 +427,14 @@ def _generic_joined_dataset(
         key=lambda column: next(index for index, word in enumerate(metric_priority) if word in str(column.get("name", "")).casefold()),
         default=None,
     )
+    if preferred_metric:
+        pref_norm = re.sub(r"[^a-z0-9]", "", str(preferred_metric).casefold())
+        matched = next(
+            (col for col in numeric_columns if re.sub(r"[^a-z0-9]", "", str(col.get("name", "")).casefold()) == pref_norm),
+            None,
+        )
+        if matched is not None:
+            metric = matched
 
     expressions = ["COUNT(*) AS joined_rows"]
     result_keys = ["joined_rows"]
@@ -435,8 +445,9 @@ def _generic_joined_dataset(
         expressions.append(f"COUNT(DISTINCT {qi(customer_column)}) AS distinct_customers")
         result_keys.append("distinct_customers")
     metric_name = str(metric.get("name")) if metric else None
+    agg_sql = "AVG" if str(preferred_agg or "sum").casefold() == "mean" else "SUM"
     if metric_name:
-        expressions.append(f"SUM(CAST({qi(metric_name)} AS DOUBLE)) AS metric_total")
+        expressions.append(f"{agg_sql}(CAST({qi(metric_name)} AS DOUBLE)) AS metric_total")
         result_keys.append("metric_total")
 
     result = con.execute(
@@ -554,6 +565,10 @@ def analyze_joined_business_metrics(
     con: duckdb.DuckDBPyConnection,
     table: str,
     columns: list[dict[str, str]],
+    *,
+    preferred_metric: str | None = None,
+    preferred_agg: str = "sum",
+    domain: str = "unknown",
 ) -> dict[str, Any]:
     """Calculate only metrics supported by fields in the final fact-grain join."""
     columns = [
@@ -591,11 +606,21 @@ def analyze_joined_business_metrics(
                 return match
         return None
 
-    revenue = pick(
-        numeric,
-        ("revenue", "gmv", "grosssales", "salesamount", "sales", "amount", "paymentvalue", "price", "total"),
-        exclude=("profit", "cost", "cogs", "expense", "freight", "shipping", "tax", "vat", "fee", "discount"),
-    )
+    revenue = None
+    if preferred_metric:
+        pref_norm = re.sub(r"[^a-z0-9]", "", str(preferred_metric).casefold())
+        revenue = next(
+            (item for item in numeric if normalized.get(str(item["name"])) == pref_norm),
+            None,
+        )
+    if revenue is None:
+        revenue = pick(
+            numeric,
+            ("revenue", "gmv", "grosssales", "salesamount", "sales", "amount", "paymentvalue", "price", "total"),
+            exclude=("profit", "cost", "cogs", "expense", "freight", "shipping", "tax", "vat", "fee", "discount"),
+        )
+    agg_fn = "AVG" if str(preferred_agg or "sum").casefold() == "mean" else "SUM"
+    agg_verb = "averages" if agg_fn == "AVG" else "totals"
     profit = pick(numeric, ("netprofit", "grossprofit", "operatingprofit", "profit"))
     cost = pick(
         numeric,
@@ -627,14 +652,15 @@ def analyze_joined_business_metrics(
         metric = qi(metric_name)
         row = query_one(
             "revenue summary",
-            f"SELECT SUM(CAST({metric} AS DOUBLE)), COUNT({metric}) FROM {qi(table)}",
+            f"SELECT {agg_fn}(CAST({metric} AS DOUBLE)), COUNT({metric}) FROM {qi(table)}",
         )
         if row:
             total = json_safe(row[0])
             kpis["joined_metric_total"] = total
             kpis["joined_metric_column"] = metric_name
+            kpis["joined_metric_agg"] = str(preferred_agg or "sum").casefold()
             if total is not None:
-                findings.append(f"{metric_name.replace('_', ' ').title()} totals {_display_number(total, 2)} across {int(row[1] or 0):,} non-null final-join rows.")
+                findings.append(f"{metric_name.replace('_', ' ').title()} {agg_verb} {_display_number(total, 2)} across {int(row[1] or 0):,} non-null final-join rows.")
 
     if revenue and (profit or cost):
         revenue_col = qi(str(revenue["name"]))
@@ -890,7 +916,14 @@ def analyze_joined_business_metrics(
                 ]
 
     if not findings:
-        findings.append("The final joined dataset did not contain enough typed metric, date, or category fields for the requested business measures; available fields and missingness are documented in the profile and data dictionary.")
+        if not numeric:
+            findings.append(
+                "Categorical dataset profile completed: descriptive group frequencies, completeness, and quality checks are summarized without fabricating numeric totals."
+            )
+        else:
+            findings.append(
+                f"Descriptive summary completed across {domain or 'general'} fields; non-commerce metrics and quality diagnostics are documented in the data dictionary and KPI summary."
+            )
     metric_availability = {
         "profit": {
             "available": profit is not None,
@@ -1008,6 +1041,13 @@ def register_sources(
             or re.search(r"\bfound\s+\d+\s+columns?\b", message) is not None
         )
 
+    def is_type_conversion_error(exc: Exception) -> bool:
+        message = str(exc).casefold()
+        return any(token in message for token in (
+            "conversion error", "could not convert", "invalid input",
+            "date/time", "timestamp", "try_cast", "cast",
+        ))
+
     for proposed_name, source_path, reader_kind, provenance in sources:
         name = proposed_name
         suffix = 2
@@ -1017,17 +1057,11 @@ def register_sources(
         used_names.add(name.casefold())
 
         raw_table = f"raw_{name}"
+        types_option = ""
         if reader_kind in {"csv", "tsv", "txt"}:
-            if reader_kind == "tsv":
-                delimiter_option = f", delim={ql(chr(9))}"
-            elif reader_kind == "csv":
-                # Sniff instead of forcing ',' so semicolon/pipe-separated exports split correctly.
-                delimiter_option = f", delim={ql(detect_delimiter(Path(source_path)))}"
-            else:
-                delimiter_option = ""
-            delimiter = chr(9) if reader_kind == "tsv" else detect_delimiter(Path(source_path)) if reader_kind == "csv" else ","
+            delimiter = chr(9) if reader_kind == "tsv" else detect_delimiter(Path(source_path)) if reader_kind in {"csv", "txt"} else ","
+            delimiter_option = f", delim={ql(delimiter)}" if reader_kind in {"csv", "tsv", "txt"} else ""
             type_overrides = csv_identifier_type_overrides(source_path, delimiter)
-            types_option = ""
             if type_overrides:
                 types_sql = "{" + ", ".join(f"{ql(name)}: {ql(dtype)}" for name, dtype in type_overrides.items()) + "}"
                 types_option = f", types={types_sql}"
@@ -1059,19 +1093,28 @@ def register_sources(
         except Exception as first_error:
             if reader_kind not in {"csv", "tsv", "txt"}:
                 raise
-            if not is_column_count_error(first_error):
+            if not is_column_count_error(first_error) and not is_type_conversion_error(first_error):
                 raise ValueError(
                     f"Could not parse {Path(source_path).name} after CSV preflight: "
                     f"{type(first_error).__name__}: {first_error}"
                 ) from first_error
-            fallback_source = source_query.replace("parallel=true", "parallel=false").replace("null_padding=false", "null_padding=true")
+            fallback_source = source_query
+            if types_option:
+                fallback_source = fallback_source.replace(types_option, "")
+            fallback_source = fallback_source.replace("parallel=true", "parallel=false").replace("null_padding=false", "null_padding=true")
+            if is_type_conversion_error(first_error):
+                fallback_source = fallback_source.replace("ignore_errors=false)", "all_varchar=true, ignore_errors=false)")
             try:
                 con.execute(create_source.replace(source_query, fallback_source))
             except Exception as padded_error:
-                raise ValueError(
-                    f"Could not preserve every row in {Path(source_path).name} after CSV preflight: "
-                    f"{type(padded_error).__name__}: {padded_error}"
-                ) from padded_error
+                if "all_varchar=true" not in fallback_source and is_type_conversion_error(padded_error):
+                    varchar_source = fallback_source.replace("ignore_errors=false)", "all_varchar=true, ignore_errors=false)")
+                    con.execute(create_source.replace(source_query, varchar_source))
+                else:
+                    raise ValueError(
+                        f"Could not preserve every row in {Path(source_path).name} after CSV preflight: "
+                        f"{type(padded_error).__name__}: {padded_error}"
+                    ) from padded_error
         registry[name] = raw_table
         metadata = dict(provenance or {})
         cache_key = metadata.pop("_excel_cache_sha256", None)
@@ -1369,18 +1412,106 @@ def _correlation_identifier_column(name: str) -> bool:
     return bool(words & {"id", "key", "invoice", "invoiceno", "invoice_number", "customer", "account", "port", "protocol", "status"})
 
 
+_SENTINEL_NULL_LITERALS = (
+    "'n/a'", "'(n/a)'", "'n.a.'", "'null'", "'none'", "'nil'",
+    "'nan'", "'#n/a'", "'#value!'", "'#ref!'", "'#div/0!'",
+    "'-'", "'--'", "'---'", "'?'", "'tbd'", "'not available'", "'missing'",
+)
+
+
+def _clean_sentinel_text_sql(source_col: str, *, include_symbolic: bool = True) -> str:
+    """Normalize blank and sentinel null strings (N/A, (N/A), --, ?, null) to SQL NULL."""
+    trimmed = f"NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '')"
+    if not include_symbolic:
+        return trimmed
+    literals = ", ".join(_SENTINEL_NULL_LITERALS)
+    return f"CASE WHEN LOWER({trimmed}) IN ({literals}) THEN NULL ELSE {trimmed} END"
+
+
+_STRICT_NUMERIC_TEXT_REGEX = (
+    r"^\(?\s*[+-]?\s*(?:R\$|US\$|CA\$|AU\$|[$€£¥₹]|USD|EUR|GBP|BRL|CAD|AUD|INR)?\s*"
+    r"\(?\s*[+-]?\s*(?:[0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?"
+    r"(?:[eE][+-]?[0-9]+)?\s*\)?(?:\s*(?:%|USD|EUR|GBP|BRL|CAD|AUD|INR|[$€£¥₹]))?$"
+)
+
+
 def _numeric_text_candidate(name: str) -> bool:
-    if key_like(name) or classify_column_role(name) in {"free_text", "geographic_identifier", "lifecycle_status"}:
+    if key_like(name) or classify_column_role(name) in {"free_text", "geographic_identifier", "lifecycle_status", "internal_metadata"}:
         return False
     words = _semantic_words(name)
     measure_tokens = (
         "revenue", "sales", "gmv", "amount", "price", "cost", "profit",
         "value", "freight", "fee", "tax", "discount", "quantity", "qty",
         "count", "weight", "distance", "duration", "age", "salary", "income",
-        "margin", "rate", "percent", "score", "balance", "total", "latitude",
-        "longitude", "installment", "units", "volume",
+        "comp", "compensation", "pay", "wage", "margin", "rate", "percent",
+        "pct", "ratio", "score", "balance", "total", "installment", "units",
+        "volume", "mrr", "arr", "seats", "headcount", "tenure", "usage",
+        "budget", "spend", "quota", "temp", "temperature", "humidity",
+        "pressure", "bpm", "bmi", "glucose", "cholesterol", "hours", "days",
+        "latitude", "longitude", "lat", "lon", "lng",
     )
     return any(token in words for token in measure_tokens)
+
+
+def _numeric_text_content_ratio(con: duckdb.DuckDBPyConnection, table: str, col: str) -> tuple[int, float, bool]:
+    """Return (nonempty_non_sentinel_count, strict_numeric_ratio, has_leading_zero_codes)."""
+    ref = qi(col)
+    text = _clean_sentinel_text_sql(ref, include_symbolic=True)
+    nonempty, matched, leading_zero = con.execute(
+        f"SELECT COUNT(*) FILTER (WHERE {text} IS NOT NULL), "
+        f"COUNT(*) FILTER (WHERE {text} IS NOT NULL AND regexp_matches({text}, {ql(_STRICT_NUMERIC_TEXT_REGEX)})), "
+        f"COUNT(*) FILTER (WHERE {text} IS NOT NULL AND regexp_matches({text}, '^0[0-9]{{2,}}$')) "
+        f"FROM {qi(table)}"
+    ).fetchone()
+    nonempty_i, matched_i, lz_i = int(nonempty or 0), int(matched or 0), int(leading_zero or 0)
+    has_leading_zero_codes = bool(nonempty_i and lz_i / nonempty_i > 0.05)
+    return nonempty_i, (matched_i / nonempty_i if nonempty_i else 0.0), has_leading_zero_codes
+
+
+def _extract_raw_currency_hint(con: duckdb.DuckDBPyConnection, table: str, col: str) -> dict[str, str] | None:
+    """Capture explicit currency symbol/ISO markers from raw text before symbol stripping."""
+    ref = qi(col)
+    row = con.execute(
+        f"SELECT "
+        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), 'R$')), "
+        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), '€') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])EUR([^A-Z]|$)')), "
+        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), '£') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])GBP([^A-Z]|$)')), "
+        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), '₹') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])INR([^A-Z]|$)')), "
+        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), '¥') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])JPY([^A-Z]|$)')), "
+        f"COUNT(*) FILTER (WHERE (contains(CAST({ref} AS VARCHAR), '$') AND NOT contains(CAST({ref} AS VARCHAR), 'R$')) OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])USD([^A-Z]|$)')) "
+        f"FROM {qi(table)}"
+    ).fetchone()
+    candidates = [
+        (int(row[0] or 0), "BRL", "R$"),
+        (int(row[1] or 0), "EUR", "€"),
+        (int(row[2] or 0), "GBP", "£"),
+        (int(row[3] or 0), "INR", "₹"),
+        (int(row[4] or 0), "JPY", "¥"),
+        (int(row[5] or 0), "USD", "$"),
+    ]
+    best = max(candidates, key=lambda item: item[0])
+    if best[0] > 0:
+        return {"code": best[1], "symbol": best[2], "count": str(best[0])}
+    return None
+
+
+def _date_content_candidate(con: duckdb.DuckDBPyConnection, table: str, col: str) -> bool:
+    """Detect whether an arbitrarily-named VARCHAR column predominantly holds calendar dates."""
+    if key_like(col) or classify_column_role(col) in {"free_text", "geographic_identifier", "geolocation_coordinate", "lifecycle_status", "internal_metadata", "metric"}:
+        return False
+    ref = qi(col)
+    text = _clean_sentinel_text_sql(ref, include_symbolic=True)
+    # Require explicit date punctuation (-, /, .) or alphabetic month tokens + length >= 6 so plain numbers/years aren't mistaken.
+    nonempty, date_shaped = con.execute(
+        f"SELECT COUNT(*) FILTER (WHERE {text} IS NOT NULL), "
+        f"COUNT(*) FILTER (WHERE {text} IS NOT NULL AND length({text}) >= 6 AND ("
+        f"regexp_matches({text}, '^[0-9]{{4}}[-/][0-9]{{1,2}}[-/][0-9]{{1,2}}') OR "
+        f"regexp_matches({text}, '^[0-9]{{1,2}}[-/.][0-9]{{1,2}}[-/.][0-9]{{2,4}}') OR "
+        f"regexp_matches({text}, '(?i)\\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\b.*[0-9]{{4}}'))) "
+        f"FROM (SELECT {ref} FROM {qi(table)} WHERE {ref} IS NOT NULL LIMIT 500) s"
+    ).fetchone()
+    nonempty_i, date_i = int(nonempty or 0), int(date_shaped or 0)
+    return bool(nonempty_i >= 2 and (date_i / nonempty_i) >= 0.80)
 
 
 def _semantic_words(name: str) -> set[str]:
@@ -1411,8 +1542,13 @@ def _digit_content_ratio(con: duckdb.DuckDBPyConnection, table: str, col: str) -
 
 def _numeric_text_expression(source_col: str) -> str:
     """Parse common currency/number strings without changing identifier columns."""
+    sentinel_clean = _clean_sentinel_text_sql(source_col, include_symbolic=True)
+    strict_text = (
+        f"CASE WHEN {sentinel_clean} IS NOT NULL AND regexp_matches({sentinel_clean}, {ql(_STRICT_NUMERIC_TEXT_REGEX)}) "
+        f"THEN {sentinel_clean} ELSE NULL END"
+    )
     cleaned = (
-        f"regexp_replace(trim(CAST({source_col} AS VARCHAR)), "
+        f"regexp_replace({strict_text}, "
         "'[^0-9eE+.,()-]', '', 'g')"
     )
     unsigned = f"replace(replace({cleaned}, '(', ''), ')', '')"
@@ -1423,6 +1559,8 @@ def _numeric_text_expression(source_col: str) -> str:
         f"THEN replace(replace({unsigned}, '.', ''), ',', '.') "
         f"WHEN contains({unsigned}, ',') AND contains({unsigned}, '.') "
         f"THEN replace({unsigned}, ',', '') "
+        f"WHEN regexp_matches({unsigned}, '^[+-]?[0-9]{{1,3}}(\\.[0-9]{{3}}){{2,}}$') "
+        f"THEN replace({unsigned}, '.', '') "
         f"WHEN contains({unsigned}, ',') AND regexp_matches({unsigned}, ',[0-9]{{1,2}}$') "
         f"THEN replace({unsigned}, ',', '.') "
         f"ELSE replace({unsigned}, ',', '') END"
@@ -1575,7 +1713,7 @@ def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, li
     the others act as fallbacks, so each row is parsed by the format that actually fits it.
     Returns (sql expression, formats used in priority order, day/month order was ambiguous).
     """
-    text = f"NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '')"
+    text = _clean_sentinel_text_sql(source_col, include_symbolic=True)
     candidates = [("native", f"TRY_CAST({text} AS TIMESTAMP)")]
     candidates += [(fmt, f"try_strptime({text}, {ql(fmt)})") for fmt in _DATE_FORMATS]
     candidates.append(("Excel serial", _excel_serial_date_sql(text)))
@@ -1770,7 +1908,7 @@ def make_clean_table(
     # Determine the archetype before applying any retail-only line-code logic.
     # Profiling is bounded and schema-led; it does not depend on a fixed dataset or field name.
     try:
-        from .semantic_profile import profile_dataset
+        from .semantic_profile import is_order_eligibility_applicable, profile_dataset, resolve_semantic_contract
         profile_sample = con.execute(
             f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(raw_table)} LIMIT 5000"
         ).fetchdf()
@@ -1786,11 +1924,13 @@ def make_clean_table(
     numeric_cast_checks: list[dict[str, Any]] = []
     nonfinite_numeric_checks: list[dict[str, Any]] = []
     value_standardizations: list[dict[str, Any]] = []
+    raw_currency_hints: dict[str, dict[str, str]] = {}
     for column in columns:
         name = column["name"]
         dtype = column["type"].upper()
         # Always use original column name for source queries (DuckDB preserves original names)
         source_col = '"' + name.replace(chr(34), chr(34)*2) + '"'
+        is_date_varchar = dtype.startswith("VARCHAR") and (is_date_like_column(name) or _date_content_candidate(con, raw_table, name))
         if _is_excel_date_name(name) and _numeric_type(dtype):
             parse_expr = _excel_serial_date_sql(source_col)
             nonempty, parsed = con.execute(
@@ -1812,11 +1952,12 @@ def make_clean_table(
                 "parse_sql": parse_expr,
             })
             expressions.append(f"{parse_expr} AS {source_col}" if converted else f"{source_col} AS {source_col}")
-        elif dtype.startswith("VARCHAR") and is_date_like_column(name):
+        elif is_date_varchar:
             parse_expr, date_formats, date_order_ambiguous = _date_parse_plan(con, raw_table, source_col)
+            cleaned_date_text = _clean_sentinel_text_sql(source_col, include_symbolic=True)
             nonempty, parsed = con.execute(
-                f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL), "
-                f"COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL AND {parse_expr} IS NOT NULL) "
+                f"SELECT COUNT(*) FILTER (WHERE {cleaned_date_text} IS NOT NULL), "
+                f"COUNT(*) FILTER (WHERE {cleaned_date_text} IS NOT NULL AND {parse_expr} IS NOT NULL) "
                 f"FROM {qi(raw_table)}"
             ).fetchone()
             nonempty, parsed = int(nonempty or 0), int(parsed or 0)
@@ -1839,18 +1980,32 @@ def make_clean_table(
             if converted:
                 expressions.append(f"{parse_expr} AS {source_col}")
             else:
-                expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
-        elif dtype.startswith("VARCHAR") and _numeric_text_candidate(name) and _digit_content_ratio(con, raw_table, name) >= 0.20:
+                expressions.append(f"{cleaned_date_text} AS {source_col}")
+        elif dtype.startswith("VARCHAR") and not key_like(name) and classify_column_role(name) not in {"identifier", "free_text", "geographic_identifier", "lifecycle_status", "internal_metadata"}:
+            name_candidate = _numeric_text_candidate(name)
+            nonempty_cnt, strict_ratio, has_lz_codes = _numeric_text_content_ratio(con, raw_table, name)
+            content_candidate = bool(nonempty_cnt and not has_lz_codes and strict_ratio >= 0.80)
+            should_try_numeric = (name_candidate and not has_lz_codes and _digit_content_ratio(con, raw_table, name) >= 0.20) or content_candidate
+            if not should_try_numeric:
+                if _is_description_name(name) or _is_stock_code_name(name):
+                    expressions.append(f"NULLIF(UPPER(TRIM(CAST({source_col} AS VARCHAR))), '') AS {source_col}")
+                else:
+                    expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
+                continue
             parse_expr = _numeric_text_expression(source_col)
+            cleaned_num_text = _clean_sentinel_text_sql(source_col, include_symbolic=True)
             nonempty, parsed = con.execute(
-                f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL), "
-                f"COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({source_col} AS VARCHAR)), '') IS NOT NULL "
+                f"SELECT COUNT(*) FILTER (WHERE {cleaned_num_text} IS NOT NULL), "
+                f"COUNT(*) FILTER (WHERE {cleaned_num_text} IS NOT NULL "
                 f"AND {parse_expr} IS NOT NULL AND isfinite({parse_expr})) "
                 f"FROM {qi(raw_table)}"
             ).fetchone()
             nonempty, parsed = int(nonempty or 0), int(parsed or 0)
             parse_ratio = parsed / nonempty if nonempty else 0.0
-            converted = bool(nonempty and parse_ratio >= 0.95)
+            converted = bool(nonempty and parse_ratio >= 0.80)
+            currency_hint = _extract_raw_currency_hint(con, raw_table, name) if converted else None
+            if currency_hint:
+                raw_currency_hints[name] = currency_hint
             numeric_cast_checks.append({
                 "column": name,
                 "attempted": bool(nonempty),
@@ -1859,7 +2014,8 @@ def make_clean_table(
                 "parsed_values": parsed,
                 "invalid_values": nonempty - parsed,
                 "parse_ratio": round(parse_ratio, 5),
-                "action": "currency/numeric text converted to DOUBLE" if converted else "kept as text; parse rate below 95%",
+                "action": "currency/numeric text converted to DOUBLE" if converted else "kept as text; parse rate below 80%",
+                **({"raw_currency": currency_hint} if currency_hint else {}),
             })
             if converted:
                 expressions.append(
@@ -1867,7 +2023,7 @@ def make_clean_table(
                     f"ELSE NULL END AS {source_col}"
                 )
             else:
-                expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
+                expressions.append(f"{cleaned_num_text} AS {source_col}")
         elif dtype.startswith("VARCHAR"):
             if _is_description_name(name) or _is_stock_code_name(name):
                 expressions.append(f"NULLIF(UPPER(TRIM(CAST({source_col} AS VARCHAR))), '') AS {source_col}")
@@ -2149,6 +2305,7 @@ def make_clean_table(
         "numeric_cast_checks": numeric_cast_checks,
         "nonfinite_numeric_checks": nonfinite_numeric_checks,
         "imputation_checks": imputation_checks,
+        "raw_currency_hints": raw_currency_hints,
         "metric_definition": metric_definition,
         "metric_reconciliation": metric_reconciliation,
     }
@@ -2702,17 +2859,21 @@ def _cohort_rfm_from_duckdb(
 
 
 def key_like(name: str) -> bool:
-    normalized = re.sub(r"[^a-z0-9]", "", name.lower())
-    return (
-        normalized in {
-            "id", "key", "code", "sku", "customer", "product",
-            "order", "account", "store", "employee", "vendor",
-        }
-        or normalized.endswith("id")
-        or normalized.endswith("key")
-        or normalized.endswith("code")
-        or normalized.endswith("categoryname")
-    )
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
+    words = re.findall(r"[a-z0-9]+", spaced.casefold())
+    normalized = "".join(words)
+    if normalized in {
+        "id", "fk", "pk", "key", "code", "sku", "customer", "product",
+        "order", "account", "store", "employee", "vendor",
+    }:
+        return True
+    if words and (
+        words[-1] in {"id", "fk", "pk", "key", "code", "sku", "ref", "uuid", "guid", "identifier"}
+        or words[0] in {"fk", "pk"}
+        or (len(words) >= 2 and words[-1] in {"no", "num", "number"})
+    ):
+        return True
+    return normalized.endswith(("id", "fk", "key", "code", "uuid", "guid", "categoryname"))
 
 
 def _explicit_primary_key_columns(names: list[str]) -> list[str]:
@@ -2752,24 +2913,74 @@ def detect_joins(
         right_string = any(token in right_type for token in ("VARCHAR", "CHAR", "STRING", "TEXT"))
         return (_numeric_type(left_type) and _numeric_type(right_type)) or (left_string and right_string) or (integer_type(left_type) and right_string) or (integer_type(right_type) and left_string)
 
-    def table_name_matches(fk_name: str, dim_name: str) -> bool:
-        key = normalized(fk_name)
-        if not key.endswith("id"):
-            return False
-        base = key[:-2]
+    def _key_stem(name: str) -> str:
+        text = normalized(name)
+        for suffix in ("identifier", "categoryname", "number", "code", "uuid", "guid", "num", "key", "ref", "fk", "pk", "id", "no"):
+            if text.endswith(suffix) and len(text) > len(suffix):
+                return text[:-len(suffix)]
+        return text
+
+    def _table_stem(dim_name: str) -> str:
         table = normalized(dim_name)
-        for prefix in ("dimension", "dim", "table", "tbl"):
+        for prefix in ("dimension", "lookup", "dim", "table", "tbl"):
             if table.startswith(prefix) and len(table) > len(prefix):
                 table = table[len(prefix):]
                 break
-        variants = {table}
-        if table.endswith("ies") and len(table) > 3:
-            variants.add(table[:-3] + "y")
-        if table.endswith("s") and not table.endswith("ss"):
-            variants.add(table[:-1])
+        return table
+
+    def _stem_variants(stem: str) -> set[str]:
+        variants = {stem}
+        if stem.endswith("ies") and len(stem) > 3:
+            variants.add(stem[:-3] + "y")
+        elif stem.endswith("s") and not stem.endswith("ss") and len(stem) > 2:
+            variants.add(stem[:-1])
         else:
-            variants.add(table + "s")
-        return base in variants
+            variants.add(stem + "s")
+        return {v for v in variants if v}
+
+    def table_name_matches(fk_name: str, dim_name: str) -> bool:
+        key = normalized(fk_name)
+        if key in {"id", "pk", "fk", "key"}:
+            return False
+        base = _key_stem(fk_name)
+        dim_variants = _stem_variants(_table_stem(dim_name))
+        if base in dim_variants:
+            return True
+        if len(base) >= 3:
+            return any(dv.startswith(base) or base.startswith(dv) for dv in dim_variants if len(dv) >= 3)
+        return False
+
+    def _stems_affine(fk_col: str, pk_col: str, dim_name: str) -> bool:
+        fk_norm, pk_norm = normalized(fk_col), normalized(pk_col)
+        if fk_norm == pk_norm:
+            return True
+        if pk_norm in {"id", "pk", "key", "code"} and table_name_matches(fk_col, dim_name):
+            return True
+        fk_stem = _key_stem(fk_col)
+        pk_stem = _key_stem(pk_col)
+        dim_variants = _stem_variants(_table_stem(dim_name))
+        fk_variants = _stem_variants(fk_stem)
+        pk_variants = _stem_variants(pk_stem)
+        if fk_variants & pk_variants:
+            return True
+        if fk_variants & dim_variants and (pk_variants & dim_variants or pk_norm == "id"):
+            return True
+        if len(fk_stem) >= 3:
+            if any(pv.startswith(fk_stem) or fk_stem.startswith(pv) for pv in pk_variants if len(pv) >= 3):
+                return True
+            if any(dv.startswith(fk_stem) or fk_stem.startswith(dv) for dv in dim_variants if len(dv) >= 3) and (
+                pk_norm == "id" or any(dv.startswith(pk_stem) or pk_stem.startswith(dv) for dv in dim_variants if len(pk_stem) >= 3 and len(dv) >= 3)
+            ):
+                return True
+        return False
+
+    def _entity_conflict(fk_col: str, pk_col: str, dim_name: str) -> bool:
+        """Prevent accidental numeric overlap joins between explicitly named different entities."""
+        entity_words = ("order", "customer", "product", "item", "seller", "vendor", "supplier", "employee", "patient", "shipment", "warehouse", "store", "segment", "category", "payment", "refund", "invoice", "account", "user")
+        fk_l, pk_l, dim_l = fk_col.casefold(), pk_col.casefold(), dim_name.casefold()
+        fk_entities = {tok for tok in entity_words if tok in fk_l or tok[:4] in _semantic_words(fk_col)}
+        target_entities = {tok for tok in entity_words if tok in pk_l or tok in dim_l}
+        return bool(fk_entities and target_entities and not (fk_entities & target_entities))
 
     def key_expression(alias: str, column: dict[str, Any], peer: dict[str, Any]) -> str:
         value = f"{alias}.{qi(str(column['name']))}"
@@ -2789,17 +3000,42 @@ def detect_joins(
         if dim_name == fact_name:
             continue
         dim_columns = profiles[dim_name]["columns"]
+        dim_rows = int((profiles.get(dim_name) or {}).get("rows") or 0)
         matched_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        seen_pair_names: set[tuple[str, str]] = set()
         for fact_column in fact_columns:
             if not key_like(fact_column["name"]):
                 continue
             for dim_column in dim_columns:
                 if not key_like(dim_column["name"]) or not compatible(fact_column, dim_column):
                     continue
-                exact = normalized(fact_column["name"]) == normalized(dim_column["name"])
-                fk_to_id = normalized(dim_column["name"]) == "id" and table_name_matches(fact_column["name"], dim_name)
-                if exact or fk_to_id:
-                    matched_pairs.append((fact_column, dim_column))
+                if _stems_affine(fact_column["name"], dim_column["name"], dim_name):
+                    pair_key = (str(fact_column["name"]), str(dim_column["name"]))
+                    if pair_key not in seen_pair_names:
+                        seen_pair_names.add(pair_key)
+                        matched_pairs.append((fact_column, dim_column))
+
+        # Tier-2 content/overlap discovery when key names do not share stem/table affinity
+        if not matched_pairs and dim_rows > 0:
+            unique_dim_keys = [
+                col for col in dim_columns
+                if key_like(col["name"])
+                and int(col.get("null_count") or 0) == 0
+                and int(col.get("distinct_count") or 0) == dim_rows
+                and int(col.get("distinct_count") or 0) >= 2
+            ]
+            for fact_column in fact_columns:
+                if not key_like(fact_column["name"]):
+                    continue
+                for dim_column in unique_dim_keys:
+                    if not compatible(fact_column, dim_column):
+                        continue
+                    if _entity_conflict(str(fact_column["name"]), str(dim_column["name"]), dim_name):
+                        continue
+                    pair_key = (str(fact_column["name"]), str(dim_column["name"]))
+                    if pair_key not in seen_pair_names:
+                        seen_pair_names.add(pair_key)
+                        matched_pairs.append((fact_column, dim_column))
 
         pair_stats: list[dict[str, Any]] = []
         for fact_column, dim_column in matched_pairs:
@@ -2821,12 +3057,25 @@ def detect_joins(
             fact_total, dim_total = int(fact_total or 0), int(dim_total or 0)
             fact_unique = int(fact_non_null or 0) > 0 and int(fact_distinct or 0) == int(fact_non_null or 0)
             dim_unique = dim_total > 0 and int(dim_non_null or 0) == dim_total and int(dim_distinct or 0) == dim_total
+            dim_non_null_distinct = int(dim_distinct or 0)
+            reverse_coverage = numerator / dim_non_null_distinct if dim_non_null_distinct else 0.0
+            dim_role = table_model_role(dim_name, dim_columns, fact_name)
             coverage = numerator / denominator if denominator else 0.0
+            is_affine = _stems_affine(str(fact_column["name"]), str(dim_column["name"]), dim_name)
+            min_coverage = 0.20 if is_affine else (0.50 if any(tok in str(fact_column.get("type", "")).upper() for tok in ("VARCHAR", "CHAR", "STRING", "TEXT")) else 0.80)
+            if not is_affine and (not dim_unique or denominator < 2):
+                continue
+            sparse_child_fact = bool(
+                is_affine
+                and dim_role == "child_line_item"
+                and coverage > 0.0
+                and reverse_coverage >= 0.50
+            )
             pair_stats.append({
                 "fact": fact_column, "dim": dim_column, "fact_rows": fact_total, "dim_rows": dim_total,
                 "fact_unique": fact_unique, "dim_unique": dim_unique, "coverage": coverage,
             })
-            if coverage >= 0.20 and (dim_unique or include_blocked):
+            if (coverage >= min_coverage or sparse_child_fact) and (dim_unique or include_blocked):
                 cardinality = "1:1" if fact_unique and dim_unique else "N:1" if dim_unique else "1:N" if fact_unique else "N:M"
                 allowed = dim_unique
                 candidates.append({
@@ -2997,15 +3246,15 @@ def table_model_role(name: str, columns: list[dict[str, Any]], fact_name: str) -
     normalized = name.lower()
     if "geolocation" in normalized or "geo_location" in normalized:
         return "lookup_many_to_many"
-    if any(token in normalized for token in ("payment", "review", "order_item", "orderitem", "line_item", "lineitem", "event_detail")):
+    if any(token in normalized for token in ("payment", "review", "order_item", "orderitem", "line_item", "lineitem", "event_detail", "refund", "return", "claim", "chargeback", "invoice_line")):
         return "child_line_item"
-    metric_tokens = ("revenue", "sales", "amount", "payment_value", "price", "freight_value")
+    metric_tokens = ("revenue", "sales", "amount", "payment_value", "price", "freight_value", "refund", "credit")
     has_measure = any(
         any(token in col["name"].lower() for token in metric_tokens)
         and col.get("mean") is not None
         for col in columns
     )
-    has_foreign_key = any(col["name"].lower().endswith("_id") for col in columns)
+    has_foreign_key = any(key_like(col["name"]) for col in columns)
     if has_measure and has_foreign_key:
         return "child_line_item"
     return "dimension"
@@ -3164,9 +3413,11 @@ def _materialize_grain_safe_join_source(
         dtype = str(column.get("type", "")).upper()
         compact_name = re.sub(r"[^a-z0-9]", "", name.casefold())
         raw = f"d.{qi(name)}"
-        score_or_rate = any(token in compact_name for token in ("score", "rate", "ratio", "percent", "pct", "delay", "days", "latitude", "longitude"))
-        additive = any(token in compact_name for token in ("revenue", "sales", "amount", "price", "value", "quantity", "qty", "units", "cost", "freight", "payment", "count"))
-        if _numeric_type(dtype):
+        score_or_rate = any(token in compact_name for token in ("score", "rate", "ratio", "percent", "pct", "delay", "days", "latitude", "longitude", "lat", "lon"))
+        additive = any(token in compact_name for token in ("revenue", "sales", "amount", "amt", "price", "value", "quantity", "qty", "units", "cost", "freight", "payment", "refund", "credit", "count"))
+        if key_like(name):
+            expression = f"ANY_VALUE({raw})"
+        elif _numeric_type(dtype):
             if additive and not score_or_rate:
                 expression = f"SUM(TRY_CAST({raw} AS DOUBLE))"
             elif score_or_rate:
@@ -4070,12 +4321,24 @@ def _dataset_reconciliation(
     fact_table: str,
     table_quality: dict[str, Any],
     semantic_profile: dict[str, Any],
+    *,
+    metric_override: str | None = None,
+    metric_agg: str = "sum",
+    analysis_table: str | None = None,
 ) -> dict[str, Any]:
     """Return full-table row, metric, entity, and merchandise tie-outs."""
     columns = columns_for(con, fact_table)
     normalized = {column["name"]: _column_tokens(column["name"]) for column in columns}
     definition = table_quality.get("metric_definition") or {}
     metric = definition.get("metric_name")
+    if metric not in normalized and metric_override:
+        if metric_override in normalized:
+            metric = metric_override
+        else:
+            over_tok = _column_tokens(metric_override)
+            metric = next((name for name, tok in normalized.items() if tok == over_tok), None)
+    if metric not in normalized and semantic_profile.get("primary_metric") in normalized:
+        metric = semantic_profile.get("primary_metric")
     if metric not in normalized:
         metric = next((name for name, tokens in normalized.items() if tokens in {"revenue", "sales", "gmv", "amount", "totalamount", "linetotal"}), None)
     entity_tokens = ("customer", "client", "account", "member", "patient", "subscriber", "user")
@@ -4101,6 +4364,7 @@ def _dataset_reconciliation(
     raw_metric_total = metric_reconciliation.get("normalized_total")
     deduplicated_metric_total = metric_reconciliation.get("cleaned_total")
     eligible_metric_total = None
+    headline_metric_value = None
     merchandise_total = None
     charge_total = None
     charge_rows = 0
@@ -4108,8 +4372,19 @@ def _dataset_reconciliation(
         metric_ref = qi(metric)
         metric_type = next((str(column.get("type", "")).upper() for column in columns if str(column.get("name")) == metric), "")
         metric_value = f"CAST({metric_ref} AS DOUBLE)" if _numeric_type(metric_type) else f"TRY_CAST({metric_ref} AS DOUBLE)"
-        values = con.execute(f"SELECT SUM({metric_value}) FROM {qi(fact_table)}").fetchone()
+        values = con.execute(f"SELECT SUM({metric_value}), AVG({metric_value}) FROM {qi(fact_table)}").fetchone()
         eligible_metric_total = json_safe(values[0] if values else None)
+        analysis_mean = None
+        if str(metric_agg or "sum").casefold() == "mean" and analysis_table:
+            analysis_cols = {str(col["name"]) for col in columns_for(con, analysis_table)}
+            if metric in analysis_cols:
+                a_expr = f"TRY_CAST({metric_ref} AS DOUBLE)"
+                analysis_mean = con.execute(f"SELECT AVG({a_expr}) FROM {qi(analysis_table)}").fetchone()[0]
+        headline_metric_value = json_safe(
+            analysis_mean
+            if analysis_mean is not None
+            else (values[1] if values and str(metric_agg or "sum").casefold() == "mean" else (values[0] if values else None))
+        )
         revenue_class = next((name for name, tokens in normalized.items() if tokens == "agentrevenueclass"), None)
         if revenue_class:
             class_ref = qi(revenue_class)
@@ -4199,8 +4474,14 @@ def _dataset_reconciliation(
         primary_revenue_label = "Net Revenue"
         primary_revenue_value = bridge["net_revenue_value"]
     else:
-        primary_revenue_label = f"Primary Metric: {metric}" if metric else "Primary Metric"
-        primary_revenue_value = eligible_metric_total
+        primary_revenue_label = (
+            f"Average {metric.replace('_', ' ').title()}"
+            if metric and str(metric_agg or "sum").casefold() == "mean"
+            else metric.replace("_", " ").title()
+            if metric
+            else "Primary Metric"
+        )
+        primary_revenue_value = headline_metric_value if headline_metric_value is not None else eligible_metric_total
     impact_by_column = table_quality.get("business_rule_metric_impact") or {}
     impact_entry = impact_by_column.get(metric) if metric else None
     impact_value = impact_entry.get("excluded_value") if isinstance(impact_entry, dict) else None
@@ -4612,6 +4893,23 @@ def run_pipeline(
                         "column": metric_name, "kind": "revenue", "unit": metric_definition.get("result_unit") or "currency",
                         "confidence": 1.0, "aggregation": "sum", "evidence": [metric_definition.get("exact_expression")],
                     })
+            raw_currency_hints = quality[name].get("raw_currency_hints") or {}
+            if raw_currency_hints:
+                for col_doc in semantic_document.get("columns", []) or []:
+                    col_name = str(col_doc.get("name") or "")
+                    hint = raw_currency_hints.get(col_name)
+                    if hint:
+                        patterns = list(col_doc.get("sample_patterns") or [])
+                        for tag in (f"currency:{hint['symbol']}", f"currency:{hint['code']}"):
+                            if tag not in patterns:
+                                patterns.append(tag)
+                        col_doc["sample_patterns"] = patterns
+                        col_doc["unit"] = f"currency:{hint['symbol']}"
+                for m_doc in semantic_document.get("metrics", []) or []:
+                    col_name = str(m_doc.get("column") or "")
+                    hint = raw_currency_hints.get(col_name)
+                    if hint:
+                        m_doc["unit"] = f"currency:{hint['symbol']}"
             semantic_profiles[name] = semantic_document
             metric_verification = None
             metric_exists = metric_name in {column["name"] for column in quality[name]["columns"]} if metric_name else False
@@ -4893,6 +5191,8 @@ def run_pipeline(
         # multi-table star schema logic. Treat the single cleaned table as the
         # fact table and run a simplified analysis directly on it.
         # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        domain_plugin = detect_domain(clean_tables, profiles)
+        domain_analysis = {"detected": False, "kpis": {}, "insights": [], "warnings": [], "charts": [], "chart_insights": []}
         all_join_candidates: list[dict[str, Any]] = []
         is_single_table = len(clean_tables) == 1
         kpis: dict[str, Any] = {}
@@ -4909,15 +5209,16 @@ def run_pipeline(
             ]
             join_sql = []
             applied_relationships = []
-            # Skip domain plugin for single-table generic mode
-            domain_plugin = None
-            domain_analysis = {"detected": False, "kpis": {}, "insights": [], "warnings": [], "charts": [], "chart_insights": []}
             joined_dataset = {}
+            if domain_plugin:
+                domain_analysis = domain_plugin.analyze(
+                    con, clean_tables, profiles, run_dir, quality=quality, outlier_summary=outlier_summary,
+                    semantic_profiles=semantic_profiles,
+                    metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
+                )
+                if domain_analysis.get("detected") and domain_plugin.domain_id == "olist":
+                    analysis_table = "_olist_order_analytics"
         else:
-            # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-            # MULTI-TABLE MODE (original logic)
-            # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-            # Determine partition columns from date fields in the fact table
             fact_name = select_fact_table(quality, profiles)
             all_join_candidates = detect_joins(con, fact_name, clean_tables, profiles, include_blocked=True)
             candidates = [
@@ -4963,42 +5264,44 @@ def run_pipeline(
             master_select = [f'f."{name.replace(chr(34), chr(34)*2)}"' for name in fact_columns]
             join_sql: list[str] = []
             applied_relationships: list[dict[str, Any]] = []
-            used_dimensions: set[str] = set()
+            used_dimensions: set[str] = {fact_name}
+            joined_aliases: dict[str, str] = {fact_name: "f"}
 
-            for index, candidate in enumerate(selected):
-                dim_name = candidate["dimension_table"]
+            def _normalized_join_value(table_alias: str, column_name: str, dtype: str, peer_type: str) -> str:
+                value = f"{table_alias}.{qi(column_name)}"
+                is_int = any(token in dtype for token in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"))
+                peer_is_string = any(token in peer_type for token in ("VARCHAR", "CHAR", "STRING", "TEXT"))
+                if is_int and peer_is_string:
+                    return f"TRY_CAST(NULLIF(TRIM(CAST({value} AS VARCHAR)), '') AS HUGEINT)"
+                if any(token in dtype for token in ("VARCHAR", "CHAR", "STRING", "TEXT")) and any(token in peer_type for token in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT")):
+                    return f"TRY_CAST(NULLIF(TRIM(CAST({value} AS VARCHAR)), '') AS HUGEINT)"
+                if _numeric_type(dtype):
+                    cast_type = "DOUBLE" if any(token in dtype for token in ("FLOAT", "DOUBLE", "REAL", "DECIMAL")) else "HUGEINT"
+                    return f"TRY_CAST({value} AS {cast_type})"
+                return f"NULLIF(TRIM(CAST({value} AS VARCHAR)), '')"
+
+            def _attempt_join(left_name: str, left_alias: str, candidate: dict[str, Any], index: int, *, hop: int = 1) -> bool:
+                nonlocal master_select
+                dim_name = str(candidate["dimension_table"])
                 if dim_name in used_dimensions:
-                    continue
+                    return False
 
                 alias = f"d{index}"
                 dim_table = clean_tables[dim_name]
-                fact_keys = list(candidate.get("fact_columns") or [candidate["fact_column"]])
+                left_keys = list(candidate.get("fact_columns") or [candidate["fact_column"]])
                 dim_keys = list(candidate.get("dimension_columns") or [candidate["dimension_column"]])
-                fact_types = {str(column["name"]): str(column.get("type", "")).upper() for column in profiles[fact_name]["columns"]}
+                left_types = {str(column["name"]): str(column.get("type", "")).upper() for column in profiles[left_name]["columns"]}
                 dim_types = {str(column["name"]): str(column.get("type", "")).upper() for column in profiles[dim_name]["columns"]}
 
-                def normalized_join_value(table_alias: str, column_name: str, dtype: str, peer_type: str) -> str:
-                    value = f"{table_alias}.{qi(column_name)}"
-                    is_int = any(token in dtype for token in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"))
-                    peer_is_string = any(token in peer_type for token in ("VARCHAR", "CHAR", "STRING", "TEXT"))
-                    if is_int and peer_is_string:
-                        return f"TRY_CAST(NULLIF(TRIM(CAST({value} AS VARCHAR)), '') AS HUGEINT)"
-                    if any(token in dtype for token in ("VARCHAR", "CHAR", "STRING", "TEXT")) and any(token in peer_type for token in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT")):
-                        return f"TRY_CAST(NULLIF(TRIM(CAST({value} AS VARCHAR)), '') AS HUGEINT)"
-                    if _numeric_type(dtype):
-                        cast_type = "DOUBLE" if any(token in dtype for token in ("FLOAT", "DOUBLE", "REAL", "DECIMAL")) else "HUGEINT"
-                        return f"TRY_CAST({value} AS {cast_type})"
-                    return f"NULLIF(TRIM(CAST({value} AS VARCHAR)), '')"
-
                 join_conditions = [
-                    normalized_join_value("f", fk, fact_types.get(fk, ""), dim_types.get(pk, ""))
+                    _normalized_join_value(left_alias, fk, left_types.get(fk, ""), dim_types.get(pk, ""))
                     + " = "
-                    + normalized_join_value(alias, pk, dim_types.get(pk, ""), fact_types.get(fk, ""))
-                    for fk, pk in zip(fact_keys, dim_keys)
+                    + _normalized_join_value(alias, pk, dim_types.get(pk, ""), left_types.get(fk, ""))
+                    for fk, pk in zip(left_keys, dim_keys)
                 ]
                 normalized_dimension_keys = [
-                    normalized_join_value("d", pk, dim_types.get(pk, ""), fact_types.get(fk, ""))
-                    for fk, pk in zip(fact_keys, dim_keys)
+                    _normalized_join_value("d", pk, dim_types.get(pk, ""), left_types.get(fk, ""))
+                    for fk, pk in zip(left_keys, dim_keys)
                 ]
                 join_source = dim_table
                 if candidate.get("preaggregation_mode"):
@@ -5018,7 +5321,7 @@ def run_pipeline(
                 if candidate.get("preaggregation_mode"):
                     dim_cols.append("__joined_child_row_count")
                 if not dim_cols:
-                    continue
+                    return False
 
                 proposed_select = master_select + [
                     f"{alias}.{qi(col)} AS {qi(dim_name + '__' + col)}"
@@ -5049,13 +5352,13 @@ def run_pipeline(
                     candidate["join_allowed"] = False
                     candidate["block_reason"] = f"DuckDB rejected the validated join expression: {str(exc)[:300]}"
                     log.info("Skipped join %s after DuckDB rejected the candidate SQL: %s", candidate.get("id"), str(exc)[:300])
-                    continue
+                    return False
 
                 fact_rows = quality[fact_name]["cleaned_rows"]
                 if result_rows > fact_rows * 1.01:
                     log.warning(
                         "Fan-out assertion failed for %s.%s -> %s.%s (%s > 1.01 x %s); retrying normalized-key aggregation.",
-                        fact_name, fact_keys, dim_name, dim_keys, result_rows, fact_rows,
+                        left_name, left_keys, dim_name, dim_keys, result_rows, fact_rows,
                     )
                     join_source = _materialize_grain_safe_join_source(
                         con, dim_table, f"_join_recovered_{index}", profiles[dim_name]["columns"],
@@ -5067,12 +5370,12 @@ def run_pipeline(
                     except duckdb.Error as exc:
                         candidate["join_allowed"] = False
                         candidate["block_reason"] = f"Normalized-key fan-out recovery failed: {str(exc)[:300]}"
-                        continue
+                        return False
                 if result_rows > fact_rows * 1.01:
                     candidate["join_allowed"] = False
                     candidate["block_reason"] = f"Fan-out assertion failed after recovery: {result_rows:,} > 1.01 × {fact_rows:,}."
                     log.warning("Blocked join %s after normalized-key recovery retained fan-out.", candidate.get("id"))
-                    continue
+                    return False
                 metric_columns = [
                     str(column["name"]) for column in profiles[fact_name]["columns"]
                     if _numeric_type(str(column.get("type", "")))
@@ -5098,18 +5401,19 @@ def run_pipeline(
                 if not candidate["reconciliation_passed"]:
                     candidate["join_allowed"] = False
                     candidate["block_reason"] = "Pre/post join row counts or metric totals failed reconciliation."
-                    continue
+                    return False
 
                 candidate["join_allowed"] = True
                 candidate.pop("block_reason", None)
                 master_select = proposed_select
                 join_sql.append(proposed_join)
                 used_dimensions.add(dim_name)
+                joined_aliases[dim_name] = alias
                 applied_relationships.append(
                     {
-                        "fromTable": fact_name,
-                        "fromColumn": fact_keys[0],
-                        "fromColumns": fact_keys,
+                        "fromTable": left_name,
+                        "fromColumn": left_keys[0],
+                        "fromColumns": left_keys,
                         "toTable": dim_name,
                         "toColumn": dim_keys[0],
                         "toColumns": dim_keys,
@@ -5118,8 +5422,56 @@ def run_pipeline(
                         "crossFilterDirection": "single",
                         "fkValueCoverage": candidate["fk_value_coverage"],
                         "preaggregationMode": candidate.get("preaggregation_mode"),
+                        "hop": hop,
                     }
                 )
+                return True
+
+            join_idx = 0
+            for candidate in selected:
+                if _attempt_join(fact_name, "f", candidate, join_idx, hop=1):
+                    join_idx += 1
+
+            # Multi-hop snowflake BFS: traverse dimensions joined onto other dimensions (e.g. orders -> customers -> segments)
+            bfs_queue: list[tuple[str, int]] = [(rel["toTable"], 1) for rel in applied_relationships]
+            while bfs_queue:
+                left_name, current_hop = bfs_queue.pop(0)
+                left_alias = joined_aliases.get(left_name)
+                if not left_alias:
+                    continue
+                hop_candidates = [
+                    item for item in detect_joins(con, left_name, clean_tables, profiles, include_blocked=True)
+                    if item["dimension_table"] not in used_dimensions
+                    and (item.get("join_allowed") or item.get("preaggregation_mode"))
+                    and table_model_role(item["dimension_table"], profiles[item["dimension_table"]]["columns"], fact_name) != "child_line_item"
+                ]
+                for hop_cand in hop_candidates:
+                    if hop_cand["dimension_table"] in used_dimensions:
+                        continue
+                    hop_cand["id"] = f"JH{len(all_join_candidates) + 1:04d}"
+                    if _attempt_join(left_name, left_alias, hop_cand, join_idx, hop=current_hop + 1):
+                        all_join_candidates.append(hop_cand)
+                        bfs_queue.append((str(hop_cand["dimension_table"]), current_hop + 1))
+                        join_idx += 1
+
+            # Reclassify every joined FK/PK column as identifier so numeric FKs (e.g. cust_fk, seg_fk)
+            # are excluded from downstream correlations, outlier flagging, and additive KPI candidates.
+            joined_key_pairs: set[tuple[str, str]] = set()
+            for rel in applied_relationships:
+                for col in rel.get("fromColumns", []):
+                    joined_key_pairs.add((str(rel["fromTable"]), str(col)))
+                for col in rel.get("toColumns", []):
+                    joined_key_pairs.add((str(rel["toTable"]), str(col)))
+            for tbl_name, col_name in joined_key_pairs:
+                for prof_col in (profiles.get(tbl_name) or {}).get("columns", []):
+                    if str(prof_col.get("name")) == col_name:
+                        prof_col["semantic_role"] = "identifier"
+                        prof_col["additive"] = False
+                for sem_col in (semantic_profiles.get(tbl_name) or {}).get("columns", []):
+                    if str(sem_col.get("name")) == col_name:
+                        sem_col["role"] = "identifier"
+                        sem_col["semantic_role"] = "identifier"
+                        sem_col["additive"] = False
 
             fact_projection = ", ".join('"' + name.replace(chr(34), chr(34)*2) + '"' for name in fact_columns)
             master_sql = (
@@ -5129,8 +5481,6 @@ def run_pipeline(
             )
 
             # Detect domain plugin for multi-table mode
-            domain_plugin = detect_domain(clean_tables, profiles)
-            domain_analysis = {"detected": False, "kpis": {}, "insights": [], "warnings": [], "charts": [], "chart_insights": []}
             analysis_table = "_agent_final_joined"
 
             if domain_plugin:
@@ -5163,15 +5513,29 @@ def run_pipeline(
         analysis_statistical_table = str(master_preparation["statistics_table"])
         write_json(run_dir / "analysis_preparation.json", master_preparation["audit"])
         analysis_master_sql = f"SELECT * FROM {qi(analysis_table)}"
+        _contract_cols = columns_for(con, analysis_table)
+        _fact_semantic_doc = semantic_profiles.get(fact_name, {})
+        if domain_analysis.get("detected"):
+            _contract_domain = "olist" if domain_plugin and domain_plugin.domain_id == "olist" else str(_fact_semantic_doc.get("domain") or "unknown")
+        else:
+            _contract_domain = str(_fact_semantic_doc.get("domain") or "unknown")
+        semantic_contract = resolve_semantic_contract(
+            _fact_semantic_doc,
+            _contract_cols,
+            metric_verification=quality[fact_name].get("metric_verification"),
+            domain=_contract_domain,
+        )
 
         if domain_analysis.get("detected"):
             joined_dataset = domain_analysis.get("joined_dataset", {})
         else:
             joined_dataset, joined_kpis = _generic_joined_dataset(
-                con, analysis_master_sql, fact_name, columns_for(con, analysis_table),
+                con, analysis_master_sql, fact_name, _contract_cols,
                 fact_table=clean_tables[fact_name],
                 metric_definition=quality[fact_name].get("metric_definition"),
                 fact_quality=quality[fact_name], applied_relationships=applied_relationships,
+                preferred_metric=semantic_contract.get("metric"),
+                preferred_agg=str(semantic_contract.get("metric_agg") or "sum"),
             )
             kpis.update(joined_kpis)
 
@@ -5217,7 +5581,12 @@ def run_pipeline(
             write_json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
             # Fail closed: a PII-masking failure must not ship unmasked exports.
             raise RuntimeError(f"Governance/PII masking failed; refusing to publish unmasked exports: {exc}") from exc
-        relational_analysis = run_hive_analytics(master_path.with_suffix(".parquet"), run_dir)
+        relational_analysis = run_hive_analytics(
+            master_path.with_suffix(".parquet"),
+            run_dir,
+            preferred_metric=semantic_contract.get("metric"),
+            preferred_agg=str(semantic_contract.get("metric_agg") or "sum"),
+        )
         from .currency import detect_currency
         relational_analysis["currency"] = detect_currency(
             master_path.with_suffix(".parquet"),
@@ -5303,13 +5672,25 @@ def run_pipeline(
             kpis["fact_rows"] = quality[fact_name]["cleaned_rows"]
 
         business_analysis = analyze_joined_business_metrics(
-            con, analysis_table, columns_for(con, analysis_table)
+            con,
+            analysis_table,
+            columns_for(con, analysis_table),
+            preferred_metric=semantic_contract.get("metric"),
+            preferred_agg=str(semantic_contract.get("metric_agg") or "sum"),
+            domain=str(semantic_contract.get("domain") or "unknown"),
         )
         kpis.update(business_analysis.get("kpis", {}))
         kpis.update(domain_analysis.get("kpis", {}))
 
         dataset_reconciliation = _dataset_reconciliation(
-            con, fact_name, clean_tables[fact_name], quality[fact_name], semantic_profiles.get(fact_name, {})
+            con,
+            fact_name,
+            clean_tables[fact_name],
+            quality[fact_name],
+            semantic_profiles.get(fact_name, {}),
+            metric_override=semantic_contract.get("metric"),
+            metric_agg=str(semantic_contract.get("metric_agg") or "sum"),
+            analysis_table=analysis_table,
         )
         if domain_plugin and domain_plugin.domain_id == "olist" and domain_analysis.get("detected"):
             olist_reconciliation = _olist_grain_reconciliation(con, clean_tables, profiles, analysis_table)
@@ -5793,11 +6174,26 @@ def run_pipeline(
             else (
                 _dr_metrics.get("net_merchandise_revenue")
                 if _dr_metrics.get("net_merchandise_revenue") is not None
-                else (_bk.get("joined_metric_total") or (relational_analysis.get("kpis") or {}).get("measure_total"))
+                else (
+                    _bk.get("joined_metric_total")
+                    if _bk.get("joined_metric_total") is not None
+                    else (relational_analysis.get("kpis") or {}).get("measure_headline_value")
+                    or (relational_analysis.get("kpis") or {}).get("measure_total")
+                )
             )
         )
-        _raw_lbl = str(_dr_metrics.get("primary_revenue_label") or _bf.get("metric") or (relational_analysis.get("kpis") or {}).get("primary_measure") or "primary metric").strip()
+        _raw_lbl = str(
+            _dr_metrics.get("primary_revenue_label")
+            if str(_dr_metrics.get("primary_revenue_label") or "").strip() not in {"", "Primary Metric", "primary metric"}
+            else (
+                _bf.get("metric")
+                or (relational_analysis.get("kpis") or {}).get("primary_measure")
+                or semantic_contract.get("metric")
+                or "records"
+            )
+        ).strip()
         _metric_lbl = _raw_lbl.replace("_", " ") if "_" in _raw_lbl else _raw_lbl
+        _exec_verb = "averaged" if _bk.get("joined_metric_agg") == "mean" else "delivered"
         _yoy_pct = _bk.get("yoy_growth_pct")
         _yoy_txt = (
             f"; like-for-like performance moved {float(_yoy_pct):+.1%} ({_bk.get('yoy_months') or ''} {_bk.get('yoy_prior_year', '')} vs {_bk.get('yoy_latest_year', '')})"
@@ -5807,7 +6203,7 @@ def run_pipeline(
         if _eligible_n and isinstance(_tot_m, (int, float)) and math.isfinite(float(_tot_m)):
             _exec_tot = f"{exec_currency or ''}{float(_tot_m):,.2f}"
             _exec_story_insights.append(
-                f"Business scale & trajectory: {_eligible_n:,} clean records{_ent_txt} delivered {_exec_tot} in {_metric_lbl}{_yoy_txt}."
+                f"Business scale & trajectory: {_eligible_n:,} clean records{_ent_txt} {_exec_verb} {_exec_tot} in {_metric_lbl}{_yoy_txt}."
             )
         # Concentration risk across top business dimension
         if isinstance(_tot_m, (int, float)) and float(_tot_m) > 0:
@@ -6056,7 +6452,12 @@ def run_pipeline(
                 gate_status=analysis_status,
                 quality_status=quality_check_status,
                 use_ai=use_ai,
-                domain="Olist" if domain_analysis.get("detected") else "",
+                domain="Olist" if domain_analysis.get("detected") else str(semantic_contract.get("domain") or ""),
+                hints={
+                    "metric": semantic_contract.get("metric"),
+                    "metric_agg": semantic_contract.get("metric_agg"),
+                    "order_date": semantic_contract.get("date_col"),
+                },
                 extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
                 strategic_insights=business_analysis.get("strategic_insights", []),
                 cohort_rfm=cohort_rfm_payload if 'cohort_rfm_payload' in locals() else {},
@@ -6074,10 +6475,17 @@ def run_pipeline(
                 qa_context_holder=package_qa_context,
             )
         except Exception as exc:
-            analyst_package_status = {
-                "status": "failed",
-                "warnings": [f"Analyst package could not run: {type(exc).__name__}: {exc}"],
-            }
+            from .analyst_package.status_schema import ensure_status_contract
+            analyst_package_status = ensure_status_contract(
+                {
+                    "status": "failed",
+                    "run_id": run_name,
+                    "warnings": [f"Analyst package could not run: {type(exc).__name__}: {exc}"],
+                },
+                run_dir=run_dir,
+                run_id=run_name,
+                elapsed_seconds=time.time() - started,
+            )
             write_json(run_dir / "analyst_package_status.json", analyst_package_status)
 
         # These fact-table fields are used by the DAX measure generator below.
@@ -6784,8 +7192,14 @@ def run_pipeline(
                 qa_context = SimpleNamespace(
                     audit=package_qa_context["audit"],
                     metrics_registry=package_qa_context["metrics_registry"],
-                    analysis=SimpleNamespace(fields=package_qa_context["analysis_fields"]),
+                    analysis=SimpleNamespace(
+                        fields=package_qa_context["analysis_fields"],
+                        sampled=bool(package_qa_context.get("sampled", False)),
+                    ),
                     reconciliation=package_qa_context["reconciliation"],
+                    data_source_path=package_qa_context.get("data_source_path"),
+                    domain=package_qa_context.get("domain", ""),
+                    source_row_count=package_qa_context.get("source_row_count", 0),
                 )
                 qa_result = run_qa_audit(run_dir, package_qa_context["frame"], qa_context)
                 summary_registry_issues = validate_executive_summary_registry(run_dir, metrics_registry)
@@ -7065,7 +7479,13 @@ def run_pipeline(
             name for name in analyst_package_status["files"]
             if (run_dir / name).is_file() and (run_dir / name).stat().st_size > 0 and not name.startswith(".")
         )
-        from .analyst_package.status_schema import validate_and_write_status
+        from .analyst_package.status_schema import ensure_status_contract, validate_and_write_status
+        analyst_package_status = ensure_status_contract(
+            analyst_package_status,
+            run_dir=run_dir,
+            run_id=run_name,
+            elapsed_seconds=time.time() - started,
+        )
         analyst_package_status = validate_and_write_status(run_dir, analyst_package_status).model_dump()
         run_manifest_path = run_dir / "run_manifest.json"
         if run_manifest_path.is_file():

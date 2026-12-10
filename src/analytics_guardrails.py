@@ -98,9 +98,10 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
         return "bounded_ordinal"
     if (
         any(token in normalized for token in ("uuid", "guid", "hash", "code", "index", "idx", "rownum", "surrogate"))
-        or normalized.endswith("id")
+        or normalized.endswith(("id", "fk", "pk"))
+        or bool(name_tokens.intersection({"fk", "pk"}))
         or (normalized.startswith("id") and len(normalized) <= 4)
-        or normalized in {"id", "key", "index", "code", "hash"}
+        or normalized in {"id", "fk", "pk", "key", "index", "code", "hash"}
         or (
             bool(name_tokens.intersection({"invoice", "sku", "number", "reference", "ref"}))
             and not name_tokens.intersection({"amount", "count", "date", "price", "revenue", "sales", "time", "total", "value"})

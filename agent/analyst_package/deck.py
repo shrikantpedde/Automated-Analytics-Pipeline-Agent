@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from .context import PackageContext
-from .engine import fmt_num, fmt_pct, label
+from .engine import fmt_num, fmt_p, fmt_pct, label
 from .presentation_format import presentation_kpi_display, source_currency_text
 
 
@@ -204,7 +204,8 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     )
     canonical_orders = metrics_registry.get("canonical_orders") or {}
     order_count = canonical_orders.get("value")
-    population = f"{int(order_count):,} eligible orders" if order_count is not None else f"{a.n_rows:,} records"
+    ord_name = str(canonical_orders.get("label") or "eligible records").lower()
+    population = f"{int(order_count):,} {ord_name}" if order_count is not None else f"{a.n_rows:,} records"
     tb(s, 0.9, 3.8, 11.5, 1.0, f"{span}{population} · prepared {ctx.generated_at}", size=18, color=(200, 214, 235))
     latest_complete = (metrics_registry.get("periods") or {}).get("latest_period") or {}
     if latest_complete.get("label") and latest_complete.get("value") is not None:
@@ -568,6 +569,22 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     else:
         s = slide("Cohort retention", "Observed cohort retention by first-activity month")
         tb(s, 0.9, 2.0, 11.5, 0.8, "Cohort retention was unavailable because the required entity and date evidence was not detected.", size=14, color=MUTED)
+
+    ht_items = (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []
+    drv_block = getattr(a, "target_drivers", None) if isinstance(getattr(a, "target_drivers", None), dict) and (getattr(a, "target_drivers", None) or {}).get("available") else getattr(a, "feature_importance", None)
+    fc_block = getattr(a, "forecast", None) or {}
+    if ht_items or (isinstance(drv_block, dict) and drv_block.get("available")) or fc_block.get("available"):
+        s = slide("Statistical tests, drivers & forecast", "Deterministic scipy / scikit-learn / statsmodels validation summaries")
+        stat_bullets: list[str] = []
+        for ht in ht_items[:3]:
+            stat_bullets.append(f"• {ht.get('test')} ({ht.get('dimension')}): adj p={fmt_p(ht.get('p_value_adjusted', ht.get('p_value')))}, {ht.get('effect_size_name', 'effect')}={float(ht['effect_size']):.3f}" if isinstance(ht.get("effect_size"), (int, float)) else f"• {ht.get('test')} ({ht.get('dimension')}): p={fmt_p(ht.get('p_value'))}")
+        if isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
+            top_feats = ", ".join(f"{x['feature']} ({float(x['importance']):.3f})" for x in drv_block["features"][:4])
+            stat_bullets.append(f"• Top predictors of {drv_block.get('metric')}: {top_feats}")
+        if fc_block.get("available") and fc_block.get("forecast"):
+            last_fc = fc_block["forecast"][-1]
+            stat_bullets.append(f"• Forecast ({fc_block.get('method')}): {last_fc['period']} = {fmt_num(last_fc['value'])} (95% CI {fmt_num(last_fc['ci_lower'])}–{fmt_num(last_fc['ci_upper'])})")
+        tb(s, 0.8, 1.9, 11.8, 4.6, stat_bullets, size=14)
 
     # 9 recommendations
     s = slide("Recommended actions", "Prioritised by impact vs effort; owners and KPIs in the Recommendations tab")

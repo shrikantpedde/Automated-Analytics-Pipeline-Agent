@@ -60,10 +60,15 @@ def validate_schema_profiles(profiles: dict[str, Any]) -> dict[str, Any]:
             names = [column.name.casefold() for column in table.columns]
             if len(names) != len(set(names)):
                 errors.append(f"{table_name}: duplicate column names after case folding")
+            table_norms = {re.sub(r"[^a-z0-9]", "", col.name.casefold()) for col in table.columns}
+            is_olist_commerce_table = (
+                ("orderid" in table_norms and bool(table_norms & {"freightvalue", "paymentvalue", "price", "reviewscore"}))
+                or ("geolocationlat" in table_norms and "geolocationlng" in table_norms)
+            )
             numeric_contract = {
                 "price", "freightvalue", "paymentvalue", "reviewscore",
                 "latitude", "longitude", "productweightg", "paymentinstallments",
-            }
+            } if is_olist_commerce_table else set()
             for column in table.columns:
                 if column.rows != table.rows:
                     errors.append(f"{table_name}.{column.name}: profile row count mismatch")
@@ -83,13 +88,33 @@ def validate_schema_profiles(profiles: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_date_like_column(name: str) -> bool:
-    normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
+    words = re.findall(r"[a-z0-9]+", spaced.casefold())
+    if not words:
+        return False
+    normalized = "".join(words)
+    if normalized in {"overtime", "lifetime", "downtime", "uptime", "runtime", "parttime", "fulltime"}:
+        return False
     if normalized.endswith(("createdby", "updatedby", "lastupdatedby")):
         return False
-    return any(token in normalized for token in (
-        "date", "timestamp", "datetime", "_at", "created", "updated",
-        "purchase", "delivery", "approved", "shipped", "delivered",
-    ))
+    non_date_tail = {
+        "by", "count", "qty", "quantity", "days", "day", "hours", "hour",
+        "mins", "minutes", "seconds", "sec", "duration", "delay", "lag",
+        "flag", "status", "score", "amount", "price", "cost", "fee",
+        "rate", "pct", "percent", "ratio", "id", "uuid", "guid", "key",
+        "code", "name", "type", "method", "channel", "reason", "notes",
+        "note", "diff", "difference", "total", "sum", "avg", "mean",
+        "year", "month", "week", "quarter", "period",
+    }
+    if words[-1] in non_date_tail and words[-1] not in {"date", "dates", "timestamp", "timestamps", "datetime", "dob", "birthdate"}:
+        return False
+    if len(words) >= 2 and words[-1] == "at":
+        return True
+    if any(word in {"date", "dates", "timestamp", "timestamps", "datetime", "dob", "birthdate"} for word in words):
+        return True
+    if any(token in normalized for token in ("date", "timestamp", "datetime", "birthdate")) and words[-1] not in {"id", "key", "code"}:
+        return True
+    return words[-1] in {"created", "updated", "modified", "purchased", "delivered", "shipped", "approved"}
 
 
 def _sql_literal(value: str) -> str:

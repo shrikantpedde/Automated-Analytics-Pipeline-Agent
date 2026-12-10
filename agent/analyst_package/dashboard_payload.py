@@ -420,7 +420,13 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         display_groups = groups[:10]
         labels = [value for value, _ in display_groups]
         values = [_number(value) or 0.0 for _, value in display_groups]
-        total_value = _number(sum(value for _, value in groups)) or 0.0
+        total_value = (
+            (_number(canonical_revenue.get("value")) if canonical_revenue.get("value") is not None else _number(current))
+            if agg == "mean"
+            else (_number(sum(value for _, value in groups)) or 0.0)
+        )
+        if total_value is None:
+            total_value = _number(sum(value for _, value in groups)) or 0.0
         if country_shares.get("dimension") == source and country_shares.get("values") and agg != "mean":
             registered = country_shares["values"][:10]
             labels = [str(item["label"]) for item in registered]

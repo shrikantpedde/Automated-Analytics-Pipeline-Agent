@@ -56,8 +56,8 @@ from .excel_dashboard import build_excel_dashboard
 from .notebook import build_notebook
 from .report import build_executive_report
 from .workbook import build_workbook
-from .status_schema import VerificationResult, enforce_deterministic_sync, validate_and_write_status
-from agent.semantic_profile import profile_dataset
+from .status_schema import VerificationResult, enforce_deterministic_sync, ensure_status_contract, validate_and_write_status
+from agent.semantic_profile import is_order_eligibility_applicable, profile_dataset, resolve_semantic_contract
 from agent.sql_utils import qi, ql
 from src.analytics_guardrails import classify_column_role, is_internal_column
 from agent.insights import build_insights as build_strategic_insights
@@ -580,7 +580,12 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
             selected_columns = [name]
 
         projection = ", ".join(qi(column) for column in selected_columns)
-        df = conn.execute(f"SELECT {projection} FROM _analysis_source LIMIT {row_limit + 1}").fetchdf()
+        sample_clause = (
+            f" USING SAMPLE RESERVOIR ({row_limit} ROWS) REPEATABLE (42)"
+            if source_rows > row_limit
+            else f" LIMIT {row_limit + 1}"
+        )
+        df = conn.execute(f"SELECT {projection} FROM _analysis_source{sample_clause}").fetchdf()
     finally:
         conn.close()
     row_sampled = source_rows > row_limit
@@ -904,6 +909,38 @@ def _advanced_metrics_frame(analysis: Analysis, legacy: pd.DataFrame | None = No
                         period=str(cohort), dimension=f"month_{age}", segment=str(cohort), unit="ratio",
                         detail="Share of the cohort active in the indexed month after first activity.")
 
+    ht_block = getattr(analysis, "hypothesis_tests", None) or {}
+    for ht in (ht_block.get("tests") or []):
+        add("hypothesis_test", str(ht.get("metric") or f.metric or "measure"),
+            value=ht.get("p_value_adjusted", ht.get("p_value")),
+            statistic=str(ht.get("test") or "test"),
+            dimension=ht.get("dimension"),
+            segment=ht.get("comparison"),
+            unit="p_value",
+            detail=f"stat={ht.get('statistic')}; effect={ht.get('effect_size_name')}={ht.get('effect_size')}; significant={ht.get('significant')}; {ht.get('interpretation', '')}")
+
+    for kind_label, drv_block in (("feature_importance", getattr(analysis, "feature_importance", None)), ("target_driver", getattr(analysis, "target_drivers", None))):
+        if isinstance(drv_block, dict) and drv_block.get("available"):
+            val_meta = drv_block.get("validation") or {}
+            for item in (drv_block.get("features") or [])[:15]:
+                add(kind_label, str(drv_block.get("metric") or f.metric or "target"),
+                    value=item.get("importance"),
+                    statistic=str(item.get("method") or "permutation_importance"),
+                    dimension=item.get("feature"),
+                    unit="importance",
+                    detail=f"task={drv_block.get('task_type', 'regression')}; validation={val_meta}")
+
+    fc_block = getattr(analysis, "forecast", None) or {}
+    if fc_block.get("available") and fc_block.get("forecast"):
+        val_fc = fc_block.get("validation") or {}
+        for item in fc_block["forecast"]:
+            add("forecast", f.metric or "measure",
+                value=item.get("value"),
+                statistic=str(item.get("method") or fc_block.get("method") or "forecast"),
+                period=item.get("period"),
+                unit="measure",
+                detail=f"ci95=[{item.get('ci_lower')}, {item.get('ci_upper')}]; validation={val_fc}")
+
     result = pd.DataFrame(rows, columns=columns)
     if legacy is not None and not legacy.empty:
         old = legacy.copy()
@@ -1194,8 +1231,8 @@ def build_analyst_package(
 
     src = run_dir / analysis_csv
     if not src.exists():
-        status.update(status="skipped", warnings=[f"{analysis_csv} not found; analyst package skipped."])
-        return status
+        status.update(status="skipped", run_id=run_id, warnings=[f"{analysis_csv} not found; analyst package skipped."])
+        return ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
     try:
         # Load sampled data for visualizations
         df, sampled = _load_frame(src)
@@ -1210,10 +1247,24 @@ def build_analyst_package(
             profiles.setdefault(profile_name, fallback_profile)
             quality.setdefault(profile_name, fallback_quality)
         parquet_path = run_dir / (src.stem + ".parquet")
-        order_status_column = next((
-            str(column) for column in df.columns
-            if re.sub(r"[^a-z0-9]", "", str(column).casefold()) in {"orderstatus", "status"}
-        ), None)
+        resolved_domain = domain
+        if not resolved_domain:
+            _sem_doc = _read_json(run_dir / "semantic_profile.json")
+            if isinstance(_sem_doc, dict) and _sem_doc.get("domain"):
+                resolved_domain = str(_sem_doc["domain"])
+            else:
+                _prof_doc = _read_json(run_dir / "profile.json")
+                _sem_map = (_prof_doc.get("semantic_profiles") or {}) if isinstance(_prof_doc, dict) else {}
+                _fact_sem = _sem_map.get(fact_table) or (next(iter(_sem_map.values()), {}) if isinstance(_sem_map, dict) else {})
+                resolved_domain = str((_fact_sem or {}).get("domain") or "")
+        order_status_column = (
+            next((
+                str(column) for column in df.columns
+                if re.sub(r"[^a-z0-9]", "", str(column).casefold()) in {"orderstatus", "orderstate", "status"}
+            ), None)
+            if is_order_eligibility_applicable(list(df.columns), resolved_domain)
+            else None
+        )
         raw_status_counts: dict[str, int] = {}
         if order_status_column:
             order_key_column = next((
@@ -1330,12 +1381,16 @@ def build_analyst_package(
             audit_context["rfm_caveats"] = list(dict.fromkeys(rfm_caveats))
     except Exception as exc:  # the analysis itself failed: nothing else can be built
         log.exception("analyst package: analysis failed")
-        status.update(status="failed", warnings=[f"Analysis failed: {type(exc).__name__}: {exc}"])
-        (run_dir / "analyst_package_status.json").write_text(json.dumps(as_jsonable(status), indent=2, allow_nan=False), encoding="utf-8")
-        return status
+        status.update(status="failed", run_id=run_id, warnings=[f"Analysis failed: {type(exc).__name__}: {exc}"])
+        normalized_fail = ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
+        try:
+            validate_and_write_status(run_dir, normalized_fail)
+        except Exception:
+            (run_dir / "analyst_package_status.json").write_text(json.dumps(as_jsonable(normalized_fail), indent=2, allow_nan=False), encoding="utf-8")
+        return normalized_fail
     if frame is None or frame.empty:
-        status.update(status="skipped", warnings=["Analysis table is empty."])
-        return status
+        status.update(status="skipped", run_id=run_id, warnings=["Analysis table is empty."])
+        return ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
 
     ctx = PackageContext(
         run_dir=run_dir, run_id=run_id,
@@ -1523,6 +1578,10 @@ def build_analyst_package(
             "metrics_registry": ctx.metrics_registry,
             "analysis_fields": ctx.analysis.fields,
             "reconciliation": ctx.reconciliation,
+            "data_source_path": ctx.data_source_path,
+            "sampled": bool(ctx.analysis.sampled),
+            "source_row_count": int(ctx.source_row_count or len(frame)),
+            "domain": ctx.domain,
         })
 
     # Charts, grouped tables, and independent CSV exports use the same immutable
@@ -1648,6 +1707,10 @@ def build_analyst_package(
         "kpis": [{k: v for k, v in x.items()} for x in analysis.kpis], "insights": analysis.insights, "strategic_insights": ctx.strategic_insights,
         "chart_titles": ctx.chart_titles, "cohort_rfm": ctx.cohort_rfm, "recommendations": analysis.recommendations,
         "data_quality": ctx.overall_dq,
+        "hypothesis_tests": getattr(analysis, "hypothesis_tests", None) or {"available": False, "tests": []},
+        "feature_importance": getattr(analysis, "feature_importance", None) or {"available": False, "features": []},
+        "target_drivers": getattr(analysis, "target_drivers", None) or {},
+        "forecast": getattr(analysis, "forecast", None) or {"available": False, "forecast": []},
         "audit": ctx.audit,
         "audit_summary": ctx.audit_lines(),
         "data_health_score": ctx.overall_dq.get("after"),

@@ -341,8 +341,13 @@ def prepare_master_analytics_for_eda(con: Any, table: str) -> dict[str, Any]:
     status_column = _choose(columns, lambda name, dtype: "status" in _normalized(name), ("orderstatus", "status"))
     feature_names = {_normalized(name) for name in names}
     features: list[str] = []
-    if source_date and "orderperiod" not in feature_names:
-        period_name = _fresh_name("order_period", used)
+    is_order_domain = any(
+        any(tok in _normalized(n) for tok in ("order", "purchase", "transaction", "invoice", "booking", "shipment"))
+        for n in names
+    )
+    period_base = "order_period" if is_order_domain else "analysis_period"
+    if source_date and _normalized(period_base) not in feature_names:
+        period_name = _fresh_name(period_base, used)
         additional.append(f"strftime(TRY_CAST(s.{qi(source_date)} AS TIMESTAMP), '%Y-%m') AS {qi(period_name)}")
         features.append(period_name)
     if delivery_date and status_column:

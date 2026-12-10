@@ -1529,11 +1529,36 @@ def build_strategic_prompts(facts: dict[str, Any], business_context: str = "") -
                 return system_prompt, user_prompt
             keep_count //= 2
 
-    # A final empty-facts prompt gives an explicit hard stop even if unusual
-    # nested inputs or future template growth exceed the normal compact forms.
+    # Never collapse non-empty metrics to `{}` while headline KPIs or counts exist.
+    headline_facts = {
+        k: v
+        for k, v in (
+            ("primary_revenue", facts.get("primary_revenue")),
+            ("rows_analysed", facts.get("rows_analysed", facts.get("rows_analyzed"))),
+            ("kpis", list((facts.get("kpis") or [])[:3]) if isinstance(facts.get("kpis"), list) else facts.get("kpis")),
+        )
+        if v not in (None, [], {})
+    }
+    if headline_facts:
+        minimal_json = json.dumps(
+            _compact_prompt_value(headline_facts, max_dict_items=6, max_list_items=3, max_string_chars=80),
+            ensure_ascii=False,
+            default=str,
+            allow_nan=False,
+        )
+        candidate_prompt = user_prefix + "FACTS JSON:\n" + minimal_json
+        if estimate_prompt_tokens(system_prompt, candidate_prompt) <= input_budget:
+            return system_prompt, candidate_prompt
+        tiny_prompt = "FACTS JSON:\n" + json.dumps(
+            {k: headline_facts[k] for k in list(headline_facts)[:1]},
+            ensure_ascii=False,
+            default=str,
+            allow_nan=False,
+        )
+        if estimate_prompt_tokens(system_prompt, tiny_prompt) <= input_budget:
+            return system_prompt, tiny_prompt
+
     user_prompt = user_prefix + "FACTS JSON:\n{}"
-    # The fixed template is intentionally small; retaining an empty verified
-    # fact object is the final safe fallback for pathological future templates.
     if estimate_prompt_tokens(system_prompt, user_prompt) > input_budget:
         user_prompt = "FACTS JSON:\n{}"
     return system_prompt, user_prompt

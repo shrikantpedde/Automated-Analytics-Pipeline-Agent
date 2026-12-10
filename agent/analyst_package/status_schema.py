@@ -102,6 +102,44 @@ class AnalystPackageStatus(BaseModel):
         return v
 
 
+def ensure_status_contract(
+    status_dict: dict[str, Any] | None,
+    *,
+    run_dir: Path,
+    run_id: str | None = None,
+    elapsed_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Normalize failure/skipped package status payloads so strict validation never crashes."""
+    allowed_fields = set(AnalystPackageStatus.model_fields.keys())
+    raw = {k: v for k, v in dict(status_dict or {}).items() if k in allowed_fields}
+    resolved_run_id = str(raw.get("run_id") or run_id or Path(run_dir).name or "unknown").strip()
+    if len(resolved_run_id) < 3:
+        resolved_run_id = "run_unknown"
+    status_val = str(raw.get("status") or "failed")
+    if status_val not in ("completed", "failed", "partial", "skipped"):
+        status_val = "failed"
+    raw_files = [str(f) for f in (raw.get("files") or []) if f]
+    if "analyst_package_status.json" not in raw_files:
+        raw_files.append("analyst_package_status.json")
+    raw["files"] = sorted(set(raw_files))
+    raw["run_id"] = resolved_run_id
+    raw["status"] = status_val
+    try:
+        secs = float(raw.get("seconds") if raw.get("seconds") is not None else (elapsed_seconds or 0.0))
+        raw["seconds"] = max(0.0, secs) if secs == secs else 0.0
+    except (TypeError, ValueError):
+        raw["seconds"] = 0.0
+    if not isinstance(raw.get("verification"), dict):
+        raw["verification"] = VerificationResult().model_dump()
+    else:
+        raw["verification"] = VerificationResult(**{
+            k: v for k, v in raw["verification"].items() if k in VerificationResult.model_fields
+        }).model_dump()
+    if status_val == "failed":
+        raw.setdefault("delivery_blocked", True)
+    return raw
+
+
 def validate_and_write_status(
     run_dir: Path,
     status_dict: dict[str, Any],

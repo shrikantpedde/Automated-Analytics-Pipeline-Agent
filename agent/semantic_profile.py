@@ -27,6 +27,7 @@ _ID_TOKENS = {
     "record", "number", "no", "index", "idx", "hash", "invoice", "order", "transaction", "sku",
 }
 _GEO_ID_TOKENS = {"zip", "zipcode", "postal", "postcode", "phone", "telephone", "ssn", "mrn"}
+_COORDINATE_TOKENS = {"lat", "latitude", "lng", "lon", "longitude"}
 _ENTITY_TOKENS = {
     "account", "asset", "campaign", "client", "customer", "device", "employee",
     "invoice", "member", "order", "patient", "product", "session", "subscription",
@@ -76,7 +77,7 @@ def is_true_cost_column(name: Any) -> bool:
     return bool(tokens & _TRUE_COGS_TOKENS)
 _TOPLINE_METRIC_TOKENS = {
     "amount", "arr", "charge", "charges", "gmv", "income", "mrr", "payment",
-    "price", "profit", "revenue", "salary", "sales", "spend", "total", "value",
+    "profit", "revenue", "salary", "sales", "spend", "total", "value",
 }
 _CURRENCY_TOKENS = {
     "amount", "arr", "balance", "cost", "credit", "debit", "expense", "fee", "income",
@@ -84,13 +85,19 @@ _CURRENCY_TOKENS = {
 }
 _COUNT_TOKENS = {"count", "frequency", "quantity", "qty", "seats", "units", "volume"}
 _PERCENT_TOKENS = {"conversion", "ctr", "margin", "percent", "percentage", "pct", "share"}
-_RATE_TOKENS = {"age", "discount", "margin", "pct", "percent", "percentage", "price", "rate", "ratio", "score", "tenure"}
+_RATE_TOKENS = {
+    "age", "balance", "bmi", "bpm", "discount", "glucose", "headcount", "humidity",
+    "inventory", "margin", "overtime", "pct", "percent", "percentage", "pressure",
+    "rate", "ratio", "score", "stock", "temp", "temperature", "tenure",
+    "usage", "weight",
+}
 _PHYSICAL_RATE_TOKENS = {
-    "baud", "bit", "bpm", "flow", "frame", "hash", "heart", "pulse", "respiratory",
-    "sample", "sampling", "temperature", "temp",
+    "baud", "bit", "bpm", "flow", "frame", "hash", "heart", "humidity", "pressure",
+    "pulse", "respiratory", "sample", "sampling", "temperature", "temp",
 }
 _PHYSICAL_MEASUREMENT_TOKENS = {
-    "bpm", "cm", "dl", "glucose", "kg", "mg", "mm", "ms", "temperature", "temp",
+    "bmi", "bpm", "cm", "dl", "glucose", "humidity", "kg", "mg", "mm", "ms",
+    "pressure", "temperature", "temp",
 }
 _DATE_NAME_TOKENS = {"date", "datetime", "time", "timestamp"}
 
@@ -147,10 +154,10 @@ _DOMAIN_CONCEPTS: dict[str, tuple[tuple[str, ...], ...]] = {
         ("fico", "credit_score", "ltv", "dti"),
     ),
     "supply_chain": (
-        ("shipment", "delivery", "warehouse", "logistics", "freight"),
-        ("lead_time", "transit", "on_time", "backorder"),
-        ("carrier", "supplier", "vendor", "route"),
-        ("inventory", "stockout", "reorder", "safety_stock"),
+        ("shipment", "ship", "delivery", "dispatch"),
+        ("warehouse", "freight", "logistics", "carrier", "supplier", "vendor", "route"),
+        ("lead_time", "leadtime", "transit", "on_time", "ontime", "backorder", "stockout"),
+        ("inventory", "reorder", "safety_stock", "safetystock", "stock_adjustment", "allocation"),
     ),
 }
 
@@ -471,6 +478,15 @@ def _is_boolean_flag(name: str, series: pd.Series, sample: pd.Series) -> bool:
     return bool(values & positive) and bool(values & negative)
 
 
+def _is_unit_price_tokens(tokens: tuple[str, ...]) -> bool:
+    token_set = set(tokens)
+    compact = _compact(tokens)
+    return (
+        ("price" in token_set and "unit" in token_set)
+        or compact in {"unitprice", "priceperunit"}
+    )
+
+
 def _semantic_role(
     name: str,
     role: str,
@@ -480,6 +496,9 @@ def _semantic_role(
 ) -> str:
     if is_internal_column(name):
         return "internal_metadata"
+    name_tokens = set(_tokens(name))
+    if role == "coordinate" or (name_tokens & _COORDINATE_TOKENS):
+        return "geolocation_coordinate"
     if role == "identifier":
         return "identifier"
     if role == "timestamp":
@@ -488,7 +507,11 @@ def _semantic_role(
         return "boolean_flag"
     if role == "metric":
         name_tokens = tuple(_tokens(name))
-        if unit == "percent" or (set(name_tokens) & _RATE_TOKENS and not _is_physical_rate(name, name_tokens)):
+        if (
+            unit == "percent"
+            or _is_unit_price_tokens(name_tokens)
+            or (set(name_tokens) & _RATE_TOKENS and not _is_physical_rate(name, name_tokens))
+        ):
             return "measure_ratio_or_rate"
         return "measure_additive"
     return "dimension_categorical"
@@ -497,9 +520,15 @@ def _semantic_role(
 def _domain_profile(columns: list[str], source_name: str | None, value_tokens: set[str] | None = None) -> tuple[str, float, dict[str, float]]:
     all_tokens: set[str] = set()
     for name in columns:
-        all_tokens.update(_tokens(name))
+        toks = _tokens(name)
+        all_tokens.update(toks)
+        for i in range(len(toks) - 1):
+            all_tokens.add(f"{toks[i]}_{toks[i + 1]}")
     if source_name:
-        all_tokens.update(_tokens(source_name))
+        toks = _tokens(source_name)
+        all_tokens.update(toks)
+        for i in range(len(toks) - 1):
+            all_tokens.add(f"{toks[i]}_{toks[i + 1]}")
     all_tokens.update(value_tokens or set())
     scores = {
         domain: float(sum(1 for group in groups if all_tokens.intersection(group)))
@@ -609,6 +638,8 @@ def profile_dataset(
 
         if is_internal_column(name):
             role, confidence = "internal_metadata", 0.99
+        elif set(tokens) & _COORDINATE_TOKENS:
+            role, confidence = "coordinate", 0.98
         elif pd.api.types.is_bool_dtype(series.dtype):
             role, confidence = "dimension", 0.99
         elif is_identifier:
@@ -630,10 +661,12 @@ def profile_dataset(
                 is_cost_metric = bool(token_set & _COST_EXPENSE_TOKENS) and not bool(
                     token_set & {"revenue", "sales", "gmv", "income", "profit", "mrr", "arr"}
                 )
-                is_topline_metric = bool(token_set & _TOPLINE_METRIC_TOKENS) and not is_cost_metric
+                is_unit_price = _is_unit_price_tokens(tokens)
+                is_topline_metric = bool(token_set & _TOPLINE_METRIC_TOKENS) and not is_cost_metric and not is_unit_price
+                is_secondary_price = ("price" in token_set) and not is_cost_metric and not is_unit_price
                 confidence = min(0.99, 0.50 + 0.18 * token_signal + 0.17 * (numeric_parse_rate or 0.0) + 0.14 * coverage)
                 metric_kind = "currency" if unit == "currency" else "percentage" if unit == "percent" else "count" if unit == "count" else "numeric"
-                aggregation = "mean" if unit == "percent" or token_set & _RATE_TOKENS else "sum"
+                aggregation = "mean" if unit == "percent" or is_unit_price or bool(token_set & _RATE_TOKENS) else "sum"
                 metric_evidence = list(evidence)
                 metric_evidence.append("numeric_distribution")
                 if is_cost_metric:
@@ -643,9 +676,15 @@ def profile_dataset(
                 if token_signal:
                     metric_evidence.append("metric_semantics_in_name")
                 metrics.append(MetricCandidate(name, metric_kind, unit, round(confidence, 4), aggregation, tuple(metric_evidence)))
-                # Rank true top-line/value metrics cleanly above expense/freight/tax metrics,
-                # falling back to expense metrics only when no non-cost measure exists.
-                rank_score = confidence + (0.35 if is_topline_metric else (-0.35 if is_cost_metric else 0.0))
+                # Rank true top-line/value metrics cleanly above unit prices and expense metrics,
+                # falling back to unit/expense measures only when no additive primary measure exists.
+                rank_bonus = (
+                    0.45 if is_topline_metric
+                    else 0.25 if is_secondary_price
+                    else 0.05 if is_unit_price
+                    else (-0.35 if is_cost_metric else 0.0)
+                )
+                rank_score = confidence + rank_bonus
                 metric_ranks.append((rank_score, name))
         else:
             if not pd.api.types.is_numeric_dtype(series.dtype) and distinct <= max(30, int(len(frame) * 0.2)):
@@ -746,6 +785,97 @@ def profile_tables(
 
 __all__ = [
     "ColumnProfile", "MetricCandidate", "SemanticProfile", "TimestampCandidate",
-    "is_non_cogs_charge_column", "is_true_cost_column",
-    "profile_dataset", "profile_tables",
+    "is_non_cogs_charge_column", "is_order_eligibility_applicable",
+    "is_true_cost_column", "profile_dataset", "profile_tables",
+    "resolve_semantic_contract",
 ]
+
+
+_NON_COMMERCE_DOMAINS = {
+    "saas", "hr", "healthcare", "clinical", "medical", "finance", "banking",
+    "marketing", "survey", "iot", "telemetry", "operations", "supply_chain",
+}
+
+
+def is_order_eligibility_applicable(
+    columns: list[Any] | tuple[Any, ...] | set[Any],
+    domain: str = "",
+) -> bool:
+    """Return True only when canceled/unavailable status filtering applies cleanly to order records.
+
+    Non-commerce domains (SaaS subscriptions, HR attrition, clinical vitals,
+    surveys, telemetry) carry domain statuses like 'canceled' or 'discharged'
+    that are first-class analytical events, never quarantined retail orders.
+    """
+    domain_norm = re.sub(r"[^a-z0-9_]", "", str(domain or "").casefold())
+    if domain_norm in _NON_COMMERCE_DOMAINS:
+        return False
+    col_list = [str(c.get("name", c) if isinstance(c, Mapping) else c) for c in columns]
+    norm_cols = {re.sub(r"[^a-z0-9]", "", c.casefold()) for c in col_list}
+    if any(c in norm_cols for c in ("orderstatus", "orderstate")):
+        return True
+    if "status" not in norm_cols:
+        return False
+    if domain_norm in {"retail", "ecommerce", "olist"}:
+        return True
+    all_tokens = {tok for col in col_list for tok in _tokens(col)}
+    if all_tokens & {"subscription", "mrr", "arr", "patient", "diagnosis", "employee", "attrition", "salary", "shipment", "carrier"}:
+        return False
+    return bool(all_tokens & {"order", "orders", "invoice", "gmv", "cart", "basket", "sku", "merchandise"})
+
+
+def resolve_semantic_contract(
+    semantic_profile: Mapping[str, Any] | SemanticProfile | None,
+    columns: list[dict[str, Any]] | list[str] | tuple[str, ...],
+    *,
+    metric_verification: Mapping[str, Any] | None = None,
+    domain: str = "",
+) -> dict[str, Any]:
+    """Resolve one authoritative (metric, metric_agg, date_col, order_col, entity_col, domain) tuple."""
+    profile_dict = semantic_profile.to_dict() if hasattr(semantic_profile, "to_dict") else dict(semantic_profile or {})
+    col_names = [
+        str(c["name"] if isinstance(c, dict) else c)
+        for c in columns
+        if not is_internal_column(str(c["name"] if isinstance(c, dict) else c))
+    ]
+    resolved_domain = str(domain or profile_dict.get("domain") or "unknown")
+    candidate_metric = (
+        (metric_verification or {}).get("metric_name")
+        or profile_dict.get("primary_metric")
+    )
+    if candidate_metric and str(candidate_metric) not in col_names:
+        norm_map = {re.sub(r"[^a-z0-9]", "", name.casefold()): name for name in col_names}
+        candidate_metric = norm_map.get(re.sub(r"[^a-z0-9]", "", str(candidate_metric).casefold()))
+
+    metric_agg = "sum"
+    for item in profile_dict.get("metrics") or ():
+        if isinstance(item, dict) and item.get("column") == candidate_metric:
+            metric_agg = str(item.get("aggregation") or "sum").casefold()
+            break
+    if candidate_metric:
+        metric_tokens = set(_tokens(candidate_metric))
+        if metric_tokens & _RATE_TOKENS or metric_tokens & _PHYSICAL_MEASUREMENT_TOKENS:
+            metric_agg = "mean"
+
+    norm_cols = {re.sub(r"[^a-z0-9]", "", n.casefold()): n for n in col_names}
+    order_col = next(
+        (norm_cols[k] for k in ("orderid", "invoice", "invoiceno", "transactionid", "shipmentid", "bookingid", "recordid") if k in norm_cols),
+        None,
+    )
+    entity_col = next(
+        (
+            norm_cols[k]
+            for k in ("customeruniqueid", "customerid", "subscriberid", "accountid", "clientid", "userid", "memberid", "patientid", "employeeid")
+            if k in norm_cols
+        ),
+        None,
+    )
+
+    return {
+        "domain": resolved_domain,
+        "metric": str(candidate_metric) if candidate_metric else None,
+        "metric_agg": metric_agg if metric_agg in {"sum", "mean", "count"} else "sum",
+        "date_col": profile_dict.get("primary_event_timestamp") if profile_dict.get("primary_event_timestamp") in col_names else None,
+        "order_col": order_col,
+        "entity_col": entity_col,
+    }

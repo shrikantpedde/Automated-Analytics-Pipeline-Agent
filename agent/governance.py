@@ -321,6 +321,91 @@ def preserve_raw_baseline(files: Iterable[Path], run_dir: Path) -> dict[str, str
     return checksums
 
 
+_ISO_DATE_VALUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?$")
+
+
+def _mask_governance_frame(
+    frame: pd.DataFrame,
+    pii_columns: list[str],
+    pii_kind_by_col: dict[str, str | None],
+    scrub_cols: set[str],
+    salt: str,
+) -> pd.DataFrame:
+    masked = frame
+
+    def _mask_any(value: object, k: str | None = None) -> object:
+        if value is None or pd.isna(value):
+            return ""
+        return mask_pii_value(value if isinstance(value, str) else str(value), salt, kind=k)
+
+    def _scrub_any(value: object) -> object:
+        if value is None or pd.isna(value):
+            return ""
+        return _scrub_text(value if isinstance(value, str) else str(value), salt)
+
+    for column in pii_columns:
+        if column not in masked.columns:
+            continue
+        col_kind = pii_kind_by_col.get(column)
+        if column in scrub_cols:
+            masked[column] = masked[column].map(_scrub_any)
+        else:
+            masked[column] = masked[column].map(lambda v, k=col_kind: _mask_any(v, k))
+    return masked
+
+
+def _detect_iso_datetime_columns(frame: pd.DataFrame, pii_columns: list[str]) -> set[str]:
+    """Identify non-PII columns holding ISO dates/timestamps so Parquet retains native TIMESTAMP."""
+    iso_cols: set[str] = set()
+    pii_set = set(pii_columns)
+    for col in frame.columns:
+        if col in pii_set:
+            continue
+        series = frame[col]
+        if pd.api.types.is_datetime64_any_dtype(series):
+            iso_cols.add(str(col))
+            continue
+        if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
+            continue
+        sample = series.dropna().head(200).astype(str).str.strip()
+        sample = sample[sample.ne("")]
+        if sample.empty:
+            continue
+        if float(sample.str.match(_ISO_DATE_VALUE_RE).mean()) >= 0.90:
+            iso_cols.add(str(col))
+    return iso_cols
+
+
+def _prepare_parquet_frame(
+    frame: pd.DataFrame,
+    iso_datetime_cols: set[str],
+    *,
+    duckdb_types: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Prepare a DataFrame for PyArrow Parquet output preserving native TIMESTAMP/numeric types."""
+    pq_frame = frame.copy()
+    for col in pq_frame.columns:
+        col_str = str(col)
+        target_dtype = str((duckdb_types or {}).get(col_str, "")).upper()
+        if col_str in iso_datetime_cols or "TIMESTAMP" in target_dtype or target_dtype == "DATE":
+            parsed = pd.to_datetime(pq_frame[col], errors="coerce", format="ISO8601", utc=True)
+            pq_frame[col] = parsed.dt.tz_convert(None)
+        elif pd.api.types.is_numeric_dtype(pq_frame[col]) or pd.api.types.is_bool_dtype(pq_frame[col]) or pd.api.types.is_datetime64_any_dtype(pq_frame[col]):
+            if pd.api.types.is_integer_dtype(pq_frame[col]) and duckdb_types and "DOUBLE" in target_dtype:
+                pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce").astype("float64")
+        else:
+            if duckdb_types and any(tok in target_dtype for tok in ("DOUBLE", "FLOAT", "REAL", "DECIMAL")):
+                pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce").astype("float64")
+            elif duckdb_types and any(tok in target_dtype for tok in ("BIGINT", "INTEGER", "HUGEINT", "INT")):
+                pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce")
+            else:
+                pq_frame[col] = pq_frame[col].map(lambda v: None if pd.isna(v) else str(v)).astype("string")
+    return pq_frame
+
+
+_DUCKDB_CSV_NA_VALUES = ["", "NULL", "null", "NaN", "nan", "#N/A", "N/A", "n/a"]
+
+
 def apply_governance_outputs(
     run_dir: Path,
     *,
@@ -329,73 +414,155 @@ def apply_governance_outputs(
     master_csv: str = "master_analytics.csv",
 ) -> dict[str, object]:
     """Normalize, PII-mask, version, and assert the canonical business handoff exports."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     raw_checksums = preserve_raw_baseline(input_files, run_dir)
 
     csv_path = run_dir / master_csv
-    frame = pd.read_csv(csv_path, encoding="utf-8", low_memory=False) if csv_path.exists() else pd.DataFrame()
-    frame = normalize_headers(frame)
-    frame = enforce_iso_formats(frame)
-    frame = frame.loc[:, [column for column in frame.columns if not is_internal_column(str(column))]]
-
-    pii_report = pii_column_report(frame)
-    pii_columns = [item["column"] for item in pii_report]
-    pii_kind_by_col = {item["column"]: item.get("kind") for item in pii_report}
-    # run_id alone is public (it is in file names and the manifest), so on its own it is a weak salt.
+    parquet_path = run_dir / "master_analytics.parquet"
     salt, salt_source = pii_salt(run_id)
-    retained_unmasked_ids = _retained_unmasked_identifier_columns(frame, pii_columns)
-    masked = frame
+    large_threshold_bytes = 15 * 1024 * 1024
+    streaming_master = csv_path.exists() and csv_path.stat().st_size > large_threshold_bytes
 
-    def _mask_any(value: object, s: str = salt, k: str | None = None) -> object:
-        if value is None or pd.isna(value):
-            return ""
-        return mask_pii_value(value if isinstance(value, str) else str(value), s, kind=k)
+    duckdb_types: dict[str, str] = {}
+    if parquet_path.is_file():
+        try:
+            pq_schema = pq.read_schema(parquet_path)
+            for pq_field in pq_schema:
+                duckdb_types[str(pq_field.name)] = str(pq_field.type).upper()
+        except Exception:
+            duckdb_types = {}
 
-    scrub_cols = {item["column"] for item in pii_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+    if streaming_master:
+        sample_raw = pd.read_csv(csv_path, encoding="utf-8", nrows=5000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES)
+        sample_norm = enforce_iso_formats(normalize_headers(sample_raw))
+        sample_norm = sample_norm.loc[:, [c for c in sample_norm.columns if not is_internal_column(str(c))]]
+        pii_report = pii_column_report(sample_norm)
+        pii_columns = [item["column"] for item in pii_report]
+        pii_kind_by_col = {item["column"]: item.get("kind") for item in pii_report}
+        scrub_cols = {item["column"] for item in pii_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+        retained_unmasked_ids = _retained_unmasked_identifier_columns(sample_norm, pii_columns)
+        iso_datetime_cols = _detect_iso_datetime_columns(sample_norm, pii_columns)
+        final_columns = list(sample_norm.columns)
+        # Lock Arrow schema up front across chunks (coerce non-PII numeric/datetime reliably)
+        sample_masked = _mask_governance_frame(sample_norm.copy(), pii_columns, pii_kind_by_col, scrub_cols, salt)
+        sample_pq = _prepare_parquet_frame(sample_masked, iso_datetime_cols, duckdb_types=duckdb_types)
+        pa_fields: list[pa.Field] = []
+        for col in sample_pq.columns:
+            col_name = str(col)
+            if col_name in pii_columns:
+                pa_fields.append(pa.field(col_name, pa.string()))
+            elif col_name in iso_datetime_cols:
+                pa_fields.append(pa.field(col_name, pa.timestamp("us")))
+            elif pd.api.types.is_bool_dtype(sample_pq[col]):
+                pa_fields.append(pa.field(col_name, pa.bool_()))
+            elif pd.api.types.is_integer_dtype(sample_pq[col]):
+                pa_fields.append(pa.field(col_name, pa.int64()))
+            elif pd.api.types.is_numeric_dtype(sample_pq[col]):
+                pa_fields.append(pa.field(col_name, pa.float64()))
+            else:
+                pa_fields.append(pa.field(col_name, pa.string()))
+        locked_schema = pa.schema(pa_fields)
 
-    def _scrub_any(value: object, s: str = salt) -> object:
-        if value is None or pd.isna(value):
-            return ""
-        return _scrub_text(value if isinstance(value, str) else str(value), s)
-
-    for column in pii_columns:
-        col_kind = pii_kind_by_col.get(column)
-        if column in scrub_cols:
-            masked[column] = masked[column].map(_scrub_any)
-        else:
-            masked[column] = masked[column].map(lambda v, k=col_kind: _mask_any(v, salt, k))
-
-    if not masked.empty:
-        # Atomic replace: never truncate the only copy of the master export before the new one is on disk.
         tmp_path = csv_path.with_suffix(".csv.tmp")
-        masked.to_csv(tmp_path, index=False, encoding="utf-8")
-        os.replace(tmp_path, csv_path)
-        parquet_path = run_dir / "master_analytics.parquet"
         parquet_fd, parquet_tmp_name = tempfile.mkstemp(prefix=".master_analytics.", suffix=".parquet.tmp", dir=run_dir)
         os.close(parquet_fd)
         parquet_tmp_path = Path(parquet_tmp_name)
+        total_rows = 0
+        wrote_header = False
+        pq_writer: pq.ParquetWriter | None = None
         try:
-            with parquet_tmp_path.open("wb") as parquet_file:
-                # SAFE_PARQUET_CAST
-                for _col in masked.columns:
-                    if not (pd.api.types.is_numeric_dtype(masked[_col]) or pd.api.types.is_bool_dtype(masked[_col]) or pd.api.types.is_datetime64_any_dtype(masked[_col])):
-                        masked[_col] = masked[_col].map(lambda v: None if pd.isna(v) else str(v)).astype("string")
-                masked.to_parquet(parquet_file, index=False, engine="pyarrow", compression="snappy")
-            os.replace(parquet_tmp_path, parquet_path)
+            pq_writer = pq.ParquetWriter(str(parquet_tmp_path), locked_schema, compression="snappy")
+            for chunk in pd.read_csv(csv_path, encoding="utf-8", chunksize=100_000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES):
+                chunk = enforce_iso_formats(normalize_headers(chunk))
+                chunk = chunk.loc[:, [c for c in chunk.columns if not is_internal_column(str(c))]]
+                chunk = _mask_governance_frame(chunk, pii_columns, pii_kind_by_col, scrub_cols, salt)
+                chunk.to_csv(tmp_path, mode="w" if not wrote_header else "a", header=not wrote_header, index=False, encoding="utf-8")
+                wrote_header = True
+                pq_chunk = _prepare_parquet_frame(chunk, iso_datetime_cols, duckdb_types=duckdb_types)
+                for field_item in locked_schema:
+                    fname = field_item.name
+                    if pa.types.is_integer(field_item.type) and not pd.api.types.is_integer_dtype(pq_chunk[fname]):
+                        pq_chunk[fname] = pd.to_numeric(pq_chunk[fname], errors="coerce").astype("Int64")
+                table = pa.Table.from_pandas(pq_chunk[final_columns], schema=locked_schema, preserve_index=False, safe=False)
+                pq_writer.write_table(table)
+                total_rows += len(chunk)
+            if pq_writer is not None:
+                pq_writer.close()
+                pq_writer = None
+            if wrote_header:
+                os.replace(tmp_path, csv_path)
+                os.replace(parquet_tmp_path, parquet_path)
         except Exception as exc:
+            if pq_writer is not None:
+                pq_writer.close()
+            tmp_path.unlink(missing_ok=True)
             parquet_tmp_path.unlink(missing_ok=True)
-            log.exception("Could not write privacy-masked master_analytics.parquet")
-            raise RuntimeError("Could not write privacy-masked master_analytics.parquet") from exc
+            log.exception("Could not stream privacy-masked master_analytics exports")
+            raise RuntimeError("Could not write privacy-masked master_analytics exports") from exc
+    else:
+        frame = pd.read_csv(csv_path, encoding="utf-8", low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES) if csv_path.exists() else pd.DataFrame()
+        frame = normalize_headers(frame)
+        frame = enforce_iso_formats(frame)
+        frame = frame.loc[:, [column for column in frame.columns if not is_internal_column(str(column))]]
+
+        pii_report = pii_column_report(frame)
+        pii_columns = [item["column"] for item in pii_report]
+        pii_kind_by_col = {item["column"]: item.get("kind") for item in pii_report}
+        scrub_cols = {item["column"] for item in pii_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+        retained_unmasked_ids = _retained_unmasked_identifier_columns(frame, pii_columns)
+        iso_datetime_cols = _detect_iso_datetime_columns(frame, pii_columns)
+        masked = _mask_governance_frame(frame, pii_columns, pii_kind_by_col, scrub_cols, salt)
+        final_columns = list(masked.columns)
+        total_rows = int(len(masked))
+
+        if not masked.empty:
+            # Atomic replace: never truncate the only copy of the master export before the new one is on disk.
+            tmp_path = csv_path.with_suffix(".csv.tmp")
+            masked.to_csv(tmp_path, index=False, encoding="utf-8")
+            os.replace(tmp_path, csv_path)
+            parquet_fd, parquet_tmp_name = tempfile.mkstemp(prefix=".master_analytics.", suffix=".parquet.tmp", dir=run_dir)
+            os.close(parquet_fd)
+            parquet_tmp_path = Path(parquet_tmp_name)
+            try:
+                pq_ready = _prepare_parquet_frame(masked, iso_datetime_cols, duckdb_types=duckdb_types)
+                with parquet_tmp_path.open("wb") as parquet_file:
+                    pq_ready.to_parquet(parquet_file, index=False, engine="pyarrow", compression="snappy")
+                os.replace(parquet_tmp_path, parquet_path)
+            except Exception as exc:
+                parquet_tmp_path.unlink(missing_ok=True)
+                log.exception("Could not write privacy-masked master_analytics.parquet")
+                raise RuntimeError("Could not write privacy-masked master_analytics.parquet") from exc
 
     # Apply the same protection to canonical table exports that may contain PII.
     for export_path in run_dir.glob("cleaned_*.csv"):
         try:
-            export = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", low_memory=False))
+            if export_path.stat().st_size > large_threshold_bytes:
+                sample_exp = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", nrows=2000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
+                export_report = pii_column_report(sample_exp)
+                export_cols = [item["column"] for item in export_report]
+                export_kind = {item["column"]: item.get("kind") for item in export_report}
+                export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
+                for c in export_cols:
+                    if c not in pii_columns:
+                        pii_columns.append(c)
+                if export_cols:
+                    tmp_exp = export_path.with_suffix(".csv.tmp")
+                    wrote_exp = False
+                    for exp_chunk in pd.read_csv(export_path, encoding="utf-8", chunksize=100_000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES):
+                        exp_chunk = _mask_governance_frame(enforce_iso_formats(exp_chunk), export_cols, export_kind, export_scrub, salt)
+                        exp_chunk.to_csv(tmp_exp, mode="w" if not wrote_exp else "a", header=not wrote_exp, index=False, encoding="utf-8")
+                        wrote_exp = True
+                    if wrote_exp:
+                        os.replace(tmp_exp, export_path)
+                continue
+            export = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
         except Exception:
             continue
         protected = export
-        # Restore strict numeric types in canonical exports after DuckDB/CSV round trips.
         for column in protected.columns:
             if column not in pii_columns and pd.api.types.is_object_dtype(protected[column]):
                 parsed = pd.to_numeric(protected[column], errors="coerce")
@@ -403,17 +570,13 @@ def apply_governance_outputs(
                 if non_null and parsed.notna().sum() / non_null >= 0.95:
                     protected[column] = parsed
         export_report = pii_column_report(protected)
+        export_cols = [item["column"] for item in export_report]
+        export_kind = {item["column"]: item.get("kind") for item in export_report}
         export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
-        for item in export_report:
-            column = item["column"]
-            if column in protected.columns:
-                if column in export_scrub:
-                    protected[column] = protected[column].map(_scrub_any)
-                else:
-                    col_kind = item.get("kind")
-                    protected[column] = protected[column].map(lambda v, k=col_kind: _mask_any(v, salt, k))
-                if column not in pii_columns:
-                    pii_columns.append(column)
+        protected = _mask_governance_frame(protected, export_cols, export_kind, export_scrub, salt)
+        for c in export_cols:
+            if c not in pii_columns:
+                pii_columns.append(c)
         protected.to_csv(export_path, index=False, encoding="utf-8")
 
     detail = {item["column"]: item for item in pii_report}
@@ -447,8 +610,8 @@ def apply_governance_outputs(
         "retained_unmasked_columns": retained_unmasked_ids,
         "masking": {"method": "sha256-salted-truncated", "applies_to": pii_columns, "salt_source": salt_source},
         "raw_baseline_directory": "raw/",
-        "row_count": int(len(frame)),
-        "column_count": int(len(frame.columns)),
+        "row_count": total_rows,
+        "column_count": int(len(final_columns)),
     }
     privacy_md = ["# Privacy & PII Audit", "", f"- Run ID: `{run_id}`",
                   f"- UTC timestamp: `{manifest['utc_timestamp']}`",
@@ -465,7 +628,7 @@ def apply_governance_outputs(
 
     # Placeholder only. The real row/metric tie-out is written by finalize_reconciliation_signoff()
     # once the pipeline has computed it; until then the status must not claim PASS.
-    _write_signoff(run_dir, run_id=run_id, utc_timestamp=manifest["utc_timestamp"], master_rows=int(len(frame)), reconciliation=None)
+    _write_signoff(run_dir, run_id=run_id, utc_timestamp=manifest["utc_timestamp"], master_rows=total_rows, reconciliation=None)
     (run_dir / "run_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
     for generated in run_dir.iterdir():
@@ -479,7 +642,7 @@ def apply_governance_outputs(
         "pii_columns": pii_columns,
         "raw_checksums": raw_checksums,
         "utc_timestamp": manifest["utc_timestamp"],
-        "row_count": int(len(frame)),
+        "row_count": total_rows,
     }
 
 

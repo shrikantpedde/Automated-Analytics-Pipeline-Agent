@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair, is_internal_column, verified_primary_metric
-from ..semantic_profile import is_non_cogs_charge_column, is_true_cost_column
+from ..semantic_profile import is_non_cogs_charge_column, is_order_eligibility_applicable, is_true_cost_column
 from .presentation import is_high_cardinality
 
 try:  # scipy is a declared dependency, but never let a stats failure kill the package
@@ -158,7 +158,7 @@ _REVENUE_TOKENS = (
     "revenue", "gmv", "netsales", "grosssales", "sales", "turnover", "paymentvalue", "payment",
     "amount", "totalprice", "total", "spend", "income", "value", "price",
 )
-_MEAN_NAME = re.compile(r"(rate|ratio|pct|percent|percentage|score|rating|age|avg|average|mean|median|margin|discount|temperature|days|delay|duration|lag|satisfaction|weight|height|length|unit_?price)")
+_MEAN_NAME = re.compile(r"(rate|ratio|pct|percent|percentage|score|rating|age|avg|average|mean|median|margin|discount|temperature|temp|humidity|pressure|bpm|bmi|glucose|balance|stock|inventory|headcount|overtime|usage|days|delay|duration|lag|satisfaction|weight|height|length|unit_?price)")
 _PRIMARY_DATE_GOOD = ("order", "purchase", "transaction", "sale", "invoice", "booking", "created", "event", "posted", "date", "time")
 _PRIMARY_DATE_BAD = ("ship", "deliver", "estimat", "birth", "updat", "modif", "due", "approv", "carrier", "limit", "return", "expir", "end", "dob", "refund")
 _DIM_GOOD = ("region", "state", "country", "category", "segment", "channel", "status", "type", "department", "brand", "city", "payment", "gender", "tier", "class", "product", "store", "market", "territory", "source", "group", "plan", "service", "specialty", "provider", "payer", "portfolio", "fund", "instrument", "branch", "facility", "warehouse", "route", "carrier", "supplier", "vendor", "program", "diagnosis", "campaign")
@@ -362,6 +362,8 @@ def detect_fields(
         s = df[col]
         if is_internal_column(str(col)) or _is_analysis_diagnostic(str(col)) or col in f.id_cols or col in date_cols or not _is_numeric(s):
             continue
+        if classify_column_role(str(col), s.dropna().head(50).tolist(), str(s.dtype)) == "geolocation_coordinate":
+            continue
         nn = int(s.notna().sum())
         is_profile_metric = col == profiled_metric and profile_columns.get(str(col), {}).get("role") == "metric"
         if (nn < max(5, 0.2 * n) or s.nunique(dropna=True) < 3) and not is_profile_metric:
@@ -382,10 +384,15 @@ def detect_fields(
         return (len(_REVENUE_TOKENS) + 10, -float(df[col].notna().mean()))
 
     hinted_metric = hints.get("metric")
+    if hinted_metric and hinted_metric not in measures:
+        hint_norm = re.sub(r"[^a-z0-9]", "", snake(hinted_metric))
+        hinted_metric = next((m for m in measures if re.sub(r"[^a-z0-9]", "", snake(m)) == hint_norm), None)
     if metric_reportable is False:
         f.metric = None
     elif hinted_metric in measures:
         f.metric = hinted_metric
+        if hints.get("metric_agg") in {"sum", "mean"}:
+            f.metric_agg = str(hints["metric_agg"])
     elif profiled_metric in measures and (
         not _is_cost_measure(profiled_metric)
         or all(_is_cost_measure(m) or any(tok in snake(m) for tok in ("age", "tenure", "year")) for m in measures)
@@ -405,7 +412,9 @@ def detect_fields(
             cost_pool = [m for m in measures if _is_cost_measure(m)]
             f.metric = max(cost_pool, key=lambda c: (float(df[c].notna().mean()), float(df[c].std() or 0)))
     if f.metric:
-        if f.metric != profiled_metric or not profile_metric.get("aggregation"):
+        if hinted_metric == f.metric and hints.get("metric_agg") in {"sum", "mean"}:
+            f.metric_agg = str(hints["metric_agg"])
+        elif f.metric != profiled_metric or not profile_metric.get("aggregation"):
             f.metric_agg = _measure_agg(f.metric)
 
     cost_hint, profit_hint = hints.get("cost"), hints.get("profit")
@@ -995,214 +1004,327 @@ def correlations(df: pd.DataFrame, f: Fields, max_cols: int = 10) -> dict[str, A
 # --------------------------------------------------------------------------------------
 # Statistical hypothesis testing
 # --------------------------------------------------------------------------------------
-def hypothesis_tests(df: pd.DataFrame, f: Fields, dim: str) -> dict[str, Any]:
-    """Run statistical tests comparing metric across dimension segments.
+def hypothesis_tests(df: pd.DataFrame, f: Fields, dim: str, *, target_col: str | None = None) -> dict[str, Any]:
+    """Run statistical tests comparing metric/outcome across dimension segments.
 
-    Returns t-test (binary), ANOVA (multi-class numeric), Chi-Square (categorical),
-    Mann-Whitney U (non-parametric binary), with p-values and effect sizes.
+    Returns Welch's t-test + Mann-Whitney U (with rank-biserial r) for binary segments,
+    One-way ANOVA + Kruskal-Wallis H for multi-class segments, and Chi-Square + Cramér's V
+    for categorical outcomes.
     """
-    if not f.metric or dim not in df.columns:
+    metric_col = target_col or f.metric
+    if not metric_col or metric_col not in df.columns or dim not in df.columns or metric_col == dim:
         return {"available": False}
 
-    d = df[[dim, f.metric]].dropna()
+    d = df[[dim, metric_col]].dropna()
     if len(d) < 30:
         return {"available": False, "reason": "insufficient sample size"}
 
-    # Determine test type based on metric and dimension cardinality
     segments = d[dim].astype("string").fillna("(missing)").unique()
     n_segments = len(segments)
-    metric_vals = d[f.metric].astype(float)
+    numeric_series = pd.to_numeric(d[metric_col], errors="coerce")
+    is_numeric_metric = pd.api.types.is_numeric_dtype(df[metric_col]) or (
+        numeric_series.notna().mean() >= 0.80 and int(numeric_series.nunique(dropna=True)) > 2
+    )
 
-    res: dict[str, Any] = {"dimension": dim, "metric": f.metric, "n_segments": n_segments, "tests": []}
+    res: dict[str, Any] = {"dimension": dim, "metric": metric_col, "n_segments": int(n_segments), "tests": []}
+    if sps is None:
+        return {"available": False, "reason": "scipy unavailable"}
 
-    # Binary numeric comparison: t-test + Mann-Whitney U
-    if n_segments == 2 and pd.api.types.is_numeric_dtype(metric_vals):
-        # Use the dimension column values directly for boolean indexing
+    # Binary numeric comparison: t-test + Mann-Whitney U (with rank-biserial effect size)
+    if n_segments == 2 and is_numeric_metric:
         dim_col = d[dim].astype("string").fillna("(missing)")
-        seg_vals = [d[dim_col == s][f.metric].dropna().astype(float).to_numpy() for s in segments]
+        valid_mask = numeric_series.notna()
+        seg_vals = [
+            numeric_series.loc[valid_mask & (dim_col == s)].to_numpy(dtype=float)
+            for s in segments
+        ]
         if len(seg_vals[0]) >= 10 and len(seg_vals[1]) >= 10:
-            # Welch's t-test (unequal variance)
             try:
                 t_stat, p_val = sps.ttest_ind(seg_vals[0], seg_vals[1], equal_var=False)
-                # Effect size: Cohen's d
                 pooled_sd = np.sqrt((np.var(seg_vals[0], ddof=1) + np.var(seg_vals[1], ddof=1)) / 2)
-                cohen_d = (np.mean(seg_vals[0]) - np.mean(seg_vals[1])) / pooled_sd if pooled_sd > 0 else 0
+                cohen_d = (np.mean(seg_vals[0]) - np.mean(seg_vals[1])) / pooled_sd if pooled_sd > 0 else 0.0
                 res["tests"].append({
                     "test": "Welch's t-test",
+                    "dimension": dim,
+                    "metric": metric_col,
                     "comparison": f"{segments[0]} vs {segments[1]}",
                     "statistic": float(t_stat),
                     "p_value": float(p_val),
                     "effect_size": float(cohen_d),
                     "effect_size_name": "Cohen's d",
-                    "significant": p_val < 0.05,
-                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} difference in {f.metric} between {segments[0]} and {segments[1]} (p={p_val:.4f})"
+                    "significant": bool(p_val < 0.05),
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} difference in {metric_col} between {segments[0]} and {segments[1]} (p={p_val:.4f}, d={cohen_d:+.2f})",
                 })
-            except Exception:
-                pass
+            except (ValueError, FloatingPointError) as exc:
+                res.setdefault("warnings", []).append(f"Welch t-test skipped on {dim}: {type(exc).__name__}")
 
-            # Mann-Whitney U (non-parametric)
             try:
-                u_stat, p_val = sps.mannwhitneyu(seg_vals[0], seg_vals[1], alternative='two-sided')
+                u_stat, p_val = sps.mannwhitneyu(seg_vals[0], seg_vals[1], alternative="two-sided")
+                n1, n2 = len(seg_vals[0]), len(seg_vals[1])
+                rank_biserial = 1.0 - (2.0 * float(u_stat)) / (n1 * n2) if n1 * n2 > 0 else 0.0
                 res["tests"].append({
                     "test": "Mann-Whitney U",
+                    "dimension": dim,
+                    "metric": metric_col,
                     "comparison": f"{segments[0]} vs {segments[1]}",
                     "statistic": float(u_stat),
                     "p_value": float(p_val),
-                    "effect_size": None,
+                    "effect_size": float(rank_biserial),
                     "effect_size_name": "rank_biserial",
-                    "significant": p_val < 0.05,
-                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} difference in {f.metric} ranks (p={p_val:.4f})"
+                    "significant": bool(p_val < 0.05),
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} rank shift in {metric_col} (p={p_val:.4f}, r={rank_biserial:+.3f})",
                 })
-            except Exception:
-                pass
+            except (ValueError, FloatingPointError) as exc:
+                res.setdefault("warnings", []).append(f"Mann-Whitney skipped on {dim}: {type(exc).__name__}")
 
     # Multi-class numeric: ANOVA + Kruskal-Wallis
-    elif n_segments >= 3 and n_segments <= 10 and pd.api.types.is_numeric_dtype(metric_vals):
+    elif 3 <= n_segments <= 12 and is_numeric_metric:
         dim_col = d[dim].astype("string").fillna("(missing)")
-        groups = [d[dim_col == s][f.metric].dropna().astype(float).to_numpy() for s in segments]
+        valid_mask = numeric_series.notna()
+        groups = [numeric_series.loc[valid_mask & (dim_col == s)].to_numpy(dtype=float) for s in segments]
         groups = [g for g in groups if len(g) >= 5]
         if len(groups) >= 3:
-            # One-way ANOVA
             try:
                 f_stat, p_val = sps.f_oneway(*groups)
-                # Effect size: eta-squared
                 all_vals = np.concatenate(groups)
-                ss_between = sum(len(g) * (np.mean(g) - np.mean(all_vals))**2 for g in groups)
-                ss_total = np.sum((all_vals - np.mean(all_vals))**2)
-                eta2 = ss_between / ss_total if ss_total > 0 else 0
+                ss_between = sum(len(g) * (np.mean(g) - np.mean(all_vals)) ** 2 for g in groups)
+                ss_total = np.sum((all_vals - np.mean(all_vals)) ** 2)
+                eta2 = ss_between / ss_total if ss_total > 0 else 0.0
                 res["tests"].append({
                     "test": "One-way ANOVA",
+                    "dimension": dim,
+                    "metric": metric_col,
                     "statistic": float(f_stat),
                     "p_value": float(p_val),
                     "effect_size": float(eta2),
                     "effect_size_name": "eta_squared",
-                    "significant": p_val < 0.05,
-                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} differences in {f.metric} across {len(groups)} segments (p={p_val:.4f})"
+                    "significant": bool(p_val < 0.05),
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} differences in {metric_col} across {len(groups)} segments (p={p_val:.4f}, η²={eta2:.3f})",
                 })
-            except Exception:
-                pass
+            except (ValueError, FloatingPointError) as exc:
+                res.setdefault("warnings", []).append(f"ANOVA skipped on {dim}: {type(exc).__name__}")
 
-            # Kruskal-Wallis (non-parametric)
             try:
                 h_stat, p_val = sps.kruskal(*groups)
                 n_tot = sum(len(g) for g in groups)
-                eps2 = max(0.0, (h_stat - len(groups) + 1) / (n_tot - len(groups))) if n_tot > len(groups) else 0
+                eps2 = max(0.0, (h_stat - len(groups) + 1) / (n_tot - len(groups))) if n_tot > len(groups) else 0.0
                 size = "negligible" if eps2 < 0.01 else "small" if eps2 < 0.06 else "moderate" if eps2 < 0.14 else "large"
                 res["tests"].append({
                     "test": "Kruskal-Wallis H",
+                    "dimension": dim,
+                    "metric": metric_col,
                     "statistic": float(h_stat),
                     "p_value": float(p_val),
                     "effect_size": float(eps2),
                     "effect_size_name": "epsilon_squared",
                     "effect": size,
-                    "significant": p_val < 0.05,
-                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} differences in {f.metric} ranks across {len(groups)} segments (p={p_val:.4f}, ε²={eps2:.3f})"
+                    "significant": bool(p_val < 0.05),
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} differences in {metric_col} ranks across {len(groups)} segments (p={p_val:.4f}, ε²={eps2:.3f})",
                 })
-            except Exception:
-                pass
+            except (ValueError, FloatingPointError) as exc:
+                res.setdefault("warnings", []).append(f"Kruskal-Wallis skipped on {dim}: {type(exc).__name__}")
 
-    # Categorical vs categorical: Chi-Square test of independence
-    elif not pd.api.types.is_numeric_dtype(metric_vals):
-        # Create contingency table: dim vs metric (binned if needed)
+    # Categorical vs categorical (or binned outcome fallback): Chi-Square test of independence + Cramér's V
+    if not res["tests"] and 2 <= n_segments <= 25:
         try:
-            metric_binned = pd.qcut(metric_vals, q=4, labels=["Q1", "Q2", "Q3", "Q4"]) if pd.api.types.is_numeric_dtype(metric_vals) else metric_vals.astype("string")
-            ct = pd.crosstab(d[dim].astype("string"), metric_binned)
-            if ct.shape[0] >= 2 and ct.shape[1] >= 2:
-                chi2, p_val, dof, expected = sps.chi2_contingency(ct)
-                # Effect size: Cramér's V
-                n = ct.sum().sum()
+            metric_cat = d[metric_col].astype("string")
+            if is_numeric_metric and numeric_series.nunique(dropna=True) > 10:
+                metric_cat = pd.qcut(numeric_series, q=4, labels=["Q1", "Q2", "Q3", "Q4"], duplicates="drop").astype("string")
+            ct = pd.crosstab(d[dim].astype("string"), metric_cat)
+            if ct.shape[0] >= 2 and ct.shape[1] >= 2 and ct.shape[1] <= 25:
+                chi2, p_val, dof, _expected = sps.chi2_contingency(ct)
+                n = int(ct.sum().sum())
                 min_dim = min(ct.shape[0], ct.shape[1]) - 1
-                cramers_v = np.sqrt(chi2 / (n * min_dim)) if n > 0 and min_dim > 0 else 0
+                cramers_v = np.sqrt(chi2 / (n * min_dim)) if n > 0 and min_dim > 0 else 0.0
                 res["tests"].append({
                     "test": "Chi-Square Test of Independence",
+                    "dimension": dim,
+                    "metric": metric_col,
                     "statistic": float(chi2),
+                    "dof": int(dof),
                     "p_value": float(p_val),
                     "effect_size": float(cramers_v),
                     "effect_size_name": "Cramér's V",
-                    "significant": p_val < 0.05,
-                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} association between {dim} and {f.metric} (p={p_val:.4f}, V={cramers_v:.3f})"
+                    "significant": bool(p_val < 0.05),
+                    "interpretation": f"{'Significant' if p_val < 0.05 else 'Not significant'} association between {dim} and {metric_col} (p={p_val:.4f}, V={cramers_v:.3f})",
                 })
-        except Exception:
-            pass
+        except (ValueError, FloatingPointError) as exc:
+            res.setdefault("warnings", []).append(f"Chi-Square skipped on {dim}: {type(exc).__name__}")
 
     if res["tests"]:
         res["available"] = True
         return res
-    return {"available": False, "reason": "no applicable test"}
+    return {"available": False, "reason": "no applicable test", "warnings": res.get("warnings", [])}
+
+
+def _apply_fdr_adjustment(tests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Apply Benjamini-Hochberg FDR adjustment across hypothesis tests in-place."""
+    indexed = [(i, float(t["p_value"])) for i, t in enumerate(tests) if isinstance(t.get("p_value"), (int, float)) and math.isfinite(float(t["p_value"]))]
+    m = len(indexed)
+    if not m:
+        return tests
+    indexed.sort(key=lambda pair: pair[1])
+    adjusted: dict[int, float] = {}
+    running_min = 1.0
+    for rank_rev in range(m - 1, -1, -1):
+        orig_idx, raw_p = indexed[rank_rev]
+        rank = rank_rev + 1
+        bh = min(1.0, (raw_p * m) / rank)
+        running_min = min(running_min, bh)
+        adjusted[orig_idx] = float(running_min)
+    for idx, adj_p in adjusted.items():
+        tests[idx]["p_value_adjusted"] = round(adj_p, 8)
+        tests[idx]["correction"] = "Benjamini-Hochberg FDR"
+        tests[idx]["significant"] = bool(adj_p < 0.05)
+    return tests
 
 
 # --------------------------------------------------------------------------------------
 # Feature importance / driver analysis
 # --------------------------------------------------------------------------------------
-def feature_importance(df: pd.DataFrame, f: Fields, max_features: int = 20) -> dict[str, Any]:
-    """Compute feature importance using Random Forest (for regression) or Mutual Information.
+def feature_importance(
+    df: pd.DataFrame,
+    f: Fields,
+    max_features: int = 20,
+    *,
+    target_col: str | None = None,
+) -> dict[str, Any]:
+    """Compute held-out permutation feature importance for continuous or categorical/binary targets."""
+    target = target_col or f.metric
+    if not target or target not in df.columns:
+        return {"available": False, "status": "skipped", "reason": "no target column"}
 
-    Returns ranked features with importance scores and confidence intervals via permutation.
-    """
-    if not f.metric or f.metric not in df.columns:
-        return {"available": False}
-
-    # Prepare features, excluding target, identifiers, dates, and derived/synthetic leakage columns
-    exclude_cols = {f.metric, f.date, f.order, f.entity} if f.date else {f.metric, f.order, f.entity}
-    feature_cols = [
-        c for c in df.columns
-        if c not in exclude_cols
-        and not is_internal_column(str(c))
-        and not _is_analysis_diagnostic(str(c))
-        and compact(c) != "entityvaluetier"
-        and not pd.api.types.is_datetime64_any_dtype(df[c])
-        and (not f.metric or not is_derived_pair(str(c), str(f.metric)))
-    ]
+    excluded_roles = {"identifier", "geographic_identifier", "geolocation_coordinate", "free_text", "internal_metadata"}
+    exclude_cols = {target, f.date, f.order, f.entity} if f.date else {target, f.order, f.entity}
+    feature_cols: list[str] = []
+    for c in df.columns:
+        if c in exclude_cols or is_internal_column(str(c)) or _is_analysis_diagnostic(str(c)):
+            continue
+        sc = snake(str(c))
+        if sc == "entity_value_tier" or sc.endswith("_analysis") or pd.api.types.is_datetime64_any_dtype(df[c]):
+            continue
+        if is_derived_pair(str(c), str(target))[0]:
+            continue
+        sample_vals = df[c].dropna().head(100).tolist()
+        if classify_column_role(str(c), sample_vals, str(df[c].dtype)) in excluded_roles:
+            continue
+        if df[c].nunique(dropna=True) <= 1:
+            continue
+        # Drop extremely high-cardinality text identifiers that are noisy as features
+        if not pd.api.types.is_numeric_dtype(df[c]) and df[c].nunique(dropna=True) > max(50, int(len(df) * 0.5)):
+            continue
+        feature_cols.append(str(c))
 
     if len(feature_cols) < 2:
-        return {"available": False, "reason": "insufficient features"}
+        return {"available": False, "status": "skipped", "reason": "insufficient non-leakage features"}
 
-    # Build feature matrix
-    X = df[feature_cols].copy()
-    y = pd.to_numeric(df[f.metric], errors="coerce").astype(float)
-    valid_target = y.notna() & np.isfinite(y)
-    if int(valid_target.sum()) < 10:
-        return {"available": False, "reason": "insufficient finite target values"}
-    X = X.loc[valid_target].copy()
-    y = y.loc[valid_target].copy()
+    raw_target = df[target]
+    y_num = pd.to_numeric(raw_target, errors="coerce")
+    numeric_ratio = float(y_num.notna().mean()) if len(raw_target) else 0.0
+    n_unique_target = int(raw_target.dropna().nunique())
+    is_classification = (
+        not pd.api.types.is_numeric_dtype(raw_target) and numeric_ratio < 0.80 and 2 <= n_unique_target <= 10
+    ) or (numeric_ratio >= 0.80 and n_unique_target == 2)
 
-    # Encode categorical features and impute each column using its own type
-    for col in X.columns:
-        if pd.api.types.is_numeric_dtype(X[col]):
-            med = float(X[col].median()) if X[col].notna().any() else 0.0
-            X[col] = X[col].fillna(med if math.isfinite(med) else 0.0)
-        else:
-            X[col] = X[col].astype("category").cat.codes.astype(float)
+    if is_classification:
+        valid_mask = raw_target.notna() & raw_target.astype("string").str.strip().ne("")
+        if int(valid_mask.sum()) < 20:
+            return {"available": False, "status": "skipped", "reason": "insufficient non-null target rows"}
+        X = df.loc[valid_mask, feature_cols].copy()
+        y_raw = raw_target.loc[valid_mask].astype("string").str.strip()
+    else:
+        y = y_num.astype(float)
+        valid_mask = y.notna() & np.isfinite(y)
+        if int(valid_mask.sum()) < 20:
+            return {"available": False, "status": "skipped", "reason": "insufficient finite target values"}
+        X = df.loc[valid_mask, feature_cols].copy()
+        y_raw = y.loc[valid_mask].copy()
 
-    # Remove zero-variance features
-    variances = X.var(numeric_only=True)
-    X = X.loc[:, [c for c in X.columns if float(variances.get(c, 0.0) or 0.0) > 0]]
-    if X.shape[1] < 2:
-        return {"available": False, "reason": "no variance in features"}
-
-    # Limit sample size for speed (keep ranking accurate without stalling FastAPI worker threads)
     if len(X) > 8000:
         idx = np.random.RandomState(42).choice(len(X), 8000, replace=False)
-        X = X.iloc[idx]
-        y = y.iloc[idx]
+        X = X.iloc[idx].reset_index(drop=True)
+        y_raw = y_raw.iloc[idx].reset_index(drop=True)
 
-    res: dict[str, Any] = {"metric": f.metric, "features": []}
+    num_cols = [c for c in X.columns if pd.api.types.is_numeric_dtype(X[c])]
+    cat_cols = [c for c in X.columns if c not in num_cols]
+    res: dict[str, Any] = {
+        "available": False,
+        "status": "ok",
+        "metric": target,
+        "task_type": "classification" if is_classification else "regression",
+        "features": [],
+        "validation": {},
+    }
 
     try:
-        from sklearn.ensemble import RandomForestRegressor
+        from sklearn.compose import ColumnTransformer
+        from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+        from sklearn.impute import SimpleImputer
         from sklearn.inspection import permutation_importance
+        from sklearn.metrics import average_precision_score, f1_score, mean_absolute_error, r2_score, roc_auc_score
         from sklearn.model_selection import train_test_split
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import LabelEncoder, OrdinalEncoder
+
+        transformers: list[tuple[str, Any, list[str]]] = []
+        if num_cols:
+            transformers.append(("num", SimpleImputer(strategy="median"), num_cols))
+        if cat_cols:
+            for c in cat_cols:
+                X[c] = X[c].astype("string").fillna("(missing)").astype(str)
+            transformers.append(("cat", Pipeline([
+                ("impute", SimpleImputer(strategy="constant", fill_value="(missing)")),
+                ("encode", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)),
+            ]), cat_cols))
+        prep = ColumnTransformer(transformers=transformers, remainder="drop")
+        encoded_feature_names = num_cols + cat_cols
 
         n_repeats = 3
-        rf = RandomForestRegressor(n_estimators=40, max_depth=6, random_state=42, n_jobs=1)
-        if len(X) >= 40:
-            X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.25, random_state=42)
-            rf.fit(X_train, y_train)
-            perm = permutation_importance(rf, X_val, y_val, n_repeats=n_repeats, random_state=42, n_jobs=1)
+        if is_classification:
+            le = LabelEncoder()
+            y_enc = le.fit_transform(y_raw.astype(str))
+            class_counts = np.bincount(y_enc)
+            if len(class_counts) < 2 or min(class_counts) < 3:
+                return {"available": False, "status": "skipped", "reason": "insufficient minority class support"}
+            strat = y_enc if min(class_counts) >= 4 else None
+            X_train, X_val, y_train, y_val = (
+                train_test_split(X, y_enc, test_size=0.25, random_state=42, stratify=strat)
+                if len(X) >= 40 else (X, X, y_enc, y_enc)
+            )
+            clf = Pipeline([
+                ("prep", prep),
+                ("model", RandomForestClassifier(n_estimators=50, max_depth=6, random_state=42, class_weight="balanced", n_jobs=1)),
+            ])
+            clf.fit(X_train, y_train)
+            y_pred = clf.predict(X_val)
+            res["validation"]["split"] = "holdout_25pct" if len(X) >= 40 else "in_sample"
+            res["validation"]["f1_weighted"] = round(float(f1_score(y_val, y_pred, average="weighted", zero_division=0)), 4)
+            if len(le.classes_) == 2 and hasattr(clf, "predict_proba"):
+                probs = clf.predict_proba(X_val)[:, 1]
+                if len(np.unique(y_val)) == 2:
+                    res["validation"]["roc_auc"] = round(float(roc_auc_score(y_val, probs)), 4)
+                    res["validation"]["pr_auc"] = round(float(average_precision_score(y_val, probs)), 4)
+                res["validation"]["baseline_positive_rate"] = round(float(np.mean(y_enc == 1)), 4)
+                res["positive_class"] = str(le.classes_[1])
+            model_pipe = clf
         else:
-            rf.fit(X, y)
-            perm = permutation_importance(rf, X, y, n_repeats=n_repeats, random_state=42, n_jobs=1)
+            y_float = y_raw.to_numpy(dtype=float)
+            X_train, X_val, y_train, y_val = (
+                train_test_split(X, y_float, test_size=0.25, random_state=42)
+                if len(X) >= 40 else (X, X, y_float, y_float)
+            )
+            reg = Pipeline([
+                ("prep", prep),
+                ("model", RandomForestRegressor(n_estimators=40, max_depth=6, random_state=42, n_jobs=1)),
+            ])
+            reg.fit(X_train, y_train)
+            y_pred = reg.predict(X_val)
+            res["validation"]["split"] = "holdout_25pct" if len(X) >= 40 else "in_sample"
+            res["validation"]["r2"] = round(float(r2_score(y_val, y_pred)), 4)
+            res["validation"]["mae"] = round(float(mean_absolute_error(y_val, y_pred)), 4)
+            model_pipe = reg
 
+        perm = permutation_importance(model_pipe, X_val, y_val, n_repeats=n_repeats, random_state=42, n_jobs=1)
         importances = pd.DataFrame({
             "feature": X.columns,
             "importance_mean": perm.importances_mean,
@@ -1213,46 +1335,63 @@ def feature_importance(df: pd.DataFrame, f: Fields, max_features: int = 20) -> d
 
         for _, row in importances.iterrows():
             res["features"].append({
-                "feature": row["feature"],
+                "feature": str(row["feature"]),
                 "importance": float(row["importance_mean"]),
                 "importance_std": float(row["importance_std"]),
                 "ci_lower": float(row["importance_ci_lower"]),
                 "ci_upper": float(row["importance_ci_upper"]),
-                "method": "permutation_importance_rf"
+                "method": "permutation_importance_clf" if is_classification else "permutation_importance_rf",
             })
-    except ImportError:
-        pass
-    except Exception:
-        pass
+        res["available"] = bool(res["features"])
+    except ImportError as exc:
+        res["status"] = "skipped"
+        res["reason"] = f"scikit-learn unavailable ({exc})"
+    except Exception as exc:
+        res["status"] = "failed"
+        res["reason"] = f"Driver importance failed ({type(exc).__name__}: {exc})"
 
-    # Mutual Information as fallback/alternative
-    try:
-        from sklearn.feature_selection import mutual_info_regression
-        mi = mutual_info_regression(X, y, random_state=42)
-        mi_df = pd.DataFrame({"feature": X.columns, "mi_score": mi}).sort_values("mi_score", ascending=False).head(max_features)
-        for _, row in mi_df.iterrows():
-            res["features"].append({
-                "feature": row["feature"],
-                "importance": float(row["mi_score"]),
-                "method": "mutual_info_regression"
-            })
-    except ImportError:
-        pass
-    except Exception:
-        pass
+    # Mutual Information fallback only if RF produced no features
+    if not res["features"]:
+        try:
+            from sklearn.feature_selection import mutual_info_classif, mutual_info_regression
+            X_enc = X.copy()
+            for col in num_cols:
+                med = float(X_enc[col].median()) if X_enc[col].notna().any() else 0.0
+                X_enc[col] = X_enc[col].fillna(med if math.isfinite(med) else 0.0)
+            for col in cat_cols:
+                X_enc[col] = X_enc[col].astype("category").cat.codes.astype(float)
+            if is_classification:
+                y_mi = y_raw.astype("category").cat.codes.to_numpy()
+                mi = mutual_info_classif(X_enc, y_mi, random_state=42)
+                method_name = "mutual_info_classification"
+            else:
+                mi = mutual_info_regression(X_enc, y_raw.to_numpy(dtype=float), random_state=42)
+                method_name = "mutual_info_regression"
+            mi_df = pd.DataFrame({"feature": X_enc.columns, "mi_score": mi}).sort_values("mi_score", ascending=False).head(max_features)
+            for _, row in mi_df.iterrows():
+                res["features"].append({
+                    "feature": str(row["feature"]),
+                    "importance": float(row["mi_score"]),
+                    "method": method_name,
+                })
+            res["available"] = bool(res["features"])
+            if res["available"] and res.get("status") == "failed":
+                res["status"] = "fallback_mi"
+        except Exception as exc:
+            res["mi_error"] = f"{type(exc).__name__}: {exc}"
 
-    return res if res["features"] else {"available": False, "reason": "no features computed"}
+    return res if res["features"] else {"available": False, "status": res.get("status", "skipped"), "reason": res.get("reason", "no features computed")}
 
 
 # --------------------------------------------------------------------------------------
 # Time-series forecasting with confidence intervals
 # --------------------------------------------------------------------------------------
 def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict[str, Any]:
-    """Generate forecasts using Holt-Winters Exponential Smoothing or ARIMA with 95% CIs.
+    """Generate forecasts using Holt-Winters Exponential Smoothing with holdout backtest & 95% CIs.
 
-    Falls back to linear trend if statsmodels unavailable.
+    Falls back cleanly to linear trend with prediction intervals when statsmodels is unavailable or diverges.
     """
-    if not ts.get("available") or not ts.get("series") is not None:
+    if not ts.get("available") or ts.get("series") is None:
         return {"available": False}
 
     series = ts["series"]
@@ -1266,72 +1405,107 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
 
     y = complete["value"].astype(float).to_numpy()
     grain = ts.get("grain", "M")
+    res: dict[str, Any] = {"available": False, "grain": grain, "horizon": horizon, "method": "naive", "forecast": [], "warnings": []}
 
-    res: dict[str, Any] = {"available": True, "grain": grain, "horizon": horizon, "method": "naive", "forecast": []}
+    seasonal_periods = 12 if grain == "M" else (52 if grain == "W" else 0)
+    use_seasonal = len(y) >= 2 * seasonal_periods and seasonal_periods > 0
 
-    # Try statsmodels Holt-Winters
-    try:
+    def _fit_hw(train_y: np.ndarray, h: int, *, allow_seasonal: bool) -> tuple[np.ndarray, np.ndarray | None]:
         from statsmodels.tsa.holtwinters import ExponentialSmoothing
-        from statsmodels.tsa.statespace.sarimax import SARIMAX
-
-        # Determine if seasonal
-        seasonal_periods = 12 if grain == "M" else (52 if grain == "W" else 0)
-
-        if len(y) >= 2 * seasonal_periods and seasonal_periods > 0:
-            # Holt-Winters with seasonality
-            model = ExponentialSmoothing(y, trend='add', seasonal='add', seasonal_periods=seasonal_periods)
-            fitted = model.fit()
-            forecast = fitted.forecast(horizon)
-            # Get prediction intervals
-            pred = fitted.get_prediction(start=len(y), end=len(y)+horizon-1)
+        model = ExponentialSmoothing(
+            train_y,
+            trend="add",
+            seasonal="add" if allow_seasonal else None,
+            seasonal_periods=seasonal_periods if allow_seasonal else None,
+        )
+        fitted = model.fit()
+        fc = fitted.forecast(h)
+        try:
+            pred = fitted.get_prediction(start=len(train_y), end=len(train_y) + h - 1)
             ci = pred.conf_int(alpha=0.05)
-        else:
-            # Simple exponential smoothing with trend
-            model = ExponentialSmoothing(y, trend='add', seasonal=None)
-            fitted = model.fit()
-            forecast = fitted.forecast(horizon)
-            pred = fitted.get_prediction(start=len(y), end=len(y)+horizon-1)
-            ci = pred.conf_int(alpha=0.05)
+        except Exception:
+            ci = None
+        return np.asarray(fc, dtype=float), ci
 
-        # Build forecast with CIs
-        for i in range(horizon):
-            res["forecast"].append({
-                "period": f"Forecast +{i+1}{grain}",
-                "value": float(forecast[i]),
-                "ci_lower": float(ci.iloc[i, 0]),
-                "ci_upper": float(ci.iloc[i, 1]),
-                "method": "Holt-Winters"
-            })
-        res["method"] = "Holt-Winters"
-        res["model_params"] = {"trend": "add", "seasonal": "add" if seasonal_periods > 0 else None}
+    # Out-of-sample holdout validation when sufficient complete periods exist
+    if len(y) >= 8:
+        holdout = min(3, max(1, len(y) // 5))
+        y_train, y_test = y[:-holdout], y[-holdout:]
+        hw_val_ok = False
+        try:
+            val_pred, _ = _fit_hw(y_train, holdout, allow_seasonal=bool(len(y_train) >= 2 * seasonal_periods and seasonal_periods > 0))
+            hw_val_ok = bool(np.all(np.isfinite(val_pred)))
+        except Exception:
+            hw_val_ok = False
+        if not hw_val_ok and len(y_train) >= 3:
+            x_tr = np.arange(len(y_train))
+            x_te = np.arange(len(y_train), len(y))
+            lr_v = sps.linregress(x_tr, y_train) if sps is not None else None
+            val_pred = lr_v.slope * x_te + lr_v.intercept if lr_v is not None else np.repeat(float(np.mean(y_train)), holdout)
+        if hw_val_ok or len(y_train) >= 3:
+            err = y_test - val_pred
+            rmse_val = float(np.sqrt(np.mean(err ** 2)))
+            mae_val = float(np.mean(np.abs(err)))
+            nz = np.abs(y_test) > 1e-9
+            mape_val = float(np.mean(np.abs(err[nz] / y_test[nz]))) if np.any(nz) else None
+            res["validation"] = {
+                "holdout_periods": int(holdout),
+                "rmse": round(rmse_val, 4),
+                "mae": round(mae_val, 4),
+                "mape": round(mape_val, 4) if mape_val is not None else None,
+            }
 
-    except ImportError:
-        # Fallback: linear trend with simple CI
-        x = np.arange(len(y))
-        lr = sps.linregress(x, y) if sps is not None else None
-        if lr is not None:
-            future_x = np.arange(len(y), len(y) + horizon)
-            forecast_vals = lr.slope * future_x + lr.intercept
-            # CI from prediction error
-            y_pred = lr.slope * x + lr.intercept
-            rmse = np.sqrt(np.mean((y - y_pred)**2))
-            se = rmse * np.sqrt(1 + 1/len(y) + (future_x - x.mean())**2 / np.sum((x - x.mean())**2))
+    hw_ok = False
+    try:
+        forecast, ci = _fit_hw(y, horizon, allow_seasonal=use_seasonal)
+        if np.all(np.isfinite(forecast)):
             for i in range(horizon):
+                val = float(forecast[i])
+                ci_lo = float(ci.iloc[i, 0]) if ci is not None and math.isfinite(float(ci.iloc[i, 0])) else val
+                ci_hi = float(ci.iloc[i, 1]) if ci is not None and math.isfinite(float(ci.iloc[i, 1])) else val
                 res["forecast"].append({
-                    "period": f"Forecast +{i+1}{grain}",
-                    "value": float(forecast_vals[i]),
-                    "ci_lower": float(forecast_vals[i] - 1.96 * se[i]),
-                    "ci_upper": float(forecast_vals[i] + 1.96 * se[i]),
-                    "method": "linear_trend"
+                    "period": f"Forecast +{i + 1}{grain}",
+                    "value": val,
+                    "ci_lower": ci_lo,
+                    "ci_upper": ci_hi,
+                    "method": "Holt-Winters",
                 })
-            res["method"] = "linear_trend_with_CI"
-            res["r2"] = float(lr.rvalue**2)
-            res["trend_p_value"] = float(lr.pvalue)
+            res["method"] = "Holt-Winters"
+            res["model_params"] = {"trend": "add", "seasonal": "add" if use_seasonal else None}
+            res["available"] = True
+            hw_ok = True
+    except ImportError:
+        res["warnings"].append("statsmodels unavailable; used OLS linear trend forecast.")
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+        res["warnings"].append(f"Holt-Winters fit unstable ({type(exc).__name__}); used linear trend fallback.")
 
-    except Exception:
-        pass
+    if not hw_ok and sps is not None:
+        try:
+            x = np.arange(len(y))
+            lr = sps.linregress(x, y)
+            if lr is not None and math.isfinite(lr.slope):
+                future_x = np.arange(len(y), len(y) + horizon)
+                forecast_vals = lr.slope * future_x + lr.intercept
+                y_pred = lr.slope * x + lr.intercept
+                rmse = float(np.sqrt(np.mean((y - y_pred) ** 2)))
+                denom = max(1e-9, float(np.sum((x - x.mean()) ** 2)))
+                se = rmse * np.sqrt(1 + 1 / len(y) + (future_x - x.mean()) ** 2 / denom)
+                for i in range(horizon):
+                    res["forecast"].append({
+                        "period": f"Forecast +{i + 1}{grain}",
+                        "value": float(forecast_vals[i]),
+                        "ci_lower": float(forecast_vals[i] - 1.96 * se[i]),
+                        "ci_upper": float(forecast_vals[i] + 1.96 * se[i]),
+                        "method": "linear_trend",
+                    })
+                res["method"] = "linear_trend_with_CI"
+                res["r2"] = float(lr.rvalue ** 2)
+                res["trend_p_value"] = float(lr.pvalue)
+                res["available"] = True
+        except Exception as exc:
+            res["warnings"].append(f"Linear trend forecast failed ({type(exc).__name__}: {exc}).")
 
-    return res if res["forecast"] else {"available": False}
+    return res if res["forecast"] else {"available": False, "warnings": res.get("warnings", [])}
 
 
 # --------------------------------------------------------------------------------------
@@ -1784,6 +1958,10 @@ class Analysis:
     classification_segments: pd.DataFrame = field(default_factory=pd.DataFrame)
     association_ranking: pd.DataFrame = field(default_factory=pd.DataFrame)
     risk_decile_lift: pd.DataFrame = field(default_factory=pd.DataFrame)
+    hypothesis_tests: dict[str, Any] = field(default_factory=dict)
+    feature_importance: dict[str, Any] = field(default_factory=dict)
+    target_drivers: dict[str, Any] = field(default_factory=dict)
+    forecast: dict[str, Any] = field(default_factory=dict)
     analyzed_frame: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
@@ -1850,16 +2028,28 @@ def analyze(
     )
 
     # ---- Statistical hypothesis tests -------------------------------------------------
-    hypothesis_test_results = []
-    if f.metric and f.dims:
-        for dim in eligible_dims[:2]:
+    hypothesis_test_results: list[dict[str, Any]] = []
+    if (f.metric or target_column) and eligible_dims:
+        for dim in eligible_dims[:3]:
             ht = hypothesis_tests(df, f, dim)
             if ht.get("available"):
                 hypothesis_test_results.extend(ht.get("tests", []))
-                notes.append(f"Statistical test on {dim}: {len(ht.get('tests', []))} test(s) run")
+        if target_column and target_column != f.metric:
+            for dim in eligible_dims[:2]:
+                ht_t = hypothesis_tests(df, f, dim, target_col=target_column)
+                if ht_t.get("available"):
+                    hypothesis_test_results.extend(ht_t.get("tests", []))
+    hypothesis_test_results = _apply_fdr_adjustment(hypothesis_test_results)
+    if hypothesis_test_results:
+        notes.append(f"Hypothesis tests run: {len(hypothesis_test_results)} test(s) with Benjamini-Hochberg FDR correction.")
 
     # ---- Feature importance / driver analysis -----------------------------------------
     feature_importance_result = feature_importance(df, f)
+    target_drivers_result = (
+        feature_importance(df, f, target_col=target_column)
+        if target_column and target_column != f.metric
+        else {}
+    )
 
     # ---- Time-series forecasting ------------------------------------------------------
     forecast_result = forecast_timeseries(ts, f)
@@ -1885,14 +2075,15 @@ def analyze(
     if f.metric:
         s = df[f.metric].dropna()
         total = float(s.sum()) if f.metric_agg == "sum" else float(s.mean())
-        name = f"Total {ml}" if f.metric_agg == "sum" else f"Average {ml}"
+        total_prefix = "" if ml.casefold().startswith("total ") or ml.casefold() == "total" else "Total "
+        name = f"{total_prefix}{ml}" if f.metric_agg == "sum" else f"Average {ml}"
         kpis.append(_kpi("metric_total", name, total, fmt_num(total),
                          f"{'Sum' if f.metric_agg == 'sum' else 'Mean'} of {f.metric} over all non-missing rows.",
                          f"{'SUM' if f.metric_agg == 'sum' else 'AVG'}({f.metric})", f.metric, "amount", grain_txt))
         # Add total_gmv alias expected by report_builder
         if f.metric_agg == "sum":
             ord_scope = entity_label(f.order).lower() if f.order else "records"
-            kpis.append(_kpi("total_gmv", f"Total {ml}", total, fmt_num(total),
+            kpis.append(_kpi("total_gmv", f"{total_prefix}{ml}", total, fmt_num(total),
                              f"Sum of {f.metric} across all validated {ord_scope}.",
                              f"SUM({f.metric})", f.metric, "amount", grain_txt))
         if f.metric_agg == "sum" and f.order:
@@ -1959,8 +2150,16 @@ def analyze(
         kpis.append(_kpi("orders", f"Total {entity_label(f.order)}", distinct_orders, f"{distinct_orders:,}",
                          f"Total distinct {f.order} successfully placed and validated.",
                          f"COUNT(DISTINCT {f.order})", f.order, "count", grain_txt))
-        # Add cancel_rate placeholder if order status column exists
-        status_cols = [c for c in df.columns if "status" in str(c).casefold() or "state" in str(c).casefold()]
+        domain_hint = str((semantic_profile or {}).get("domain") or "")
+        status_cols = (
+            [
+                c for c in df.columns
+                if re.sub(r"[^a-z0-9]", "", str(c).casefold()) in {"orderstatus", "orderstate", "status"}
+                and classify_column_role(str(c), df[c].dropna().head(50).tolist(), str(df[c].dtype)) != "geographic_identifier"
+            ]
+            if is_order_eligibility_applicable([str(c) for c in df.columns], domain_hint)
+            else []
+        )
         if status_cols:
             status_col = status_cols[0]
             raw_counts = raw_status_counts or {}
@@ -2098,6 +2297,10 @@ def analyze(
         classification_target=target_column, classification_positive_value=positive_value,
         classification_segments=target_segments, association_ranking=association_ranking,
         risk_decile_lift=risk_deciles,
+        hypothesis_tests={"available": bool(hypothesis_test_results), "tests": hypothesis_test_results},
+        feature_importance=feature_importance_result,
+        target_drivers=target_drivers_result,
+        forecast=forecast_result,
         analyzed_frame=df,
     )
     analysis.insights = build_insights(analysis)
@@ -2348,6 +2551,44 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         add("Data caveat", f"{len(bad)} column(s) are more than 20% empty",
             " ".join(rows),
             "Analyses depending on these columns cover only part of the data; improve capture at source.", "Quality", 63, "High")
+
+    ht_list = [t for t in ((a.hypothesis_tests or {}).get("tests") or []) if t.get("significant")]
+    for ht in ht_list[:2]:
+        adj_p = ht.get("p_value_adjusted", ht.get("p_value"))
+        es_name = ht.get("effect_size_name") or "effect"
+        es_val = ht.get("effect_size")
+        es_txt = f", {es_name}={float(es_val):.3f}" if isinstance(es_val, (int, float)) else ""
+        add("Hypothesis test", f"{ht.get('test')}: {label(str(ht.get('dimension') or ''))} vs {label(str(ht.get('metric') or ml))}",
+            f"{ht.get('interpretation')} (FDR-adjusted p={fmt_p(adj_p)}{es_txt}).",
+            "Statistical test confirms segment differences exceed chance after FDR multiple-testing correction; verify practical effect size before acting.",
+            "Hypothesis_Tests", 66, "High")
+
+    for drv_block, prefix in ((a.target_drivers, "Outcome driver"), (a.feature_importance, "Metric driver")):
+        if isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
+            top_f = drv_block["features"][0]
+            val_meta = drv_block.get("validation") or {}
+            qual = (
+                f"ROC-AUC={val_meta['roc_auc']:.3f}" if val_meta.get("roc_auc") is not None
+                else f"holdout R²={val_meta['r2']:.3f}" if val_meta.get("r2") is not None
+                else f"F1={val_meta['f1_weighted']:.3f}" if val_meta.get("f1_weighted") is not None
+                else top_f.get("method", "permutation")
+            )
+            add("Predictive drivers", f"{prefix}: {label(str(top_f['feature']))} ranks #1 for {label(str(drv_block.get('metric') or ml))}",
+                f"Out-of-sample permutation importance identifies {top_f['feature']} as top predictor (importance={float(top_f['importance']):.3f}, {qual}).",
+                "Use top predictors to prioritize segmentation and controlled feature/process experiments rather than assuming causality.",
+                "Feature_Importance", 67, "Medium")
+            break
+
+    fc_block = a.forecast or {}
+    if fc_block.get("available") and fc_block.get("forecast"):
+        first_fc = fc_block["forecast"][0]
+        last_fc = fc_block["forecast"][-1]
+        val_fc = fc_block.get("validation") or {}
+        mape_txt = f" (holdout MAPE={val_fc['mape'] * 100:.1f}%)" if isinstance(val_fc.get("mape"), (int, float)) else ""
+        add("Forecast", f"Short-horizon {ml.lower()} projection: {fmt_num(last_fc['value'])} by {last_fc['period']}",
+            f"{fc_block.get('method', 'Time-series')} projects {fmt_num(first_fc['value'])} next period and {fmt_num(last_fc['value'])} at {last_fc['period']} (95% CI {fmt_num(last_fc['ci_lower'])} to {fmt_num(last_fc['ci_upper'])}){mape_txt}.",
+            "Use forecast intervals for capacity/budget buffers and track holdout error each refresh.",
+            "Forecast", 61, "Medium")
 
     out.sort(key=lambda i: -i["priority"])
     for i, item in enumerate(out, 1):
