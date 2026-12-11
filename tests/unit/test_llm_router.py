@@ -343,6 +343,7 @@ def test_freellmapi_preserves_auto_models_and_routes_with_bearer_auth(monkeypatc
 
     settings = Settings(
         llm_provider="freellmapi",
+        freellmapi_enabled=True,
         freellmapi_api_keys="first-key,second-key",
         freellmapi_model=model,
         freellmapi_models="",
@@ -399,6 +400,7 @@ def test_freellmapi_blank_key_skips_sql_routing_without_cooldown(monkeypatch):
 
     settings = Settings(
         llm_provider="freellmapi",
+        freellmapi_enabled=True,
         freellmapi_api_key="",
         freellmapi_api_keys="",
         ask_ai_provider_order="freellmapi",
@@ -418,6 +420,32 @@ def test_freellmapi_blank_key_skips_sql_routing_without_cooldown(monkeypatch):
     assert result == {"sql": None, "provider": "unconfigured", "model": None}
     assert chat_result["provider"] == "local-deterministic"
     assert not any(key[0] == "freellmapi" for key in router._PROVIDER_MODEL_COOLDOWNS)
+
+
+def test_freellmapi_respects_disable_flag_while_preserving_explicit_enable():
+    import agent.llm_router as router
+
+    disabled = Settings(
+        _env_file=None,
+        llm_provider="freellmapi",
+        freellmapi_enabled=False,
+        freellmapi_api_key="free-key",
+    )
+    assert router.provider_model_candidates(disabled, environ={}, discover_nvidia=False) == []
+    assert router.provider_model_candidates(
+        Settings(_env_file=None, llm_provider="disabled"),
+        environ={"FREELLMAPI_ENABLED": "0", "FREELLMAPI_API_KEY": "free-key"},
+        discover_nvidia=False,
+    ) == []
+
+    enabled = Settings(
+        _env_file=None,
+        llm_provider="freellmapi",
+        freellmapi_enabled=True,
+        freellmapi_api_key="free-key",
+    )
+    candidates = router.provider_model_candidates(enabled, environ={}, discover_nvidia=False)
+    assert [(item.provider, item.model) for item in candidates] == [("freellmapi", "auto:fastest")]
 
 
 def test_ask_ai_fails_over_from_openrouter_403_to_configured_groq_model(monkeypatch):

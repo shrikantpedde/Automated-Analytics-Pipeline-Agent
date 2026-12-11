@@ -399,8 +399,11 @@ def test_50_ground_truth_questions_cover_single_and_multitable_ask_ai(
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3",
         "OPENROUTER_MODELS", "OPENAI_API_KEYS", "OPENAI_API_KEY", "OPENAI_API_KEY_1", "OPENAI_API_KEY_2", "OPENAI_API_KEY_3",
         "OPENAI_MODELS", "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID",
+        "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "FREELLMAPI_MODELS", "FREELLMAPI_MODEL", "FREELLMAPI_BASE_URL",
+        "ASK_AI_PROVIDER_ORDER",
     ):
         monkeypatch.setenv(variable, "")
+    monkeypatch.setenv("FREELLMAPI_ENABLED", "0")
     clear_provider_cooldowns()
     caplog.set_level(logging.ERROR, logger="agent.llm_router")
 
@@ -486,6 +489,7 @@ def test_50_ground_truth_questions_cover_single_and_multitable_ask_ai(
             groq_api_key="", groq_api_keys="", gemini_api_key="", gemini_api_keys="",
             openai_api_key="", openai_api_keys="", openrouter_api_key="", openrouter_api_keys="",
             nvidia_api_key="", nvidia_api_keys="", cloudflare_api_key="", cloudflare_api_keys="",
+            freellmapi_enabled=False, freellmapi_api_key="", freellmapi_api_keys="",
         )
         session_id = f"benchmark-{single_run.name}"
         followup_parent = next(item.followup_parent for item in checks if item.followup_parent)

@@ -24,6 +24,8 @@ _LLM_ENV_PREFIXES = (
     "NVIDIA_",
     "CLOUDFLARE_",
     "OLLAMA_",
+    "FREELLMAPI_",
+    "ASK_AI_",
 )
 
 
@@ -32,6 +34,8 @@ def _clear_provider_environment() -> None:
         if name.upper().startswith(_LLM_ENV_PREFIXES):
             os.environ.pop(name, None)
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+    os.environ["DATAPILOT_DISABLE_DOTENV"] = "1"
+    os.environ["FREELLMAPI_ENABLED"] = "0"
 
 
 def pytest_configure(config) -> None:

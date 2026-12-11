@@ -105,6 +105,8 @@ _PROVIDER_MODEL_FIELDS = {
 _SUPPORTED_PROVIDER_ORDER = tuple(_PROVIDER_KEY_FIELDS)
 _PROVIDER_ORDER = ("freellmapi", "groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai", "ollama")
 _ASK_AI_PROVIDER_ORDER = ("freellmapi", "gemini", "nvidia", "groq", "openrouter", "openai", "cloudflare", "ollama")
+_FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on", "enabled"})
 _COOLDOWN_LOCK = threading.RLock()
 _PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
 _NVIDIA_MODEL_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
@@ -120,6 +122,32 @@ def _split_api_keys(value: Any) -> list[str]:
     ))
 
 
+def _freellmapi_enabled(
+    settings: Settings,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return whether FreeLLMAPI is enabled via environment or settings."""
+    if environ is not None:
+        raw_override = environ.get("FREELLMAPI_ENABLED")
+        if raw_override is not None and str(raw_override).strip() != "":
+            normalized = str(raw_override).strip().casefold()
+            if normalized in _FALSY_ENV_VALUES:
+                return False
+            if normalized in _TRUTHY_ENV_VALUES:
+                return True
+    fields_set = getattr(settings, "model_fields_set", set())
+    if "freellmapi_enabled" in fields_set:
+        return bool(getattr(settings, "freellmapi_enabled", True))
+    raw_env = (os.environ if environ is None else environ).get("FREELLMAPI_ENABLED")
+    if raw_env is not None and str(raw_env).strip() != "":
+        normalized = str(raw_env).strip().casefold()
+        if normalized in _FALSY_ENV_VALUES:
+            return False
+        if normalized in _TRUTHY_ENV_VALUES:
+            return True
+    return bool(getattr(settings, "freellmapi_enabled", True))
+
+
 def _provider_order(
     settings: Settings,
     environ: Mapping[str, str],
@@ -127,22 +155,28 @@ def _provider_order(
     ask_ai: bool = False,
 ) -> list[str]:
     preferred = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
-    ask_ai_configured = str(
-        environ.get("ASK_AI_PROVIDER_ORDER", "")
-        or getattr(settings, "ask_ai_provider_order", "")
-        or ""
-    ).strip()
-    global_configured = str(
-        environ.get("LLM_PROVIDER_ORDER", "")
-        or getattr(settings, "llm_provider_order", "")
-        or ""
-    )
-    configured = (ask_ai_configured or global_configured) if ask_ai else global_configured
+    fields_set = getattr(settings, "model_fields_set", set())
+    env_ask_ai = str(environ.get("ASK_AI_PROVIDER_ORDER", "") or "").strip()
+    settings_ask_ai = str(getattr(settings, "ask_ai_provider_order", "") or "").strip()
+    env_global = str(environ.get("LLM_PROVIDER_ORDER", "") or "").strip()
+    settings_global = str(getattr(settings, "llm_provider_order", "") or "").strip()
+    if ask_ai:
+        if (
+            "llm_provider_order" in fields_set
+            and settings_global
+            and "ask_ai_provider_order" not in fields_set
+            and not (environ is not os.environ and env_ask_ai)
+        ):
+            configured = settings_global
+        else:
+            configured = (env_ask_ai or settings_ask_ai) or (env_global or settings_global)
+    else:
+        configured = env_global or settings_global
     explicit = [item.strip().casefold() for item in re.split(r"[,\r\n]+", configured) if item.strip()]
     ordered = [provider for provider in explicit if provider in _SUPPORTED_PROVIDER_ORDER or provider == "ollama"]
     if not ordered and not ask_ai:
         ordered = ([preferred] if preferred in _PROVIDER_KEY_FIELDS or preferred == "ollama" else [])
-    if preferred == "ollama" and "ollama" in ordered and not (ask_ai and ask_ai_configured):
+    if preferred == "ollama" and "ollama" in ordered and not (ask_ai and (env_ask_ai or settings_ask_ai)):
         ordered = ["ollama", *(provider for provider in ordered if provider != "ollama")]
     fallback_order = _ASK_AI_PROVIDER_ORDER if ask_ai else _PROVIDER_ORDER
     return list(dict.fromkeys([*ordered, *(provider for provider in fallback_order if provider not in ordered)]))
@@ -250,6 +284,8 @@ def configured_provider_credentials(
     result: list[ProviderCredential] = []
     for provider in _provider_order(settings, env):
         if provider == "ollama":
+            continue
+        if provider == "freellmapi" and not _freellmapi_enabled(settings, env):
             continue
         plural_env, singular_env, plural_setting, singular_setting = _PROVIDER_KEY_FIELDS[provider]
         fields_set = getattr(settings, "model_fields_set", set())

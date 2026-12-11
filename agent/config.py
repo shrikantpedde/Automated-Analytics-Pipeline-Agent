@@ -193,6 +193,10 @@ class Settings(BaseSettings):
     cloudflare_api_key_3: str = ""
     cloudflare_api_keys: str = ""
     cloudflare_model: str = ""
+    freellmapi_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("FREELLMAPI_ENABLED", "freellmapi_enabled"),
+    )
     freellmapi_api_key: str = ""
     freellmapi_api_keys: str = ""
     freellmapi_models: str = ""
@@ -314,9 +318,17 @@ class Settings(BaseSettings):
         return self.gemini_api_key or ""
 
 
+def dotenv_disabled() -> bool:
+    """Return True when environment flags disable automatic repository .env loading."""
+    return (
+        os.environ.get("PYTHON_DOTENV_DISABLED") == "1"
+        or os.environ.get("DATAPILOT_DISABLE_DOTENV") == "1"
+    )
+
+
 def load_settings(env_file: str | Path | None = None) -> Settings:
     """Load settings from environment and optional .env file."""
-    if os.environ.get("PYTHON_DOTENV_DISABLED") == "1":
+    if dotenv_disabled():
         repository_env = Path(__file__).resolve().parent.parent / ".env"
         requested_env = Path(env_file).expanduser().resolve() if env_file else None
         if requested_env is None or requested_env == repository_env.resolve():

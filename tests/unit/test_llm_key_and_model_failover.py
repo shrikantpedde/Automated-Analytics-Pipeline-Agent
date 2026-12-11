@@ -28,7 +28,7 @@ class ProviderFailure(Exception):
 @pytest.fixture(autouse=True)
 def isolate_provider_configuration(monkeypatch: pytest.MonkeyPatch):
     for name in (
-        "LLM_PROVIDER_ORDER", "GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_API_KEY_1",
+        "LLM_PROVIDER_ORDER", "ASK_AI_PROVIDER_ORDER", "GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_API_KEY_1",
         "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_MODELS", "GROQ_API_KEYS",
         "GROQ_API_KEY", "GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3",
         "GROQ_MODELS", "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1",
@@ -37,9 +37,11 @@ def isolate_provider_configuration(monkeypatch: pytest.MonkeyPatch):
         "OPENAI_API_KEY_3", "OPENAI_MODELS", "NVIDIA_API_KEYS", "NVIDIA_API_KEY",
         "NVIDIA_API_KEY_1", "NVIDIA_API_KEY_2", "NVIDIA_API_KEY_3", "CLOUDFLARE_API_KEYS",
         "CLOUDFLARE_API_KEY", "CLOUDFLARE_API_KEY_1", "CLOUDFLARE_API_KEY_2",
-        "CLOUDFLARE_API_KEY_3", "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_API_KEY_3", "CLOUDFLARE_ACCOUNT_ID", "FREELLMAPI_API_KEYS",
+        "FREELLMAPI_API_KEY", "FREELLMAPI_MODELS", "FREELLMAPI_MODEL", "FREELLMAPI_BASE_URL",
     ):
         monkeypatch.setenv(name, "")
+    monkeypatch.setenv("FREELLMAPI_ENABLED", "0")
     clear_provider_cooldowns()
     yield
     clear_provider_cooldowns()
@@ -201,6 +203,7 @@ def test_rate_limit_falls_through_models_and_provider_to_next_healthy_key(monkey
     settings = Settings(
         llm_provider="gemini",
         llm_provider_order="gemini,groq",
+        ask_ai_provider_order="",
         gemini_api_keys="gemini-one,gemini-two",
         gemini_models="gemini-primary,gemini-lite",
         groq_api_keys="groq-one,groq-two",

@@ -44,9 +44,12 @@ def chat_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
-        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_ACCOUNT_ID", "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY",
+        "FREELLMAPI_MODELS", "FREELLMAPI_MODEL", "FREELLMAPI_BASE_URL",
+        "ASK_AI_PROVIDER_ORDER", "LLM_PROVIDER_ORDER",
     ):
         monkeypatch.setenv(variable, "")
+    monkeypatch.setenv("FREELLMAPI_ENABLED", "0")
     api.CHAT_RESPONSE_CACHE.clear()
     api._cached_ask_run_context.cache_clear()
     api._cached_ask_dataset_context.cache_clear()

@@ -632,6 +632,42 @@ def test_ask_numeric_verifier_accepts_question_numbers_and_calendar_date_tokens(
     ) == ["987"]
 
 
+def test_numeric_verifier_accepts_calendar_years_in_month_year_and_period_phrases():
+    q13_context = {
+        "evidence": [{
+            "id": "E1",
+            "label": "Live DuckDB analytical query result",
+            "facts": {
+                "columns": ["january_revenue", "february_revenue", "change_pct"],
+                "rows": [{"january_revenue": 243.25, "february_revenue": 31.0, "change_pct": -87.26}],
+            },
+        }],
+        "_verified_numeric_values": ["-87.260000", "31.000000", "243.250000"],
+    }
+    assert llm.verify_numeric_claims(
+        "The month-over-month revenue change from January to February 2024 was -87.26%, "
+        "representing a decrease from $243.25 in January to $31.00 in February [E1].",
+        q13_context,
+        allow_rounding=True,
+    )
+    assert not llm.verify_numeric_claims("Revenue was 2024.", q13_context, allow_rounding=True)
+
+    period_facts = {
+        "evidence": [{"id": "E1", "facts": {"rows": [{"period": "2024-02", "revenue": 31.0}]}}],
+        "_verified_numeric_values": ["31.000000", "2024.000000"],
+    }
+    assert llm.verify_numeric_claims(
+        "February 2024 revenue was $31.00 [E1].",
+        period_facts,
+        allow_rounding=True,
+    )
+    assert not llm.verify_numeric_claims(
+        "February 2099 revenue was $31.00 [E1].",
+        period_facts,
+        allow_rounding=True,
+    )
+
+
 def test_numeric_verifier_keeps_decimal_currency_amount_as_one_claim():
     facts = {
         "currency": {"code": "BRL", "symbol": "R$"},

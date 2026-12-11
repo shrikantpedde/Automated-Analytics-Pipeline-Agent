@@ -4783,7 +4783,9 @@ def run_pipeline(
     LLM_CALLS = 0
     started = time.time()
 
-    if os.environ.get("PYTHON_DOTENV_DISABLED") != "1":
+    from .config import dotenv_disabled
+
+    if not dotenv_disabled():
         from dotenv import load_dotenv
         load_dotenv()
 

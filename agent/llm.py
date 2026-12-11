@@ -877,6 +877,107 @@ def _derived_evidence_numbers(values: set[Decimal], *, percentage: bool) -> set[
     return {value for value in derived if value.is_finite()}
 
 
+_CALENDAR_MONTH_NAMES = (
+    r"(?:january|jan|february|feb|march|mar|april|apr|may|june|jun|"
+    r"july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)"
+)
+_CALENDAR_DATE_PHRASE = re.compile(
+    rf"(?:"
+    rf"(?<!\d)(?:19|20)\d{{2}}[-/](?:0?[1-9]|1[0-2])(?:[-/](?:0?[1-9]|[12]\d|3[01]))?(?!\d)"
+    rf"|(?<![A-Za-z]){_CALENDAR_MONTH_NAMES}\.?(?:,\s*|\s+|[-/])(?:19|20)\d{{2}}(?!\d)"
+    rf"|(?<!\d)(?:19|20)\d{{2}}(?:\s+|[-/]){_CALENDAR_MONTH_NAMES}\.?(?![A-Za-z])"
+    rf"|(?<![A-Za-z])Q[1-4]\s*[-/]?\s*(?:19|20)\d{{2}}(?!\d)"
+    rf"|(?<!\d)(?:19|20)\d{{2}}\s*[-/]?\s*Q[1-4](?![A-Za-z])"
+    rf")",
+    re.IGNORECASE,
+)
+_CALENDAR_YEAR_CONTEXT = re.compile(
+    r"(?:\b(?:calendar\s+year|fiscal\s+year|year|in|during|since|until|through|thru)\s+(?:19|20)\d{2}\b)",
+    re.IGNORECASE,
+)
+_CALENDAR_YEAR_IN_FACT_DATE = re.compile(
+    rf"(?:"
+    rf"(?<!\d)(?P<iso_year>(?:19|20)\d{{2}})[-/](?:0?[1-9]|1[0-2])(?:[-/](?:0?[1-9]|[12]\d|3[01]))?(?!\d)"
+    rf"|(?<![A-Za-z]){_CALENDAR_MONTH_NAMES}\.?(?:,\s*|\s+|[-/])(?P<month_year>(?:19|20)\d{{2}})(?!\d)"
+    rf"|(?<!\d)(?P<quarter_year>(?:19|20)\d{{2}})\s*[-/]?\s*Q[1-4](?![A-Za-z])"
+    rf"|(?<![A-Za-z])Q[1-4]\s*[-/]?\s*(?P<q_year>(?:19|20)\d{{2}})(?!\d)"
+    rf")",
+    re.IGNORECASE,
+)
+
+
+def _facts_calendar_years(payload: Any, *, key_hint: str = "") -> set[int]:
+    """Extract 4-digit calendar years present in evidence dates, periods, or year fields."""
+    years: set[int] = set()
+    if isinstance(payload, bool) or payload is None:
+        return years
+    if isinstance(payload, int) and not isinstance(payload, bool):
+        if 1900 <= payload <= 2099 and any(
+            token in key_hint.casefold() for token in ("year", "period", "date", "month", "quarter")
+        ):
+            years.add(payload)
+        return years
+    if isinstance(payload, str):
+        for date_match in _CALENDAR_YEAR_IN_FACT_DATE.finditer(payload):
+            raw_year = (
+                date_match.group("iso_year")
+                or date_match.group("month_year")
+                or date_match.group("quarter_year")
+                or date_match.group("q_year")
+            )
+            if raw_year:
+                years.add(int(raw_year))
+        if any(token in key_hint.casefold() for token in ("year", "period", "date")):
+            for year_match in re.finditer(r"(?<!\d)((?:19|20)\d{2})(?!\d)", payload):
+                years.add(int(year_match.group(1)))
+        return years
+    if isinstance(payload, dict):
+        for key, child in payload.items():
+            if str(key) == "_verified_numeric_values":
+                continue
+            years.update(_facts_calendar_years(child, key_hint=str(key)))
+        return years
+    if isinstance(payload, (list, tuple, set)):
+        for child in payload:
+            years.update(_facts_calendar_years(child, key_hint=key_hint))
+    return years
+
+
+def _is_verified_calendar_year_claim(
+    match: re.Match[str],
+    source_text: str,
+    observed_years: set[int],
+    harvested_context_numbers: set[Decimal],
+) -> bool:
+    """Allow 4-digit calendar years inside explicit date/period phrases."""
+    if match.group("currency") or match.group("currency_suffix") or match.group("scale") or match.group("percent"):
+        return False
+    raw = match.group("number")
+    if not re.fullmatch(r"(?:19|20)\d{2}", raw):
+        return False
+    year_value = int(raw)
+    num_start, num_end = match.start("number"), match.end("number")
+    window_start = max(0, num_start - 36)
+    window_end = min(len(source_text), num_end + 24)
+    window = source_text[window_start:window_end]
+    rel_start = num_start - window_start
+    rel_end = num_end - window_start
+
+    in_date_phrase = any(
+        phrase.start() <= rel_start and rel_end <= phrase.end()
+        for phrase in _CALENDAR_DATE_PHRASE.finditer(window)
+    )
+    in_year_context = any(
+        phrase.start() <= rel_start and rel_end <= phrase.end()
+        for phrase in _CALENDAR_YEAR_CONTEXT.finditer(window)
+    )
+    if not (in_date_phrase or in_year_context):
+        return False
+    if observed_years:
+        return year_value in observed_years or Decimal(year_value) in harvested_context_numbers
+    return in_date_phrase
+
+
 def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: bool = True) -> bool:
     """Strict verification against semantic facts and API-registered prompt values.
 
@@ -893,6 +994,7 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
     )
     derived_numeric_evidence = set(harvested_context_numbers)
     derived_numeric_evidence.update(value for _key, value in known)
+    observed_calendar_years = _facts_calendar_years(facts)
     entity_identifiers = list(_variation_entity_identifiers(facts))
     text_lower = (text or "").lower()
     normalized_text = re.sub(r"[^a-z0-9]+", "", text_lower)
@@ -902,6 +1004,13 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
         if _is_ordered_list_index_claim(match, source_text):
             # Markdown ordered-list ranks (for example, "1. United Kingdom")
             # are formatting markers, not claims about the dataset.
+            continue
+        if _is_verified_calendar_year_claim(
+            match,
+            source_text,
+            observed_calendar_years,
+            harvested_context_numbers,
+        ):
             continue
 
         try:

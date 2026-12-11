@@ -60,7 +60,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 
-from agent.config import Settings, duckdb_connection_config, effective_duckdb_memory_limit, is_constrained_container, load_settings
+from agent.config import Settings, dotenv_disabled, duckdb_connection_config, effective_duckdb_memory_limit, is_constrained_container, load_settings
 
 from agent.emailer import parse_recipients, submit_email
 from agent.excel_warnings import suppress_openpyxl_extension_warnings
@@ -139,7 +139,7 @@ ALLOWED_EXTENSIONS = {
 
 }
 
-if os.environ.get("PYTHON_DOTENV_DISABLED") != "1":
+if not dotenv_disabled():
     load_dotenv(PROJECT_ROOT / ".env")
 
 logger = logging.getLogger("datapilot.api")
