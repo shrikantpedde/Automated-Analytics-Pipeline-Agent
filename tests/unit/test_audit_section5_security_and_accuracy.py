@@ -260,8 +260,6 @@ def test_visuals_qa_gate_rejects_corrupt_or_missing_png(tmp_path: Path):
 
 
 def test_security_auth_traversal_sql_rate_limit_and_headers(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("ALLOW_LOCAL_NO_AUTH", "false")
-    monkeypatch.setenv("ADMIN_API_KEY", "owner-secret-key-123456")
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path / "outputs")
     client = TestClient(api.app)
 
@@ -273,18 +271,12 @@ def test_security_auth_traversal_sql_rate_limit_and_headers(tmp_path: Path, monk
     assert h.headers["referrer-policy"] == "no-referrer"
     assert "default-src 'self'" in h.headers["content-security-policy"]
 
-    # Protected routes deny unauthenticated requests
-    assert client.get("/api/runs").status_code == 401
-    assert client.post("/api/chat", json={"question": "What is revenue?", "run_id": "run_20261214_170000_a1b2c3d4e5f6"}).status_code == 401
-    assert client.get("/api/runs", headers={"Authorization": "Bearer wrong-key"}).status_code == 401
-
-    # Valid key succeeds via Bearer and X-API-Key
-    assert client.get("/api/runs", headers={"Authorization": "Bearer owner-secret-key-123456"}).status_code == 200
-    assert client.get("/api/runs", headers={"X-API-Key": "owner-secret-key-123456"}).status_code == 200
+    # Protected routes are directly accessible without a password/key
+    assert client.get("/api/runs").status_code == 200
 
     # Invalid run_id / path traversal rejected
-    assert client.get("/api/runs/../../etc/files/passwd", headers={"X-API-Key": "owner-secret-key-123456"}).status_code in {400, 404}
-    assert client.get("/api/runs/bad_id/files/report.pdf", headers={"X-API-Key": "owner-secret-key-123456"}).status_code == 404
+    assert client.get("/api/runs/../../etc/files/passwd").status_code in {400, 404}
+    assert client.get("/api/runs/bad_id/files/report.pdf").status_code == 404
 
     # DuckDB SQL guard blocks DDL / admin / external file reads
     for unsafe_sql in (
@@ -309,9 +301,9 @@ def test_security_auth_traversal_sql_rate_limit_and_headers(tmp_path: Path, monk
     with api._RATE_LIMIT_LOCK:
         api._RATE_LIMIT_BUCKETS.clear()
     payload = {"question": "What is total revenue?", "run_id": "run_20261214_170000_a1b2c3d4e5f6"}
-    assert client.post("/api/chat", json=payload, headers={"X-API-Key": "owner-secret-key-123456"}).status_code in {200, 404, 409}
-    assert client.post("/api/chat", json=payload, headers={"X-API-Key": "owner-secret-key-123456"}).status_code in {200, 404, 409}
-    assert client.post("/api/chat", json=payload, headers={"X-API-Key": "owner-secret-key-123456"}).status_code == 429
+    assert client.post("/api/chat", json=payload).status_code in {200, 404, 409}
+    assert client.post("/api/chat", json=payload).status_code in {200, 404, 409}
+    assert client.post("/api/chat", json=payload).status_code == 429
 
 
 def test_non_olist_synthetic_dataset_end_to_end_generalization(tmp_path: Path):

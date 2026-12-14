@@ -548,33 +548,8 @@ export function markdownComponents(runId?: string | null): Components {
     },
   };
 }
-const WORKSPACE_KEY_STORAGE = "datapilot_workspace_api_key";
-function readSessionWorkspaceKey(): string {
-  try {
-    return typeof window !== "undefined" ? (window.sessionStorage.getItem(WORKSPACE_KEY_STORAGE) || "").trim() : "";
-  } catch {
-    return "";
-  }
-}
-function saveSessionWorkspaceKey(value: string): void {
-  try {
-    if (typeof window === "undefined") return;
-    const cleaned = value.trim();
-    if (cleaned) window.sessionStorage.setItem(WORKSPACE_KEY_STORAGE, cleaned);
-    else window.sessionStorage.removeItem(WORKSPACE_KEY_STORAGE);
-  } catch {
-    // Ignore restricted sessionStorage errors
-  }
-}
-
 async function authorizedDownload(url: string, filename: string, openInline = false): Promise<void> {
-  const key = readSessionWorkspaceKey();
-  const headers: Record<string, string> = key ? { "X-API-Key": key } : {};
-  const response = await fetch(url, { headers });
-  if (response.status === 401 || response.status === 403) {
-    window.dispatchEvent(new CustomEvent("datapilot:auth-required", { detail: { status: response.status, path: url } }));
-    return;
-  }
+  const response = await fetch(url);
   if (!response.ok) return;
   const blob = await response.blob();
   const blobUrl = URL.createObjectURL(blob);
@@ -599,10 +574,7 @@ export function loadRunImage(src: string, ready = true): Promise<string | null> 
   const existing = runImageRequests.get(src);
   if (existing) return existing;
   const request = (async () => {
-    const apiKey = readSessionWorkspaceKey();
-    const fetchOptions: RequestInit = apiKey
-      ? { cache: "no-store", headers: { "X-API-Key": apiKey } }
-      : { cache: "no-store" };
+    const fetchOptions: RequestInit = { cache: "no-store" };
     for (let attempt = 0; ; attempt += 1) {
       const response = await fetch(src, fetchOptions);
       if (response.status === 202 && attempt < RUN_IMAGE_RETRY_DELAYS_MS.length) {
@@ -703,9 +675,6 @@ export default function App() {
   const [lightboxChart, setLightboxChart] = useState<OutputFile | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [showSearchModal, setShowSearchModal] = useState(false);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authKeyDraft, setAuthKeyDraft] = useState("");
-  const [hasWorkspaceKey, setHasWorkspaceKey] = useState(() => Boolean(readSessionWorkspaceKey()));
   const [themeMode, setThemeMode] = useState<"dark" | "light">(() =>
     window.localStorage.getItem("datapilot-theme") === "light" ? "light" : "dark",
   );
@@ -736,12 +705,6 @@ export default function App() {
   }, []);
 
   useEffect(() => () => clearJobPolls(), [clearJobPolls]);
-
-  useEffect(() => {
-    const onAuthRequired = () => setAuthModalOpen(true);
-    window.addEventListener("datapilot:auth-required", onAuthRequired);
-    return () => window.removeEventListener("datapilot:auth-required", onAuthRequired);
-  }, []);
 
   // Start with an empty workspace; only load a run after an explicit upload.
   useEffect(() => {
@@ -1015,8 +978,6 @@ export default function App() {
     const xhr = new XMLHttpRequest();
     analysisXhrRef.current = xhr;
     xhr.open("POST", apiUrl("/api/runs"));
-    const workspaceKey = readSessionWorkspaceKey();
-    if (workspaceKey) xhr.setRequestHeader("X-API-Key", workspaceKey);
     xhr.timeout = uploadTimeoutMs(uploadBytes);
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) setUploadPct(Math.round(event.loaded / event.total * 100));
@@ -1041,7 +1002,6 @@ export default function App() {
       try { response = JSON.parse(xhr.responseText || "{}") as { job_id?: string; detail?: string }; }
       catch { response = {}; }
       if (xhr.status < 200 || xhr.status > 299 || !response.job_id) {
-        if (xhr.status === 401 || xhr.status === 403) setAuthModalOpen(true);
         setError(response.detail || "Upload or analysis could not start. Check the selected files and try again.");
         setBusy(false);
         setUploading(false);
@@ -1483,16 +1443,6 @@ export default function App() {
           <div className="topbar-right">
             <button className="ask-ai-trigger" type="button" onClick={() => setAskOpen(true)}>
               <Sparkles size={14} /><span>Ask AI</span>
-            </button>
-            <button
-              className="theme-toggle"
-              type="button"
-              onClick={() => { setAuthKeyDraft(readSessionWorkspaceKey()); setAuthModalOpen(true); }}
-              title="Set Workspace Access Key"
-              aria-label="Workspace Access Key"
-            >
-              <Key size={15} />
-              <span>{hasWorkspaceKey ? "Unlocked" : "Access Key"}</span>
             </button>
             <button
               className="theme-toggle"
@@ -2081,61 +2031,6 @@ export default function App() {
           </footer>
         </main>
       </div>
-
-      {/* ── Workspace Access Key Modal ── */}
-      {authModalOpen && (
-        <div className="search-modal-backdrop" role="dialog" aria-modal="true" aria-label="Workspace Access Key" onClick={() => setAuthModalOpen(false)}>
-          <div className="search-modal" style={{ maxWidth: 460, padding: 18 }} onClick={(e) => e.stopPropagation()}>
-            <div className="search-modal-header" style={{ padding: "0 0 10px 0", borderBottom: "1px solid var(--border-subtle)" }}>
-              <Key size={16} />
-              <strong style={{ flex: 1 }}>Workspace Access Key</strong>
-              <button className="icon-button" type="button" onClick={() => setAuthModalOpen(false)} aria-label="Close access key dialog">
-                <X size={15} />
-              </button>
-            </div>
-            <p className="field-hint" style={{ marginTop: 12, marginBottom: 10 }}>
-              Enter the owner <code>ADMIN_API_KEY</code> printed to the server console. It is stored only in <code>sessionStorage</code> for this tab.
-            </p>
-            <form
-              onSubmit={(event) => {
-                event.preventDefault();
-                saveSessionWorkspaceKey(authKeyDraft);
-                setHasWorkspaceKey(Boolean(authKeyDraft.trim()));
-                setAuthModalOpen(false);
-                window.location.reload();
-              }}
-              style={{ display: "grid", gap: 10 }}
-            >
-              <input
-                type="password"
-                className="search-modal-input"
-                style={{ border: "1px solid var(--border-subtle)", borderRadius: 8, padding: "9px 11px", width: "100%" }}
-                placeholder="Paste ADMIN_API_KEY…"
-                value={authKeyDraft}
-                onChange={(e) => setAuthKeyDraft(e.target.value)}
-                autoFocus
-              />
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                {hasWorkspaceKey && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    onClick={() => {
-                      saveSessionWorkspaceKey("");
-                      setAuthKeyDraft("");
-                      setHasWorkspaceKey(false);
-                      setAuthModalOpen(false);
-                    }}
-                  >
-                    Clear key
-                  </Button>
-                )}
-                <Button type="submit" variant="primary">Save &amp; Unlock</Button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
       {/* ── Search Modal (Ctrl+K) ── */}
       {showSearchModal && (
@@ -4281,11 +4176,9 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
     setHtmlContent("");
     setError("");
 
-    const key = readSessionWorkspaceKey();
-    const authInit: RequestInit = key ? { headers: { "X-API-Key": key } } : {};
     const previewable = [".csv", ".xlsx", ".xlsm", ".docx", ".zip"].includes(file.extension);
     if (isHtml) {
-      fetch(fileUrl(run.run_id, file.name) + "?inline=true", authInit)
+      fetch(fileUrl(run.run_id, file.name) + "?inline=true")
         .then(async (response) => {
           if (!response.ok) throw new Error("Interactive dashboard preview could not be loaded.");
           return response.text();
@@ -4294,7 +4187,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "HTML preview could not be loaded."); })
         .finally(() => { if (!cancelled) setLoading(false); });
     } else if (isPdf) {
-      fetch(fileUrl(run.run_id, file.name) + "?inline=true", authInit)
+      fetch(fileUrl(run.run_id, file.name) + "?inline=true")
         .then(async (response) => {
           if (!response.ok) throw new Error("PDF preview could not be loaded.");
           const blob = await response.blob();
@@ -4317,7 +4210,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "Preview could not be loaded."); })
         .finally(() => { if (!cancelled) setLoading(false); });
     } else {
-      fetch(fileUrl(run.run_id, file.name), authInit)
+      fetch(fileUrl(run.run_id, file.name))
         .then(async (response) => {
           if (!response.ok) throw new Error("This output could not be loaded for preview.");
           return response.text();

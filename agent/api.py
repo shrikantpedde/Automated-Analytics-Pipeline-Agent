@@ -10,8 +10,6 @@ import gc
 
 import hashlib
 
-import hmac
-
 import inspect
 
 import ipaddress
@@ -26,8 +24,6 @@ import os
 from collections import deque
 
 import re
-
-import secrets
 
 import shutil
 
@@ -260,44 +256,13 @@ app.add_middleware(
 
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 
-    allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-API-Token"],
+    allow_headers=["Content-Type"],
 
 )
 
 
-_GENERATED_ADMIN_API_KEY: str | None = None
-_AUTH_INIT_LOCK = threading.Lock()
 _RATE_LIMIT_LOCK = threading.Lock()
 _RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
-
-
-def _local_no_auth_enabled() -> bool:
-    return os.getenv("ALLOW_LOCAL_NO_AUTH", "false").strip().casefold() in {"1", "true", "yes", "on"}
-
-
-def _configured_admin_api_key() -> str:
-    return (
-        os.getenv("ADMIN_API_KEY", "").strip()
-        or os.getenv("DATAPILOT_API_TOKEN", "").strip()
-    )
-
-
-def _resolve_admin_api_key() -> str:
-    global _GENERATED_ADMIN_API_KEY
-    configured = _configured_admin_api_key()
-    if configured:
-        return configured
-    if _local_no_auth_enabled():
-        return ""
-    with _AUTH_INIT_LOCK:
-        if _GENERATED_ADMIN_API_KEY is None:
-            _GENERATED_ADMIN_API_KEY = secrets.token_urlsafe(32)
-            print(
-                f"[SECURITY] Generated owner ADMIN_API_KEY for this session: {_GENERATED_ADMIN_API_KEY}",
-                flush=True,
-            )
-            logger.warning("ADMIN_API_KEY was unset; generated an ephemeral owner session key (printed once to console).")
-        return _GENERATED_ADMIN_API_KEY
 
 
 def _client_ip(request: Request) -> str:
@@ -370,32 +335,9 @@ def _apply_security_headers(response: Response) -> Response:
 
 @app.middleware("http")
 async def require_api_token_and_security_headers(request: Request, call_next):
-    """Enforce owner ADMIN_API_KEY auth, per-IP rate limits, disconnect handling, and security headers."""
+    """Enforce per-IP rate limits, disconnect handling, and security headers."""
     path = request.url.path
     if request.method != "OPTIONS" and path.startswith("/api/") and path != "/api/health":
-        expected = _resolve_admin_api_key()
-        if expected:
-            supplied = request.headers.get("authorization", "")
-            if supplied.casefold().startswith("bearer "):
-                supplied = supplied[7:].strip()
-            else:
-                supplied = request.headers.get("x-api-key", "") or request.headers.get("x-api-token", "")
-            if not supplied or not hmac.compare_digest(supplied, expected):
-                return _apply_security_headers(
-                    JSONResponse(
-                        status_code=401,
-                        headers={"WWW-Authenticate": "Bearer"},
-                        content={"error": "unauthorized", "detail": "Valid ADMIN_API_KEY / Bearer token is required."},
-                    )
-                )
-        elif not _local_no_auth_enabled():
-            return _apply_security_headers(
-                JSONResponse(
-                    status_code=503,
-                    content={"error": "api_auth_not_configured", "detail": "ADMIN_API_KEY must be configured."},
-                )
-            )
-
         if request.method == "POST":
             if path in {"/api/chat", "/api/ask"}:
                 limited = _rate_limit_check(request, "chat", 60, "DATAPILOT_RATE_LIMIT_CHAT")
@@ -573,8 +515,6 @@ def _recover_persisted_jobs() -> None:
 def recover_jobs_after_restart() -> None:
     _recover_persisted_jobs()
     _cleanup_generated_storage()
-    if not _local_no_auth_enabled():
-        _resolve_admin_api_key()
     # Verify sensitive secret files are never tracked by git (without reading them)
     try:
         tracked = []

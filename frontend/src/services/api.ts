@@ -2,32 +2,6 @@ export const API_BASE_URL = (import.meta.env.DEV ? "" : import.meta.env.VITE_API
 
 export const apiUrl = (path: string) => `${API_BASE_URL}${path}`;
 
-export const WORKSPACE_KEY_STORAGE = "datapilot_workspace_api_key";
-
-export function getWorkspaceApiKey(): string {
-  try {
-    return typeof window !== "undefined" ? (window.sessionStorage.getItem(WORKSPACE_KEY_STORAGE) || "").trim() : "";
-  } catch {
-    return "";
-  }
-}
-
-export function setWorkspaceApiKey(key: string): void {
-  try {
-    if (typeof window === "undefined") return;
-    const cleaned = key.trim();
-    if (cleaned) window.sessionStorage.setItem(WORKSPACE_KEY_STORAGE, cleaned);
-    else window.sessionStorage.removeItem(WORKSPACE_KEY_STORAGE);
-  } catch {
-    // Ignore storage restriction errors in sandboxed frames
-  }
-}
-
-export function workspaceAuthHeaders(): Record<string, string> {
-  const key = getWorkspaceApiKey();
-  return key ? { "X-API-Key": key } : {};
-}
-
 function responseMessage(body: unknown, status: number): string {
   if (body && typeof body === "object") {
     const value = body as Record<string, unknown>;
@@ -61,18 +35,11 @@ export async function api<T>(path: string, init?: RequestInit, timeoutMs = 30000
   try {
     const headers = new Headers(init?.headers);
     if (!headers.has("Accept")) headers.set("Accept", "application/json");
-    const apiKey = getWorkspaceApiKey();
-    if (apiKey && !headers.has("X-API-Key") && !headers.has("Authorization")) {
-      headers.set("X-API-Key", apiKey);
-    }
     const response = await fetch(apiUrl(path), {
       ...init,
       headers,
       signal: controller.signal,
     });
-    if ((response.status === 401 || response.status === 403) && typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("datapilot:auth-required", { detail: { status: response.status, path } }));
-    }
 
     const rawText = await response.text();
     const contentType = response.headers.get("content-type")?.toLowerCase() || "";
