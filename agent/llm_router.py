@@ -2846,6 +2846,7 @@ async def route_dataset_chat(
             plan_meta = facts.get("plan") if isinstance(facts.get("plan"), dict) else {
                 "intent": facts.get("intent"),
                 "title": facts.get("title"),
+                "dimension": facts.get("dimension"),
                 "unit_hint": facts.get("unit_hint"),
                 "unit_hints": facts.get("unit_hints"),
                 "source_columns": facts.get("source_columns"),
@@ -2854,6 +2855,9 @@ async def route_dataset_chat(
                 "prev_period": facts.get("prev_period"),
                 "curr_period": facts.get("curr_period"),
                 "cutoff_periods": facts.get("cutoff_periods"),
+                "total_eligible_value": facts.get("total_eligible_value"),
+                "denominator_label": facts.get("denominator_label"),
+                "denominator_note": facts.get("denominator_note"),
             }
             formatted = format_deterministic_analyst_response(
                 question,

@@ -21,6 +21,45 @@ MAX_CONTEXT_TOKENS = 1400
 MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS * 4 - 64
 MAX_SAMPLE_ROWS = 10
 ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS = 6.0
+
+_RUN_DUCKDB_CONNECTIONS_LOCK = threading.Lock()
+_RUN_DUCKDB_CONNECTIONS: dict[int, tuple[str, Any]] = {}
+
+
+def _register_run_duckdb_connection(run_scope: str, connection: Any) -> None:
+    with _RUN_DUCKDB_CONNECTIONS_LOCK:
+        _RUN_DUCKDB_CONNECTIONS[id(connection)] = (str(run_scope), connection)
+
+
+def _unregister_run_duckdb_connection(connection: Any) -> None:
+    with _RUN_DUCKDB_CONNECTIONS_LOCK:
+        _RUN_DUCKDB_CONNECTIONS.pop(id(connection), None)
+
+
+def close_run_duckdb_connections(run_id: str, run_dir: Path | None = None) -> int:
+    """Close any tracked open DuckDB connections referencing a run before deletion."""
+    needles = {str(run_id)}
+    if run_dir is not None:
+        needles.add(str(run_dir))
+        try:
+            needles.add(str(run_dir.resolve()))
+        except OSError:
+            pass
+    to_close: list[tuple[int, Any]] = []
+    with _RUN_DUCKDB_CONNECTIONS_LOCK:
+        for conn_id, (scope, conn) in list(_RUN_DUCKDB_CONNECTIONS.items()):
+            if any(needle and needle in scope for needle in needles):
+                to_close.append((conn_id, conn))
+        for conn_id, _ in to_close:
+            _RUN_DUCKDB_CONNECTIONS.pop(conn_id, None)
+    closed = 0
+    for _, conn in to_close:
+        try:
+            conn.close()
+            closed += 1
+        except Exception:
+            pass
+    return closed
 SENSITIVE_NAME_TERMS = (
     "email", "phone", "address", "first_name", "last_name", "customer_name",
     "full_name", "comment", "review_text", "password", "token",
@@ -383,6 +422,7 @@ def execute_read_only_analytical_query(
         timer.start()
         database_path = Path(temp_root.name) / "ask-session.duckdb"
         connection = duckdb.connect(database=str(database_path))
+        _register_run_duckdb_connection(str(source_root), connection)
         connection_holder.append(connection)
         check_deadline("session startup")
         spill_directory = Path(temp_root.name) / "spill"
@@ -498,6 +538,7 @@ def execute_read_only_analytical_query(
     finally:
         timer.cancel()
         if connection is not None:
+            _unregister_run_duckdb_connection(connection)
             connection.close()
         temp_root.cleanup()
 
@@ -600,6 +641,8 @@ def missing_schema_capability(
     *,
     table_schemas: list[dict[str, Any]] | None = None,
     has_forecast: bool = False,
+    categorical_samples: dict[str, Any] | None = None,
+    known_values: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> str | None:
     """Return the semantic input missing for a requested analysis, if any."""
     folded = str(question or "").casefold()
@@ -620,18 +663,77 @@ def missing_schema_capability(
         re.sub(r"[^a-z0-9]+", " ", str(table.get("name") or "").casefold()).strip()
         for table in (table_schemas or []) if isinstance(table, dict)
     )
-    explicit_identifiers = [
-        next(group for group in match.groups() if group)
-        for match in re.finditer(
-            r"`([^`]+)`|\"([^\"]+)\"|(?<![\w])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![\w])",
-            folded,
-            re.IGNORECASE,
-        )
-    ]
-    for identifier in explicit_identifiers:
+    for name in list(known_identifiers):
+        if name.endswith("ies") and len(name) > 4:
+            known_identifiers.add(name[:-3] + "y")
+        elif name.endswith("s") and not name.endswith("ss") and len(name) > 3:
+            known_identifiers.add(name[:-1])
+        else:
+            known_identifiers.add(name + "s")
+    if any("categor" in n for n in names):
+        known_identifiers.update({
+            "product category",
+            "product categories",
+            "product category name",
+            "product category name english",
+            "category",
+        })
+    if any("payment" in n for n in names):
+        known_identifiers.update({
+            "payment method",
+            "payment methods",
+            "payment type",
+            "payment types",
+        })
+    normalized_known_values: set[str] = set()
+    if isinstance(categorical_samples, dict):
+        for values in categorical_samples.values():
+            if isinstance(values, (list, tuple, set)):
+                for value in values:
+                    norm_val = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+                    if norm_val:
+                        normalized_known_values.add(norm_val)
+    if known_values:
+        for value in known_values:
+            norm_val = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+            if norm_val:
+                normalized_known_values.add(norm_val)
+    for column in visible_columns:
+        raw_samples = column.get("samples") if isinstance(column.get("samples"), (list, tuple)) else []
+        for value in raw_samples:
+            norm_val = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+            if norm_val:
+                normalized_known_values.add(norm_val)
+
+    has_payment_or_category_dim = any(
+        any(tok in n for tok in ("payment", "categor")) for n in names
+    )
+    _column_or_metric_suffix_re = re.compile(
+        r"(?:_id|_key|_code|_rate|_pct|_ratio|_score|_count|_amount|_value|_price|_cost|"
+        r"_margin|_revenue|_metric|_col|_column|_field|_table|_date|_time|_timestamp|_at|_flag|_status)$",
+        re.I,
+    )
+    for match in re.finditer(
+        r"`([^`]+)`|\"([^\"]+)\"|(?<![\w])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![\w])",
+        folded,
+        re.IGNORECASE,
+    ):
+        is_quoted = bool(match.group(1) or match.group(2))
+        identifier = next(group for group in match.groups() if group)
         normalized_identifier = re.sub(r"[^a-z0-9]+", " ", identifier.casefold()).strip()
-        if "_" in identifier and normalized_identifier and normalized_identifier not in known_identifiers:
-            return identifier.strip()
+        if not ("_" in identifier and normalized_identifier):
+            continue
+        if normalized_identifier in known_identifiers or normalized_identifier in normalized_known_values:
+            continue
+        if not is_quoted and has_payment_or_category_dim and not _column_or_metric_suffix_re.search(identifier):
+            prefix = folded[:match.start()].rstrip()
+            if not re.search(
+                r"\b(?:column|field|table|sum\s+of|avg\s+of|average\s+of|mean\s+of|median\s+of|value\s+of)\s*$",
+                prefix,
+                re.I,
+            ):
+                continue
+        return identifier.strip()
     if re.search(r"\b(forecast|forecasting|predict|prediction|project(?:ion)?)\b", folded):
         beyond_horizon = bool(re.search(r"\b(beyond\s+the\s+observed|next\s+year|long[-\s]*term|20\d{2})\b", folded))
         if not has_forecast or beyond_horizon:
@@ -712,9 +814,9 @@ def missing_schema_capability(
         (r"\b(countr(?:y|ies)|nation|nationality)\b", "a country or nation column", r"\b(country|nation|nationality)\b"),
         (r"\b(region|territory|state|province|area|zone)\b", "a region, state, or territory column", r"\b(region|territory|state|province|area|zone)\b"),
         (r"\b(cit(?:y|ies)|town|branch|location|store)\b", "a city, branch, location, or store column", r"\b(city|town|branch|location|store)\b"),
-        (r"\b(category|categories|department|division)\b", "the requested category or department column", r"\b(category|department|division)\b"),
+        (r"\b(category|categories|department|division)\b", "the requested category or department column", r"\b(categor(?:y|ies)|department|division)\b"),
         (r"\b(product|products|sku|stock\s*code|item|items|merchandise)\b", "a product, item, or SKU column", r"\b(product|item|sku|stock\s*code|description|merchandise)\b"),
-        (r"\b(plan|contract|tier|subscription|package|payment)\b", "a plan, contract, or payment column", r"\b(plan|contract|tier|subscription|package|payment|method)\b"),
+        (r"\b(plan|contract|tier|subscription|package|payment)\b", "a plan, contract, or payment column", r"\b(plan|contract|tier|subscription|package|payment|methods?)\b"),
     )
     for mention_pattern, missing_label, column_pattern in dimension_requirements:
         if re.search(mention_pattern, folded) and not any(re.search(column_pattern, name) for name in names):
@@ -1827,6 +1929,16 @@ def _plan_recent_complete_period_comparison(
     if len(complete_periods) < 2:
         return None
     prev_period, curr_period = complete_periods[-2], complete_periods[-1]
+    explicit_months = re.findall(
+        r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\b",
+        question,
+        re.I,
+    )
+    explicit_ym = re.findall(r"\b((?:19|20)\d{2}-(?:0[1-9]|1[0-2]))\b", question)
+    if explicit_months and not re.search(r"\b(?:most\s+recent\s+complete|last\s+two\s+complete|latest\s+two\s+complete)\b", question, re.I):
+        return None
+    if explicit_ym and not set(explicit_ym).issubset({prev_period, curr_period, *cutoff_periods}):
+        return None
 
     active_columns = [
         item for item in columns
@@ -1841,15 +1953,19 @@ def _plan_recent_complete_period_comparison(
     ]
 
     def _ev_score(item: dict[str, Any]) -> int:
-        tokens = set(re.findall(r"[a-z0-9]+", str(item.get("name") or "").casefold()))
+        name_cf = str(item.get("name") or "").casefold()
+        if name_cf == "order_purchase_timestamp":
+            return 100
+        tokens = set(re.findall(r"[a-z0-9]+", name_cf))
         score = 8 if tokens & {"purchase", "transaction", "sale", "event", "activity", "created", "occurred"} else 0
         score += 3 if tokens & {"order", "invoice", "recorded"} else 0
         score += 1 if tokens & {"date", "time", "timestamp", "at"} else 0
-        score -= 6 if tokens & {"approval", "approved", "delivery", "delivered", "shipment", "shipped", "estimated", "due", "review", "answer", "updated", "modified"} else 0
+        score -= 4 if "period" in tokens else 0
+        score -= 8 if tokens & {"approval", "approved", "delivery", "delivered", "shipment", "shipped", "carrier", "estimated", "due", "review", "answer", "updated", "modified", "shipping"} else 0
         return score
 
     timestamps.sort(key=lambda item: (-_ev_score(item), str(item.get("name") or "").casefold()))
-    time_column = str(timestamps[0].get("name") or "") if timestamps else ""
+    time_column = active_names.get("order_purchase_timestamp") or (str(timestamps[0].get("name") or "") if timestamps else "")
     metric_column, _msql, _mlabel, _mscore = _pick_metric_spec_with_score(question, _norm_tokens(question.casefold()), schema)
     reg_col = str(canonical_revenue.get("source_column") or "")
     if reg_col.casefold() in active_names:
@@ -1874,14 +1990,40 @@ def _plan_recent_complete_period_comparison(
             f"NOT IN ({excl_sql})"
         )
 
-    asks_segment = bool(re.search(r"\b(?:segment|segments|driver|drivers|drove|state|region|category|channel|country|by)\b", question, re.I))
-    dim = _pick_dimension_for_question(question.casefold(), _norm_tokens(question.casefold()), schema, allow_high_card_explicit=True, allow_default_fallback=False) if asks_segment else None
-    if asks_segment and dim is None:
-        # Prefer geographic state/region/country then category/segment dimensions across active_dataset
-        dims_list = [d for d in (schema.get("dimensions") or []) if not d.get("table") or str(d.get("table")).casefold() == "active_dataset"]
+    dim = _pick_dimension_for_question(
+        question.casefold(),
+        _norm_tokens(question.casefold()),
+        schema,
+        allow_high_card_explicit=True,
+        allow_default_fallback=False,
+    )
+    if dim is not None:
+        dim_name_cf = str(dim.get("name") or "").casefold()
+        dim_type_cf = str(dim.get("type") or "").casefold()
+        if (
+            str(dim.get("table") or "").casefold() not in {"", "active_dataset"}
+            or dim_name_cf not in active_names
+            or dim_name_cf.startswith("is_")
+            or dim_name_cf.endswith("_flag")
+            or "bool" in dim_type_cf
+        ):
+            dim = None
+        else:
+            dim = {"name": active_names[dim_name_cf]}
+    if dim is None:
+        # Always compute segment delta across primary geographic/category column (e.g. customer_state)
+        dims_list = [
+            d for d in (schema.get("dimensions") or [])
+            if str(d.get("name") or "").casefold() in active_names
+            and (not d.get("table") or str(d.get("table")).casefold() == "active_dataset")
+            and not str(d.get("name") or "").casefold().startswith("is_")
+            and not str(d.get("name") or "").casefold().endswith("_flag")
+            and "bool" not in str(d.get("type") or "").casefold()
+        ]
         dim = (
-            next((d for d in dims_list if re.search(r"(?:^|_)(?:state|region|country|province)$", str(d.get("name") or ""), re.I)), None)
-            or next((d for d in dims_list if re.search(r"(?:^|_)(?:category|segment|channel)$", str(d.get("name") or ""), re.I)), None)
+            ({"name": active_names["customer_state"]} if "customer_state" in active_names else None)
+            or next((d for d in dims_list if re.search(r"(?:^|_)(?:state|region|country|province)$", str(d.get("name") or ""), re.I)), None)
+            or next((d for d in dims_list if re.search(r"(?:^|_)(?:category|categories|segment|channel)$", str(d.get("name") or ""), re.I)), None)
             or (dims_list[0] if dims_list else None)
         )
 
@@ -1916,8 +2058,8 @@ def _plan_recent_complete_period_comparison(
             f"ROUND((SELECT ov_curr - ov_prev FROM totals), 2) AS \"Overall Abs Change\", "
             f"ROUND(100.0 * (SELECT ov_curr - ov_prev FROM totals) / NULLIF(ABS((SELECT ov_prev FROM totals)), 0), 2) AS \"Overall Change (%)\" "
             f"FROM seg_agg "
-            f"ORDER BY CASE WHEN (SELECT ov_curr - ov_prev FROM totals) < 0 THEN (curr_val - prev_val) ELSE -(curr_val - prev_val) END ASC, ABS(curr_val - prev_val) DESC "
-            f"LIMIT 20"
+            f"ORDER BY ABS(curr_val - prev_val) DESC, seg ASC "
+            f"LIMIT 50"
         )
     else:
         sql = (
@@ -1937,7 +2079,7 @@ def _plan_recent_complete_period_comparison(
         "dimension": dim["name"] if dim else None,
         "time_col": time_column,
         "grain": "month",
-        "top_n": 20 if dim else 1,
+        "top_n": 50 if dim else 1,
         "unit_hint": schema.get("currency_symbol") or "",
         "unit_hints": {
             prev_period: "currency",
@@ -2251,7 +2393,15 @@ def plan_deterministic_analytical_sql(
     summary_ctx = ((compact_context.get("context") or {}).get("summary") or compact_context.get("summary") or {}) if isinstance(compact_context, dict) else {}
     forecast_artifact = summary_ctx.get("forecast") if isinstance(summary_ctx, dict) else None
     has_forecast = bool(isinstance(forecast_artifact, dict) and forecast_artifact.get("available") and forecast_artifact.get("forecast"))
-    missing = missing_schema_capability(q_clean, columns, table_schemas=table_schemas, has_forecast=has_forecast)
+    known_values = compact_context.get("known_values") if isinstance(compact_context, dict) else None
+    missing = missing_schema_capability(
+        q_clean,
+        columns,
+        table_schemas=table_schemas,
+        has_forecast=has_forecast,
+        categorical_samples=categorical_samples,
+        known_values=known_values,
+    )
     if missing:
         return {
             "intent": "schema_refusal",
@@ -2278,6 +2428,9 @@ def plan_deterministic_analytical_sql(
         }
     if has_unmapped_requested_concepts(q_clean, columns, table_schemas=table_schemas):
         return None
+    recent_period_cmp = _plan_recent_complete_period_comparison(q_clean, columns, compact_context, schema)
+    if recent_period_cmp:
+        return recent_period_cmp
     # Route statistical significance, hypothesis test, driver importance, and correlation
     # questions to precomputed statistical artifacts — never fall back to an unrelated rollup.
     is_stat_or_driver_question = bool(re.search(
@@ -2324,9 +2477,6 @@ def plan_deterministic_analytical_sql(
     repeat_rate_plan = _plan_repeat_customer_rate(q_clean, columns, compact_context)
     if repeat_rate_plan:
         return repeat_rate_plan
-    recent_period_cmp = _plan_recent_complete_period_comparison(q_clean, columns, compact_context, schema)
-    if recent_period_cmp:
-        return recent_period_cmp
     complete_period_plan = _plan_complete_period_ranking(q_clean, columns, compact_context, schema)
     if complete_period_plan:
         return complete_period_plan
@@ -3310,6 +3460,8 @@ def format_deterministic_analyst_response(
     plan = query_plan or (qr.get("plan") if isinstance(qr.get("plan"), dict) else {})
     intent = str(plan.get("intent") or "").strip()
     unit_hint = str(plan.get("unit_hint") or "").strip()
+    if unit_hint.casefold() in {"currency", "money"}:
+        unit_hint = ""
     unit_hints = plan.get("unit_hints") if isinstance(plan.get("unit_hints"), dict) else {}
     source_columns = plan.get("source_columns") if isinstance(plan.get("source_columns"), dict) else {}
     cite = f" [{evidence_id}]" if evidence_id else ""
@@ -3394,8 +3546,8 @@ def format_deterministic_analyst_response(
         if pairs:
             takeaways.append(" · ".join(pairs) + f"{cite}.")
 
-    if intent in {"top_n", "bottom_n", "breakdown"} and len(cols) >= 3:
-        share_col = next((c for c in cols if "Share (%)" in c), None)
+    if intent in {"top_n", "bottom_n", "breakdown", "payment_method_breakdown", "category_breakdown"} and len(cols) >= 3:
+        share_col = next((c for c in cols if "Share (%)" in c or c.casefold() in {"share pct", "share %", "revenue share pct"}), None)
         requested_primary = _humanize_sql_header(str(plan.get("primary_metric_column") or ""))
         val_col = requested_primary if requested_primary in col_idx else next(
             (c for c in cols if c.startswith("Total ") or c.startswith("Avg ")),
@@ -3405,7 +3557,10 @@ def format_deterministic_analyst_response(
         top_val = format_cell(col_idx[val_col], first_row[col_idx[val_col]])
         top_share = f" ({_fmt_cell(first_row[col_idx[share_col]], share_col)})" if share_col else ""
         verb = "ranks lowest" if intent == "bottom_n" else "leads"
-        if plan.get("denominator_note"):
+        if plan.get("total_eligible_value") is not None and plan.get("denominator_label"):
+            tot_disp = _fmt_cell(float(plan["total_eligible_value"]), val_col, unit_hint, column_units=unit_hints)
+            takeaways.append(f"{plan['denominator_label']}: **{tot_disp}**{cite}.")
+        elif plan.get("denominator_note"):
             takeaways.append(f"Basis: {plan['denominator_note']}{cite}")
         raw_dim_label = str(plan.get("dimension") or "").strip()
         resolved_dim_label = _humanize_sql_header(raw_dim_label) if raw_dim_label else ""
@@ -3501,8 +3656,15 @@ def format_deterministic_analyst_response(
             headline = f"**Complete-month change ({curr_p} vs {prev_p}): {ov_abs_s} ({ov_pct_s}).**{cite}"
             takeaways.append(f"Total shifted from **{ov_prev_s}** ({prev_p}) to **{ov_curr_s}** ({curr_p}){cite}.")
             if abs_col is not None:
-                neg_segs = [r for r in rows if isinstance(r[abs_col], (int, float)) and float(r[abs_col]) < 0]
-                pos_segs = sorted([r for r in rows if isinstance(r[abs_col], (int, float)) and float(r[abs_col]) > 0], key=lambda r: float(r[abs_col]), reverse=True)
+                neg_segs = sorted(
+                    [r for r in rows if isinstance(r[abs_col], (int, float)) and float(r[abs_col]) < 0],
+                    key=lambda r: float(r[abs_col]),
+                )
+                pos_segs = sorted(
+                    [r for r in rows if isinstance(r[abs_col], (int, float)) and float(r[abs_col]) > 0],
+                    key=lambda r: float(r[abs_col]),
+                    reverse=True,
+                )
                 if ov_abs_val < 0 and neg_segs:
                     neg_list = ", ".join(f"**{r[0]}** ({_fmt_cell(r[abs_col], 'Abs Change', unit_hint, column_units=unit_hints)})" for r in neg_segs[:3])
                     off_list = ", ".join(f"**{r[0]}** ({_fmt_cell(r[abs_col], 'Abs Change', unit_hint, column_units=unit_hints)})" for r in pos_segs[:2])
@@ -3520,7 +3682,7 @@ def format_deterministic_analyst_response(
             pct_s = _fmt_cell(pct_val, "MoM Change (%)", "", column_units=unit_hints)
             headline = f"**Complete-month change ({curr_p} vs {prev_p}): {abs_s} ({pct_s}).**{cite}"
         if cutoffs:
-            takeaways.append(f"Excluded incomplete/partial cutoff months: {', '.join(cutoffs[:4])}{cite}.")
+            takeaways.append(f"Excluded incomplete/partial cutoff months: {', '.join(cutoffs[:8])}{cite}.")
 
     elif intent == "hypothesis_summary":
         sig_col = col_idx.get("Significant") or col_idx.get("significant")

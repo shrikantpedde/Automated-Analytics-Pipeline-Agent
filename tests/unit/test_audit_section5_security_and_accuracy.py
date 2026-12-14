@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import duckdb
@@ -337,3 +339,227 @@ def test_non_olist_synthetic_dataset_end_to_end_generalization(tmp_path: Path):
     qa = json.loads((run_dir / "qa_audit_report.json").read_text(encoding="utf-8"))
     assert qa["overall"] == "PASS"
     assert qa["checks"]["visuals_tables"]["status"] == "PASS"
+
+
+def test_fresh_run_q2_mom_uses_purchase_timestamp_and_includes_state_drivers(tmp_path: Path, monkeypatch):
+    from agent.config import Settings
+    from agent.llm_router import clear_provider_cooldowns
+
+    run_id = "run_20261214_180000_a1b2c3d4e5f6"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir(parents=True)
+
+    # Include 22 states (>20) so SP (+69,885.40) would be truncated by a naive LIMIT 20,
+    # plus skewed order_approved_at / order_delivered_customer_date and is_delivered boolean.
+    extra_states = [f"S{i:02d}" for i in range(1, 20)]
+    rows = [
+        ("o_sp_07", "SP", 500_000.00, "2018-07-10 10:00:00", "2018-09-05 10:00:00", "2018-10-05 10:00:00", "delivered", True),
+        ("o_ba_07", "BA", 180_000.00, "2018-07-12 10:00:00", "2018-09-05 10:00:00", "2018-10-05 10:00:00", "delivered", True),
+        ("o_es_07", "ES", 100_000.00, "2018-07-15 10:00:00", "2018-09-05 10:00:00", "2018-10-05 10:00:00", "delivered", True),
+        ("o_pe_07", "PE", 98_044.27 - 19_000.00, "2018-07-18 10:00:00", "2018-09-05 10:00:00", "2018-10-05 10:00:00", "delivered", True),
+        ("o_sp_08", "SP", 569_885.40, "2018-08-10 10:00:00", "2018-10-05 10:00:00", "2018-11-05 10:00:00", "delivered", True),
+        ("o_ba_08", "BA", 159_247.13, "2018-08-12 10:00:00", "2018-10-05 10:00:00", "2018-11-05 10:00:00", "delivered", True),
+        ("o_es_08", "ES", 86_345.56, "2018-08-15 10:00:00", "2018-10-05 10:00:00", "2018-11-05 10:00:00", "delivered", True),
+        ("o_pe_08", "PE", 98_044.27 - 19_000.00 - 12_562.27, "2018-08-18 10:00:00", "2018-10-05 10:00:00", "2018-11-05 10:00:00", "delivered", True),
+        # Trailing incomplete cutoff months (2018-09 with R$ 145.00, 2018-10)
+        ("o_cut_09", "SP", 145.00, "2018-09-03 09:06:57", "2018-09-03 09:10:00", "2018-09-10 10:00:00", "delivered", True),
+        ("o_cut_10", "SP", 999.00, "2018-10-01 15:30:09", "2018-10-01 15:35:00", "2018-10-10 10:00:00", "canceled", False),
+    ]
+    # Distribute 19,000 across 19 extra states in 2018-07 (1,000 each) and reduce each by small amounts summing to net -52,102.99?
+    # Wait: BA (-20752.87) + ES (-13654.44) + PE (-12562.27) + SP (+69885.40) = +22,915.82;
+    # to match 2018-08 total = 848,860.10 (-29,184.17), extra 19 states net -52,099.99 across July->August.
+    per_state_drop = round(52_099.99 / len(extra_states), 2)
+    extra_july_total = 0.0
+    extra_aug_total = 0.0
+    for idx, st in enumerate(extra_states):
+        jul_val = 5_000.0 if idx < len(extra_states) - 1 else 5_000.0
+        aug_val = round(jul_val - (52_099.99 - per_state_drop * (len(extra_states) - 1) if idx == len(extra_states) - 1 else per_state_drop), 2)
+        extra_july_total += jul_val
+        extra_aug_total += aug_val
+        rows.append((f"o_{st}_07", st, jul_val, "2018-07-20 12:00:00", "2018-09-10 12:00:00", "2018-10-10 12:00:00", "delivered", True))
+        rows.append((f"o_{st}_08", st, aug_val, "2018-08-20 12:00:00", "2018-10-10 12:00:00", "2018-11-10 12:00:00", "delivered", True))
+    # Adjust PE July so July total is exact 878,044.27 and PE delta stays -12,562.27
+    pe_jul = round(878_044.27 - (500_000.00 + 180_000.00 + 100_000.00 + extra_july_total), 2)
+    pe_aug = round(pe_jul - 12_562.27, 2)
+    rows[3] = ("o_pe_07", "PE", pe_jul, "2018-07-18 10:00:00", "2018-09-05 10:00:00", "2018-10-05 10:00:00", "delivered", True)
+    rows[7] = ("o_pe_08", "PE", pe_aug, "2018-08-18 10:00:00", "2018-10-05 10:00:00", "2018-11-05 10:00:00", "delivered", True)
+
+    pd.DataFrame(
+        rows,
+        columns=[
+            "order_id", "customer_state", "gmv", "order_purchase_timestamp",
+            "order_approved_at", "order_delivered_customer_date", "order_status", "is_delivered",
+        ],
+    ).to_parquet(run_dir / "master_analytics.parquet", index=False)
+
+    (run_dir / "metrics_registry.json").write_text(json.dumps({
+        "canonical_revenue": {
+            "label": "Net Merchandise Revenue", "value": 13494400.74, "source_column": "gmv",
+            "aggregation": "sum", "currency_code": "BRL", "currency_symbol": "R$",
+        },
+        "canonical_orders": {
+            "label": "Eligible Orders", "value": 98207, "source_column": "order_id",
+            "aggregation": "count_distinct", "eligibility_column": "order_status",
+            "excluded_statuses": ["canceled", "cancelled", "unavailable"],
+        },
+        "periods": {
+            "grain": "month",
+            "values": [
+                {"period": "2018-07", "value": 878044.27, "status": "complete", "excluded_from_growth": False},
+                {"period": "2018-08", "value": 848860.10, "status": "complete", "excluded_from_growth": False},
+                {"period": "2018-09", "value": 145.00, "status": "incomplete", "excluded_from_growth": True},
+                {"period": "2018-10", "value": 0.0, "status": "incomplete", "excluded_from_growth": True},
+            ],
+        },
+    }), encoding="utf-8")
+    (run_dir / "analysis_summary.json").write_text(json.dumps({
+        "rows_analysed": 98207,
+        "currency": {"code": "BRL", "symbol": "R$"},
+        "target_drivers": {"available": True, "metric": "delivery_delay_days", "features": [{"feature": "freight_value", "importance": 0.4}]},
+    }), encoding="utf-8")
+    (run_dir / "relational_analysis.json").write_text(json.dumps({"currency": {"code": "BRL", "symbol": "R$"}}), encoding="utf-8")
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("ALLOW_LOCAL_NO_AUTH", "true")
+    clear_provider_cooldowns()
+    api.CHAT_RESPONSE_CACHE.clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+    monkeypatch.setattr(api, "load_settings", lambda *_a, **_kw: Settings(_env_file=None, llm_provider="disabled"))
+
+    client = TestClient(api.app)
+    for question in (
+        "What is the MoM revenue change in the most recent complete month vs prior complete month?",
+        "Compare the most recent complete month to the prior complete month and what were the main drivers?",
+    ):
+        resp = client.post("/api/chat", json={"run_id": run_id, "question": question})
+        assert resp.status_code == 200, resp.text
+        ans = resp.json()["answer"]
+        assert "878,044.27" in ans and "848,860.10" in ans
+        assert "29,184.17" in ans and "-3.32%" in ans
+        assert "2018-09" in ans and "2018-10" in ans
+        assert "BA" in ans and "20,752.87" in ans
+        assert "ES" in ans and "13,654.44" in ans
+        assert "PE" in ans and "12,562.27" in ans
+        assert "SP" in ans and "69,885.40" in ans
+        assert "no state drivers" not in ans.lower()
+        assert "Is Delivered" not in ans
+
+
+def test_fresh_run_q4_payment_and_category_scope_resolution_and_canonical_routing(tmp_path: Path, monkeypatch):
+    from agent.config import Settings
+    from agent.llm_router import clear_provider_cooldowns
+
+    run_id = "run_20261214_180001_a1b2c3d4e5f6"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir(parents=True)
+
+    pd.DataFrame({
+        "order_id": ["o1", "o2", "o3"],
+        "order_status": ["delivered", "delivered", "delivered"],
+        "customer_state": ["SP", "RJ", "MG"],
+        "payment_methods": ["credit_card", "boleto", "voucher"],
+        "product_categories": ["health_beauty", "watches_gifts", "bed_bath_table"],
+        "gmv": [500.0, 300.0, 200.0],
+    }).to_parquet(run_dir / "master_analytics.parquet", index=False)
+
+    pd.DataFrame({
+        "payment_type": ["credit_card", "boleto", "voucher", "debit_card"],
+        "payment_transactions": [75905, 19539, 5613, 1516],
+        "orders": [75618, 19539, 3745, 1515],
+        "payment_value": [12350042.56, 2826802.30, 349874.40, 212417.75],
+    }).to_csv(run_dir / "payment_method_breakdown.csv", index=False)
+
+    pd.DataFrame({
+        "product_category": ["health_beauty", "watches_gifts", "other_categories"],
+        "gmv": [1255695.13, 1198185.21, 11040520.40],
+        "units_sold": [9634, 5970, 90000],
+        "orders": [8800, 5604, 83803],
+    }).to_csv(run_dir / "category_breakdown.csv", index=False)
+
+    (run_dir / "olist_analysis.json").write_text(json.dumps({
+        "gross_merchandise_value": 13494400.74,
+        "eligible_orders": 98207,
+    }), encoding="utf-8")
+    (run_dir / "metrics_registry.json").write_text(json.dumps({
+        "canonical_revenue": {
+            "label": "Net Merchandise Revenue", "value": 13494400.74, "source_column": "gmv",
+            "aggregation": "sum", "currency_code": "BRL", "currency_symbol": "R$",
+        },
+        "canonical_orders": {
+            "label": "Eligible Orders", "value": 98207, "source_column": "order_id",
+            "aggregation": "count_distinct", "eligibility_column": "order_status",
+            "excluded_statuses": ["canceled", "cancelled", "unavailable"],
+        },
+    }), encoding="utf-8")
+    (run_dir / "relational_analysis.json").write_text(json.dumps({"currency": {"code": "BRL", "symbol": "R$"}}), encoding="utf-8")
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("ALLOW_LOCAL_NO_AUTH", "true")
+    clear_provider_cooldowns()
+    api.CHAT_RESPONSE_CACHE.clear()
+    api._cached_ask_run_context.cache_clear()
+    api._cached_ask_dataset_context.cache_clear()
+    api._cached_question_evidence.cache_clear()
+    monkeypatch.setattr(api, "load_settings", lambda *_a, **_kw: Settings(_env_file=None, llm_provider="disabled"))
+
+    client = TestClient(api.app)
+
+    for pay_q in (
+        "Compare payment methods including credit_card, boleto, voucher, debit_card and share",
+        "Break down payment_type and payment_methods by value",
+    ):
+        resp = client.post("/api/chat", json={"run_id": run_id, "question": pay_q})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["provider"] != "schema-validation", f"False refusal for {pay_q}: {body}"
+        ans = body["answer"]
+        assert "credit_card" in ans and "12,350,042.56" in ans
+        assert "15,739,137.01" in ans
+        assert "currency" not in ans
+
+    for cat_q in (
+        "What are the top product categories such as health_beauty by GMV and share?",
+        "Break down revenue by product_category, product_categories, and product_category_name_english",
+    ):
+        resp = client.post("/api/chat", json={"run_id": run_id, "question": cat_q})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["provider"] != "schema-validation", f"False refusal for {cat_q}: {body}"
+        ans = body["answer"]
+        assert "health_beauty" in ans and "1,255,695.13" in ans and "9.31%" in ans
+        assert "13,494,400.74" in ans
+        assert "currency" not in ans
+
+    # Genuinely absent snake_case metric must still be schema-refused
+    refused = client.post("/api/chat", json={"run_id": run_id, "question": "What is the value of xyz_metric?"})
+    assert refused.status_code == 200
+    assert refused.json()["provider"] == "schema-validation"
+
+
+def test_delete_run_removes_readonly_raw_files_and_closes_duckdb_connections(tmp_path: Path, monkeypatch):
+    from agent.chat_context import _register_run_duckdb_connection
+
+    run_id = "run_20261214_180002_a1b2c3d4e5f6"
+    run_dir = tmp_path / run_id
+    raw_dir = run_dir / "raw"
+    raw_dir.mkdir(parents=True)
+    ro_csv = raw_dir / "orders.csv"
+    ro_csv.write_text("order_id,gmv\no1,10.0\n", encoding="utf-8")
+    os.chmod(ro_csv, stat.S_IREAD)
+    assert not os.access(ro_csv, os.W_OK)
+
+    tracked_conn = duckdb.connect(database=":memory:")
+    _register_run_duckdb_connection(str(run_dir), tracked_conn)
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("ALLOW_LOCAL_NO_AUTH", "true")
+    client = TestClient(api.app)
+
+    resp = client.delete(f"/api/runs/{run_id}")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"status": "deleted", "run_id": run_id}
+    assert not run_dir.exists()
+    with pytest.raises(duckdb.ConnectionException):
+        tracked_conn.execute("SELECT 1").fetchall()

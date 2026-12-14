@@ -6,6 +6,8 @@ import asyncio
 
 import copy
 
+import gc
+
 import hashlib
 
 import hmac
@@ -30,6 +32,8 @@ import secrets
 import shutil
 
 import stat
+
+import sys
 
 import subprocess
 
@@ -86,6 +90,7 @@ from agent.chat_context import (
     build_variation_summary_sql,
     build_compact_dataset_context,
     build_pipeline_audit_evidence,
+    close_run_duckdb_connections,
     context_with_question_evidence,
     execute_read_only_analytical_query,
     filter_internal_agent_columns,
@@ -1032,7 +1037,7 @@ def _ask_result_fallback(query_result: dict[str, Any], evidence_id: str) -> str:
         return f"The live DuckDB query returned a result for this question [{evidence_id}]."
 
     plan = query_result.get("plan") if isinstance(query_result.get("plan"), dict) else {}
-    if plan.get("intent") in {"top_n", "bottom_n"} and len(rows) > 1:
+    if plan.get("intent") in {"top_n", "bottom_n", "payment_method_breakdown", "category_breakdown"} and len(rows) > 1:
         lines = []
         for index, item in enumerate(rows, start=1):
             if not isinstance(item, dict) or not item:
@@ -1199,14 +1204,86 @@ def _ask_schema_columns(compact_context: dict[str, Any]) -> list[dict[str, str]]
     ]
 
 
+def _ask_known_categorical_values(
+    run_dir: Path | None,
+    categorical_samples: dict[str, Any] | None = None,
+) -> set[str]:
+    """Collect known categorical values from sampled columns and canonical breakdown artifacts."""
+    known: set[str] = set()
+    if isinstance(categorical_samples, dict):
+        for values in categorical_samples.values():
+            if isinstance(values, (list, tuple, set)):
+                for value in values:
+                    text = str(value or "").strip()
+                    if text:
+                        known.add(text)
+    if run_dir is None or not run_dir.is_dir():
+        return known
+    pay_csv = run_dir / "payment_method_breakdown.csv"
+    if pay_csv.is_file():
+        try:
+            with pay_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    ptype = str(row.get("payment_type") or "").strip()
+                    if ptype:
+                        known.add(ptype)
+        except OSError:
+            pass
+    for cat_name in ("category_breakdown.csv", "category_revenue.csv", "category_performance.csv"):
+        cat_csv = run_dir / cat_name
+        if not cat_csv.is_file():
+            continue
+        try:
+            with cat_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    cat = str(
+                        row.get("category")
+                        or row.get("product_category")
+                        or row.get("product_category_name_english")
+                        or row.get("product_category_name")
+                        or ""
+                    ).strip()
+                    if cat:
+                        known.add(cat)
+                        known.add(re.sub(r"[^a-z0-9]+", "_", cat.casefold()).strip("_"))
+        except OSError:
+            pass
+        break
+    for trans_name in ("cleaned_product_category_name_translation.csv", "product_category_name_translation.csv"):
+        trans_csv = run_dir / trans_name
+        if not trans_csv.is_file():
+            continue
+        try:
+            with trans_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    for key in ("product_category_name", "product_category_name_english"):
+                        val = str(row.get(key) or "").strip()
+                        if val:
+                            known.add(val)
+        except OSError:
+            pass
+        break
+    return known
+
+
 def _ask_missing_metric(
     question: str,
     columns: list[dict[str, str]],
     *,
+    table_schemas: list[dict[str, Any]] | None = None,
     has_forecast: bool = False,
+    categorical_samples: dict[str, Any] | None = None,
+    known_values: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> str | None:
     """Refuse the common derived business metrics when their source fields are absent."""
-    missing = missing_schema_capability(question, columns, has_forecast=has_forecast)
+    missing = missing_schema_capability(
+        question,
+        columns,
+        table_schemas=table_schemas,
+        has_forecast=has_forecast,
+        categorical_samples=categorical_samples,
+        known_values=known_values,
+    )
     if missing:
         return missing
     folded = question.casefold()
@@ -1561,6 +1638,44 @@ def _row_count_result_for_display(question: str, facts: dict[str, Any]) -> dict[
     return display_facts
 
 
+def _ensure_mom_drivers_answer(
+    answer: str,
+    question: str,
+    live_query: dict[str, Any] | None,
+    evidence: dict[str, Any],
+) -> str:
+    """Never allow an LLM answer to claim 'no state drivers' when MoM segment deltas exist."""
+    if not isinstance(live_query, dict) or live_query.get("status") != "ok":
+        return answer
+    plan_meta = live_query.get("plan") if isinstance(live_query.get("plan"), dict) else {}
+    if plan_meta.get("intent") != "recent_complete_period_comparison":
+        return answer
+    rows = live_query.get("rows") or []
+    if len(rows) <= 1 or not plan_meta.get("dimension"):
+        return answer
+    if not re.search(
+        r"\b(?:no\s+(?:state|segment|geographic|category)\s+drivers?|drivers?\s+(?:are|were)\s+(?:not\s+available|unavailable|missing))\b",
+        answer,
+        re.I,
+    ):
+        return answer
+    from agent.chat_context import format_deterministic_analyst_response
+
+    live_item = next(
+        (item for item in evidence.get("evidence", []) if isinstance(item, dict) and item.get("label") == "Live DuckDB analytical query result"),
+        None,
+    )
+    ev_id = str((live_item or {}).get("id") or "E1")
+    formatted = format_deterministic_analyst_response(
+        question,
+        query_result=live_query,
+        query_plan=plan_meta,
+        evidence_id=ev_id,
+        context_data={"currency": evidence.get("currency")} if evidence.get("currency") else None,
+    )
+    return formatted or answer
+
+
 def _format_deterministic_evidence_bullets(facts: dict[str, Any], *, limit: int = 6) -> list[str]:
     """Turn verified evidence into short readable bullets without exposing JSON."""
     bullets: list[str] = []
@@ -1723,6 +1838,9 @@ def _deterministic_chat_fallback(
                     "prev_period": display_facts.get("prev_period"),
                     "curr_period": display_facts.get("curr_period"),
                     "cutoff_periods": display_facts.get("cutoff_periods"),
+                    "total_eligible_value": display_facts.get("total_eligible_value"),
+                    "denominator_label": display_facts.get("denominator_label"),
+                    "denominator_note": display_facts.get("denominator_note"),
                 }
                 result_uses_currency = (
                     _ask_context_uses_currency(question, display_facts)
@@ -1955,29 +2073,58 @@ def _persisted_artifact_query_result(
             }
 
     # 2. Payment method comparison
-    if (q_words & {"payment", "payments", "pay", "credit", "boleto", "voucher", "debit"}) and not (q_words & {"missing", "null"}):
+    is_raw_payment_count = bool(
+        re.search(r"\bhow\s+many\s+payments?\b|\bpayment\s+(?:rows|records|count)\b", q_lower)
+        and not re.search(r"\b(?:method|methods|type|types|credit|boleto|voucher|debit|share|breakdown|compare)\b", q_lower)
+    )
+    wants_unfiltered_scope = bool(re.search(
+        r"\b(?:raw|unfiltered|including\s+cancel(?:ed|led)|all\s+(?:order\s+)?statuses|before\s+exclusions)\b",
+        q_lower,
+    ))
+    has_payment_breakdown_ask = bool(
+        (
+            re.search(r"\bpayment(?:s)?\s*(?:_|\s)?(?:method|methods|type|types)\b", q_lower)
+            or (q_words & {"credit", "boleto", "voucher", "debit"})
+            or (
+                (q_words & {"payment", "payments", "pay"})
+                and (q_words & {"share", "breakdown", "compare", "comparison", "distribution", "mix", "top", "most", "value"})
+            )
+        )
+        and not (q_words & {"missing", "null"})
+        and not is_raw_payment_count
+        and not wants_unfiltered_scope
+        and not re.search(r"\b(?:by|per)\s+(?:month|week|day|year|quarter|state)\b", q_lower)
+    )
+    if has_payment_breakdown_ask:
         pay_rows: list[dict[str, Any]] = []
+        total_val = 0.0
         pay_csv = run_dir / "payment_method_breakdown.csv"
         if pay_csv.exists():
             try:
                 with pay_csv.open("r", encoding="utf-8-sig", newline="") as handle:
                     raw_rows = list(csv.DictReader(handle))
-                total_val = sum(_finite_number(r.get("payment_value")) or 0.0 for r in raw_rows)
-                for raw_row in raw_rows:
+                valid_raw = [
+                    r for r in raw_rows
+                    if str(r.get("payment_type") or "").strip() not in {"", "not_defined"}
+                ]
+                total_val = sum(_finite_number(r.get("payment_value")) or 0.0 for r in valid_raw)
+                for raw_row in valid_raw:
                     ptype = str(raw_row.get("payment_type") or "").strip()
-                    if not ptype or ptype == "not_defined":
-                        continue
                     orders_cnt = _finite_number(raw_row.get("orders"))
+                    tx_cnt = _finite_number(raw_row.get("payment_transactions"))
                     pay_val = _finite_number(raw_row.get("payment_value"))
                     if orders_cnt is None or pay_val is None:
                         continue
                     share_pct = round(pay_val * 100.0 / total_val, 2) if total_val > 0 else 0.0
-                    pay_rows.append({
+                    entry: dict[str, Any] = {
                         "payment_type": ptype,
                         "orders": int(orders_cnt),
                         "payment_value": round(pay_val, 2),
                         "share_pct": share_pct,
-                    })
+                    }
+                    if tx_cnt is not None:
+                        entry["payment_transactions"] = int(tx_cnt)
+                    pay_rows.append(entry)
             except Exception:
                 pay_rows = []
         if not pay_rows and isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("payment_methods"), list):
@@ -1997,21 +2144,117 @@ def _persisted_artifact_query_result(
         if pay_rows:
             return {
                 "status": "ok",
-                "columns": ["payment_type", "orders", "payment_value", "share_pct"],
+                "columns": list(pay_rows[0].keys()),
                 "rows": pay_rows,
                 "truncated": False,
+                "canonical_metrics": {"total_eligible_payment_value": round(total_val, 2)},
                 "plan": {
                     "intent": "payment_method_breakdown",
-                    "title": "Payment Method Comparison",
-                    "unit_hint": "currency",
+                    "title": "Payment Method Comparison (Eligible Orders)",
+                    "dimension": "payment_type",
+                    "unit_hint": "",
+                    "unit_hints": {
+                        "payment_value": "currency",
+                        "share_pct": "percent",
+                        "orders": "count",
+                        "payment_transactions": "count",
+                    },
                     "primary_metric_column": "payment_value",
+                    "total_eligible_value": round(total_val, 2),
+                    "denominator_label": "Total eligible payment value across all payment methods",
+                    "denominator_note": f"Total eligible payment value across all payment methods: {total_val:,.2f}",
                 },
             }
 
-    # 3. Top product categories
-    if ("category" in q_words or "categories" in q_words) and not (q_words & {"bottom", "worst", "lowest", "least", "profit", "margin", "discount"}):
+    # 3. Top product categories (canonical category_breakdown.csv -> category_revenue.csv -> category_performance.csv -> olist_analysis)
+    has_category_ask = bool(
+        (
+            (q_words & {"category", "categories"})
+            or re.search(r"\bproduct_categor(?:y|ies)(?:_name(?:_english)?)?\b", q_lower)
+        )
+        and not (q_words & {"bottom", "worst", "lowest", "least", "profit", "margin", "discount", "missing", "null"})
+        and not wants_unfiltered_scope
+        and not re.search(r"\bhow\s+many\s+products?\b|\btop\s+(?:three|3)\s+categories\s+combined\b|\bjoined\b|\bunit_cost\b", q_lower)
+        and not re.search(r"\b(?:by|per)\s+(?:month|week|day|year|quarter|state)\b", q_lower)
+    )
+    if has_category_ask:
         cat_rows: list[dict[str, Any]] = []
-        if isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("top_categories"), list):
+        total_cat_gmv = 0.0
+        slug_by_humanized: dict[str, str] = {}
+        for trans_name in ("cleaned_product_category_name_translation.csv", "product_category_name_translation.csv"):
+            trans_csv = run_dir / trans_name
+            if trans_csv.is_file():
+                try:
+                    with trans_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+                        for row in csv.DictReader(handle):
+                            eng = str(row.get("product_category_name_english") or "").strip()
+                            if eng and "_" in eng:
+                                hum = " ".join(p[:1].upper() + p[1:].lower() for p in eng.replace("_", " ").split())
+                                slug_by_humanized[hum.casefold()] = eng
+                except Exception:
+                    pass
+                break
+
+        cat_csv_used: Path | None = None
+        for cat_filename in ("category_breakdown.csv", "category_revenue.csv", "category_performance.csv"):
+            candidate_csv = run_dir / cat_filename
+            if candidate_csv.is_file():
+                cat_csv_used = candidate_csv
+                break
+        if cat_csv_used is not None:
+            try:
+                with cat_csv_used.open("r", encoding="utf-8-sig", newline="") as handle:
+                    raw_cat_rows = list(csv.DictReader(handle))
+                parsed_cat_rows: list[dict[str, Any]] = []
+                for raw_row in raw_cat_rows:
+                    cname_raw = str(
+                        raw_row.get("product_category")
+                        or raw_row.get("category")
+                        or raw_row.get("product_category_name_english")
+                        or raw_row.get("product_category_name")
+                        or ""
+                    ).strip()
+                    gmv = _finite_number(
+                        raw_row.get("gmv")
+                        or raw_row.get("total_item_revenue")
+                        or raw_row.get("revenue")
+                        or raw_row.get("total_revenue")
+                    )
+                    if not cname_raw or gmv is None:
+                        continue
+                    cname = (
+                        cname_raw
+                        if cat_csv_used.name == "category_breakdown.csv"
+                        else slug_by_humanized.get(
+                            cname_raw.casefold(),
+                            re.sub(r"\s+", "_", cname_raw.casefold())
+                            if (isinstance(olist_analysis, dict) and olist_analysis and "_" not in cname_raw and " " in cname_raw and cname_raw.casefold() != "uncategorized")
+                            else cname_raw,
+                        )
+                    )
+                    units = _finite_number(raw_row.get("units_sold") or raw_row.get("order_items"))
+                    orders_cnt = _finite_number(raw_row.get("orders") or raw_row.get("order_volume"))
+                    provided_share = _finite_number(raw_row.get("share_pct") or raw_row.get("revenue_share_pct"))
+                    entry = {
+                        "product_category": cname,
+                        "gmv": round(gmv, 2),
+                        "share_pct": round(provided_share, 2) if provided_share is not None else None,
+                        "units_sold": int(units) if units is not None else 0,
+                    }
+                    if orders_cnt is not None:
+                        entry["orders"] = int(orders_cnt)
+                    parsed_cat_rows.append(entry)
+                if parsed_cat_rows:
+                    parsed_cat_rows.sort(key=lambda r: float(r["gmv"]), reverse=True)
+                    total_cat_gmv = sum(float(r["gmv"]) for r in parsed_cat_rows)
+                    for row in parsed_cat_rows:
+                        if row["share_pct"] is None:
+                            row["share_pct"] = round(float(row["gmv"]) * 100.0 / total_cat_gmv, 2) if total_cat_gmv > 0 else 0.0
+                    cat_rows = parsed_cat_rows[:10]
+            except Exception:
+                cat_rows = []
+
+        if not cat_rows and isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("top_categories"), list):
             for entry in olist_analysis["top_categories"][:10]:
                 if not isinstance(entry, dict):
                     continue
@@ -2024,17 +2267,30 @@ def _persisted_artifact_query_result(
                         "gmv": round(gmv, 2),
                         "units_sold": int(units) if units is not None else 0,
                     })
+            if cat_rows:
+                total_cat_gmv = _finite_number((registry.get("canonical_revenue") or {}).get("value") if isinstance(registry, dict) else None) or 0.0
         if cat_rows:
             return {
                 "status": "ok",
-                "columns": ["product_category", "gmv", "units_sold"],
+                "columns": list(cat_rows[0].keys()),
                 "rows": cat_rows,
                 "truncated": False,
+                "canonical_metrics": (
+                    {"total_eligible_category_gmv": round(total_cat_gmv, 2)} if total_cat_gmv > 0 else {}
+                ),
                 "plan": {
-                    "intent": "top_n",
-                    "title": "Top Product Categories by GMV and Units Sold",
-                    "unit_hint": "currency",
+                    "intent": "category_breakdown",
+                    "dimension": "product_category",
+                    "title": "Top Product Categories by GMV and Share",
+                    "unit_hint": "",
+                    "unit_hints": {
+                        "gmv": "currency",
+                        "share_pct": "percent",
+                        "units_sold": "count",
+                        "orders": "count",
+                    },
                     "primary_metric_column": "gmv",
+                    **({"total_eligible_value": round(total_cat_gmv, 2), "denominator_label": "Total eligible category GMV", "denominator_note": f"Total eligible category GMV: {total_cat_gmv:,.2f}"} if total_cat_gmv > 0 else {}),
                 },
             }
 
@@ -2335,11 +2591,15 @@ def _ask_live_query(
             })
             existing_labels.add(label)
 
-    compact_context = {**compact_context, "metrics_registry": metrics_registry or {}}
-
     visible_columns = _ask_schema_columns(compact_context)
     query_schema = compact_context.get("query_schema", {})
     categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
+    known_values = _ask_known_categorical_values(run_dir, categorical_samples)
+    compact_context = {
+        **compact_context,
+        "metrics_registry": metrics_registry or {},
+        "known_values": sorted(known_values),
+    }
     requires_sql = _ask_requires_dynamic_sql(question, visible_columns, categorical_samples, evidence)
     llm_sql_configured = _ask_llm_sql_configured(settings)
     planned = plan_deterministic_analytical_sql(
@@ -2416,7 +2676,15 @@ def _ask_live_query(
         question,
         re.I,
     ))
-    if is_statistical_query:
+    canonical_planned_intents = {
+        "recent_complete_period_comparison",
+        "complete_period_ranking",
+        "payment_method_breakdown",
+        "category_breakdown",
+        "delivery_review_comparison",
+        "delivery_sla_summary",
+    }
+    if is_statistical_query and not (planned and planned.get("intent") in canonical_planned_intents):
         table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
         artifact_res = _persisted_artifact_query_result(
             question, run_dir, columns=visible_columns, table_schemas=table_schemas,
@@ -2434,6 +2702,38 @@ def _ask_live_query(
                 or "No precomputed statistical significance, driver, or correlation artifact was found, and a safe DuckDB query could not be generated for this question."
             ),
         }
+    table_schemas_for_artifacts = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+    has_canonical_payment_artifact = bool(run_dir and (run_dir / "payment_method_breakdown.csv").is_file())
+    has_canonical_category_artifact = bool(
+        run_dir
+        and (
+            (run_dir / "category_breakdown.csv").is_file()
+            or (
+                (run_dir / "olist_analysis.json").is_file()
+                and any((run_dir / name).is_file() for name in ("category_revenue.csv", "category_performance.csv"))
+            )
+        )
+    )
+    if (
+        run_dir is not None
+        and (not llm_sql_configured or has_canonical_payment_artifact or has_canonical_category_artifact)
+    ):
+        artifact_override = _persisted_artifact_query_result(
+            question, run_dir, columns=visible_columns, table_schemas=table_schemas_for_artifacts,
+        )
+        if artifact_override is not None and artifact_override.get("plan", {}).get("intent") in {
+            "payment_method_breakdown",
+            "category_breakdown",
+        }:
+            intent_name = artifact_override["plan"]["intent"]
+            if (
+                not llm_sql_configured
+                or (intent_name == "payment_method_breakdown" and has_canonical_payment_artifact)
+                or (intent_name == "category_breakdown" and has_canonical_category_artifact)
+            ):
+                artifact_override.setdefault("canonical_metrics", {})
+                artifact_override["rate_limited"] = False
+                return artifact_override
     is_complex_query = bool(_ASK_COMPLEX_QUERY_INTENT.search(question))
     if is_complex_query and not llm_sql_configured and not (planned and planned.get("sql")):
         return {"status": "unavailable"}
@@ -2527,10 +2827,15 @@ def _ask_live_query(
             plan.pop("primary_metric_column", None)
 
     deterministic_candidates: list[tuple[str, dict[str, Any] | None]] = []
-    if not llm_sql_configured:
-        if force_deterministic_plan and planned:
+    must_run_canonical_deterministic = bool(
+        planned
+        and planned.get("sql")
+        and planned.get("intent") == "recent_complete_period_comparison"
+    )
+    if not llm_sql_configured or must_run_canonical_deterministic:
+        if (force_deterministic_plan or must_run_canonical_deterministic) and planned:
             deterministic_candidates.append((str(planned["sql"]), planned))
-        if variation_sql:
+        if variation_sql and not must_run_canonical_deterministic:
             deterministic_candidates.append((variation_sql, None))
         if planned and planned.get("sql"):
             deterministic_candidates.append((str(planned["sql"]), planned))
@@ -3027,6 +3332,23 @@ def _cleanup_staged_uploads() -> None:
             logger.warning("Could not clean expired staged upload %s", path)
 
 
+def _handle_remove_readonly(func: Any, path: str, _exc_info: Any) -> None:
+    """Clear Windows read-only attributes and retry unlink/rmdir."""
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    func(path)
+
+
+def _rmtree_safe(target: Path) -> None:
+    """Remove a directory tree safely on Windows even if files are read-only."""
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, ignore_errors=False, onexc=_handle_remove_readonly)
+    else:
+        shutil.rmtree(target, ignore_errors=False, onerror=_handle_remove_readonly)
+
+
 def _cleanup_stored_runs() -> int:
 
     """Keep the newest configured run directories and preserve active exports."""
@@ -3113,7 +3435,7 @@ def _cleanup_stored_runs() -> int:
 
             try:
 
-                shutil.rmtree(path)
+                _rmtree_safe(path)
 
                 deleted += 1
 
@@ -4952,7 +5274,8 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 live_facts["unit_hint"] = plan_meta.get("unit_hint")
                 for metadata_key in (
                     "unit_hints", "source_columns", "primary_metric_column", "period_completeness",
-                    "prev_period", "curr_period", "cutoff_periods",
+                    "prev_period", "curr_period", "cutoff_periods", "total_eligible_value",
+                    "denominator_label", "denominator_note", "dimension",
                 ):
                     if plan_meta.get(metadata_key) is not None:
                         live_facts[metadata_key] = plan_meta[metadata_key]
@@ -5097,6 +5420,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     answer = _unwrap_chat_answer(result.get("answer"))
     answer = _format_ask_period_response(answer, question)
     answer = _surface_partial_period_note(answer, question, _partial_period_notes(run_dir), evidence)
+    answer = _ensure_mom_drivers_answer(answer, question, live_query, evidence)
     if not answer:
         result = _deterministic_chat_fallback(run_dir.name, evidence, reason="The configured model returned no answer.", question=question)
         answer = result["answer"]
@@ -5268,8 +5592,20 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
         compact_context = copy.deepcopy(compact_context)
         compact_context.setdefault("context", {})["run_id"] = run_dir.name
         columns = _ask_schema_columns(compact_context)
+        query_schema = compact_context.get("query_schema", {})
+        table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+        categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
+        known_values = _ask_known_categorical_values(run_dir, categorical_samples)
+        compact_context["known_values"] = sorted(known_values)
         has_forecast_ctx = bool((((compact_context.get("context") or {}).get("summary") or {}).get("forecast") or {}).get("available"))
-        unsupported_metric = _ask_missing_metric(question, columns, has_forecast=has_forecast_ctx)
+        unsupported_metric = _ask_missing_metric(
+            question,
+            columns,
+            table_schemas=table_schemas,
+            has_forecast=has_forecast_ctx,
+            categorical_samples=categorical_samples,
+            known_values=known_values,
+        )
         if unsupported_metric:
             return {
                 "answer": _ask_out_of_schema_answer(unsupported_metric, columns),
@@ -5376,10 +5712,20 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             )
             columns = _ask_schema_columns(compact_context)
             query_schema = compact_context.get("query_schema", {})
+            table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
             categorical_samples = query_schema.get("categorical_samples", {}) if isinstance(query_schema, dict) else {}
+            known_values = _ask_known_categorical_values(run_dir, categorical_samples)
+            compact_context["known_values"] = sorted(known_values)
             query_required = _ask_requires_dynamic_sql(question, columns, categorical_samples, evidence)
             has_forecast_ctx = bool((((compact_context.get("context") or {}).get("summary") or {}).get("forecast") or {}).get("available"))
-            unsupported_metric = _ask_missing_metric(question, columns, has_forecast=has_forecast_ctx)
+            unsupported_metric = _ask_missing_metric(
+                question,
+                columns,
+                table_schemas=table_schemas,
+                has_forecast=has_forecast_ctx,
+                categorical_samples=categorical_samples,
+                known_values=known_values,
+            )
             if unsupported_metric:
                 answer = _ask_out_of_schema_answer(unsupported_metric, columns)
                 return {
@@ -5437,7 +5783,11 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     live_facts["intent"] = plan_meta.get("intent")
                     live_facts["title"] = plan_meta.get("title")
                     live_facts["unit_hint"] = plan_meta.get("unit_hint")
-                    for metadata_key in ("unit_hints", "source_columns", "primary_metric_column"):
+                    for metadata_key in (
+                        "unit_hints", "source_columns", "primary_metric_column", "period_completeness",
+                        "prev_period", "curr_period", "cutoff_periods", "total_eligible_value",
+                        "denominator_label", "denominator_note", "dimension",
+                    ):
                         if plan_meta.get(metadata_key) is not None:
                             live_facts[metadata_key] = plan_meta[metadata_key]
                 if query_result.get("top_n_summary"):
@@ -5504,6 +5854,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
 
         answer = _format_ask_period_response(_unwrap_chat_answer(result.get("answer")), question)
         answer = _surface_partial_period_note(answer, question, _partial_period_notes(run_dir), evidence)
+        answer = _ensure_mom_drivers_answer(answer, question, query_result, evidence)
         if query_result and query_result.get("status") == "ok" and _ASK_QUERY_DEFERRAL.search(answer):
             live_item = next(
                 (
@@ -5663,13 +6014,20 @@ def get_run(run_id: str) -> dict[str, Any]:
 def delete_run(run_id: str) -> dict[str, str]:
     """Delete an analysis run and all its files from disk."""
     run_dir = _run_directory(run_id)
+    close_run_duckdb_connections(run_id, run_dir)
+    gc.collect()
     try:
-        shutil.rmtree(run_dir, ignore_errors=False)
+        _rmtree_safe(run_dir)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Could not delete run directory: {exc}")
     _cached_ask_run_context.cache_clear()
     _cached_question_evidence.cache_clear()
     _cached_ask_dataset_context.cache_clear()
+    _cached_dashboard_model.cache_clear()
+    with _ASK_POPULATION_METRICS_LOCK:
+        for key in [k for k in _ASK_POPULATION_METRICS_CACHE if k[1] == run_id or str(run_dir) in k[0]]:
+            _ASK_POPULATION_METRICS_CACHE.pop(key, None)
+    CHAT_RESPONSE_CACHE.clear()
     return {"status": "deleted", "run_id": run_id}
 
 @app.get("/api/runs/{run_id}/model-schema")
