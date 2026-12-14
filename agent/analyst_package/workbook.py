@@ -160,6 +160,8 @@ _PCT_NAME = re.compile(r"(^|_)(share|pct|percent|rate|ratio|retention|completene
 
 def _fmt_for(name: str, series: pd.Series | None = None) -> str | None:
     n = name.lower()
+    if re.search(r"(^|_)year($|_)", n):
+        return "0"
     if _PCT_NAME.search(n) or n in ("mom_pct", "yoy_pct"):
         return "0.0%"
     if series is not None and pd.api.types.is_datetime64_any_dtype(series):

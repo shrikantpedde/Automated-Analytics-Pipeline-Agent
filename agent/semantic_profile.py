@@ -358,9 +358,12 @@ def _looks_like_identifier(name: str, tokens: tuple[str, ...], sample: pd.Series
     name_tokens = set(tokens)
     strong_id_tokens = _ID_TOKENS - {"invoice", "order", "transaction", "sku"}
     non_entity_attr_tokens = {
-        "status", "state", "type", "category", "method", "channel", "flag",
+        "status", "state", "country", "region", "province", "type", "category", "method", "channel", "flag",
         "reason", "stage", "phase", "mode", "source", "tier", "grade", "level", "priority",
     }
+    explicit_key_suffix = bool(name_tokens & {"id", "fk", "pk", "uuid", "guid"}) or compact.endswith(("id", "fk", "pk", "uuid", "guid"))
+    if (name_tokens & non_entity_attr_tokens) and not explicit_key_suffix and not (name_tokens & {"zip", "zipcode", "postal", "postalcode"}):
+        return False, 0.0, evidence
     entity_id = bool(name_tokens & {"invoice", "order", "transaction", "sku"}) and not (
         temporal_candidate
         or name_tokens & _DATE_NAME_TOKENS

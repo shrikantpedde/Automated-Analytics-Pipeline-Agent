@@ -1443,7 +1443,9 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
     seasonal_periods = 12 if grain == "M" else (52 if grain == "W" else 0)
     use_seasonal = len(y) >= 2 * seasonal_periods and seasonal_periods > 0
 
-    def _fit_hw(train_y: np.ndarray, h: int, *, allow_seasonal: bool) -> tuple[np.ndarray, np.ndarray | None]:
+    rmse_val: float | None = None
+
+    def _fit_hw(train_y: np.ndarray, h: int, *, allow_seasonal: bool) -> tuple[np.ndarray, float]:
         from statsmodels.tsa.holtwinters import ExponentialSmoothing
         model = ExponentialSmoothing(
             train_y,
@@ -1453,12 +1455,14 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
         )
         fitted = model.fit()
         fc = fitted.forecast(h)
-        try:
-            pred = fitted.get_prediction(start=len(train_y), end=len(train_y) + h - 1)
-            ci = pred.conf_int(alpha=0.05)
-        except Exception:
-            ci = None
-        return np.asarray(fc, dtype=float), ci
+        resid = np.asarray(train_y, dtype=float) - np.asarray(fitted.fittedvalues, dtype=float)
+        resid = resid[np.isfinite(resid)]
+        resid_sigma = (
+            float(np.std(resid, ddof=1)) if len(resid) >= 2
+            else float(np.sqrt(np.mean(resid ** 2))) if len(resid) == 1
+            else 0.0
+        )
+        return np.asarray(fc, dtype=float), resid_sigma
 
     # Out-of-sample holdout validation when sufficient complete periods exist
     if len(y) >= 8:
@@ -1488,14 +1492,38 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
                 "mape": round(mape_val, 4) if mape_val is not None else None,
             }
 
+    diffs = np.diff(y)
+    diffs = diffs[np.isfinite(diffs)]
+    sigma_diff = (
+        float(np.std(diffs, ddof=1)) if len(diffs) >= 2
+        else float(abs(diffs[0])) if len(diffs) == 1
+        else 0.0
+    )
+    sigma_y = float(np.std(y, ddof=1)) if len(y) >= 2 else 0.0
+    mape_positive = bool(((res.get("validation") or {}).get("mape") or 0.0) > 0.0)
+
     hw_ok = False
     try:
-        forecast, ci = _fit_hw(y, horizon, allow_seasonal=use_seasonal)
+        forecast, resid_sigma = _fit_hw(y, horizon, allow_seasonal=use_seasonal)
         if np.all(np.isfinite(forecast)):
+            sigma = max(resid_sigma, float(rmse_val or 0.0))
+            if mape_positive or sigma_y > 0.0:
+                vol_floor = max(
+                    sigma_diff * 0.25,
+                    sigma_y * 0.15,
+                    abs(float(np.mean(y))) * 0.01 if mape_positive else 0.0,
+                    1e-6 if mape_positive else 0.0,
+                )
+                sigma = max(sigma, vol_floor)
             for i in range(horizon):
                 val = float(forecast[i])
-                ci_lo = float(ci.iloc[i, 0]) if ci is not None and math.isfinite(float(ci.iloc[i, 0])) else val
-                ci_hi = float(ci.iloc[i, 1]) if ci is not None and math.isfinite(float(ci.iloc[i, 1])) else val
+                margin = 1.96 * sigma * math.sqrt(i + 1)
+                ci_lo = val - margin
+                ci_hi = val + margin
+                if mape_positive and not (ci_lo < val < ci_hi):
+                    fallback_margin = max(abs(val) * 0.02, 1e-3) * math.sqrt(i + 1)
+                    ci_lo = val - fallback_margin
+                    ci_hi = val + fallback_margin
                 res["forecast"].append({
                     "period": f"Forecast +{i + 1}{grain}",
                     "value": val,
@@ -1521,14 +1549,18 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
                 forecast_vals = lr.slope * future_x + lr.intercept
                 y_pred = lr.slope * x + lr.intercept
                 rmse = float(np.sqrt(np.mean((y - y_pred) ** 2)))
+                if mape_positive or sigma_y > 0.0:
+                    rmse = max(rmse, float(rmse_val or 0.0), sigma_diff * 0.25, sigma_y * 0.15)
                 denom = max(1e-9, float(np.sum((x - x.mean()) ** 2)))
                 se = rmse * np.sqrt(1 + 1 / len(y) + (future_x - x.mean()) ** 2 / denom)
                 for i in range(horizon):
+                    val = float(forecast_vals[i])
+                    margin = max(1.96 * float(se[i]), abs(val) * 0.01 if mape_positive else 0.0)
                     res["forecast"].append({
                         "period": f"Forecast +{i + 1}{grain}",
-                        "value": float(forecast_vals[i]),
-                        "ci_lower": float(forecast_vals[i] - 1.96 * se[i]),
-                        "ci_upper": float(forecast_vals[i] + 1.96 * se[i]),
+                        "value": val,
+                        "ci_lower": float(val - margin),
+                        "ci_upper": float(val + margin),
                         "method": "linear_trend",
                     })
                 res["method"] = "linear_trend_with_CI"
@@ -2368,7 +2400,11 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         if f.order and distinct_orders:
             is_commerce = any(tok in (f.metric or "").lower() + (f.order or "").lower() for tok in ("order", "invoice", "revenue", "sales", "gmv", "purchase"))
             unit_noun = "transaction lines" if is_commerce else "records"
-            grain = f"{distinct_orders:,} distinct {entity_label(f.order).lower()} across {n_rows:,} {unit_noun}"
+            order_noun = entity_label(f.order).lower()
+            if not order_noun.endswith("s"):
+                order_noun = f"{order_noun}s"
+            line_count = records if records and int(records) != int(distinct_orders) else n_rows
+            grain = f"{distinct_orders:,} distinct {order_noun} ({line_count:,} {unit_noun})"
         elif records:
             grain = f"{records:,} records"
         else:

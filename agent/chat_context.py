@@ -184,13 +184,16 @@ def validate_read_only_analytical_sql(
     """Reject non-SELECT SQL and any relation outside the active in-memory view."""
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError("Groq did not provide an analytical SQL query.")
-    fenced = re.fullmatch(r"\s*```(?:sql)?\s*([\s\S]*?)\s*```\s*", sql, re.IGNORECASE)
+    fenced = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", sql, re.IGNORECASE)
     if fenced:
         sql = fenced.group(1)
+    else:
+        sql = re.sub(r"^\s*```(?:sql)?\s*", "", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"\s*```\s*$", "", sql)
     sql = _SQL_TOKEN.sub(
         lambda match: " " if match.lastgroup in {"line_comment", "block_comment"} else match.group(0),
         sql,
-    )
+    ).strip()
     tokens = [
         match for match in _SQL_TOKEN.finditer(sql)
         if match.lastgroup not in {"line_comment", "block_comment"}
@@ -307,6 +310,7 @@ def execute_read_only_analytical_query(
     row_limit: int = 50,
     columns: list[dict[str, str]] | None = None,
     table_schemas: list[dict[str, Any]] | None = None,
+    active_dataset_where: str | None = None,
 ) -> dict[str, Any]:
     """Execute a validated query over projected, run-local snapshots under one deadline."""
     sources = dict(parquet_path) if isinstance(parquet_path, dict) else {"active_dataset": parquet_path}
@@ -423,12 +427,32 @@ def execute_read_only_analytical_query(
                 selected = [column for column in verified if column["name"].casefold() in referenced_tokens]
                 if not selected:
                     selected = verified[:1]
-            projection = ", ".join(_qi(column["name"]) for column in selected)
-            connection.execute(f"CREATE TEMP VIEW {_qi(table_name)} AS SELECT * FROM {reader}")
-            snapshot_name = f"_ask_snapshot_{source_index}"
-            connection.execute(
-                f"CREATE TEMP TABLE {_qi(snapshot_name)} AS SELECT {projection} FROM {_qi(table_name)}"
-            )
+            apply_active_filter = bool(active_dataset_where and table_name.casefold() in {"active_dataset", "master_analytics"})
+            if apply_active_filter:
+                available_cols = {column["name"].casefold(): column["name"] for column in verified}
+                filter_col_match = re.search(r'"([^"]+)"', active_dataset_where or "")
+                filter_col_name = filter_col_match.group(1) if filter_col_match else None
+                if filter_col_name and filter_col_name.casefold() in available_cols:
+                    projection_cols = list(selected)
+                    if not any(c["name"].casefold() == filter_col_name.casefold() for c in projection_cols):
+                        projection_cols.append({"name": available_cols[filter_col_name.casefold()], "type": "VARCHAR"})
+                    raw_projection = ", ".join(_qi(column["name"]) for column in projection_cols)
+                    selected_projection = ", ".join(_qi(column["name"]) for column in selected)
+                    connection.execute(f"CREATE TEMP VIEW {_qi(table_name)} AS SELECT * FROM {reader}")
+                    snapshot_name = f"_ask_snapshot_{source_index}"
+                    connection.execute(
+                        f"CREATE TEMP TABLE {_qi(snapshot_name)} AS "
+                        f"SELECT {selected_projection} FROM (SELECT {raw_projection} FROM {_qi(table_name)} WHERE {active_dataset_where}) _filtered_src"
+                    )
+                else:
+                    apply_active_filter = False
+            if not apply_active_filter:
+                projection = ", ".join(_qi(column["name"]) for column in selected)
+                connection.execute(f"CREATE TEMP VIEW {_qi(table_name)} AS SELECT * FROM {reader}")
+                snapshot_name = f"_ask_snapshot_{source_index}"
+                connection.execute(
+                    f"CREATE TEMP TABLE {_qi(snapshot_name)} AS SELECT {projection} FROM {_qi(table_name)}"
+                )
             connection.execute(f"DROP VIEW {_qi(table_name)}")
             connection.execute(
                 f"CREATE TEMP VIEW {_qi(table_name)} AS SELECT * FROM {_qi(snapshot_name)}"
@@ -1216,7 +1240,7 @@ def _requested_total_metrics(question: str, schema: dict[str, Any]) -> list[tupl
         requested.append((label, _q_ident(source["name"]), source["name"]))
 
     if re.search(
-        r"\b(?:distinct|unique|total|overall|all)\s+orders?\b|\borders?\s+(?:distinct|unique)\b|"
+        r"\b(?:distinct|unique|total|overall|all|eligible|valid|active)\s+orders?\b|\borders?\s+(?:distinct|unique)\b|"
         r"\b(?:order\s+counts?|count\s+of\s+orders?|number\s+of\s+orders?|how\s+many\s+orders?)\b",
         folded,
     ):
@@ -1763,6 +1787,8 @@ def _plan_complete_period_ranking(
 def _plan_olist_payment_method(
     question: str,
     table_schemas: list[dict[str, Any]] | None,
+    *,
+    metrics_registry: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Plan payment-method totals only when the run catalog verifies both source columns."""
     if not re.search(r"\bpayment(?:[_ ]method|[_ ]type|s?\s+method|s?\s+type)|how\s+.*pay\b", question, re.I):
@@ -1786,16 +1812,52 @@ def _plan_olist_payment_method(
     payment_type = _q_ident(columns["payment_type"])
     payment_value = _q_ident(columns["payment_value"])
     order_id = columns.get("order_id")
-    orders = f", COUNT(DISTINCT CAST({_q_ident(order_id)} AS VARCHAR)) AS \"Order Count\"" if order_id else ""
+    wants_unfiltered = bool(re.search(
+        r"\b(?:raw|unfiltered|including\s+cancel(?:ed|led)|all\s+(?:order\s+)?statuses|before\s+exclusions)\b",
+        question,
+        re.I,
+    ))
+    canonical_orders = (metrics_registry or {}).get("canonical_orders") if isinstance(metrics_registry, dict) else None
+    has_defined_eligibility = isinstance(canonical_orders, dict) and bool(canonical_orders.get("eligibility_column")) and bool(canonical_orders.get("excluded_statuses"))
+    eligibility_join = ""
+    if order_id and not wants_unfiltered and has_defined_eligibility:
+        elig_status_col = str(canonical_orders.get("eligibility_column") or "").strip().casefold()
+        excluded_list = [str(s).strip().lower() for s in (canonical_orders.get("excluded_statuses") or []) if str(s).strip()]
+        excluded_sql = ", ".join("'" + s.replace("'", "''") + "'" for s in excluded_list)
+        for order_candidate in tables:
+            oc_cols = {
+                str(c.get("name") or "").casefold(): str(c.get("name") or "")
+                for c in order_candidate.get("columns", []) if isinstance(c, dict) and c.get("name")
+            }
+            o_name = str(order_candidate.get("name") or "")
+            if (
+                "order_id" in oc_cols
+                and (elig_status_col in oc_cols or "order_status" in oc_cols or "status" in oc_cols)
+                and "payment" not in o_name.casefold()
+                and "item" not in o_name.casefold()
+                and "review" not in o_name.casefold()
+            ):
+                status_col = oc_cols.get(elig_status_col) or oc_cols.get("order_status") or oc_cols.get("status")
+                o_table_ref = _q_ident(o_name)
+                o_id_ref = _q_ident(oc_cols["order_id"])
+                o_st_ref = _q_ident(status_col)
+                eligibility_join = (
+                    f" JOIN (SELECT DISTINCT CAST({o_id_ref} AS VARCHAR) AS _elig_oid FROM {o_table_ref} "
+                    f"WHERE COALESCE(NULLIF(LOWER(TRIM(CAST({o_st_ref} AS VARCHAR))), ''), 'unknown') "
+                    f"NOT IN ({excluded_sql})) _elig "
+                    f"ON TRIM(CAST(p.{_q_ident(order_id)} AS VARCHAR)) = TRIM(_elig._elig_oid)"
+                )
+                break
+    orders = f", COUNT(DISTINCT CAST(p.{_q_ident(order_id)} AS VARCHAR)) AS \"Order Count\"" if order_id else ""
     sql = (
-        f"SELECT COALESCE(NULLIF(TRIM(CAST({payment_type} AS VARCHAR)), ''), 'Unknown') AS \"Payment Type\", "
+        f"SELECT COALESCE(NULLIF(TRIM(CAST(p.{payment_type} AS VARCHAR)), ''), 'Unknown') AS \"Payment Type\", "
         f"COUNT(*) AS \"Payment Records\"{orders}, "
-        f"ROUND(COALESCE(SUM(TRY_CAST({payment_value} AS DOUBLE)), 0), 2) AS \"Total Payment Value\", "
-        f"ROUND(100.0 * COALESCE(SUM(TRY_CAST({payment_value} AS DOUBLE)), 0) / "
-        f"NULLIF(SUM(COALESCE(SUM(TRY_CAST({payment_value} AS DOUBLE)), 0)) OVER (), 0), 2) AS \"Share (%)\", "
-        f"ROUND(AVG(TRY_CAST({payment_value} AS DOUBLE)), 2) AS \"Average Payment Value\" "
-        f"FROM {table_name} WHERE {payment_type} IS NOT NULL GROUP BY 1 "
-        f"ORDER BY SUM(TRY_CAST({payment_value} AS DOUBLE)) DESC NULLS LAST LIMIT 20"
+        f"ROUND(COALESCE(SUM(TRY_CAST(p.{payment_value} AS DOUBLE)), 0), 2) AS \"Total Payment Value\", "
+        f"ROUND(100.0 * COALESCE(SUM(TRY_CAST(p.{payment_value} AS DOUBLE)), 0) / "
+        f"NULLIF(SUM(COALESCE(SUM(TRY_CAST(p.{payment_value} AS DOUBLE)), 0)) OVER (), 0), 2) AS \"Share (%)\", "
+        f"ROUND(AVG(TRY_CAST(p.{payment_value} AS DOUBLE)), 2) AS \"Average Payment Value\" "
+        f"FROM {table_name} p{eligibility_join} WHERE p.{payment_type} IS NOT NULL GROUP BY 1 "
+        f"ORDER BY SUM(TRY_CAST(p.{payment_value} AS DOUBLE)) DESC NULLS LAST LIMIT 20"
     )
     return {
         "intent": "payment_method_breakdown",
@@ -1920,6 +1982,78 @@ def _plan_olist_delivery_review(
     }
 
 
+def _plan_delivery_sla_rate(
+    question: str,
+    table_schemas: list[dict[str, Any]] | None,
+    *,
+    metrics_registry: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Compute canonical SLA / late-delivery breach rate over all delivered eligible timestamped orders."""
+    if not re.search(r"\b(?:late|delay(?:ed)?|sla|breach)\b", question, re.I) or not re.search(
+        r"\b(?:deliver(?:y|ies|ed)?|sla|breach|rate|percent(?:age)?|share)\b", question, re.I
+    ):
+        return None
+    if re.search(r"\b(?:review|rating|score|by\s+month|monthly|by\s+state|by\s+category|trend)\b", question, re.I):
+        return None
+    tables = [table for table in (table_schemas or []) if isinstance(table, dict) and table.get("name")]
+    candidates = []
+    for table in tables:
+        cols = {
+            str(c.get("name") or "").casefold(): str(c.get("name") or "")
+            for c in table.get("columns", []) if isinstance(c, dict) and c.get("name")
+        }
+        delivered = next((cols[k] for k in ("order_delivered_customer_date", "order_delivered_date", "delivered_at", "actual_delivery_date") if k in cols), None)
+        estimated = next((cols[k] for k in ("order_estimated_delivery_date", "estimated_delivery_date", "estimated_delivery_at", "promised_delivery_date") if k in cols), None)
+        if delivered and estimated:
+            candidates.append((table, cols, delivered, estimated))
+    if not candidates:
+        return None
+    table, cols, delivered_name, estimated_name = next(
+        (c for c in candidates if "order" in str(c[0]["name"]).casefold() and "item" not in str(c[0]["name"]).casefold()),
+        candidates[0],
+    )
+    t_ref = _q_ident(str(table["name"]))
+    d_expr = f"TRY_CAST({_q_ident(delivered_name)} AS TIMESTAMP)"
+    e_expr = f"TRY_CAST({_q_ident(estimated_name)} AS TIMESTAMP)"
+    canonical_orders = (metrics_registry or {}).get("canonical_orders") if isinstance(metrics_registry, dict) else None
+    elig_col_pref = str((canonical_orders or {}).get("eligibility_column") or "").strip().casefold()
+    status_col = cols.get(elig_col_pref) or cols.get("order_status") or cols.get("status")
+    excl_list = [str(s).strip().lower() for s in ((canonical_orders or {}).get("excluded_statuses") or ["canceled", "cancelled", "unavailable"]) if str(s).strip()]
+    wants_unfiltered = bool(re.search(r"\b(?:raw|unfiltered|all\s+statuses|including\s+cancel(?:ed|led))\b", question, re.I))
+    status_where = ""
+    if status_col and excl_list and not wants_unfiltered:
+        quoted_excl = ", ".join("'" + s.replace("'", "''") + "'" for s in excl_list)
+        status_where = f" AND COALESCE(NULLIF(LOWER(TRIM(CAST({_q_ident(status_col)} AS VARCHAR))), ''), 'unknown') NOT IN ({quoted_excl})"
+    sql = (
+        f"SELECT "
+        f"COUNT(*)::BIGINT AS \"Delivered Eligible Timestamped Orders\", "
+        f"COUNT(*) FILTER (WHERE {d_expr} > {e_expr})::BIGINT AS \"Late Orders\", "
+        f"ROUND(100.0 * COUNT(*) FILTER (WHERE {d_expr} > {e_expr}) / NULLIF(COUNT(*), 0), 2) AS \"Delivery SLA Breach Rate (%)\" "
+        f"FROM {t_ref} WHERE {d_expr} IS NOT NULL AND {e_expr} IS NOT NULL{status_where}"
+    )
+    return {
+        "intent": "delivery_sla_summary",
+        "sql": sql,
+        "title": "Canonical Delivery SLA Breach Rate",
+        "metric": "Delivery SLA Breach Rate (%)",
+        "dimension": None,
+        "time_col": delivered_name,
+        "grain": "all delivered eligible orders with valid delivery and estimated timestamps",
+        "top_n": 1,
+        "unit_hint": "percent",
+        "unit_hints": {
+            "Delivered Eligible Timestamped Orders": "count",
+            "Late Orders": "count",
+            "Delivery SLA Breach Rate (%)": "percent",
+        },
+        "source_columns": {
+            "Delivered Date": delivered_name,
+            "Estimated Delivery Date": estimated_name,
+        },
+        "primary_metric_column": "Delivery SLA Breach Rate (%)",
+    }
+
+
 def plan_deterministic_analytical_sql(
     question: str,
     columns: list[dict[str, Any]],
@@ -1971,6 +2105,38 @@ def plan_deterministic_analytical_sql(
         }
     if has_unmapped_requested_concepts(q_clean, columns, table_schemas=table_schemas):
         return None
+    # Route statistical significance, hypothesis test, driver importance, and correlation
+    # questions to precomputed statistical artifacts — never fall back to an unrelated rollup.
+    is_stat_or_driver_question = bool(re.search(
+        r"\b(?:hypothesis|anova|kruskal|chi[- ]?square|t[- ]?test|mann[- ]?whitney|p[- ]?value|"
+        r"statistically\s+significant|statistical\s+significance|significance|"
+        r"feature\s+importance|permutation\s+importance|predictors?|"
+        r"correlat(?:e|ed|es|ion|ions)|pearson|spearman|"
+        r"(?:key|top|main|primary|significant)?\s*drivers?)\b",
+        q_lower,
+    ))
+    explicit_dim_in_stat = bool(re.search(r"\b(?:by|per|across|grouped\s+by)\s+[a-z0-9_]+", q_lower))
+    if is_stat_or_driver_question and (
+        not explicit_dim_in_stat
+        or re.search(r"\b(?:hypothesis|anova|kruskal|chi[- ]?square|t[- ]?test|p[- ]?value|significan|correlat|pearson|spearman|importance|predictor)\b", q_lower)
+    ):
+        ht_list = summary_ctx.get("hypothesis_tests") if isinstance(summary_ctx, dict) else None
+        if re.search(r"\b(?:hypothesis|anova|kruskal|chi[- ]?square|t[- ]?test|p[- ]?value|significan)\b", q_lower) and isinstance(ht_list, list) and ht_list:
+            return {
+                "intent": "hypothesis_summary",
+                "artifact_rows": ht_list,
+                "sql": None,
+                "title": "Statistical Hypothesis Tests (FDR-Adjusted)",
+            }
+        fi_block = summary_ctx.get("feature_importance") if isinstance(summary_ctx, dict) else None
+        if re.search(r"\b(?:driver|drivers|importance|predictor|predictors|feature)\b", q_lower) and isinstance(fi_block, dict) and fi_block.get("features"):
+            return {
+                "intent": "feature_importance_summary",
+                "artifact_block": fi_block,
+                "sql": None,
+                "title": f"Predictive Drivers ({fi_block.get('metric', 'Target')})",
+            }
+        return None
     repeat_rate_plan = _plan_repeat_customer_rate(q_clean, columns, compact_context)
     if repeat_rate_plan:
         return repeat_rate_plan
@@ -1984,10 +2150,14 @@ def plan_deterministic_analytical_sql(
             grain = str(periods.get("grain") or "").strip().casefold()
             if grain and grain not in {"m", "month", "monthly", "months"}:
                 return None
-    specialized = _plan_olist_payment_method(q_clean, table_schemas)
+    registry_ctx = compact_context.get("metrics_registry") if isinstance(compact_context, dict) else None
+    specialized = _plan_olist_payment_method(q_clean, table_schemas, metrics_registry=registry_ctx)
     if specialized:
         return specialized
     specialized = _plan_olist_delivery_review(q_clean, table_schemas)
+    if specialized:
+        return specialized
+    specialized = _plan_delivery_sla_rate(q_clean, table_schemas, metrics_registry=registry_ctx)
     if specialized:
         return specialized
 
@@ -2022,7 +2192,7 @@ def plan_deterministic_analytical_sql(
             "intent": "kpi_summary",
             "multitable_kpi": len(requested_totals) >= 2,
             "sql": f"SELECT {', '.join(select_items)} FROM active_dataset",
-            "title": "Requested Full Population Totals",
+            "title": "Requested Totals" if len(requested_totals) >= 1 else "Requested Full Population Totals",
             "metric": None,
             "dimension": None,
             "time_col": None,
@@ -2435,7 +2605,7 @@ def plan_deterministic_analytical_sql(
     n_match = re.search(r"\b(?:top|bottom|highest|lowest|best|worst|first|largest|smallest)\s+(\d{1,2})\b", q_lower)
     is_bottom = bool(re.search(r"\b(bottom|lowest|worst|smallest|least|weakest)\b", q_lower))
     is_top_n = bool(n_match or is_bottom or re.search(r"\b(top|bottom|highest|lowest|best|worst|largest|smallest|leading|most)\b", q_lower))
-    is_breakdown = bool(re.search(r"\b(by|breakdown|break down|per|across|split|compare|comparison|segment|category|mix|distribution|driver|drivers|vary|varies|variation)\b", q_lower))
+    is_breakdown = bool(re.search(r"\b(by|breakdown|break down|per|across|split|compare|comparison|segment|category|mix|distribution|vary|varies|variation)\b", q_lower))
     is_time_series_question = bool(re.search(r"\b(month|monthly|week|weekly|quarter|quarterly|yearly|annual|daily|trend|trends|over time|time series|growth|mom|yoy|season|seasonal)\b", q_lower))
     asks_year_filtered_metric = bool(re.search(r"\b(revenue|sales|gmv|turnover|mrr|arr|bookings|amount|profit|price|value)\b", q_lower))
     if year_filters and time_col and qm and asks_year_filtered_metric and not is_top_n and not is_breakdown and not is_time_series_question:
@@ -4254,16 +4424,23 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         if not isinstance(item, dict):
             continue
         facts = item.get("facts", {})
-        if isinstance(facts, dict) and isinstance(facts.get("rows"), list):
-            facts = {**facts, "rows": facts["rows"][:48]}
-        if isinstance(facts, dict) and isinstance(facts.get("groups"), list):
-            facts = {**facts, "groups": facts["groups"][:24]}
+        if isinstance(facts, dict):
+            facts = dict(facts)
+            for caveat_key in ("caveats", "warnings", "coverage_notes"):
+                if isinstance(facts.get(caveat_key), list):
+                    facts[caveat_key] = facts[caveat_key][:5]
+            if isinstance(facts.get("rows"), list):
+                facts["rows"] = facts["rows"][:48]
+            if isinstance(facts.get("groups"), list):
+                facts["groups"] = facts["groups"][:24]
         compact_evidence.append({
             "id": str(item.get("id") or "")[:12],
             "label": str(item.get("label") or "")[:100],
             "facts": compact_fact(facts),
         })
     payload = {**context, "question_evidence": compact_evidence}
+    if isinstance(payload.get("caveats"), list):
+        payload["caveats"] = payload["caveats"][:5]
     if any(item.get("label") == "Categorical value counts and percentages" for item in compact_evidence):
         payload.pop("categorical_top_values", None)
     payload["sample_rows"] = payload.get("sample_rows", [])[:MAX_SAMPLE_ROWS]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -268,8 +269,10 @@ def _provider_http_timeout(
             ask_ai=ask_ai,
         )
         if settings is not None
-        else MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
+        else 20.0 if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
     )
+    if ask_ai and timeout >= 10.0:
+        timeout = min(20.0, max(15.0, timeout))
     effective_connect = min(connect_seconds, 0.25) if _is_local_provider_url(base_url) else connect_seconds
     connect_timeout = min(timeout, effective_connect)
     return httpx.Timeout(connect=connect_timeout, read=timeout, write=timeout, pool=connect_timeout)
@@ -498,6 +501,38 @@ def provider_model_cooling(candidate: ProviderModelCandidate) -> bool:
         return True
 
 
+def active_ask_ai_provider_info(
+    settings: Settings,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str | None]:
+    """Return the active (first non-cooling) provider and model used by Ask AI."""
+    candidates = provider_model_candidates(settings, environ, discover_nvidia=False)
+    include_ollama = bool(str(getattr(settings, "ollama_model", "") or "").strip()) and (
+        bool(getattr(settings, "allow_local_ollama_fallback", False))
+        or str(getattr(settings, "llm_provider", "") or "").strip().lower() == "ollama"
+        or "ollama" in _provider_order(settings, environ, ask_ai=True)
+    )
+    sequence = _provider_attempt_sequence(settings, candidates, include_ollama=include_ollama, ask_ai=True)
+    first_fallback: dict[str, str | None] | None = None
+    for item in sequence:
+        if item == "ollama":
+            info = {"provider": "ollama", "model": getattr(settings, "ollama_model", None)}
+            if first_fallback is None:
+                first_fallback = info
+            return info
+        if isinstance(item, ProviderModelCandidate):
+            info = {"provider": item.provider, "model": item.model}
+            if first_fallback is None:
+                first_fallback = info
+            if not provider_model_cooling(item):
+                return info
+    if first_fallback is not None:
+        return first_fallback
+    provider = str(getattr(settings, "llm_provider", "groq") or "groq").strip().lower()
+    models = provider_models(provider, settings, environ, discover_nvidia=False)
+    return {"provider": provider, "model": models[0] if models else None}
+
+
 def _is_local_connect_error(
     error: Exception,
     candidate: ProviderModelCandidate | None = None,
@@ -616,6 +651,7 @@ SYSTEM_PROMPT = (
     "Never infer or add the currency glyphs £, $, €, or ₹ unless that exact glyph is present in the relevant evidence number. "
     "Never compute ratios or multiples in your head if they are not explicitly provided in verified evidence. "
     "Never mix incompatible population grains or denominators: never pair net/eligible metrics (such as eligible GMV or eligible orders) with raw unexcluded row counts, never report retained outlier flag counts as excluded or quarantined rows (outliers are flagged and retained unless quarantined), and for SLA/delivery-late rates use the canonical delivered timestamp-complete denominator (late / total timestamped orders, never late / on-time). "
+    "Always disclose the exact population scope and denominator (for example, `n = ... eligible records` or `n = ... timestamped delivered eligible orders`) so totals and shares reconcile cleanly. "
     "IMPORTANT: You MUST cite every data-backed statement with the provided evidence IDs (e.g. [E1], [E2]). "
     "Every numeric claim must include at least one citation bracket. "
     "Reference only the exact figures and labels present in the supplied evidence. "
@@ -736,6 +772,72 @@ def _parse_answer(body: dict[str, Any]) -> str:
     return _answer_text(content)
 
 
+_RAW_ANSWER_JSON_RE = re.compile(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', re.DOTALL)
+
+
+def _extract_outer_json_dict(text: str) -> dict[str, Any] | None:
+    """Strip markdown fences/trailing tokens and decode the outermost JSON object if present."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return None
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE)
+    if fenced:
+        cleaned = fenced.group(1).strip()
+    else:
+        cleaned = re.sub(r"^\s*```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```\s*$", "", cleaned).strip()
+    start = cleaned.find("{")
+    if start < 0:
+        return None
+    # Strip trailing hallucinated tokens after the outermost closing `}`
+    depth = 0
+    in_string = False
+    escaped = False
+    end_idx: int | None = None
+    for idx in range(start, len(cleaned)):
+        ch = cleaned[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx
+                    break
+    candidate = cleaned[start : end_idx + 1] if end_idx is not None else cleaned[start:]
+    try:
+        decoded = json.loads(candidate)
+        if isinstance(decoded, dict):
+            return decoded
+    except json.JSONDecodeError:
+        pass
+    match = _RAW_ANSWER_JSON_RE.search(cleaned)
+    if match:
+        raw_inner = match.group(1)
+        try:
+            extracted = json.loads(f'"{raw_inner}"')
+        except json.JSONDecodeError:
+            extracted = (
+                raw_inner.replace('\\"', '"')
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\t", "\t")
+                .replace("\\\\", "\\")
+            )
+        if isinstance(extracted, str):
+            return {"answer": extracted}
+    return None
+
+
 def unwrap_answer_text(value: Any) -> str:
     """Recursively extract readable answer text from wrapped provider JSON."""
     current: Any = value
@@ -762,6 +864,10 @@ def unwrap_answer_text(value: Any) -> str:
         fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.IGNORECASE | re.DOTALL)
         if fenced:
             cleaned = fenced.group(1).strip()
+        decoded_obj = _extract_outer_json_dict(cleaned)
+        if isinstance(decoded_obj, dict):
+            current = decoded_obj
+            continue
         try:
             decoded = json.loads(cleaned)
         except json.JSONDecodeError:
@@ -839,11 +945,22 @@ async def _groq_answer(
     return _parse_answer(body), str(body.get("model") or payload["model"])
 
 
+def _provider_call_settings(fn: Any, settings: Settings) -> dict[str, Any]:
+    try:
+        if "settings" in inspect.signature(fn).parameters:
+            return {"settings": settings}
+    except (TypeError, ValueError):
+        pass
+    return {}
+
+
 async def _openai_compatible_answer(
     provider: str,
     question: str,
     context_json: str,
     candidate: ProviderModelCandidate,
+    *,
+    settings: Settings | None = None,
 ) -> tuple[str, str]:
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
     try:
@@ -860,7 +977,7 @@ async def _openai_compatible_answer(
         "max_tokens": max_output_tokens_for_model(candidate.model, ask_ai=True),
         "response_format": {"type": "json_object"},
     }
-    timeout = _provider_http_timeout(base_url=candidate.base_url, ask_ai=True)
+    timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=True)
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
@@ -880,6 +997,8 @@ async def _gemini_answer(
     question: str,
     context_json: str,
     candidate: ProviderModelCandidate,
+    *,
+    settings: Settings | None = None,
 ) -> tuple[str, str]:
     headers = {"x-goog-api-key": candidate.api_key, "Content-Type": "application/json"}
     try:
@@ -896,7 +1015,7 @@ async def _gemini_answer(
         },
     }
     url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
-    timeout = _provider_http_timeout(ask_ai=True)
+    timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=True)
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
@@ -921,6 +1040,7 @@ async def _openai_compatible_sql(
     repair_error: str | None = None,
     previous_sql: str | None = None,
     ask_ai: bool = False,
+    settings: Settings | None = None,
 ) -> _SQLGenerationOutput:
     try:
         query_context = json.loads(query_context_json)
@@ -943,7 +1063,7 @@ async def _openai_compatible_sql(
         "max_tokens": 768,
         "response_format": {"type": "json_object"},
     }
-    timeout = _provider_http_timeout(base_url=candidate.base_url, ask_ai=ask_ai)
+    timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=ask_ai)
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
@@ -971,6 +1091,7 @@ async def _gemini_sql(
     repair_error: str | None = None,
     previous_sql: str | None = None,
     ask_ai: bool = False,
+    settings: Settings | None = None,
 ) -> _SQLGenerationOutput:
     try:
         query_context = json.loads(query_context_json)
@@ -990,7 +1111,7 @@ async def _gemini_sql(
     }
     headers = {"x-goog-api-key": candidate.api_key, "Content-Type": "application/json"}
     url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
-    timeout = _provider_http_timeout(ask_ai=ask_ai)
+    timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=ask_ai)
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
@@ -1437,7 +1558,7 @@ async def generate_readonly_sql(
                     lambda: _gemini_sql(
                         question, query_context_json, candidate,
                         repair_error=repair_error, previous_sql=previous_sql,
-                        ask_ai=ask_ai,
+                        ask_ai=ask_ai, **_provider_call_settings(_gemini_sql, settings),
                     ),
                     settings,
                     deadline=deadline,
@@ -1449,7 +1570,7 @@ async def generate_readonly_sql(
                     lambda: _openai_compatible_sql(
                         question, query_context_json, candidate,
                         repair_error=repair_error, previous_sql=previous_sql,
-                        ask_ai=ask_ai,
+                        ask_ai=ask_ai, **_provider_call_settings(_openai_compatible_sql, settings),
                     ),
                     settings,
                     deadline=deadline,
@@ -2514,6 +2635,13 @@ async def route_dataset_chat(
                 from .chat_context import MAX_CONTEXT_CHARS, _compact_payload
 
                 has_sample_rows = isinstance(payload.get("sample_rows"), list) and bool(payload["sample_rows"])
+                for list_key in ("caveats", "warnings", "coverage_notes"):
+                    if isinstance(payload.get(list_key), list):
+                        payload[list_key] = payload[list_key][:5]
+                if isinstance(payload.get("facts"), dict):
+                    for list_key in ("caveats", "warnings", "coverage_notes"):
+                        if isinstance(payload["facts"].get(list_key), list):
+                            payload["facts"][list_key] = payload["facts"][list_key][:5]
                 if len(context_json) > MAX_CONTEXT_CHARS or has_sample_rows:
                     # Enforce the compact, row-free context for oversized/direct
                     # callers while preserving already bounded evidence verbatim.
@@ -2596,7 +2724,7 @@ async def route_dataset_chat(
                 )
             elif candidate.provider == "gemini":
                 answer, used_model = await _run_provider_attempt(
-                    lambda: _gemini_answer(question, context_json, candidate),
+                    lambda: _gemini_answer(question, context_json, candidate, **_provider_call_settings(_gemini_answer, settings)),
                     settings,
                     deadline=deadline,
                     max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
@@ -2605,7 +2733,7 @@ async def route_dataset_chat(
             else:
                 answer, used_model = await _run_provider_attempt(
                     lambda: _openai_compatible_answer(
-                        candidate.provider, question, context_json, candidate,
+                        candidate.provider, question, context_json, candidate, **_provider_call_settings(_openai_compatible_answer, settings),
                     ),
                     settings,
                     deadline=deadline,

@@ -7,7 +7,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from http import HTTPStatus
 from inspect import signature
 from typing import Any, Protocol
@@ -109,6 +109,14 @@ class Provider(Protocol):
     def __init__(self, settings: Settings): ...
 
 
+def _effective_llm_http_timeout_seconds(settings: Settings) -> float:
+    """Enforce a strict 15s-20s per-call HTTP timeout for production LLM providers."""
+    raw = float(getattr(settings, "llm_timeout_seconds", 18) or 18)
+    if raw < 10.0:
+        return max(1.0, raw)
+    return min(20.0, max(15.0, raw))
+
+
 class OpenAIProvider:
     name = "openai"
 
@@ -117,7 +125,7 @@ class OpenAIProvider:
         if not api_key:
             raise ValueError("OPENAI_API_KEY is required when LLM_PROVIDER=openai.")
         from openai import OpenAI
-        self.client = OpenAI(api_key=api_key, timeout=settings.llm_timeout_seconds)
+        self.client = OpenAI(api_key=api_key, timeout=_effective_llm_http_timeout_seconds(settings))
 
     def generate(self, system_prompt: str, user_prompt: str, model: str) -> str:
         response = self.client.chat.completions.create(
@@ -170,7 +178,7 @@ class OpenAICompatibleProvider:
         self.client = OpenAI(
             base_url=url if url else None,
             api_key=key,
-            timeout=settings.llm_timeout_seconds,
+            timeout=_effective_llm_http_timeout_seconds(settings),
         )
         self.is_groq = settings.llm_provider == "groq"
 
@@ -241,7 +249,7 @@ class AnthropicProvider:
         api_key = settings.anthropic_api_key.strip() if settings.anthropic_api_key else ""
         if not api_key:
             raise ValueError("ANTHROPIC_API_KEY is required when LLM_PROVIDER=anthropic.")
-        self.client = Anthropic(api_key=api_key, timeout=settings.llm_timeout_seconds)
+        self.client = Anthropic(api_key=api_key, timeout=_effective_llm_http_timeout_seconds(settings))
 
     def generate(self, system_prompt: str, user_prompt: str, model: str) -> str:
         response = self.client.messages.create(
@@ -264,7 +272,7 @@ class GeminiProvider:
         api_key = settings.gemini_api_key.strip() if settings.gemini_api_key else ""
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini.")
-        self.client = genai.Client(api_key=api_key, http_options={"timeout": settings.llm_timeout_seconds * 1000})
+        self.client = genai.Client(api_key=api_key, http_options={"timeout": int(_effective_llm_http_timeout_seconds(settings) * 1000)})
 
     def generate(self, system_prompt: str, user_prompt: str, model: str) -> str:
         from google.genai import types
@@ -569,11 +577,16 @@ def _harvest_all_context_numbers(payload: Any) -> set[Decimal]:
         if not value.is_finite():
             return
         harvested.add(value)
-        if derive_percentage and Decimal(0) < value < Decimal(1):
-            percent_value = value * Decimal(100)
-            harvested.add(percent_value)
-            harvested.add(percent_value.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
-            harvested.add(percent_value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        if derive_percentage and Decimal(0) < value < Decimal(1) and abs(value) <= _MAX_DECIMAL_QUANTIZE_MAGNITUDE:
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    percent_value = value * Decimal(100)
+                    harvested.add(percent_value)
+                    harvested.add(percent_value.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+                    harvested.add(percent_value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            except InvalidOperation:
+                pass
 
     def walk(value: Any) -> None:
         if isinstance(value, bool) or value is None:
@@ -711,9 +724,16 @@ def _fact_numeric_values(value: Any, prefix: str = "", aliases: tuple[str, ...] 
                 for alias in aliases:
                     yield (f"{alias}.{prefix.rsplit('.', 1)[-1]}", number)
                 if match.group("percent"):
-                    yield (prefix, number / Decimal(100))
-                    for alias in aliases:
-                        yield (f"{alias}.{prefix.rsplit('.', 1)[-1]}", number / Decimal(100))
+                    try:
+                        with localcontext() as ctx:
+                            ctx.prec = 50
+                            percent_decimal = number / Decimal(100)
+                        if percent_decimal.is_finite():
+                            yield (prefix, percent_decimal)
+                            for alias in aliases:
+                                yield (f"{alias}.{prefix.rsplit('.', 1)[-1]}", percent_decimal)
+                    except InvalidOperation:
+                        pass
         elif ".rows[" in prefix and prefix.rsplit(".", 1)[-1].casefold() == "value":
             # Preserve legacy parsing for query summaries that combine a formatted
             # value and row count in one cell; each number remains context-matched.
@@ -783,6 +803,25 @@ def _live_query_currency_values(value: Any, declared_codes: set[str] | None = No
             yield from _live_query_currency_values(item, declared_codes)
 
 
+_MAX_DECIMAL_QUANTIZE_MAGNITUDE = Decimal("1e20")
+
+
+def _safe_quantize_equals(value: Decimal, target: Decimal, step: Decimal) -> bool:
+    """Compare value rounded to `step` against `target` without Decimal InvalidOperation."""
+    if not (value.is_finite() and target.is_finite() and step.is_finite()):
+        return False
+    if step <= Decimal(0):
+        return False
+    if abs(value) > _MAX_DECIMAL_QUANTIZE_MAGNITUDE or abs(target) > _MAX_DECIMAL_QUANTIZE_MAGNITUDE:
+        return False
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 50
+            return (value / step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * step == target
+    except InvalidOperation:
+        return False
+
+
 def _currency_claim_matches_evidence(
     evidence_value: Decimal,
     claim: Decimal,
@@ -790,18 +829,24 @@ def _currency_claim_matches_evidence(
     *,
     allow_rounding: bool,
 ) -> bool:
+    if not (evidence_value.is_finite() and claim.is_finite()):
+        return False
+    if abs(evidence_value) > _MAX_DECIMAL_QUANTIZE_MAGNITUDE or abs(claim) > _MAX_DECIMAL_QUANTIZE_MAGNITUDE:
+        return evidence_value == claim
     if evidence_value == claim:
         return True
     if not allow_rounding:
         return False
     displayed_places = len((match.group("number").split(".", 1) + [""])[1])
     scale = (match.group("scale") or "").casefold()
-    displayed_step = Decimal(10) ** -displayed_places
-    displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
-    rounds_to_display = (
-        (evidence_value / displayed_step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * displayed_step
-        == claim
-    )
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 50
+            displayed_step = Decimal(10) ** -displayed_places
+            displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+    except InvalidOperation:
+        return False
+    rounds_to_display = _safe_quantize_equals(evidence_value, claim, displayed_step)
     cent_rounded_currency = (
         not scale and displayed_places == 2 and abs(evidence_value - claim) <= Decimal("0.01")
     )
@@ -831,50 +876,69 @@ def _variation_entity_identifiers(value: Any):
 
 def _derived_evidence_numbers(values: set[Decimal], *, percentage: bool) -> set[Decimal]:
     """Compute bounded pairwise arithmetic only from values present in verified context/evidence."""
-    ordered = sorted((value for value in values if value.is_finite()), key=lambda value: (abs(value), value))
-    if percentage:
-        base = {value for value in ordered if Decimal(0) <= value <= Decimal(100)}
-        base.update(value * Decimal(100) for value in ordered if Decimal(0) < abs(value) < Decimal(1))
-        base = set(sorted(base, key=lambda value: (abs(value), value))[:160])
-        derived = {Decimal(100) - value for value in base}
+    ordered = sorted(
+        (value for value in values if value.is_finite() and abs(value) <= _MAX_DECIMAL_QUANTIZE_MAGNITUDE),
+        key=lambda value: (abs(value), value),
+    )
+    with localcontext() as ctx:
+        ctx.prec = 50
+        if percentage:
+            base = {value for value in ordered if Decimal(0) <= value <= Decimal(100)}
+            base.update(value * Decimal(100) for value in ordered if Decimal(0) < abs(value) < Decimal(1))
+            base = set(sorted(base, key=lambda value: (abs(value), value))[:160])
+            derived = {Decimal(100) - value for value in base}
+            for left in base:
+                for right in base:
+                    derived.add(left + right)
+                    derived.add(left - right)
+                    derived.add(abs(left - right))
+                    if right:
+                        try:
+                            derived.add(left * Decimal(100) / right)
+                        except InvalidOperation:
+                            pass
+            metric_base = sorted(
+                {value for value in ordered if abs(value) > Decimal(0)},
+                key=lambda value: (-abs(value), value),
+            )[:96]
+            for left in metric_base:
+                for right in metric_base:
+                    if left and left != right:
+                        try:
+                            pct_diff = (right - left) * Decimal(100) / abs(left)
+                            derived.add(pct_diff)
+                            derived.add(abs(pct_diff))
+                        except InvalidOperation:
+                            pass
+            return {value for value in derived if value.is_finite() and abs(value) <= Decimal(1000)}
+
+        if len(ordered) > 220:
+            base = list(dict.fromkeys([*ordered[-150:], *ordered[:70]]))
+        else:
+            base = ordered
+        rounded_2: set[Decimal] = set()
+        for value in base:
+            try:
+                rounded_2.add(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            except InvalidOperation:
+                pass
+        derived: set[Decimal] = set()
         for left in base:
             for right in base:
                 derived.add(left + right)
                 derived.add(left - right)
                 derived.add(abs(left - right))
                 if right:
-                    derived.add(left * Decimal(100) / right)
-        metric_base = sorted(
-            {value for value in ordered if abs(value) > Decimal(0)},
-            key=lambda value: (-abs(value), value),
-        )[:96]
-        for left in metric_base:
-            for right in metric_base:
-                if left and left != right:
-                    pct_diff = (right - left) * Decimal(100) / abs(left)
-                    derived.add(pct_diff)
-                    derived.add(abs(pct_diff))
-        return {value for value in derived if value.is_finite() and abs(value) <= Decimal(1000)}
-
-    if len(ordered) > 220:
-        base = list(dict.fromkeys([*ordered[-150:], *ordered[:70]]))
-    else:
-        base = ordered
-    rounded_2 = {value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) for value in base}
-    derived: set[Decimal] = set()
-    for left in base:
-        for right in base:
-            derived.add(left + right)
-            derived.add(left - right)
-            derived.add(abs(left - right))
-            if right:
-                derived.add(left / right)
-    for left in rounded_2:
-        for right in rounded_2:
-            derived.add(left + right)
-            derived.add(left - right)
-            derived.add(abs(left - right))
-    return {value for value in derived if value.is_finite()}
+                    try:
+                        derived.add(left / right)
+                    except InvalidOperation:
+                        pass
+        for left in rounded_2:
+            for right in rounded_2:
+                derived.add(left + right)
+                derived.add(left - right)
+                derived.add(abs(left - right))
+        return {value for value in derived if value.is_finite()}
 
 
 _CALENDAR_MONTH_NAMES = (
@@ -1014,10 +1078,14 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
             continue
 
         try:
-            claim = Decimal(match.group("number").replace(",", ""))
-            scale = (match.group("scale") or "").casefold()
-            claim *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+            with localcontext() as ctx:
+                ctx.prec = 50
+                claim = Decimal(match.group("number").replace(",", ""))
+                scale = (match.group("scale") or "").casefold()
+                claim *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
         except InvalidOperation:
+            return False
+        if not claim.is_finite():
             return False
 
         currency_marker = match.group("currency") or match.group("currency_suffix")
@@ -1179,12 +1247,21 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
         # semantic-key match; currency-code validation above still applies.
         if claim in harvested_context_numbers:
             continue
+        if any(claim == value for value in matching_values):
+            continue
+        if abs(claim) > _MAX_DECIMAL_QUANTIZE_MAGNITUDE:
+            return False
         if allow_rounding:
             displayed_places = len((match.group("number").split(".", 1) + [""])[1])
-            displayed_step = Decimal(10) ** -displayed_places
-            displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
-            if any(
-                (value / displayed_step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * displayed_step == claim
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    displayed_step = Decimal(10) ** -displayed_places
+                    displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+            except InvalidOperation:
+                return False
+            if displayed_step > Decimal(0) and any(
+                _safe_quantize_equals(value, claim, displayed_step)
                 for value in harvested_context_numbers
             ):
                 continue
@@ -1194,48 +1271,88 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
             percentage=bool(match.group("percent")),
         )
         tolerance = Decimal("0.05") if match.group("percent") else Decimal("0")
-        if any(abs(candidate - claim) <= tolerance for candidate in derived_numbers):
-            continue
+        try:
+            with localcontext() as ctx:
+                ctx.prec = 50
+                if any(
+                    candidate.is_finite()
+                    and abs(candidate) <= _MAX_DECIMAL_QUANTIZE_MAGNITUDE
+                    and abs(candidate - claim) <= tolerance
+                    for candidate in derived_numbers
+                ):
+                    continue
+        except InvalidOperation:
+            return False
         if allow_rounding and not match.group("percent"):
             displayed_places = len((match.group("number").split(".", 1) + [""])[1])
-            displayed_step = Decimal(10) ** -displayed_places
-            displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
-            if any(
-                (candidate / displayed_step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * displayed_step == claim
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    displayed_step = Decimal(10) ** -displayed_places
+                    displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+            except InvalidOperation:
+                return False
+            if displayed_step > Decimal(0) and any(
+                _safe_quantize_equals(candidate, claim, displayed_step)
                 for candidate in derived_numbers
             ):
                 continue
 
         # If we have semantic matches, verify against those specific values
         if matching_values:
-            if any(claim == value for value in matching_values):
-                continue
-            if match.group("percent") and any(claim / Decimal(100) == value for value in matching_values):
-                continue
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    if match.group("percent") and any(
+                        value.is_finite() and abs(value) <= _MAX_DECIMAL_QUANTIZE_MAGNITUDE and claim / Decimal(100) == value
+                        for value in matching_values
+                    ):
+                        continue
+            except InvalidOperation:
+                return False
             if allow_rounding:
                 # Permit only ordinary display rounding. The old blanket 2% band
                 # allowed a nearby but materially different metric (for example,
                 # 101 against evidence of 100) to pass as verified.
                 displayed_places = len((match.group("number").split(".", 1) + [""])[1])
-                displayed_step = Decimal(10) ** -displayed_places
-                displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+                try:
+                    with localcontext() as ctx:
+                        ctx.prec = 50
+                        displayed_step = Decimal(10) ** -displayed_places
+                        displayed_step *= _SCALE_MULTIPLIERS.get(scale, Decimal(1))
+                except InvalidOperation:
+                    return False
+                if displayed_step <= Decimal(0):
+                    return False
                 matched = False
                 for value in matching_values:
-                    candidates = [(claim, displayed_step)]
-                    if match.group("percent"):
-                        candidates.append((claim / Decimal(100), displayed_step / Decimal(100)))
+                    if not value.is_finite() or abs(value) > _MAX_DECIMAL_QUANTIZE_MAGNITUDE:
+                        continue
+                    try:
+                        with localcontext() as ctx:
+                            ctx.prec = 50
+                            candidates = [(claim, displayed_step)]
+                            if match.group("percent"):
+                                candidates.append((claim / Decimal(100), displayed_step / Decimal(100)))
+                    except InvalidOperation:
+                        return False
                     rounds_to_display = any(
-                        (value / step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * step == candidate
+                        _safe_quantize_equals(value, candidate, step)
                         for candidate, step in candidates
                     )
                     # Currency values rendered to cents can differ by one cent
                     # after upstream aggregation/display rounding.
-                    cent_rounded_currency = (
-                        bool(currency_marker)
-                        and not scale
-                        and displayed_places == 2
-                        and abs(value - claim) <= Decimal("0.01")
-                    )
+                    try:
+                        with localcontext() as ctx:
+                            ctx.prec = 50
+                            cent_rounded_currency = (
+                                bool(currency_marker)
+                                and not scale
+                                and displayed_places == 2
+                                and abs(value - claim) <= Decimal("0.01")
+                            )
+                    except InvalidOperation:
+                        cent_rounded_currency = False
                     if rounds_to_display or cent_rounded_currency:
                         matched = True
                         break
@@ -1937,6 +2054,118 @@ def _fallback_response(fallback: list[dict[str, Any]] | str, provider: str, erro
     )
 
 
+_CHAT_ANSWER_JSON_RE = re.compile(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', re.DOTALL)
+
+
+def _strip_json_fences_and_trailing(raw_text: str) -> str:
+    """Strip markdown fences and trailing hallucinated tokens after the outermost closing `}`."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return ""
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    else:
+        text = re.sub(r"^\s*```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```\s*$", "", text).strip()
+    start = text.find("{")
+    if start >= 0:
+        depth = 0
+        in_string = False
+        escaped = False
+        for idx in range(start, len(text)):
+            ch = text[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start : idx + 1]
+    return text
+
+
+def _parse_chat_json_payload(raw_text: str) -> dict[str, Any]:
+    """Parse provider JSON cleanly, stripping fences/trailing tokens with regex fallback."""
+    cleaned = _strip_json_fences_and_trailing(raw_text)
+    if cleaned:
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    match = _CHAT_ANSWER_JSON_RE.search(str(raw_text or ""))
+    if match:
+        raw_inner = match.group(1)
+        try:
+            extracted = json.loads(f'"{raw_inner}"')
+        except json.JSONDecodeError:
+            extracted = (
+                raw_inner.replace('\\"', '"')
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\t", "\t")
+                .replace("\\\\", "\\")
+            )
+        if isinstance(extracted, str) and extracted.strip():
+            citations = list(dict.fromkeys(re.findall(r"(E\d+)", extracted)))
+            return {"answer": extracted.strip(), "citations": citations}
+    raise ValueError("LLM response is not valid JSON")
+
+
+def _finalize_clean_answer(raw_answer: Any) -> str:
+    """Ensure chat answers never leak raw JSON wrapper syntax."""
+    answer = str(raw_answer or "").strip()
+    for _ in range(3):
+        if not (answer.lstrip().startswith("{") or re.search(r'"answer"\s*:', answer)):
+            break
+        try:
+            nested = _parse_chat_json_payload(answer)
+        except ValueError:
+            break
+        extracted = str(nested.get("answer", "") or "").strip()
+        if not extracted or extracted == answer:
+            break
+        answer = extracted
+    if answer.lstrip().startswith("{") or re.search(r'"answer"\s*:', answer):
+        raise ValueError("LLM response contained raw JSON wrapper syntax")
+    return answer
+
+
+def _compact_chat_evidence(evidence: dict[str, Any], *, max_caveats: int = 5) -> dict[str, Any]:
+    """Cap governance caveats in chat prompts to the top N most relevant items."""
+    if not isinstance(evidence, dict):
+        return {}
+    compacted = dict(evidence)
+    ev_items = evidence.get("evidence")
+    if isinstance(ev_items, list):
+        trimmed_items = []
+        for item in ev_items:
+            if not isinstance(item, dict):
+                continue
+            item_copy = dict(item)
+            facts = item.get("facts")
+            if isinstance(facts, dict):
+                facts_copy = dict(facts)
+                for key in ("caveats", "warnings", "coverage_notes"):
+                    if isinstance(facts_copy.get(key), list):
+                        facts_copy[key] = facts_copy[key][:max_caveats]
+                item_copy["facts"] = facts_copy
+            trimmed_items.append(item_copy)
+        compacted["evidence"] = trimmed_items
+    return compacted
+
+
 def answer_dataset_question(
     question: str,
     evidence: dict[str, Any],
@@ -1954,8 +2183,9 @@ def answer_dataset_question(
         if isinstance(ev, dict) and "facts" in ev:
             facts.update(ev["facts"])
 
-    # Build prompt with question and evidence
-    user_prompt = f"Question: {question}\n\nEvidence:\n{json.dumps(evidence, ensure_ascii=False, default=str)}"
+    # Build prompt with question and compact evidence (top 5 caveats)
+    prompt_evidence = _compact_chat_evidence(evidence, max_caveats=5)
+    user_prompt = f"Question: {question}\n\nEvidence:\n{json.dumps(prompt_evidence, ensure_ascii=False, default=str)}"
     system_prompt = """You are DataPilot's Q&A assistant. Answer the question using ONLY the provided evidence.
 
     Rules:
@@ -2016,10 +2246,10 @@ def answer_dataset_question(
                 )
                 if not raw_text:
                     raise ValueError("Empty response from LLM")
-                response_data = json.loads(raw_text)
+                response_data = _parse_chat_json_payload(raw_text)
                 if not isinstance(response_data, dict):
                     raise ValueError("LLM response must be a JSON object")
-                answer = response_data.get("answer", "")
+                answer = _finalize_clean_answer(response_data.get("answer"))
                 citations = response_data.get("citations", [])
                 if not isinstance(answer, str) or not answer.strip():
                     raise ValueError("LLM response did not contain an answer")
@@ -2115,10 +2345,10 @@ def answer_dataset_question(
         raw_text = _strip_think_blocks(_generate_ask_answer(client, system_prompt, user_prompt, model))
         if not raw_text:
             raise ValueError("Empty response from LLM")
-        response_data = json.loads(raw_text)
+        response_data = _parse_chat_json_payload(raw_text)
         if not isinstance(response_data, dict):
             raise ValueError("LLM response must be a JSON object")
-        answer = response_data.get("answer", "")
+        answer = _finalize_clean_answer(response_data.get("answer"))
         citations = response_data.get("citations", [])
         if not citations:
             citations = list(dict.fromkeys(re.findall(r"(E\d+)", answer)))

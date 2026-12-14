@@ -671,6 +671,29 @@ a { color: inherit; text-underline-offset: 3px; }
   justify-content: center;
 }
 
+.model-dim-links {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 2;
+}
+
+.model-dim-link-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.model-dim-link-row .model-table-box.dim-box {
+  min-width: 185px;
+  flex-shrink: 0;
+}
+
+.model-dim-link-row .connector-branch {
+  flex: 1;
+  min-width: 0;
+}
+
 .model-dim-col {
   display: flex;
   flex-direction: column;

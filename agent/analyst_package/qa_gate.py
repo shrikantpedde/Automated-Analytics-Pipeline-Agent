@@ -33,6 +33,9 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
             "visuals_tables": {"status": "PASS", "details": []},
             "narrative": {"status": "PASS", "details": []},
             "canonical_revenue_consistency": {"status": "PASS", "details": []},
+            "forecast_ci_integrity": {"status": "PASS", "details": []},
+            "dq_score_monotonicity": {"status": "PASS", "details": []},
+            "year_formatting_integrity": {"status": "PASS", "details": []},
         },
         "summary": []
     }
@@ -125,6 +128,48 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
         audit["checks"]["canonical_revenue_consistency"]["details"] = [
             f"Canonical metric consistency check failed: {type(e).__name__}: {e}"
         ]
+        all_pass = False
+
+    # 6. Forecast confidence intervals must satisfy ci_lower < value < ci_upper when MAPE > 0.
+    try:
+        ci_issues = _check_forecast_ci_integrity(run_dir)
+        if ci_issues:
+            audit["checks"]["forecast_ci_integrity"]["status"] = "FAIL"
+            audit["checks"]["forecast_ci_integrity"]["details"] = ci_issues
+            all_pass = False
+        else:
+            audit["checks"]["forecast_ci_integrity"]["details"] = ["All forecast intervals are non-degenerate"]
+    except Exception as e:
+        audit["checks"]["forecast_ci_integrity"]["status"] = "ERROR"
+        audit["checks"]["forecast_ci_integrity"]["details"] = [f"Forecast CI check failed: {e}"]
+        all_pass = False
+
+    # 7. DQ scorecard monotonicity: dq_score_after >= dq_score_before across every table.
+    try:
+        dq_issues = _check_dq_score_monotonicity(run_dir)
+        if dq_issues:
+            audit["checks"]["dq_score_monotonicity"]["status"] = "FAIL"
+            audit["checks"]["dq_score_monotonicity"]["details"] = dq_issues
+            all_pass = False
+        else:
+            audit["checks"]["dq_score_monotonicity"]["details"] = ["All tables satisfy dq_score_after >= dq_score_before"]
+    except Exception as e:
+        audit["checks"]["dq_score_monotonicity"]["status"] = "ERROR"
+        audit["checks"]["dq_score_monotonicity"]["details"] = [f"DQ monotonicity check failed: {e}"]
+        all_pass = False
+
+    # 8. Calendar year formatting: never comma-format 4-digit years like 2,017 or 2,018.
+    try:
+        year_issues = _check_year_formatting(run_dir)
+        if year_issues:
+            audit["checks"]["year_formatting_integrity"]["status"] = "FAIL"
+            audit["checks"]["year_formatting_integrity"]["details"] = year_issues
+            all_pass = False
+        else:
+            audit["checks"]["year_formatting_integrity"]["details"] = ["No comma-formatted calendar years detected"]
+    except Exception as e:
+        audit["checks"]["year_formatting_integrity"]["status"] = "ERROR"
+        audit["checks"]["year_formatting_integrity"]["details"] = [f"Year formatting check failed: {e}"]
         all_pass = False
 
     audit["overall"] = "PASS" if all_pass else "FAIL"
@@ -1125,6 +1170,87 @@ def _check_narrative(run_dir: Path) -> list[str]:
         except Exception as e:
             issues.append(f"Error scanning {fname}: {e}")
 
+    return issues
+
+
+def _check_forecast_ci_integrity(run_dir: Path) -> list[str]:
+    summary_path = run_dir / "analysis_summary.json"
+    if not summary_path.is_file():
+        return []
+    try:
+        doc = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    fc = doc.get("forecast") if isinstance(doc, dict) else None
+    if not isinstance(fc, dict) or not fc.get("available"):
+        return []
+    val_meta = fc.get("validation") if isinstance(fc.get("validation"), dict) else {}
+    mape = val_meta.get("mape")
+    pts = fc.get("forecast") if isinstance(fc.get("forecast"), list) else []
+    issues: list[str] = []
+    if isinstance(mape, (int, float)) and float(mape) > 0:
+        for idx, pt in enumerate(pts):
+            if not isinstance(pt, dict):
+                continue
+            val = pt.get("value")
+            lo = pt.get("ci_lower")
+            hi = pt.get("ci_upper")
+            if isinstance(val, (int, float)) and isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                if not (float(lo) < float(val) < float(hi)):
+                    issues.append(
+                        f"Forecast point {idx + 1} ({pt.get('period')}) has collapsed or invalid interval: "
+                        f"ci_lower={lo}, value={val}, ci_upper={hi} with MAPE={mape}."
+                    )
+    return issues
+
+
+def _check_dq_score_monotonicity(run_dir: Path) -> list[str]:
+    scorecard_path = run_dir / "data_quality_scorecard.csv"
+    if not scorecard_path.is_file():
+        return []
+    df = pd.read_csv(scorecard_path)
+    if df.empty or not {"table", "dq_score_before", "dq_score_after"}.issubset(df.columns):
+        return []
+    issues: list[str] = []
+    for _, row in df.iterrows():
+        before = pd.to_numeric(row.get("dq_score_before"), errors="coerce")
+        after = pd.to_numeric(row.get("dq_score_after"), errors="coerce")
+        if pd.notna(before) and pd.notna(after) and float(after) + 1e-9 < float(before):
+            issues.append(
+                f"Table {row.get('table')} degraded DQ score after cleaning: "
+                f"dq_score_after={float(after):.4f} < dq_score_before={float(before):.4f}."
+            )
+    return issues
+
+
+def _check_year_formatting(run_dir: Path) -> list[str]:
+    issues: list[str] = []
+    comma_year_re = re.compile(
+        r"(?:\b(?:year|yoy_latest_year|yoy_prior_year|calendar\s+year|fiscal\s+year|fy)\b[^0-9\n]{0,25}|"
+        r"\b(?:in|for|during|between|vs\.?|from|through)\s+)(?:1,9\d\d|2,0[0-5]\d)\b(?![\d.])",
+        re.IGNORECASE,
+    )
+    targets = [
+        "insights.csv",
+        "executive_insight_report.md",
+        "assumptions_and_limitations.md",
+        "business_report.docx",
+    ]
+    for fname in targets:
+        fpath = run_dir / fname
+        if not fpath.is_file():
+            continue
+        try:
+            if fname.endswith(".docx"):
+                with zipfile.ZipFile(fpath) as z:
+                    content = z.read("word/document.xml").decode("utf-8", errors="ignore")
+            else:
+                content = fpath.read_text(encoding="utf-8", errors="ignore")
+            match = comma_year_re.search(content)
+            if match:
+                issues.append(f"{fname}: Found comma-formatted calendar year '{match.group().strip()}'.")
+        except Exception:
+            continue
     return issues
 
 

@@ -386,7 +386,7 @@ class OlistPlugin:
         con.execute(f"COPY (SELECT {projection} FROM _olist_order_analytics ORDER BY order_id) TO {master_path} (HEADER, DELIMITER ',')")
 
         # Core KPIs
-        row = con.execute("SELECT COUNT(*),COUNT(*) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(gmv),COUNT(*) FILTER(WHERE gmv>0),AVG(delivery_days) FILTER(WHERE delivery_days IS NOT NULL),COUNT(*) FILTER(WHERE sla_breach IS NOT NULL),SUM(sla_breach) FROM _olist_order_analytics").fetchone()
+        row = con.execute("SELECT COUNT(*),COUNT(*) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(gmv),COUNT(*) FILTER(WHERE gmv>0),AVG(delivery_days) FILTER(WHERE delivery_days IS NOT NULL AND LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),COUNT(*) FILTER(WHERE sla_breach IS NOT NULL AND LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(sla_breach) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')) FROM _olist_order_analytics").fetchone()
         total_gmv = float(row[2]) if row[2] is not None else None
         cancelled_orders = max(0, int(row[0] or 0) - int(row[1] or 0))
         cancelled_gmv = 0.0
@@ -405,7 +405,9 @@ class OlistPlugin:
             "olist_gross_merchandise_value": total_gmv,
             "olist_average_order_value": total_gmv / int(row[3]) if total_gmv is not None and int(row[3] or 0) else None,
             "olist_average_delivery_days": float(row[4]) if row[4] is not None else None,
-            "olist_delivery_sla_breach_rate": float(row[6] or 0) / int(row[5]) if int(row[5] or 0) else None
+            "olist_delivery_sla_breach_rate": float(row[6] or 0) / int(row[5]) if int(row[5] or 0) else None,
+            "olist_sla_eligible_delivered_orders": int(row[5] or 0),
+            "olist_late_delivery_count": int(row[6] or 0),
         }
 
         import pandas as pd
@@ -711,7 +713,18 @@ class OlistPlugin:
             po = field(payments, "order_id")
             pv = field(payments, "payment_value")
             pt = field(payments, "payment_type")
-            frames["payment"] = con.execute(f"SELECT CAST({qi(pt)} AS VARCHAR) payment_type,COUNT(*) payment_transactions,COUNT(DISTINCT CAST({qi(po)} AS VARCHAR)) orders,SUM(TRY_CAST({qi(pv)} AS DOUBLE)) payment_value,SUM(TRY_CAST({qi(pv)} AS DOUBLE))/NULLIF(COUNT(DISTINCT CAST({qi(po)} AS VARCHAR)),0) average_value_per_order FROM {qi(payments[1])} GROUP BY 1 ORDER BY payment_value DESC").fetchdf()
+            if orders and oid and status and po:
+                frames["payment"] = con.execute(
+                    f"SELECT CAST(p.{qi(pt)} AS VARCHAR) payment_type,COUNT(*) payment_transactions,"
+                    f"COUNT(DISTINCT CAST(p.{qi(po)} AS VARCHAR)) orders,"
+                    f"SUM(TRY_CAST(p.{qi(pv)} AS DOUBLE)) payment_value,"
+                    f"SUM(TRY_CAST(p.{qi(pv)} AS DOUBLE))/NULLIF(COUNT(DISTINCT CAST(p.{qi(po)} AS VARCHAR)),0) average_value_per_order "
+                    f"FROM {qi(payments[1])} p JOIN {qi(orders[1])} o ON CAST(p.{qi(po)} AS VARCHAR)=CAST(o.{qi(oid)} AS VARCHAR) "
+                    f"WHERE LOWER(COALESCE(CAST(o.{qi(status)} AS VARCHAR),'')) NOT IN ('canceled','cancelled','unavailable') "
+                    f"GROUP BY 1 ORDER BY payment_value DESC"
+                ).fetchdf()
+            else:
+                frames["payment"] = con.execute(f"SELECT CAST({qi(pt)} AS VARCHAR) payment_type,COUNT(*) payment_transactions,COUNT(DISTINCT CAST({qi(po)} AS VARCHAR)) orders,SUM(TRY_CAST({qi(pv)} AS DOUBLE)) payment_value,SUM(TRY_CAST({qi(pv)} AS DOUBLE))/NULLIF(COUNT(DISTINCT CAST({qi(po)} AS VARCHAR)),0) average_value_per_order FROM {qi(payments[1])} GROUP BY 1 ORDER BY payment_value DESC").fetchdf()
             frames["payment"].to_csv(run_dir / "payment_method_breakdown.csv", index=False, encoding="utf-8-sig")
 
         # Geographic analysis
@@ -787,6 +800,7 @@ class OlistPlugin:
                 f"ELSE 'On Time' END delivery_status,COUNT(*) orders,AVG(r.review_score) average_review_score,"
                 f"AVG(a.delivery_delay_days) average_delivery_delay_days,AVG(a.sla_breach) late_rate "
                 f"FROM r JOIN _olist_order_analytics a USING(order_id) WHERE a.sla_breach IS NOT NULL "
+                f"AND LOWER(COALESCE(a.order_status,'')) NOT IN ('canceled','cancelled','unavailable') "
                 f"AND r.review_score IS NOT NULL GROUP BY 1 ORDER BY delivery_status"
             ).fetchdf()
             if not frames["delivery_review"].empty:
@@ -987,7 +1001,10 @@ class OlistPlugin:
                     "GMV is item price excluding canceled/unavailable orders; freight is reported separately."]
         insights.append(f"Domain quality log: {dq_removed:,} fully blank/exact-duplicate source rows removed during cleaning; {dq_retained:,} business-rule or IQR findings flagged and retained for review.")
         if kpis["olist_delivery_sla_breach_rate"] is not None:
-            insights.append(f"Delivery SLA breach rate is {kpis['olist_delivery_sla_breach_rate']:.1%} of orders with both dates.")
+            insights.append(
+                f"Canonical delivery SLA breach rate is {kpis['olist_delivery_sla_breach_rate']:.2%} "
+                f"({int(row[6] or 0):,} late out of {int(row[5] or 0):,} delivered eligible orders with valid delivery and estimated timestamps)."
+            )
         if kpis.get("olist_repeat_customer_rate") is not None:
             insights.append(f"Repeat-customer rate is {kpis['olist_repeat_customer_rate']:.1%}; RFM recency is relative to the latest purchase in this dataset.")
         if kpis.get("olist_product_revenue") is not None:
@@ -996,9 +1013,13 @@ class OlistPlugin:
         if kpis.get("olist_month_1_cohort_retention") is not None:
             insights.append(f"Average month-1 cohort retention across cohorts with a month-1 observation is {kpis['olist_month_1_cohort_retention']:.1%}.")
         if kpis.get("olist_reviewed_delivery_late_rate") is not None and kpis.get("olist_late_delivery_review_average") is not None and kpis.get("olist_on_time_delivery_review_average") is not None:
+            canonical_sla_note = (
+                f"Overall SLA breach rate across all delivered eligible timestamped orders is {kpis['olist_delivery_sla_breach_rate']:.2%}; "
+                if kpis.get("olist_delivery_sla_breach_rate") is not None else ""
+            )
             insights.append(
-                f"Among {kpis['olist_reviewed_delivery_order_count']:,} reviewed orders with both delivery dates, late deliveries account for "
-                f"{kpis['olist_reviewed_delivery_late_rate']:.1%}; average review scores were "
+                f"{canonical_sla_note}among the {kpis['olist_reviewed_delivery_order_count']:,} reviewed orders with both delivery dates, late deliveries account for "
+                f"{kpis['olist_reviewed_delivery_late_rate']:.2%}; average review scores were "
                 f"{kpis['olist_late_delivery_review_average']:.2f} for late versus "
                 f"{kpis['olist_on_time_delivery_review_average']:.2f} for on-time/early orders "
                 f"(observed difference {kpis.get('olist_late_delivery_review_score_gap', 0):+.2f} stars; descriptive association)."

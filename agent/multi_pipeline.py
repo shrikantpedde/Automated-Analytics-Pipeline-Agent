@@ -349,6 +349,9 @@ def format_kpi_line(
         rendered = f"{float(value):.3f}"
     elif name.endswith("_days"):
         rendered = f"{float(value):,.1f}"
+    elif "year" in name.lower() and isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        rendered = str(int(fval)) if math.isfinite(fval) and 1900 <= fval <= 2100 and fval.is_integer() else str(value)
     elif isinstance(value, (int, float)):
         rendered = f"{value:,}" if isinstance(value, int) else f"{value:,.2f}"
     else:
@@ -2150,6 +2153,14 @@ def make_clean_table(
         ).fetchone()[0]
     )
 
+    normalized_cols = columns_for(con, normalized)
+    if integerize_identifier_columns(con, normalized, normalized_cols):
+        names_set = set(names)
+        names = [
+            col["name"]
+            for col in columns_for(con, normalized)
+            if col["name"] in names_set
+        ]
     dedup_names = [name for name in names if name != "_source_sheet"]
     dedup_cols = ", ".join(qi(name) for name in dedup_names)
     explicit_key_cols = _explicit_primary_key_columns(dedup_names)
@@ -2220,8 +2231,6 @@ def make_clean_table(
         )
 
     clean_columns = columns_for(con, clean_table)
-    if integerize_identifier_columns(con, clean_table, clean_columns):
-        clean_columns = columns_for(con, clean_table)
     # Nulls remain explicit in the canonical table; downstream aggregates report
     # their observed non-null population rather than fabricating replacements.
     imputation_checks: list[dict[str, Any]] = []

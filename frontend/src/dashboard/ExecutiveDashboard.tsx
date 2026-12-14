@@ -562,7 +562,7 @@ export default function ExecutiveDashboard({ runId = null, model: injected = nul
           </ul>
         </details>
         <details>
-          <summary>Known caveats ({gov.caveats.length})</summary>
+          <summary>Governance Rules &amp; Caveats ({gov.caveats.length}) — Click to expand</summary>
           <ul>{gov.caveats.length ? gov.caveats.map((c, i) => <li key={i}>{c}</li>) : <li>None recorded.</li>}</ul>
         </details>
       </footer>

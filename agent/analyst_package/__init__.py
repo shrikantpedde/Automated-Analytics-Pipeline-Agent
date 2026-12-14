@@ -1410,10 +1410,11 @@ def build_analyst_package(
         audit=audit_context,
         product_revenue=_product_revenue_from_duckdb(parquet_path if parquet_path.is_file() else src, frame, analysis.fields, top_n=20),
     )
-    from .metrics_registry import build_metrics_registry
+    from .metrics_registry import build_metrics_registry, sync_analysis_from_metrics_registry
     ctx.metrics_registry = build_metrics_registry(ctx)
     from .metrics_registry import apply_country_shares_to_segments
     apply_country_shares_to_segments(ctx.analysis, ctx.metrics_registry)
+    sync_analysis_from_metrics_registry(ctx.analysis, ctx.metrics_registry)
     (run_dir / "metrics_registry.json").write_text(
         json.dumps(as_jsonable(ctx.metrics_registry), indent=2, default=str, allow_nan=False), encoding="utf-8"
     )

@@ -96,6 +96,24 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
         return "geographic_identifier"
     if "rating" in normalized or "score" in normalized or normalized.endswith("stars"):
         return "bounded_ordinal"
+    dim_attr_tokens = {"state", "country", "region", "province", "category", "status", "type", "method", "tier"}
+    explicit_key_suffix = (
+        normalized.endswith(("id", "fk", "pk", "uuid", "guid"))
+        or bool(name_tokens.intersection({"id", "fk", "pk", "uuid", "guid"}))
+    )
+    has_dim_attr = bool(name_tokens & dim_attr_tokens) or normalized.endswith(tuple(dim_attr_tokens))
+    if has_dim_attr and not explicit_key_suffix:
+        sample_vals = [] if values is None else [str(v).strip().casefold() for v in values if v is not None]
+        if "status" in name_tokens or normalized.endswith("status"):
+            return "lifecycle_status"
+        if name_tokens.intersection({"state", "country", "region", "province"}) or normalized.endswith(("state", "country", "region", "province")):
+            return "geography"
+        if "category" in name_tokens or normalized.endswith("category"):
+            return "business_lever"
+        if sample_vals and any(v in _LIFECYCLE for v in sample_vals):
+            return "lifecycle_status"
+        return "categorical"
+
     if (
         any(token in normalized for token in ("uuid", "guid", "hash", "code", "index", "idx", "rownum", "surrogate"))
         or normalized.endswith(("id", "fk", "pk"))

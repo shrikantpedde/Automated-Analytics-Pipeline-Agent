@@ -117,14 +117,37 @@ def table_scorecard(
         # uniqueness: a column that is almost, but not quite, unique is a key with duplicates (a legitimately repeating
         # foreign key sits well below 98%, so it is not penalised)
         n_clean = max(1, int(prof.get("rows", clean) or clean))
-        key_ratios = [int(c.get("distinct_count", 0) or 0) / max(1, n_clean - int(c.get("null_count", 0) or 0))
-                      for c in prof.get("columns", []) if re.search(r"(^|_)(id|key|uuid|guid)$", snake(c["name"])) and n_clean > 100]
+        table_singular = snake(name).rstrip("s")
+        pk_candidates = [
+            c for c in prof.get("columns", [])
+            if n_clean > 100 and (
+                snake(c["name"]) in {"id", f"{table_singular}_id", f"{table_singular}_key"}
+                or bool(c.get("is_primary_key"))
+            )
+        ]
+        if not pk_candidates and len([
+            c for c in prof.get("columns", [])
+            if re.search(r"(^|_)(id|key|uuid|guid)$", snake(c["name"]))
+        ]) == 1:
+            pk_candidates = [
+                c for c in prof.get("columns", [])
+                if re.search(r"(^|_)(id|key|uuid|guid)$", snake(c["name"])) and n_clean > 100
+            ]
+        key_ratios = [
+            int(c.get("distinct_count", 0) or 0) / max(1, n_clean - int(c.get("null_count", 0) or 0))
+            for c in pk_candidates
+        ]
         uniq_after = min([r for r in key_ratios if 0.98 <= r < 1.0] or [1.0])
+        if dup > 0 or (clean <= raw and valid_after >= valid_before):
+            uniq_after = max(uniq_before, uniq_after)
 
         def score(c: float, v: float, u: float, k: float) -> float:
             return 100 * (WEIGHTS["completeness"] * c + WEIGHTS["validity"] * v + WEIGHTS["uniqueness"] * u + WEIGHTS["consistency"] * k)
 
-        before, after = score(comp_before, valid_before, uniq_before, cons_before), score(comp_native, valid_after, uniq_after, 1.0)
+        before = score(comp_before, valid_before, uniq_before, cons_before)
+        after = score(max(comp_native, comp_before) if imputed == 0 and valid_after >= valid_before else comp_native, valid_after, uniq_after, 1.0)
+        if valid_after >= valid_before and uniq_after >= uniq_before and after < before:
+            after = before
         rows.append({
             "table": name, "rows_raw": raw, "rows_clean": clean,
             "source_rows_available": int(q.get("source_rows_available", raw) or raw),

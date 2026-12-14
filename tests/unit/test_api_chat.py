@@ -306,3 +306,74 @@ def test_integer_identifier_formats_without_currency_or_grouping():
 
     assert _fmt_cell(17516.0, "Customer ID") == "17516"
     assert _fmt_cell(17516, "Customer ID") == "17516"
+
+
+def test_verify_numeric_claims_handles_extreme_magnitudes_steps_and_non_finite():
+    from decimal import Decimal
+    from agent.llm import _safe_quantize_equals, verify_numeric_claims
+
+    evidence = {
+        "evidence": [{
+            "id": "E1",
+            "label": "Numeric edge cases",
+            "facts": {
+                "tiny": 0.000001,
+                "huge_supported": 1e25,
+                "normal": 1234.56,
+            },
+        }],
+        "_verified_numeric_values": ["1234.56", "0.000001", "10000000000000000000000000"],
+    }
+    assert verify_numeric_claims("Normal total is 1,234.56 [E1].", evidence) is True
+    assert verify_numeric_claims("Tiny step is 0.000001 [E1].", evidence) is True
+    assert verify_numeric_claims("Huge number is 1e25 [E1].", evidence) is True
+    assert _safe_quantize_equals(Decimal("1e25"), Decimal("1e25"), Decimal("1e-6")) is False
+    assert _safe_quantize_equals(Decimal("NaN"), Decimal("10"), Decimal("0.01")) is False
+    assert _safe_quantize_equals(Decimal("Infinity"), Decimal("10"), Decimal("0.01")) is False
+    assert _safe_quantize_equals(Decimal("10.0"), Decimal("10.0"), Decimal("0")) is False
+
+
+def test_llm_json_parsing_strips_fences_and_trailing_tokens():
+    from agent.llm import _finalize_clean_answer, _parse_chat_json_payload
+
+    dirty = '```json\n{"answer": "Revenue grew 12.5% cleanly [E1].", "citations": ["E1"]}\n``` trailing garbage tokens ```'
+    parsed = _parse_chat_json_payload(dirty)
+    assert parsed["answer"] == "Revenue grew 12.5% cleanly [E1]."
+    assert _finalize_clean_answer(dirty) == "Revenue grew 12.5% cleanly [E1]."
+
+    truncated_json = '{"answer": "Escaped \\"quoted\\" text from truncated payload [E1].", "citations": ['
+    assert _finalize_clean_answer(truncated_json) == 'Escaped "quoted" text from truncated payload [E1].'
+
+
+def test_validate_sql_allows_cte_comments_fences_and_trailing_semicolons():
+    from agent.chat_context import validate_read_only_analytical_sql
+
+    raw = """```sql
+    -- Leading comment
+    /* Block comment */
+    WITH monthly AS (
+        SELECT order_id, price FROM active_dataset
+    )
+    SELECT COUNT(*) AS cnt, SUM(price) AS total FROM monthly;
+    ```"""
+    validated = validate_read_only_analytical_sql(raw, allowed_tables=["active_dataset"])
+    assert validated.startswith("WITH monthly AS")
+    assert not validated.endswith(";")
+
+
+def test_statistical_driver_question_does_not_fallback_to_unrelated_rollup():
+    from agent.chat_context import plan_deterministic_analytical_sql
+
+    columns = [
+        {"name": "order_id", "type": "VARCHAR", "semantic_role": "identifier"},
+        {"name": "order_status", "type": "VARCHAR", "semantic_role": "lifecycle_status"},
+        {"name": "freight_value", "type": "DOUBLE", "semantic_role": "numeric_measure"},
+    ]
+    plan = plan_deterministic_analytical_sql(
+        "Which drivers have statistically significant feature importance on freight value?",
+        columns,
+    )
+    assert plan is None or plan.get("intent") in {
+        "feature_importance_summary", "hypothesis_summary", "correlation_summary", "statistical_unavailable"
+    }
+    assert not (plan and plan.get("intent") == "top_n" and plan.get("dimension") == "order_status")

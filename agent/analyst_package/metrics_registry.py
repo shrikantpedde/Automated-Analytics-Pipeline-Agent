@@ -831,3 +831,37 @@ def apply_country_shares_to_segments(analysis: Any, registry: dict[str, Any]) ->
         reached = full.index[full["cum_share"] >= 0.8]
         segment["n_for_80pct"] = int(full.index.get_loc(reached[0]) + 1) if len(reached) else len(full)
         segment["n_segments"] = len(full)
+
+
+def sync_analysis_from_metrics_registry(analysis: Any, registry: dict[str, Any]) -> None:
+    """Sync observation window and canonical totals on ``analysis`` from ``metrics_registry``."""
+    from .engine import build_insights
+
+    if not isinstance(registry, dict) or not analysis:
+        return
+    periods = registry.get("periods") or {}
+    ts = getattr(analysis, "timeseries", None)
+    if isinstance(ts, dict) and ts.get("available"):
+        obs_start = periods.get("observation_start")
+        obs_end = periods.get("observation_end")
+        if obs_start:
+            ts["first"] = pd.Timestamp(obs_start)
+        if obs_end:
+            ts["last"] = pd.Timestamp(obs_end)
+        if ts.get("first") is not None and ts.get("last") is not None:
+            for item in getattr(analysis, "kpis", []) or []:
+                if isinstance(item, dict) and item.get("key") == "period":
+                    item["value"] = f"{ts['first'].date()} to {ts['last'].date()}"
+                    item["display"] = f"{ts['first']:%b %Y} - {ts['last']:%b %Y}"
+    totals = getattr(analysis, "totals", None)
+    if isinstance(totals, dict):
+        canonical_orders = registry.get("canonical_orders") or {}
+        if canonical_orders.get("value") is not None:
+            totals["distinct_orders"] = int(canonical_orders["value"])
+        canonical_rows = registry.get("canonical_rows") or {}
+        if canonical_rows.get("value") is not None:
+            totals["records"] = int(canonical_rows["value"])
+        canonical_rev = registry.get("canonical_revenue") or {}
+        if canonical_rev.get("value") is not None and totals.get("metric_total") is not None:
+            totals["metric_total"] = float(canonical_rev["value"])
+    analysis.insights = build_insights(analysis)

@@ -400,6 +400,8 @@ type EmailState = {
 type AskResponse = {
   answer: string;
   provider: string;
+  model?: string | null;
+  active_provider_model?: string;
   citations: string[];
   run_id: string;
   evidence: Array<{ id: string; label: string; facts: Record<string, unknown> }>;
@@ -600,7 +602,13 @@ function chartGroupForFile(name: string): Exclude<ChartGroup, "All"> {
 
 export default function App() {
   const [view, setView] = useState<View>("overview");
-  const [health, setHealth] = useState<{ llm_provider: string; llm_configured: boolean } | null>(null);
+  const [health, setHealth] = useState<{
+    llm_provider: string;
+    llm_model?: string | null;
+    ask_ai_provider?: string;
+    ask_ai_model?: string | null;
+    llm_configured: boolean;
+  } | null>(null);
   const [offline, setOffline] = useState(false);
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -667,7 +675,13 @@ export default function App() {
 
   // Start with an empty workspace; only load a run after an explicit upload.
   useEffect(() => {
-    api<{ llm_provider: string; llm_configured: boolean }>("/api/health")
+    api<{
+      llm_provider: string;
+      llm_model?: string | null;
+      ask_ai_provider?: string;
+      ask_ai_model?: string | null;
+      llm_configured: boolean;
+    }>("/api/health")
       .then(setHealth)
       .catch(() => setOffline(true));
   }, []);
@@ -686,7 +700,7 @@ export default function App() {
       setDashboardPayloadError("");
       return;
     }
-    if (view !== "dashboard") {
+    if (view !== "dashboard" && view !== "overview") {
       setDashboardData(null);
       setDashboardPayload(null);
       setDashboardError("");
@@ -1237,9 +1251,12 @@ export default function App() {
 
     // 1. Authoritative full-dataset structured dashboard payload
     if (dashboardPayload?.charts?.length) {
-      const segChart = dashboardPayload.charts.find(
+      const validDimCharts = dashboardPayload.charts.filter(
         (c) => !c.key.includes("trend") && Array.isArray(c.labels) && c.labels.length >= 2 && c.values?.length >= 2,
       );
+      const segChart = validDimCharts.find((c) => !c.key.includes("volume_breakdown") && /category/i.test(`${c.key} ${c.dimension || ""} ${c.title || ""}`))
+        || validDimCharts.find((c) => !c.key.includes("volume_breakdown"))
+        || validDimCharts[0];
       if (segChart) {
         const dimMeta = dashboardPayload.filters.dimensions.find((d) => d.key === segChart.dimension);
         const dimLabel = dimMeta?.label || prettify(String(segChart.dimension || "Segment"));
@@ -1405,7 +1422,9 @@ export default function App() {
             </span>
             <span className={"connection pill-llm" + (!health?.llm_configured ? " offline" : "")}>
               <i style={{ background: health?.llm_configured ? "var(--accent-primary)" : "var(--accent-warning)" }} />
-              {health?.llm_configured ? `LLM Connected (${health.llm_provider})` : "Deterministic Mode"}
+              {health?.llm_configured
+                ? `LLM Connected (${health.ask_ai_provider || health.llm_provider}${(health.ask_ai_model || health.llm_model) ? ` · ${health.ask_ai_model || health.llm_model}` : ""})`
+                : "Deterministic Mode"}
             </span>
             <div className="avatar avatar-top" title="DataPilot AI User">DP</div>
           </div>
@@ -2040,16 +2059,25 @@ export default function App() {
           </figure>
         </div>
       )}
-      <AskAiDrawer open={askOpen} onClose={() => setAskOpen(false)} runId={run?.run_id || null} schema={schema} />
+      <AskAiDrawer
+        open={askOpen}
+        onClose={() => setAskOpen(false)}
+        runId={run?.run_id || null}
+        schema={schema}
+        onProviderActive={(provider, model) => {
+          setHealth((prev) => (prev ? { ...prev, llm_provider: provider, ask_ai_provider: provider, llm_model: model ?? prev.llm_model, ask_ai_model: model ?? prev.ask_ai_model } : prev));
+        }}
+      />
     </div>
   );
 }
 
-function AskAiDrawer({ open, onClose, runId, schema }: {
+function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
   open: boolean;
   onClose: () => void;
   runId: string | null;
   schema: Schema | null;
+  onProviderActive?: (provider: string, model?: string | null) => void;
 }) {
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2173,6 +2201,11 @@ function AskAiDrawer({ open, onClose, runId, schema }: {
         insights: Array.isArray(answer?.insights) ? answer.insights.filter((item): item is string => typeof item === "string") : [],
       };
       answerCache.current.set(key, safeAnswer);
+      const nonLlmProviders = new Set(["local-deterministic-sql", "schema-validation", "statistical-guard", "configured provider"]);
+      if (safeAnswer.provider && !nonLlmProviders.has(safeAnswer.provider)) {
+        onProviderActive?.(safeAnswer.provider, safeAnswer.model ?? null);
+      }
+      setResponse(safeAnswer);
       if (answerCache.current.size > 50) {
         const oldest = answerCache.current.keys().next().value;
         if (oldest !== undefined) answerCache.current.delete(oldest);
@@ -2507,7 +2540,7 @@ function DashboardPanel({ run, data, payload, payloadError, busy, error }: {
       <div className="dashboard-heading">
         <div>
           <span className="eyebrow">EXECUTIVE ANALYTICS</span>
-          <h1>Interactive Power BI-Style Dashboard</h1>
+          <h1>Interactive Executive Analytics Dashboard</h1>
           <p>Cross-filtered executive readout for {run.joined_dataset?.file?.replace(/\.csv$/i, "").replace(/_/g, " ") || "the active dataset"}.</p>
         </div>
         <div className="dashboard-heading-actions">
@@ -3090,7 +3123,10 @@ export function InteractivePayloadDashboard({ payload }: { payload: DashboardPay
         <p><strong>Data source:</strong> {payload.metadata.data_source}</p>
         <p><strong>Sample size:</strong> n = {payload.metadata.row_count_clean.toLocaleString()} cleaned rows ({payload.metadata.row_count_raw.toLocaleString()} raw rows)</p>
         <div><strong>KPI definitions</strong><ul>{payload.metadata.kpi_definitions.map((item) => <li key={item.key}>{item.label}: {item.definition}</li>)}</ul></div>
-        <div><strong>Known caveats</strong><ul>{(payload.metadata.caveats.length ? payload.metadata.caveats : ["None recorded."]).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul></div>
+        <details>
+          <summary>Governance Rules &amp; Caveats ({payload.metadata.caveats.length}) — Click to expand</summary>
+          <ul>{(payload.metadata.caveats.length ? payload.metadata.caveats : ["None recorded."]).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul>
+        </details>
       </Card>
     </section>
   );
@@ -3148,9 +3184,27 @@ function classifySemanticRole(column: {
   distinct_count?: number | null;
 }): CanonicalSemanticRole {
   const role = String(column.semantic_role || "").trim().toLowerCase();
+  const colName = String(column.name || "").trim().toLowerCase();
   const sqlType = String(column.type || "").trim().toUpperCase();
   const isNumericSql = /^(BIGINT|INT|INTEGER|DOUBLE|FLOAT|DECIMAL|NUMERIC|REAL|HUGEINT|SMALLINT|TINYINT)/.test(sqlType);
   const isDateSql = /^(DATE|DATETIME|TIMESTAMP)/.test(sqlType);
+  const isCoord = role === "geolocation_coordinate"
+    || role.includes("coord")
+    || /(?:^|_)(lat|lng|lon|latitude|longitude)$/.test(colName);
+  if (isCoord) return "Measure";
+  const isDimAttr = /(?:^|_)(state|country|region|province|category|status|type|method|tier)$/.test(colName)
+    && !/(?:^|_)(id|pk|fk|uuid|guid)$/.test(colName);
+  if (
+    isDimAttr
+    || role.includes("geography")
+    || role.includes("lifecycle")
+    || role.includes("segment")
+    || role.includes("lever")
+    || role === "categorical"
+    || role === "categorical_dimension"
+  ) {
+    return "Dimension";
+  }
   if (role.includes("ident") || role.includes("key")) return "Identifier";
   if (role.includes("date") || role.includes("time") || isDateSql) return "Timestamp";
   if (role.includes("measure") || role.includes("numeric") || role === "metric") return "Measure";
@@ -3159,9 +3213,6 @@ function classifySemanticRole(column: {
     isNumericSql
     && !role.includes("bounded")
     && !role.includes("ordinal")
-    && !role.includes("geo")
-    && !role.includes("segment")
-    && !role.includes("lever")
   ) {
     return "Measure";
   }
@@ -3272,43 +3323,47 @@ function DataModelBox({
     return (
       <div style={{ display: "grid", gap: 10 }}>
       <div className="data-model-canvas">
-        {/* Connected Dimension / Child Tables Column */}
+        {/* Connected Dimension / Child Tables paired horizontally with their join badges */}
         {dimTables.length > 0 ? (
-          <div className="model-dim-col">
-            {dimTables.slice(0, 4).map((table) => (
-              <div key={table.name} className="model-table-box dim-box">
-                <strong className="table-box-title">{prettify(table.name)}</strong>
-                <span className="table-box-sub">{String(table.role || "DIM").toUpperCase()} · {n(table.rows || 0)} rows · {table.columns?.length || 0} cols</span>
-              </div>
-            ))}
+          <div className="model-dim-links">
+            {dimTables.slice(0, 4).map((table, idx) => {
+              const rel = relForDim(table.name);
+              const cov = rel && typeof rel.fkValueCoverage === "number" ? `${(Number(rel.fkValueCoverage) * 100).toFixed(1)}% match` : "Verified";
+              const cardLabel = rel ? String(rel.observed_cardinality || rel.cardinality || "") : "";
+              const srcTbl = rel ? String(rel.fromTable || rel.left || table.name || "").trim() : "";
+              const tgtTbl = rel ? String(rel.toTable || rel.right || factTable?.name || "").trim() : "";
+              const fromCol = rel ? String(rel.fromColumn || "").trim() : "";
+              const toCol = rel ? String(rel.toColumn || "").trim() : "";
+              const keyHint = rel && (fromCol || toCol)
+                ? `${srcTbl ? `${srcTbl}.` : ""}${fromCol} -> ${tgtTbl ? `${tgtTbl}.` : ""}${toCol}`
+                : "";
+              const badgeText = [cov, cardLabel, keyHint].filter(Boolean).join(" · ");
+              return (
+                <div className="model-dim-link-row" key={table.name || idx}>
+                  <div className="model-table-box dim-box">
+                    <strong className="table-box-title">{prettify(table.name)}</strong>
+                    <span className="table-box-sub">{String(table.role || "DIM").toUpperCase()} · {n(table.rows || 0)} rows · {table.columns?.length || 0} cols</span>
+                  </div>
+                  <div className="connector-branch">
+                    <span className="match-tag" title={badgeText}>{badgeText}</span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         ) : (
-          <div className="model-dim-col">
-            <div className="model-table-box dim-box">
-              <strong className="table-box-title">No Verified Foreign Links</strong>
-              <span className="table-box-sub">Standalone fact table</span>
+          <div className="model-dim-links">
+            <div className="model-dim-link-row">
+              <div className="model-table-box dim-box">
+                <strong className="table-box-title">No Verified Foreign Links</strong>
+                <span className="table-box-sub">Standalone fact table</span>
+              </div>
+              <div className="connector-branch">
+                <span className="match-tag">Standalone fact table</span>
+              </div>
             </div>
           </div>
         )}
-
-        {/* Connectors strictly for tables with verified column relationships */}
-        <div className="model-connectors-col">
-          {dimTables.length > 0 ? dimTables.slice(0, 4).map((table, idx) => {
-            const rel = relForDim(table.name);
-            const cov = rel && typeof rel.fkValueCoverage === "number" ? `${(Number(rel.fkValueCoverage) * 100).toFixed(1)}% match` : "Verified";
-            const cardLabel = rel ? String(rel.observed_cardinality || rel.cardinality || "") : "";
-            const keyHint = rel && (rel.fromColumn || rel.toColumn) ? `${String(rel.fromColumn || "")} → ${String(rel.toColumn || "")}` : "";
-            return (
-              <div className="connector-branch" key={table.name || idx}>
-                <span className="match-tag" title={[keyHint, cardLabel, cov].filter(Boolean).join(" · ")}>{cov}{cardLabel ? ` · ${cardLabel}` : ""}{keyHint ? ` · ${keyHint}` : ""}</span>
-              </div>
-            );
-          }) : (
-            <div className="connector-branch">
-              <span className="match-tag">Standalone fact table</span>
-            </div>
-          )}
-        </div>
 
         {/* Fact Table Card */}
         {factTable && (

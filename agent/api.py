@@ -90,6 +90,7 @@ from agent.chat_context import (
 from agent.llm_router import (
     CHAT_RESPONSE_CACHE,
     ChatProviderError,
+    active_ask_ai_provider_info,
     generate_readonly_sql,
     route_dataset_chat,
     unwrap_answer_text,
@@ -1696,6 +1697,16 @@ def _ask_llm_sql_configured(settings: Settings) -> bool:
     return bool(configured_provider_credentials(settings))
 
 
+def _finite_number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _persisted_artifact_query_result(
     question: str,
     run_dir: Path | None,
@@ -1724,7 +1735,39 @@ def _persisted_artifact_query_result(
     registry = _read_json(run_dir / "metrics_registry.json", {})
     delivery_analysis = _read_json(run_dir / "delivery_driver_analysis.json", {})
 
-    # 1. On-time vs late delivery review scores
+    # 1. Delivery SLA breach rate and on-time vs late delivery review scores
+    olist_kpis = olist_analysis.get("kpis", {}) if isinstance(olist_analysis, dict) else {}
+    canonical_sla_rate = _finite_number(olist_kpis.get("olist_delivery_sla_breach_rate"))
+    if (
+        (q_words & {"late", "delayed", "sla", "breach"})
+        and (q_words & {"deliver", "delivered", "delivery", "deliveries", "rate", "percent", "percentage", "share"})
+        and not (q_words & {"review", "reviews", "rating", "score", "scores"})
+        and not re.search(r"\b(?:by|per)\s+(?:month|week|day|year|quarter|state|category)\b", q_lower)
+        and canonical_sla_rate is not None
+    ):
+        sla_row: dict[str, Any] = {
+            "scope": "All delivered eligible orders with valid delivery and estimated timestamps",
+            "delivery_sla_breach_rate_pct": round(canonical_sla_rate * 100.0, 2),
+        }
+        eligible_delivered = _finite_number(olist_kpis.get("olist_sla_eligible_delivered_orders"))
+        late_count = _finite_number(olist_kpis.get("olist_late_delivery_count"))
+        if eligible_delivered is not None:
+            sla_row["delivered_eligible_orders"] = int(eligible_delivered)
+        if late_count is not None:
+            sla_row["late_orders"] = int(late_count)
+        return {
+            "status": "ok",
+            "columns": list(sla_row.keys()),
+            "rows": [sla_row],
+            "truncated": False,
+            "plan": {
+                "intent": "delivery_sla_summary",
+                "title": "Canonical Delivery SLA Breach Rate",
+                "unit_hint": "percent",
+                "primary_metric_column": "delivery_sla_breach_rate_pct",
+            },
+        }
+
     if (q_words & {"review", "reviews", "rating", "score", "scores"}) and (
         q_words & {"deliver", "delivered", "delivery", "deliveries", "late", "delayed", "time"}
     ) and not re.search(r"\b(?:by|per)\s+(?:month|week|day|year|quarter|state|category)\b", q_lower):
@@ -1740,11 +1783,14 @@ def _persisted_artifact_query_result(
                         avg_val = _finite_number(raw_row.get("average_review_score"))
                         cnt_val = _finite_number(raw_row.get("orders"))
                         if avg_val is not None:
-                            rows.append({
+                            row_entry: dict[str, Any] = {
                                 "delivery_status": status,
                                 "orders": int(cnt_val) if cnt_val is not None else 0,
                                 "average_review_score": round(avg_val, 4),
-                            })
+                            }
+                            if canonical_sla_rate is not None:
+                                row_entry["canonical_sla_breach_rate_pct"] = round(canonical_sla_rate * 100.0, 2)
+                            rows.append(row_entry)
             except Exception:
                 rows = []
         if not rows and isinstance(delivery_analysis, dict):
@@ -2003,6 +2049,40 @@ def _persisted_artifact_query_result(
                             "primary_metric_column": "p_value_adjusted",
                         },
                     }
+        if q_words & {"correlation", "correlations", "correlate", "correlated", "pearson", "spearman"}:
+            eda_doc = _read_json(run_dir / "eda.json", {})
+            corr_doc = summary_doc.get("correlations")
+            if not (isinstance(corr_doc, dict) and corr_doc.get("pairs")):
+                corr_doc = eda_doc.get("correlations") if isinstance(eda_doc, dict) else {}
+            pairs = corr_doc.get("pairs") if isinstance(corr_doc, dict) else []
+            if isinstance(pairs, list) and pairs:
+                non_derived = [p for p in pairs if isinstance(p, dict) and not p.get("possibly_derived")]
+                selected_pairs = non_derived or [p for p in pairs if isinstance(p, dict)]
+                corr_rows = []
+                for p in selected_pairs[:10]:
+                    pear = _finite_number(p.get("pearson", p.get("pearson_r")))
+                    if pear is None:
+                        continue
+                    corr_rows.append({
+                        "column_x": str(p.get("x") or ""),
+                        "column_y": str(p.get("y") or ""),
+                        "pearson_r": round(pear, 4),
+                        "spearman_r": round(float(p["spearman"]), 4) if _finite_number(p.get("spearman")) is not None else None,
+                        "p_value": round(float(p["p_value"]), 6) if _finite_number(p.get("p_value")) is not None else None,
+                        "strength": str(p.get("strength") or ""),
+                    })
+                if corr_rows:
+                    return {
+                        "status": "ok",
+                        "columns": list(corr_rows[0].keys()),
+                        "rows": corr_rows,
+                        "truncated": False,
+                        "plan": {
+                            "intent": "correlation_summary",
+                            "title": "Precomputed Numeric Correlations",
+                            "primary_metric_column": "pearson_r",
+                        },
+                    }
     return None
 
 
@@ -2068,6 +2148,12 @@ def _ask_live_query(
         planned = None
     if planned and planned.get("intent") == "schema_refusal":
         return {"status": "schema_refusal", "message": planned.get("refusal", "The active dataset does not support this request.")}
+    if re.match(r"^\s*(?:DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|CREATE|ATTACH|COPY)\b", str(question or ""), re.I):
+        return {
+            "status": "failed",
+            "error": "read_only_sql_blocked",
+            "refusal": "Read-only guard: data-modification and DDL statements (DROP, DELETE, ALTER, INSERT, UPDATE, ATTACH, COPY) are blocked.",
+        }
     if planned and planned.get("intent") == "forecast_summary":
         fc = planned.get("forecast") if isinstance(planned.get("forecast"), dict) else {}
         pts = [pt for pt in (fc.get("forecast") or []) if isinstance(pt, dict)]
@@ -2092,6 +2178,50 @@ def _ask_live_query(
                 "canonical_metrics": {},
                 "rate_limited": False,
             }
+    if planned and planned.get("intent") in {"hypothesis_summary", "feature_importance_summary", "correlation_summary"}:
+        if isinstance(planned.get("rows"), list) and planned["rows"]:
+            return {
+                "status": "ok",
+                "sql": "-- Precomputed statistical artifact",
+                "plan": planned,
+                "columns": list(planned.get("columns") or planned["rows"][0].keys()),
+                "rows": planned["rows"],
+                "truncated": False,
+                "canonical_metrics": {},
+                "rate_limited": False,
+            }
+        table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+        artifact_res = _persisted_artifact_query_result(
+            question, run_dir, columns=visible_columns, table_schemas=table_schemas,
+        )
+        if artifact_res is not None:
+            artifact_res.setdefault("canonical_metrics", {})
+            artifact_res["rate_limited"] = False
+            return artifact_res
+    is_statistical_query = bool(re.search(
+        r"\b(?:statistically\s+significant|significance|hypothesis|anova|kruskal|chi[-\s]?square|"
+        r"t[-\s]?test|p[-\s]?value|feature\s+importance|predictors?|drivers?|correlat(?:e|ed|es|ion|ions)|pearson|spearman)\b",
+        question,
+        re.I,
+    ))
+    if is_statistical_query:
+        table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+        artifact_res = _persisted_artifact_query_result(
+            question, run_dir, columns=visible_columns, table_schemas=table_schemas,
+        )
+        if artifact_res is not None:
+            artifact_res.setdefault("canonical_metrics", {})
+            artifact_res["rate_limited"] = False
+            return artifact_res
+    if planned and planned.get("intent") == "statistical_unavailable":
+        return {
+            "status": "unavailable",
+            "intent": "statistical_unavailable",
+            "message": str(
+                planned.get("message")
+                or "No precomputed statistical significance, driver, or correlation artifact was found, and a safe DuckDB query could not be generated for this question."
+            ),
+        }
     is_complex_query = bool(_ASK_COMPLEX_QUERY_INTENT.search(question))
     if is_complex_query and not llm_sql_configured and not (planned and planned.get("sql")):
         return {"status": "unavailable"}
@@ -2100,7 +2230,7 @@ def _ask_live_query(
         and planned.get("sql")
         and (
             planned.get("intent") in {
-                "row_lookup", "row_count", "payment_method_breakdown", "delivery_review_comparison"
+                "row_lookup", "row_count", "payment_method_breakdown", "delivery_review_comparison", "delivery_sla_summary"
             }
             or bool(planned.get("multitable_category"))
             or (
@@ -2118,7 +2248,17 @@ def _ask_live_query(
             )
         )
     )
+    if planned and planned.get("sql") and not requires_sql:
+        requires_sql = True
     if not requires_sql and not (llm_sql_configured and planned):
+        table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+        artifact_res = _persisted_artifact_query_result(
+            question, run_dir, columns=visible_columns, table_schemas=table_schemas,
+        )
+        if artifact_res is not None:
+            artifact_res.setdefault("canonical_metrics", {})
+            artifact_res["rate_limited"] = False
+            return artifact_res
         return None
 
     canonical_metrics: dict[str, Any] = {}
@@ -2128,6 +2268,26 @@ def _ask_live_query(
     active_plan: dict[str, Any] | None = planned
     generated: dict[str, Any] | None = None
     variation_sql = build_variation_summary_sql(question, visible_columns)
+
+    raw_requested = bool(re.search(
+        r"\b(?:raw|unfiltered|all\s+rows|all\s+records|all\s+orders|canceled|cancelled|unavailable|excluded|quarantined|order_status|row_count)\b",
+        question,
+        re.I,
+    ))
+    active_dataset_where: str | None = None
+    canonical_orders_reg = (metrics_registry or {}).get("canonical_orders")
+    if not raw_requested and isinstance(canonical_orders_reg, dict):
+        elig_col = str(canonical_orders_reg.get("eligibility_column") or "").strip()
+        excl = [str(s).strip().lower() for s in (canonical_orders_reg.get("excluded_statuses") or []) if str(s).strip()]
+        primary_col_map = {
+            str(c.get("name") or "").casefold(): str(c.get("name") or "")
+            for c in visible_columns
+            if isinstance(c, dict) and c.get("name") and (not c.get("table") or c.get("table") == "active_dataset")
+        }
+        actual_elig_col = primary_col_map.get(elig_col.casefold()) if elig_col else None
+        if actual_elig_col and excl:
+            quoted_excl = ", ".join("'" + s.replace("'", "''") + "'" for s in excl)
+            active_dataset_where = f"LOWER(COALESCE(CAST({_sql_ident(actual_elig_col)} AS VARCHAR), '')) NOT IN ({quoted_excl})"
 
     def _run_validated(raw_sql: str, *, timeout_seconds: float = ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS) -> dict[str, Any]:
         table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
@@ -2143,6 +2303,7 @@ def _ask_live_query(
             timeout_seconds=timeout_seconds,
             columns=primary_columns,
             table_schemas=table_schemas,
+            active_dataset_where=active_dataset_where,
         )
 
     def _retain_result_primary(result: dict[str, Any], plan: dict[str, Any] | None) -> None:
@@ -2353,6 +2514,13 @@ def _ask_live_query(
     fallback_res = _fallback_planned_or_artifact()
     if fallback_res is not None:
         return fallback_res
+    if is_statistical_query:
+        return {
+            "status": "unavailable",
+            "intent": "statistical_unavailable",
+            "rate_limited": rate_limited,
+            "message": "No precomputed statistical significance, driver, or correlation artifact was found, and a safe DuckDB query could not be generated for this question.",
+        }
     return {"status": "failed", "rate_limited": rate_limited}
 
 
@@ -3192,6 +3360,8 @@ def health() -> dict[str, Any]:
     settings = load_settings(PROJECT_ROOT / ".env")
 
     configuration_error = llm_configuration_error(settings)
+    active_info = active_ask_ai_provider_info(settings)
+    active_provider = str(active_info.get("provider") or settings.llm_provider)
 
     return {
 
@@ -3199,7 +3369,15 @@ def health() -> dict[str, Any]:
 
         "product": "DataPilot AI",
 
-        "llm_provider": settings.llm_provider,
+        "llm_provider": active_provider,
+
+        "llm_model": active_info.get("model"),
+
+        "ask_ai_provider": active_provider,
+
+        "ask_ai_model": active_info.get("model"),
+
+        "configured_llm_provider": settings.llm_provider,
 
         "llm_configured": configuration_error is None,
 
@@ -4419,10 +4597,39 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         except Exception:
             logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)
             live_query = {"status": "failed"}
+        if live_query and live_query.get("error") == "read_only_sql_blocked":
+            return {
+                "answer": str(live_query.get("refusal") or "Read-only guard: data-modification and DDL statements are blocked."),
+                "provider": "read-only-sql-guard",
+                "model": None,
+                "citations": [],
+                "run_id": run_dir.name,
+                "session_id": run_dir.name,
+                "evidence": evidence.get("evidence", []),
+                "charts": [],
+                "insights": [],
+                "error": None,
+            }
         if live_query and live_query.get("status") == "schema_refusal":
             return {
                 "answer": str(live_query.get("message") or "The active dataset does not support this request."),
                 "provider": "schema-validation",
+                "model": None,
+                "citations": [],
+                "run_id": run_dir.name,
+                "session_id": run_dir.name,
+                "evidence": evidence.get("evidence", []),
+                "charts": [],
+                "insights": [],
+                "error": None,
+            }
+        if live_query and live_query.get("status") == "unavailable" and live_query.get("intent") == "statistical_unavailable":
+            return {
+                "answer": str(
+                    live_query.get("message")
+                    or "No precomputed statistical significance, driver, or correlation artifact was found, and a safe DuckDB query could not be generated for this question."
+                ),
+                "provider": "statistical-guard",
                 "model": None,
                 "citations": [],
                 "run_id": run_dir.name,
@@ -4441,6 +4648,13 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 "rows": live_query.get("rows", []),
                 "truncated": live_query.get("truncated", False),
             }
+            canonical_orders_info = (run_context.get("metrics_registry") or {}).get("canonical_orders")
+            if isinstance(canonical_orders_info, dict) and canonical_orders_info.get("value") is not None:
+                excl_statuses = [str(s) for s in (canonical_orders_info.get("excluded_statuses") or []) if s]
+                live_facts["population_scope"] = (
+                    f"n = {int(canonical_orders_info['value']):,} eligible records"
+                    + (f" (excluding {', '.join(excl_statuses)})" if excl_statuses else "")
+                )
             if plan_meta:
                 live_facts["intent"] = plan_meta.get("intent")
                 live_facts["title"] = plan_meta.get("title")
@@ -4634,6 +4848,24 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         )
         answer = str(result.get("answer") or "I cannot verify a numerical answer from the active run's evidence.").strip()
         cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+
+    answer = _unwrap_chat_answer(answer)
+    if answer.lstrip().startswith("{") or re.search(r'"answer"\s*:', answer):
+        m_json = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', answer, re.DOTALL)
+        if m_json:
+            try:
+                answer = json.loads(f'"{m_json.group(1)}"').strip()
+            except json.JSONDecodeError:
+                answer = m_json.group(1).replace('\\n', '\n').replace('\\"', '"').strip()
+        if not answer or answer.lstrip().startswith("{") or re.search(r'"answer"\s*:', answer):
+            fallback_clean = _deterministic_chat_fallback(
+                run_dir.name,
+                filter_internal_agent_columns(evidence),
+                reason="The model response was malformed JSON and could not be formatted cleanly.",
+                question=question,
+            )
+            answer = str(fallback_clean.get("answer") or "Unable to format a clean response for this question.")
+            cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
 
     payload = {
         "answer": answer,
@@ -5210,10 +5442,14 @@ def get_model_schema(run_id: str) -> Any:
                     "internal_metadata", "pii", "sensitive", "bounded_ordinal",
                     "geographic_identifier", "geolocation_coordinate",
                 }:
-                    role = stats_role
+                    if stats_role in {"identifier", "geographic_identifier"} and classified_role in {"geography", "lifecycle_status", "business_lever", "categorical", "categorical_dimension"}:
+                        role = classified_role
+                    else:
+                        role = stats_role
                 elif classified_role in {
                     "free_text", "identifier", "datetime", "internal_metadata",
-                    "pii", "sensitive", "numeric_measure",
+                    "pii", "sensitive", "numeric_measure", "geography",
+                    "lifecycle_status", "business_lever", "categorical",
                 }:
                     role = classified_role
                 else:
