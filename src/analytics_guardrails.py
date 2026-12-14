@@ -96,6 +96,15 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
         return "geographic_identifier"
     if "rating" in normalized or "score" in normalized or normalized.endswith("stars"):
         return "bounded_ordinal"
+    if (
+        any(token in name_tokens for token in ("port", "protocol"))
+        or (
+            any(token in name_tokens for token in ("status", "state"))
+            and any(token in dtype_upper for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT"))
+        )
+    ):
+        return "categorical"
+
     dim_attr_tokens = {"state", "country", "region", "province", "category", "status", "type", "method", "tier"}
     explicit_key_suffix = (
         normalized.endswith(("id", "fk", "pk", "uuid", "guid"))
@@ -126,15 +135,6 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
         )
     ):
         return "identifier"
-
-    if (
-        any(token in name_tokens for token in ("port", "protocol"))
-        or (
-            any(token in name_tokens for token in ("status", "state"))
-            and any(token in dtype_upper for token in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT"))
-        )
-    ):
-        return "categorical"
 
     measurement_name = bool(name_tokens & _MEASUREMENT_TOKENS) or bool(re.search(
         r"(?:mgdl|bpm|kg|cm|mm|ms|celsius|fahrenheit)$", normalized
@@ -200,7 +200,7 @@ def is_geography_or_lifecycle(name: str, values: Iterable[Any] | None = None) ->
 
 
 def is_derived_pair(left: str, right: str, correlation: float | None = None) -> tuple[bool, str | None]:
-    """Flag common deterministic derivations and near-identical numeric measures."""
+    """Flag common deterministic derivations and accounting-identity numeric measures."""
     a, b = normalized_name(left), normalized_name(right)
     pair = {a, b}
     known = (
@@ -213,9 +213,44 @@ def is_derived_pair(left: str, right: str, correlation: float | None = None) -> 
         {"averageordervalue", "orders"},
         {"freighttopriceratio", "freightvalue"},
         {"freighttopriceratio", "price"},
+        {"gmv", "paymentvalue"},
+        {"gmv", "unitprice"},
+        {"gmv", "price"},
+        {"gmv", "itemprice"},
+        {"gmv", "freightvalue"},
+        {"gmv", "subtotal"},
+        {"gmv", "total"},
+        {"gmv", "ordertotal"},
+        {"revenue", "paymentvalue"},
+        {"revenue", "unitprice"},
+        {"revenue", "price"},
+        {"revenue", "itemprice"},
+        {"revenue", "freightvalue"},
+        {"revenue", "subtotal"},
+        {"revenue", "total"},
+        {"sales", "unitprice"},
+        {"sales", "price"},
+        {"sales", "subtotal"},
+        {"sales", "total"},
+        {"paymentvalue", "unitprice"},
+        {"paymentvalue", "price"},
+        {"paymentvalue", "itemprice"},
+        {"paymentvalue", "freightvalue"},
+        {"paymentvalue", "subtotal"},
+        {"paymentvalue", "total"},
+        {"unitprice", "total"},
+        {"price", "total"},
+        {"subtotal", "total"},
     )
     if pair in known:
-        return True, "known direct or ratio derivation"
+        return True, "deterministic accounting identity or component derivation"
+    accounting_components = {
+        "gmv", "revenue", "sales", "totalsales", "grosssales", "netsales",
+        "paymentvalue", "ordertotal", "subtotal", "total", "unitprice", "price",
+        "itemprice", "linetotal", "freightvalue", "freight", "shipping", "tax",
+    }
+    if a in accounting_components and b in accounting_components and correlation is not None and abs(float(correlation)) >= 0.85:
+        return True, "deterministic accounting-identity component collinearity"
     if correlation is not None and abs(float(correlation)) >= 0.98:
         return True, "near-perfect collinearity (|r| >= 0.98)"
     return False, None

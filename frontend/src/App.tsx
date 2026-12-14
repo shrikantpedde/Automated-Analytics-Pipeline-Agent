@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import {
   Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer,
-  Tooltip, XAxis, YAxis, Area, AreaChart, Line, LineChart
+  Tooltip, XAxis, YAxis, Line, LineChart
 } from "recharts";
 import ReactMarkdown, { type Components } from "react-markdown";
 import ExecutiveDashboard from "./dashboard/ExecutiveDashboard";
@@ -80,6 +80,17 @@ type Run = {
   rows_in: number;
   rows_kept: number;
   retention: number;
+  quarantined_rows?: number;
+  ingestion_retention?: number;
+  analytical_retention?: number;
+  population_funnel?: {
+    raw_orders?: number;
+    eligible_orders?: number;
+    quarantined_orders?: number;
+    positive_metric_orders?: number;
+    delivered_timestamped_orders?: number;
+    note?: string;
+  };
   kpis: Record<string, unknown>;
   key_insights: string[];
   currency?: { code: string; symbol?: string; locale?: string; source?: string } | null;
@@ -460,8 +471,10 @@ const pct = (value: number | undefined | null) => Number.isFinite(Number(value))
 const size = (value: number) => value < 1024 ? Math.max(0, Math.round(value)) + " B" : value < 1048576 ? Math.round(value / 1024) + " KB" : (value / 1048576).toFixed(1) + " MB";
 const ACRONYM_TOKENS = new Set(["id", "gmv", "sku", "zip", "sql", "url", "api", "dax", "csv", "pdf", "kpi", "rfm", "sla", "pii", "iqr", "aov", "roas", "ctr", "cvr", "ltv", "cac", "uk", "usa", "eu", "gbp", "usd", "eur", "ytd", "mtd", "yoy", "mom"]);
 const ROMAN_TOKENS = /^(?:ii|iii|iv|vi|vii|viii|ix|xi|xii)$/i;     // "online_retail_ii" -> "Online Retail II", never "Ii"
+const SCHEMA_WORD_TYPOS: Record<string, string> = { lenght: "length", widht: "width", heigth: "height", qtde: "qty" };
 const titleToken = (token: string) => {
-  const lower = token.toLowerCase();
+  const mapped = SCHEMA_WORD_TYPOS[token.toLowerCase()] || token;
+  const lower = mapped.toLowerCase();
   if (ACRONYM_TOKENS.has(lower) || ROMAN_TOKENS.test(lower)) return lower.toUpperCase();
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 };
@@ -503,6 +516,19 @@ export function rewriteMarkdownImageSrc(src: string | undefined, runId?: string 
   return imageUrl(runId, fileName);
 }
 
+export function safeMarkdownUrl(url: string): string {
+  const trimmed = String(url || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("/") || trimmed.startsWith("#") || trimmed.startsWith("./")) return trimmed;
+  try {
+    const parsed = new URL(trimmed, "https://datapilot.local");
+    if (["http:", "https:", "mailto:", "blob:"].includes(parsed.protocol)) return trimmed;
+  } catch {
+    return "";
+  }
+  return "";
+}
+
 export function markdownComponents(runId?: string | null): Components {
   return {
     img: ({ src, alt, node: _node, ...rest }) => (
@@ -512,8 +538,59 @@ export function markdownComponents(runId?: string | null): Components {
         {...rest}
       />
     ),
+    a: ({ href, children, node: _node, ...rest }) => {
+      const safeHref = safeMarkdownUrl(typeof href === "string" ? href : "");
+      return safeHref ? (
+        <a href={safeHref} target="_blank" rel="noopener noreferrer" {...rest}>{children}</a>
+      ) : (
+        <span>{children}</span>
+      );
+    },
   };
 }
+const WORKSPACE_KEY_STORAGE = "datapilot_workspace_api_key";
+function readSessionWorkspaceKey(): string {
+  try {
+    return typeof window !== "undefined" ? (window.sessionStorage.getItem(WORKSPACE_KEY_STORAGE) || "").trim() : "";
+  } catch {
+    return "";
+  }
+}
+function saveSessionWorkspaceKey(value: string): void {
+  try {
+    if (typeof window === "undefined") return;
+    const cleaned = value.trim();
+    if (cleaned) window.sessionStorage.setItem(WORKSPACE_KEY_STORAGE, cleaned);
+    else window.sessionStorage.removeItem(WORKSPACE_KEY_STORAGE);
+  } catch {
+    // Ignore restricted sessionStorage errors
+  }
+}
+
+async function authorizedDownload(url: string, filename: string, openInline = false): Promise<void> {
+  const key = readSessionWorkspaceKey();
+  const headers: Record<string, string> = key ? { "X-API-Key": key } : {};
+  const response = await fetch(url, { headers });
+  if (response.status === 401 || response.status === 403) {
+    window.dispatchEvent(new CustomEvent("datapilot:auth-required", { detail: { status: response.status, path: url } }));
+    return;
+  }
+  if (!response.ok) return;
+  const blob = await response.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  if (openInline) {
+    window.open(blobUrl, "_blank", "noopener,noreferrer");
+  } else {
+    const anchor = document.createElement("a");
+    anchor.href = blobUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+}
+
 const runImageRequests = new Map<string, Promise<string>>();
 const RUN_IMAGE_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 3_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000];
 
@@ -522,8 +599,12 @@ export function loadRunImage(src: string, ready = true): Promise<string | null> 
   const existing = runImageRequests.get(src);
   if (existing) return existing;
   const request = (async () => {
+    const apiKey = readSessionWorkspaceKey();
+    const fetchOptions: RequestInit = apiKey
+      ? { cache: "no-store", headers: { "X-API-Key": apiKey } }
+      : { cache: "no-store" };
     for (let attempt = 0; ; attempt += 1) {
-      const response = await fetch(src, { cache: "no-store" });
+      const response = await fetch(src, fetchOptions);
       if (response.status === 202 && attempt < RUN_IMAGE_RETRY_DELAYS_MS.length) {
         await new Promise((resolve) => window.setTimeout(resolve, RUN_IMAGE_RETRY_DELAYS_MS[attempt]));
         continue;
@@ -538,43 +619,23 @@ export function loadRunImage(src: string, ready = true): Promise<string | null> 
 }
 
 function RunImage({ src, alt, className, ready = true }: { src: string; alt: string; className?: string; ready?: boolean }) {
-  const imageRef = useRef<HTMLSpanElement | null>(null);
   const [cachedSrc, setCachedSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
-  const [inView, setInView] = useState(false);
-  useEffect(() => {
-    setInView(false);
-    if (!ready) return;
-    if (typeof IntersectionObserver === "undefined") {
-      setInView(true);
-      return;
-    }
-    const target = imageRef.current;
-    if (!target) return;
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        setInView(true);
-        observer.disconnect();
-      }
-    }, { rootMargin: "160px" });
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, [src, ready]);
   useEffect(() => {
     let active = true;
     setCachedSrc(null);
     setFailed(false);
-    if (!ready || !inView) return () => { active = false; };
+    if (!ready) return () => { active = false; };
     void loadRunImage(src, ready).then(
       (value) => { if (active && value) setCachedSrc(value); },
       () => { if (active) setFailed(true); },
     );
     return () => { active = false; };
-  }, [src, ready, inView]);
-  if (!ready) return <span className={className} role="img" aria-label={alt}>Waiting for completed artifacts</span>;
-  if (cachedSrc) return <img src={cachedSrc} alt={alt} className={className} />;
-  if (failed) return <span className={className} role="img" aria-label={alt}>Image unavailable</span>;
-  return <span ref={imageRef} className={className} role="img" aria-label={alt} />;
+  }, [src, ready]);
+  if (!ready) return <div className="run-image-placeholder" role="img" aria-label={alt}>Waiting for completed artifacts</div>;
+  if (cachedSrc) return <img src={cachedSrc} alt={alt} className={className} decoding="async" />;
+  if (failed) return <div className="run-image-placeholder" role="img" aria-label={alt}>Image unavailable</div>;
+  return <div className="run-image-placeholder" role="img" aria-label={alt}>Loading chart…</div>;
 }
 
 const sidebarNavItems: Array<{ id: View; icon: typeof LayoutGrid; label: string }> = [
@@ -642,6 +703,9 @@ export default function App() {
   const [lightboxChart, setLightboxChart] = useState<OutputFile | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [showSearchModal, setShowSearchModal] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authKeyDraft, setAuthKeyDraft] = useState("");
+  const [hasWorkspaceKey, setHasWorkspaceKey] = useState(() => Boolean(readSessionWorkspaceKey()));
   const [themeMode, setThemeMode] = useState<"dark" | "light">(() =>
     window.localStorage.getItem("datapilot-theme") === "light" ? "light" : "dark",
   );
@@ -672,6 +736,12 @@ export default function App() {
   }, []);
 
   useEffect(() => () => clearJobPolls(), [clearJobPolls]);
+
+  useEffect(() => {
+    const onAuthRequired = () => setAuthModalOpen(true);
+    window.addEventListener("datapilot:auth-required", onAuthRequired);
+    return () => window.removeEventListener("datapilot:auth-required", onAuthRequired);
+  }, []);
 
   // Start with an empty workspace; only load a run after an explicit upload.
   useEffect(() => {
@@ -945,6 +1015,8 @@ export default function App() {
     const xhr = new XMLHttpRequest();
     analysisXhrRef.current = xhr;
     xhr.open("POST", apiUrl("/api/runs"));
+    const workspaceKey = readSessionWorkspaceKey();
+    if (workspaceKey) xhr.setRequestHeader("X-API-Key", workspaceKey);
     xhr.timeout = uploadTimeoutMs(uploadBytes);
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) setUploadPct(Math.round(event.loaded / event.total * 100));
@@ -969,6 +1041,7 @@ export default function App() {
       try { response = JSON.parse(xhr.responseText || "{}") as { job_id?: string; detail?: string }; }
       catch { response = {}; }
       if (xhr.status < 200 || xhr.status > 299 || !response.job_id) {
+        if (xhr.status === 401 || xhr.status === 403) setAuthModalOpen(true);
         setError(response.detail || "Upload or analysis could not start. Check the selected files and try again.");
         setBusy(false);
         setUploading(false);
@@ -1100,8 +1173,13 @@ export default function App() {
   }, [run]);
 
   const tableRetentionChartData = useMemo(() => {
+    const abbreviateTable = (raw: string) => {
+      const cleaned = raw.replace(/_dataset$/i, "").replace(/^olist_/i, "").replaceAll("_", " ").trim() || raw;
+      return cleaned.length > 18 ? `${cleaned.slice(0, 17)}…` : cleaned;
+    };
     return tableRows.map((item) => ({
       table: item.name.replaceAll("_", " "),
+      shortTable: abbreviateTable(item.name),
       retainedPct: Number((item.retention * 100).toFixed(1)),
       keptRows: item.kept,
       rawRows: item.input,
@@ -1409,6 +1487,16 @@ export default function App() {
             <button
               className="theme-toggle"
               type="button"
+              onClick={() => { setAuthKeyDraft(readSessionWorkspaceKey()); setAuthModalOpen(true); }}
+              title="Set Workspace Access Key"
+              aria-label="Workspace Access Key"
+            >
+              <Key size={15} />
+              <span>{hasWorkspaceKey ? "Unlocked" : "Access Key"}</span>
+            </button>
+            <button
+              className="theme-toggle"
+              type="button"
               onClick={() => setThemeMode(themeMode === "dark" ? "light" : "dark")}
               aria-label={themeMode === "dark" ? "Switch to light day mode" : "Switch to dark mode"}
               title={themeMode === "dark" ? "Light day mode" : "Dark mode"}
@@ -1585,14 +1673,13 @@ export default function App() {
                       <Mail size={14} />Email report
                     </button>
 
-                    <a
-                      href={apiUrl(`/api/runs/${encodeURIComponent(run.run_id)}/archive`)}
+                    <button
+                      type="button"
                       className="hero-action-btn hero-action-purple"
-                      download={`${run.run_id}_deliverables.zip`}
-                      style={{ textDecoration: "none" }}
+                      onClick={() => void authorizedDownload(apiUrl(`/api/runs/${encodeURIComponent(run.run_id)}/archive`), `${run.run_id}_deliverables.zip`)}
                     >
                       <ArrowDownToLine size={14} />Download all (.zip)
-                    </a>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1633,10 +1720,17 @@ export default function App() {
                 />
                 <KpiCard
                   label="RETENTION"
-                  value={pct(run.retention)}
-                  note={`gate ≥ ${pct(run.minimum_retention ?? 0.8)}`}
+                  value={pct(run.analytical_retention ?? run.retention)}
+                  note={
+                    (run.quarantined_rows ?? 0) > 0
+                      ? `${pct(run.ingestion_retention ?? 1)} ingestion · ${n(run.quarantined_rows)} excluded (gate ≥ ${pct(run.minimum_retention ?? 0.8)})`
+                      : `gate ≥ ${pct(run.minimum_retention ?? 0.8)}`
+                  }
+                  tooltip={run.population_funnel?.note || ((run.quarantined_rows ?? 0) > 0
+                    ? `${n(run.population_funnel?.raw_orders ?? run.rows_in)} raw -> ${n(run.population_funnel?.eligible_orders ?? run.rows_kept)} eligible (${n(run.quarantined_rows)} excluded)`
+                    : undefined)}
                   accent="green"
-                  donut={run.retention}
+                  donut={run.analytical_retention ?? run.retention}
                 />
                 {joinCount > 0 && (
                   <KpiCard
@@ -1683,8 +1777,14 @@ export default function App() {
                         <span><strong>{n(run.table_count)}</strong> {run.table_count === 1 ? "table" : "tables"}</span>
                         <span><strong>{n(profiledColumnCount)}</strong> business columns</span>
                         <span><strong>{n(run.rows_in)}</strong> source rows</span>
-                        <span><strong>{n(run.rows_kept)}</strong> clean records ({pct(run.retention)})</span>
+                        <span><strong>{n(run.rows_kept)}</strong> clean records ({pct(run.analytical_retention ?? run.retention)})</span>
+                        {(run.quarantined_rows ?? 0) > 0 && (
+                          <span><strong>{n(run.quarantined_rows)}</strong> quarantined</span>
+                        )}
                       </div>
+                      {run.population_funnel?.note && (
+                        <p className="field-hint" style={{ marginTop: 10, marginBottom: 0 }}>{run.population_funnel.note}</p>
+                      )}
                     </Card>
                     <Card className="overview-profile-card">
                       <PanelTitle title="Analytical Configuration" subtitle="Primary grain, currency & model structure" icon={<Network size={15} />} />
@@ -1757,29 +1857,24 @@ export default function App() {
                           </ResponsiveContainer>
                         ) : (
                           <ResponsiveContainer width="100%" height="100%">
-                            <AreaChart data={tableRetentionChartData} margin={{ top: 10, right: 16, left: -4, bottom: 4 }}>
-                              <defs>
-                                <linearGradient id="retentionGrad" x1="0" y1="0" x2="0" y2="1">
-                                  <stop offset="5%" stopColor="var(--accent-purple)" stopOpacity={0.35} />
-                                  <stop offset="95%" stopColor="var(--accent-purple)" stopOpacity={0} />
-                                </linearGradient>
-                              </defs>
+                            <BarChart data={tableRetentionChartData} margin={{ top: 12, right: 18, left: 22, bottom: 62 }}>
                               <CartesianGrid stroke="var(--border-subtle)" vertical={false} />
-                              <XAxis dataKey="table" tick={{ fill: "var(--text-secondary)", fontSize: 10 }} angle={-22} textAnchor="end" height={48} interval="preserveStartEnd" axisLine={false} tickLine={false} />
-                              <YAxis tick={{ fill: "var(--text-secondary)", fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={(v) => `${v}%`} domain={[0, 100]} />
+                              <XAxis dataKey="shortTable" tick={{ fill: "var(--text-secondary)", fontSize: 10 }} angle={-28} textAnchor="end" height={68} interval={0} axisLine={false} tickLine={false} />
+                              <YAxis width={44} tick={{ fill: "var(--text-secondary)", fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={(v) => `${v}%`} domain={[0, 100]} />
                               <Tooltip
                                 contentStyle={{ background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 11.5 }}
-                                formatter={(val: number | string | Array<number | string> | undefined) => [`${val}%`, "Retention rate"]}
+                                labelFormatter={(_label, items) => String(items?.[0]?.payload?.table || _label || "")}
+                                formatter={(val: number | string | Array<number | string> | undefined, _name: string | undefined, item: { payload?: { keptRows?: number; rawRows?: number } } | undefined) => [
+                                  `${val}% (${n(item?.payload?.keptRows ?? 0)} / ${n(item?.payload?.rawRows ?? 0)} rows)`,
+                                  "Retention rate",
+                                ]}
                               />
-                              <Area
-                                type="monotone"
-                                dataKey="retainedPct"
-                                stroke="var(--accent-purple)"
-                                strokeWidth={2.5}
-                                fillOpacity={1}
-                                fill="url(#retentionGrad)"
-                              />
-                            </AreaChart>
+                              <Bar dataKey="retainedPct" isAnimationActive={false} radius={[4, 4, 0, 0]} maxBarSize={28}>
+                                {tableRetentionChartData.map((_, index) => (
+                                  <Cell key={index} fill={regionColors[index % regionColors.length]} />
+                                ))}
+                              </Bar>
+                            </BarChart>
                           </ResponsiveContainer>
                         )}
                       </div>
@@ -1987,6 +2082,61 @@ export default function App() {
         </main>
       </div>
 
+      {/* ── Workspace Access Key Modal ── */}
+      {authModalOpen && (
+        <div className="search-modal-backdrop" role="dialog" aria-modal="true" aria-label="Workspace Access Key" onClick={() => setAuthModalOpen(false)}>
+          <div className="search-modal" style={{ maxWidth: 460, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+            <div className="search-modal-header" style={{ padding: "0 0 10px 0", borderBottom: "1px solid var(--border-subtle)" }}>
+              <Key size={16} />
+              <strong style={{ flex: 1 }}>Workspace Access Key</strong>
+              <button className="icon-button" type="button" onClick={() => setAuthModalOpen(false)} aria-label="Close access key dialog">
+                <X size={15} />
+              </button>
+            </div>
+            <p className="field-hint" style={{ marginTop: 12, marginBottom: 10 }}>
+              Enter the owner <code>ADMIN_API_KEY</code> printed to the server console. It is stored only in <code>sessionStorage</code> for this tab.
+            </p>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveSessionWorkspaceKey(authKeyDraft);
+                setHasWorkspaceKey(Boolean(authKeyDraft.trim()));
+                setAuthModalOpen(false);
+                window.location.reload();
+              }}
+              style={{ display: "grid", gap: 10 }}
+            >
+              <input
+                type="password"
+                className="search-modal-input"
+                style={{ border: "1px solid var(--border-subtle)", borderRadius: 8, padding: "9px 11px", width: "100%" }}
+                placeholder="Paste ADMIN_API_KEY…"
+                value={authKeyDraft}
+                onChange={(e) => setAuthKeyDraft(e.target.value)}
+                autoFocus
+              />
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                {hasWorkspaceKey && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => {
+                      saveSessionWorkspaceKey("");
+                      setAuthKeyDraft("");
+                      setHasWorkspaceKey(false);
+                      setAuthModalOpen(false);
+                    }}
+                  >
+                    Clear key
+                  </Button>
+                )}
+                <Button type="submit" variant="primary">Save &amp; Unlock</Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* ── Search Modal (Ctrl+K) ── */}
       {showSearchModal && (
         <div className="search-modal-backdrop" onClick={() => setShowSearchModal(false)}>
@@ -2039,9 +2189,18 @@ export default function App() {
                       >
                         <FileText size={13} />
                         <span><strong>{f.name}</strong> ({size(f.size)})</span>
-                        <a href={fileUrl(run.run_id, f.name)} download style={{ marginLeft: "auto" }}>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void authorizedDownload(fileUrl(run.run_id, f.name), f.name);
+                          }}
+                          style={{ marginLeft: "auto" }}
+                          aria-label={"Download " + f.name}
+                        >
                           <ArrowDownToLine size={13} />
-                        </a>
+                        </button>
                       </div>
                     ))}
                 </>
@@ -2247,7 +2406,7 @@ function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
               {!response && !busy && <div className="ask-ai-starters"><h3>Start with a dataset question</h3>{starters.length ? starters.map((prompt) => <button key={prompt} type="button" onClick={() => selectStarter(prompt)}>{prompt}<ArrowRight size={13} /></button>) : <p>Dataset columns are still loading. You can enter a question below.</p>}</div>}
               {busy && <div className="ask-ai-loading" role="status"><LoaderCircle size={18} className="spin" /><div><strong>Analyzing the active dataset</strong><span>Computing DuckDB evidence and preparing a cited answer…</span></div><i /><i /><i /></div>}
               {error && <div className="ask-ai-error" role="alert"><AlertCircle size={15} /><span>{error}</span></div>}
-              {response && <article className="ask-ai-answer"><div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}</small></div><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents(runId)}>{response.answer}</ReactMarkdown></div>{citedEvidence.length > 0 && <details className="ask-ai-sources"><summary>Dataset evidence ({citedEvidence.length})</summary>{citedEvidence.map((item) => <div key={item.id}><strong>[{item.id}] {item.label}</strong><pre>{JSON.stringify(item.facts, null, 2)}</pre></div>)}</details>}</article>}
+              {response && <article className="ask-ai-answer"><div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}</small></div><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={safeMarkdownUrl} components={markdownComponents(runId)}>{response.answer}</ReactMarkdown></div>{citedEvidence.length > 0 && <details className="ask-ai-sources"><summary>Dataset evidence ({citedEvidence.length})</summary>{citedEvidence.map((item) => <div key={item.id}><strong>[{item.id}] {item.label}</strong><pre>{JSON.stringify(item.facts, null, 2)}</pre></div>)}</details>}</article>}
             </div>
             <form className="ask-ai-form" onSubmit={submit}>
               <label htmlFor="ask-ai-question">Ask about this dataset</label>
@@ -2313,16 +2472,23 @@ function formatAnalyticValue(value: number, unit = "") {
 
 function formatJoinedKpiDisplay(item: JoinedKpi, currencyCode?: string | null): string {
   const display = String(item.display || "").trim();
-  const financial = /revenue|gmv|sales|amount|payment|price|freight|profit|cost|metric_total|average.*order/i.test(`${item.key} ${item.label} ${item.note || ""}`);
+  const isCountLike = /order.*count|record|row|volume|rate|percent|%|days|score|customers|products|units/i.test(`${item.key} ${item.label}`)
+    && !/average.*order.*value|avg.*order.*value/i.test(`${item.key} ${item.label}`);
+  const financial = !isCountLike && /revenue|gmv|sales|amount|payment|price|freight|profit|cost|metric_total|average.*order/i.test(`${item.key} ${item.label} ${item.note || ""}`);
   if (!financial) return display;
-  const hasCurrency = /^[A-Z]{3}$/i.test(String(currencyCode || "").trim());
-  const numericDisplay = hasCurrency ? display : display
+  const code = String(currencyCode || "").trim().toUpperCase();
+  const hasCurrency = /^[A-Z]{3}$/.test(code);
+  const numericDisplay = display
     .replace(/^(?:R\$|C\$|A\$|MX\$|S\$|[$€£₹¥]|(?:USD|BRL|EUR|GBP|INR|JPY|CAD|AUD|CHF|CNY|MXN|SEK|NZD|ZAR))\s*/i, "")
     .trim();
   if (/[^\d,.+\-\s]/.test(numericDisplay)) return display;
   const value = Number(numericDisplay.replaceAll(",", ""));
   if (!Number.isFinite(value)) return display;
-  return new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
+  const formatted = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
+  if (!hasCurrency) return formatted;
+  const symbol = CURRENCY_SYMBOLS[code] || `${code} `;
+  const spaced = symbol.endsWith(" ") || symbol === "R$" ? (symbol === "R$" ? "R$ " : symbol) : symbol;
+  return value < 0 ? `-${spaced}${formatted.replace(/^-/, "")}` : `${spaced}${formatted}`;
 }
 
 function DashboardChartFrame({ title, subtitle, children, hide }: { title: string; subtitle: string; children?: ReactNode; hide?: boolean }) {
@@ -3138,18 +3304,19 @@ function DashboardEmptyChart({ busy, text }: { busy: boolean; text: string }) {
 
 // ── KPI Card Component ────────────────────────────────────────────────────────
 function KpiCard({
-  label, value, note, accent, donut
+  label, value, note, accent, donut, tooltip
 }: {
   label: string;
   value: string;
   note: string;
   accent: string;
   donut?: number;
+  tooltip?: string;
 }) {
   const safeDonut = donut !== undefined && Number.isFinite(donut) ? Math.max(0, Math.min(1, donut)) : null;
 
   return (
-    <Card className={"kpi-card kpi-accent-" + accent}>
+    <Card className={"kpi-card kpi-accent-" + accent} title={tooltip}>
       <div className="kpi-top">
         <span className="kpi-label">{label}</span>
         {safeDonut !== null && (
@@ -3170,7 +3337,7 @@ function KpiCard({
         )}
       </div>
       <strong className="kpi-value" title={value}>{value}</strong>
-      <small className="kpi-note">{note}</small>
+      <small className="kpi-note" title={tooltip}>{note}</small>
     </Card>
   );
 }
@@ -3511,14 +3678,14 @@ function MasterTablePreview({
           Open full data browser ({preview ? n(preview.total_rows) : 0} rows) <ArrowRight size={11} />
         </button>
         {selectedFile && (
-          <a
-            href={fileUrl(run.run_id, selectedFile)}
-            download
+          <button
+            type="button"
             className="text-button"
             style={{ color: "var(--accent-primary)" }}
+            onClick={() => void authorizedDownload(fileUrl(run.run_id, selectedFile), selectedFile)}
           >
             <ArrowDownToLine size={11} /> Download full CSV
-          </a>
+          </button>
         )}
       </div>
     </div>
@@ -3821,7 +3988,7 @@ function ModelPanel({ run, schema, busy }: { run: Run; schema: Schema | null; bu
                       return (
                         <tr key={`${column.tableName}.${column.name}`}>
                           <td>{prettify(column.tableName)}</td>
-                          <td><strong>{column.name}</strong></td>
+                          <td title={column.name}><strong>{formatColumnHeader(column.name)}</strong></td>
                           <td><code>{column.type || "VARCHAR"}</code></td>
                           <td><span className={"semantic-role-badge role-" + roleName.toLowerCase().replace(/\s+/g, "-")}>{roleName}</span></td>
                           <td>
@@ -3986,15 +4153,15 @@ function Deliverables({
                     <button type="button" className="hero-action-btn hero-action-green" onClick={() => setPreviewFile(htmlDash)}>
                       <Eye size={14} /> Preview Interactive Dashboard
                     </button>
-                    <a
-                      href={fileUrl(run.run_id, htmlDash.name) + "?inline=true"}
-                      target="_blank"
-                      rel="noreferrer"
+                  {htmlDash && exportsAreReady(exportsStatus) && (
+                    <button
+                      type="button"
                       className="hero-action-btn hero-action-outline"
-                      style={{ textDecoration: "none" }}
+                      onClick={() => void authorizedDownload(fileUrl(run.run_id, htmlDash.name) + "?inline=true", htmlDash.name, true)}
                     >
                       <ArrowUpRight size={14} /> Open Fullscreen
-                    </a>
+                    </button>
+                  )}
                   </>
                 )}
                 {pdfRep && (
@@ -4054,13 +4221,23 @@ function Deliverables({
                           <Eye size={13} /><span>Preview</span>
                         </button>
                         {file.extension.toLowerCase() === ".html" && exportsAreReady(exportsStatus) && (
-                          <a href={fileUrl(run.run_id, file.name) + "?inline=true"} target="_blank" rel="noreferrer" className="download-tile-button" aria-label={"Open " + file.name}>
+                          <button
+                            type="button"
+                            className="download-tile-button"
+                            aria-label={"Open " + file.name}
+                            onClick={() => void authorizedDownload(fileUrl(run.run_id, file.name) + "?inline=true", file.name, true)}
+                          >
                             <ArrowUpRight size={13} /><span>Open</span>
-                          </a>
+                          </button>
                         )}
-                        <a href={fileUrl(run.run_id, file.name)} download className="download-tile-button" aria-label={"Download " + file.name}>
+                        <button
+                          type="button"
+                          className="download-tile-button"
+                          aria-label={"Download " + file.name}
+                          onClick={() => void authorizedDownload(fileUrl(run.run_id, file.name), file.name)}
+                        >
                           <ArrowDownToLine size={14} /><span>Download</span>
-                        </a>
+                        </button>
                       </div>
                     </article>
                   );
@@ -4084,6 +4261,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
   const [data, setData] = useState<OutputPreviewData | null>(null);
   const [text, setText] = useState("");
   const [pdfBlobUrl, setPdfBlobUrl] = useState("");
+  const [htmlContent, setHtmlContent] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const isImage = [".png", ".jpg", ".jpeg"].includes(file.extension);
@@ -4093,18 +4271,30 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
   const ready = exportsAreReady(run.exports_status);
 
   useEffect(() => {
-    if (!ready || isImage || isHtml || isBinaryOffice) return;
+    if (!ready || isImage || isBinaryOffice) return;
     let cancelled = false;
     let createdBlobUrl = "";
     setLoading(true);
     setData(null);
     setText("");
     setPdfBlobUrl("");
+    setHtmlContent("");
     setError("");
 
+    const key = readSessionWorkspaceKey();
+    const authInit: RequestInit = key ? { headers: { "X-API-Key": key } } : {};
     const previewable = [".csv", ".xlsx", ".xlsm", ".docx", ".zip"].includes(file.extension);
-    if (isPdf) {
-      fetch(fileUrl(run.run_id, file.name) + "?inline=true")
+    if (isHtml) {
+      fetch(fileUrl(run.run_id, file.name) + "?inline=true", authInit)
+        .then(async (response) => {
+          if (!response.ok) throw new Error("Interactive dashboard preview could not be loaded.");
+          return response.text();
+        })
+        .then((value) => { if (!cancelled) setHtmlContent(value); })
+        .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "HTML preview could not be loaded."); })
+        .finally(() => { if (!cancelled) setLoading(false); });
+    } else if (isPdf) {
+      fetch(fileUrl(run.run_id, file.name) + "?inline=true", authInit)
         .then(async (response) => {
           if (!response.ok) throw new Error("PDF preview could not be loaded.");
           const blob = await response.blob();
@@ -4127,7 +4317,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         .catch((failure) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "Preview could not be loaded."); })
         .finally(() => { if (!cancelled) setLoading(false); });
     } else {
-      fetch(fileUrl(run.run_id, file.name))
+      fetch(fileUrl(run.run_id, file.name), authInit)
         .then(async (response) => {
           if (!response.ok) throw new Error("This output could not be loaded for preview.");
           return response.text();
@@ -4156,13 +4346,19 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
       {!ready ? (
         <p className="loading" role="status">File previews are available after artifact generation completes.</p>
       ) : isHtml ? (
-        <iframe
-          className="pdf-preview"
-          sandbox="allow-scripts"
-          src={fileUrl(run.run_id, file.name) + "?inline=true"}
-          title={"Dashboard preview: " + file.name}
-          style={{ minHeight: 720 }}
-        />
+        loading ? (
+          <p className="loading" role="status"><LoaderCircle className="spin" size={16} />Loading interactive dashboard…</p>
+        ) : error ? (
+          <Notice tone="error" message={error} />
+        ) : (
+          <iframe
+            className="pdf-preview"
+            sandbox="allow-scripts"
+            srcDoc={htmlContent}
+            title={"Dashboard preview: " + file.name}
+            style={{ minHeight: 720 }}
+          />
+        )
       ) : isBinaryOffice ? (
         <p className="loading" role="status">PowerPoint files cannot be previewed in the browser. Use the download button to open the deck.</p>
       ) : isPdf ? (
@@ -4221,7 +4417,7 @@ function OutputPreview({ run, file, onClose }: OutputPreviewProps) {
         </div>
       ) : (
         /\.(md|markdown)$/i.test(file.name)
-          ? <div className="markdown-preview"><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents(run.run_id)}>{data?.text || text || "This file is empty."}</ReactMarkdown></div></div>
+          ? <div className="markdown-preview"><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={safeMarkdownUrl} components={markdownComponents(run.run_id)}>{data?.text || text || "This file is empty."}</ReactMarkdown></div></div>
           : <pre className="text-preview">{data?.text || text || "This file is empty."}</pre>
       )}
     </section>

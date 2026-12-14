@@ -45,3 +45,6 @@ sample_data/
 
 data/
 *.duckdb
+*.sqlite
+*.sqlite3
+*.db

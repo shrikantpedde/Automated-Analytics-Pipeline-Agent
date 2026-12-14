@@ -370,12 +370,12 @@ class OlistPlugin:
         projection = ", ".join(qi(column) for column in analytics_columns)
         con.execute("CREATE OR REPLACE TEMP TABLE _olist_order_analytics AS WITH " + ", ".join(ctes) + f" SELECT {projection} FROM order_analytics")
 
-        # Write reproducible SQL
-        (run_dir / "olist_order_analytics.sql").write_text(
-            "-- Reproducible order-grain mart. Run after registering the cleaned source tables\n"
+        # Write single canonical reproducible SQL
+        (run_dir / "master_join_query.sql").write_text(
+            "-- Canonical reproducible order-grain mart. Run after registering the cleaned source tables\n"
             "-- named below in the same DuckDB session. Child tables are aggregated to one row per\n"
             "-- order before joining, preventing item/payment/review fan-out.\n"
-            "CREATE OR REPLACE VIEW olist_order_analytics AS WITH " + ",\n".join(ctes)
+            "CREATE OR REPLACE VIEW final_analytics_dataset AS WITH " + ",\n".join(ctes)
             + f"\nSELECT {projection} FROM order_analytics;\n",
             encoding="utf-8",
         )
@@ -402,6 +402,7 @@ class OlistPlugin:
             "olist_total_orders": int(row[0] or 0),
             "olist_eligible_orders": int(row[1] or 0),
             "olist_cancelled_orders": cancelled_orders,
+            "olist_positive_gmv_orders": int(row[3] or 0),
             "olist_gross_merchandise_value": total_gmv,
             "olist_average_order_value": total_gmv / int(row[3]) if total_gmv is not None and int(row[3] or 0) else None,
             "olist_average_delivery_days": float(row[4]) if row[4] is not None else None,
@@ -1157,7 +1158,10 @@ class OlistPlugin:
         source_row_count = sum(int(item.get("raw_rows", 0) or 0) for item in (quality or {}).values() if isinstance(item, dict))
         eligibility_payload = {
             "source_rows_ingested": source_row_count,
+            "raw_orders": int(row[0] or 0),
             "eligible_orders_analyzed": int(row[1] or 0),
+            "positive_metric_orders": int(row[3] or 0),
+            "delivered_timestamped_orders": int(row[5] or 0),
             "cancelled_or_unavailable_orders": cancelled_orders,
             "business_rule_quarantined_source_rows": quarantined_rows,
             "quarantined_by_reason": quarantine_reasons,

@@ -206,6 +206,8 @@ class OpenAICompatibleProvider:
             request["max_completion_tokens"] = output_limit
         else:
             request["max_tokens"] = output_limit
+        if "json" in system_prompt.casefold():
+            request["response_format"] = {"type": "json_object"}
         if gpt_oss and self.name in {"groq", "openai-compatible"}:
             from .llm_router import pipeline_reasoning_effort
 
@@ -213,10 +215,18 @@ class OpenAICompatibleProvider:
         try:
             response = self.client.chat.completions.create(**request)
         except Exception as exc:
-            if "reasoning_effort" not in request or not _unsupported_reasoning_effort(exc):
+            msg = str(exc).casefold()
+            retried = False
+            if "reasoning_effort" in request and _unsupported_reasoning_effort(exc):
+                logger.info("Provider does not support optional GPT-OSS reasoning_effort; retrying without it.")
+                request.pop("reasoning_effort", None)
+                retried = True
+            if "response_format" in request and ("response_format" in msg or "json_object" in msg or "json mode" in msg):
+                logger.info("Provider does not support JSON response_format; retrying without it.")
+                request.pop("response_format", None)
+                retried = True
+            if not retried:
                 raise
-            logger.info("Provider does not support optional GPT-OSS reasoning_effort; retrying without it.")
-            request.pop("reasoning_effort", None)
             response = self.client.chat.completions.create(**request)
         return (response.choices[0].message.content or "").strip()
 
@@ -1241,6 +1251,32 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
             ):
                 continue
 
+        # Guard SLA / delivery / review-score numbers strictly against semantically matching
+        # delivery/SLA/review fact keys so coincidental unrelated numbers cannot pass.
+        is_sla_or_review_claim = bool(
+            re.search(r"\b(?:late\s+deliver|delivery\s+sla|sla\s+breach|on[- ]?time\s+(?:deliver|review)|late\s+review|review\s+score|delay(?:ed)?\s+rate)\b", context)
+        )
+        if is_sla_or_review_claim and matching_values:
+            sla_review_ok = False
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    displayed_places = len((match.group("number").split(".", 1) + [""])[1])
+                    displayed_step = Decimal(10) ** -displayed_places
+                    sla_review_ok = any(
+                        claim == val
+                        or (match.group("percent") and val.is_finite() and abs(val) <= _MAX_DECIMAL_QUANTIZE_MAGNITUDE and claim / Decimal(100) == val)
+                        or (allow_rounding and displayed_step > Decimal(0) and (
+                            _safe_quantize_equals(val, claim, displayed_step)
+                            or (match.group("percent") and _safe_quantize_equals(val * Decimal(100), claim, displayed_step))
+                        ))
+                        for val in matching_values
+                    )
+            except InvalidOperation:
+                sla_review_ok = False
+            if not sla_review_ok:
+                return False
+
         # Ask AI's active prompt contains verified aggregates and live SQL cells
         # whose labels can differ from the phrasing in a valid answer. Accept an
         # exact number from that complete harvested context before requiring a
@@ -1821,9 +1857,7 @@ def build_strategic_prompts(facts: dict[str, Any], business_context: str = "") -
 
 
 def _parse_strategic_response(text: str) -> StrategicInsightPayload:
-    candidate = (text or "").strip()
-    if candidate.startswith("```"):
-        candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", candidate, flags=re.IGNORECASE)
+    candidate = _strip_json_fences_and_trailing(str(text or "").strip())
     decoded = json.loads(candidate)
 
     # Standardize map from old field names if present

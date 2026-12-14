@@ -190,7 +190,7 @@ def test_p2_1_multihop_fk_to_pk_and_sparse_refunds_join(tmp_path: Path):
     assert ("orders", "customers") in rel_edges
     assert ("customers", "segments") in rel_edges
     assert ("orders", "refunds") in rel_edges
-    master = pd.read_csv(run_dir / "master_analytics.csv")
+    master = pd.read_csv(run_dir / "final_analytics_dataset.csv")
     assert len(master) == n_orders
     assert "segments_segment_tier" in master.columns
     assert "refunds_refund_amount" in master.columns

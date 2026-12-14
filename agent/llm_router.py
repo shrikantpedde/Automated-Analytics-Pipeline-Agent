@@ -363,6 +363,8 @@ def provider_models(
         "cloudflare": "CLOUDFLARE_MODEL",
         "freellmapi": "FREELLMAPI_MODEL",
     }
+    if provider not in env_names:
+        return ()
     fields_set = getattr(settings, "model_fields_set", set())
     env_preferred = str(env.get(env_names[provider], "") or "").strip()
     model_setting = f"{provider}_model"
@@ -529,6 +531,8 @@ def active_ask_ai_provider_info(
     if first_fallback is not None:
         return first_fallback
     provider = str(getattr(settings, "llm_provider", "groq") or "groq").strip().lower()
+    if provider in {"disabled", "rules", ""}:
+        return {"provider": "disabled", "model": None}
     models = provider_models(provider, settings, environ, discover_nvidia=False)
     return {"provider": provider, "model": models[0] if models else None}
 
@@ -2846,6 +2850,10 @@ async def route_dataset_chat(
                 "unit_hints": facts.get("unit_hints"),
                 "source_columns": facts.get("source_columns"),
                 "primary_metric_column": facts.get("primary_metric_column"),
+                "period_completeness": facts.get("period_completeness"),
+                "prev_period": facts.get("prev_period"),
+                "curr_period": facts.get("curr_period"),
+                "cutoff_periods": facts.get("cutoff_periods"),
             }
             formatted = format_deterministic_analyst_response(
                 question,

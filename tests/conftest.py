@@ -36,6 +36,9 @@ def _clear_provider_environment() -> None:
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
     os.environ["DATAPILOT_DISABLE_DOTENV"] = "1"
     os.environ["FREELLMAPI_ENABLED"] = "0"
+    # Legacy unit/integration API tests call TestClient(api.app) without auth headers;
+    # production defaults ALLOW_LOCAL_NO_AUTH to "false" and auth tests override it to "false".
+    os.environ.setdefault("ALLOW_LOCAL_NO_AUTH", "true")
 
 
 def pytest_configure(config) -> None:

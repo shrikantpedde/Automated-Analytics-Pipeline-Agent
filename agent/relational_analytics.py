@@ -153,11 +153,48 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
     if not files:
         raise FileNotFoundError(f"No generated Parquet data is available at {parquet_path}.")
     reader_sql = "read_parquet([" + ", ".join(_ql(path.as_posix()) for path in files) + "], hive_partitioning = true, union_by_name = true)"
+    run_dir = parquet_path.parent if parquet_path.is_file() else parquet_path
+    registry_path = run_dir / "metrics_registry.json"
+    registry: dict[str, Any] = {}
+    if registry_path.is_file():
+        try:
+            loaded_reg = json.loads(registry_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_reg, dict):
+                registry = loaded_reg
+        except (OSError, ValueError, TypeError):
+            registry = {}
+    wants_unfiltered = bool(re.search(
+        r"\b(?:raw|unfiltered|all\s+statuses|including\s+cancel(?:ed|led)|before\s+exclusions|quarantin(?:e|ed)?)\b",
+        str(question or ""),
+        re.I,
+    ))
     connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     evidence: list[dict[str, Any]] = []
     try:
-        connection.execute(f"CREATE VIEW _qa_fact AS SELECT * FROM {reader_sql}")
-        schema_rows = connection.execute("DESCRIBE SELECT * FROM _qa_fact").fetchall()
+        connection.execute(f"CREATE VIEW _qa_fact_raw AS SELECT * FROM {reader_sql}")
+        raw_schema_rows = connection.execute("DESCRIBE SELECT * FROM _qa_fact_raw").fetchall()
+        raw_col_map = {str(row[0]).casefold(): str(row[0]) for row in raw_schema_rows}
+        canonical_orders = registry.get("canonical_orders") if isinstance(registry.get("canonical_orders"), dict) else {}
+        elig_col_key = str(canonical_orders.get("eligibility_column") or "").strip().casefold()
+        excluded_statuses = [
+            str(s).strip().casefold()
+            for s in (canonical_orders.get("excluded_statuses") or [])
+            if str(s).strip()
+        ]
+        population_scope = "raw_all_rows"
+        applied_excluded: list[str] = []
+        if not wants_unfiltered and elig_col_key and elig_col_key in raw_col_map and excluded_statuses:
+            elig_col_sql = _qi(raw_col_map[elig_col_key])
+            excl_sql = ", ".join(_ql(status) for status in excluded_statuses)
+            connection.execute(
+                f"CREATE VIEW _qa_fact AS SELECT * FROM _qa_fact_raw "
+                f"WHERE COALESCE(NULLIF(LOWER(TRIM(CAST({elig_col_sql} AS VARCHAR))), ''), 'unknown') NOT IN ({excl_sql})"
+            )
+            population_scope = "eligible"
+            applied_excluded = excluded_statuses
+        else:
+            connection.execute("CREATE VIEW _qa_fact AS SELECT * FROM _qa_fact_raw")
+        schema_rows = raw_schema_rows
         columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in schema_rows]
         available_columns = {column["name"] for column in columns}
         row_count = int(connection.execute("SELECT COUNT(*) FROM _qa_fact").fetchone()[0])
@@ -187,7 +224,13 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
             column for column in categorical_candidates
             if 1 < distinct_counts.get(column["name"], _MAX_CATEGORICAL_CARDINALITY + 1) <= _MAX_CATEGORICAL_CARDINALITY
         ]
-        size_facts: dict[str, Any] = {"row_count": row_count, "column_count": len(columns), "parquet_file_count": len(files)}
+        size_facts: dict[str, Any] = {
+            "row_count": row_count,
+            "column_count": len(columns),
+            "parquet_file_count": len(files),
+            "population_scope": population_scope,
+            **({"excluded_statuses": applied_excluded} if applied_excluded else {}),
+        }
         order_field = _field(columns, ("orderid", "orderkey", "orderidentifier"))
         if order_field:
             distinct_orders = connection.execute(
@@ -208,7 +251,13 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
 
         question_folded = question.casefold()
         question_terms = set(re.findall(r"[a-z0-9]+", question_folded))
-        numeric_columns = [column for column in columns if _is_numeric_type(column["type"]) and not _is_identifier(column["name"])]
+        has_canonical_payment_table = (run_dir / "payment_method_breakdown.csv").is_file()
+        numeric_columns = [
+            column for column in columns
+            if _is_numeric_type(column["type"])
+            and not _is_identifier(column["name"])
+            and not (has_canonical_payment_table and re.search(r"payment_value", column["name"], re.I))
+        ]
         priority_terms = ("revenue", "gmv", "sales", "amount", "payment", "price", "total", "profit", "cost", "freight", "quantity", "review", "score")
 
         def score_field(column: dict[str, str]) -> tuple[int, int, str]:

@@ -165,7 +165,7 @@ def test_messy_excel_subtotals_and_footnotes_do_not_double_count(tmp_path):
 
     res = run_pipeline(src, out, use_ai=False)
     run_dir = Path(res["output_dir"])
-    master = pd.read_csv(run_dir / "master_analytics.csv")
+    master = pd.read_csv(run_dir / "final_analytics_dataset.csv")
     # Valid transactions sum to 1000+2000+1500 = 4,500 (Grand Total, Subtotal & footnote excluded!)
     assert float(master["amount"].sum()) == pytest.approx(4500.0, abs=0.01)
     assert len(master) == 3

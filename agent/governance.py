@@ -412,7 +412,7 @@ def apply_governance_outputs(
     *,
     run_id: str,
     input_files: Iterable[Path],
-    master_csv: str = "master_analytics.csv",
+    master_csv: str = "final_analytics_dataset.csv",
 ) -> dict[str, object]:
     """Normalize, PII-mask, version, and assert the canonical business handoff exports."""
     import pyarrow as pa
@@ -423,6 +423,10 @@ def apply_governance_outputs(
     raw_checksums = preserve_raw_baseline(input_files, run_dir)
 
     csv_path = run_dir / master_csv
+    if not csv_path.is_file() and master_csv == "final_analytics_dataset.csv" and (run_dir / "master_analytics.csv").is_file():
+        csv_path = run_dir / "master_analytics.csv"
+    elif not csv_path.is_file() and master_csv == "master_analytics.csv" and (run_dir / "final_analytics_dataset.csv").is_file():
+        csv_path = run_dir / "final_analytics_dataset.csv"
     parquet_path = run_dir / "master_analytics.parquet"
     salt, salt_source = pii_salt(run_id)
     large_threshold_bytes = 15 * 1024 * 1024

@@ -149,6 +149,7 @@ _BLOCKED_SQL_FUNCTIONS = {
     "READ_CSV", "READ_CSV_AUTO", "READ_PARQUET", "PARQUET_SCAN", "READ_JSON",
     "READ_JSON_AUTO", "READ_BLOB", "READ_TEXT", "GLOB", "QUERY", "QUERY_TABLE",
     "SQLITE_SCAN", "POSTGRES_SCAN", "MYSQL_SCAN", "ICEBERG_SCAN", "DELTA_SCAN",
+    "INSTALL", "LOAD", "ATTACH", "DETACH", "PRAGMA", "EXPORT_DATABASE", "IMPORT_DATABASE", "CALL",
     "NEXTVAL", "SETSEED",
 }
 _FUNCTION_FROM_KEYWORDS = {"EXTRACT", "SUBSTRING", "TRIM"}
@@ -1784,6 +1785,178 @@ def _plan_complete_period_ranking(
     }
 
 
+def _plan_recent_complete_period_comparison(
+    question: str,
+    columns: list[dict[str, Any]],
+    compact_context: dict[str, Any] | None,
+    schema: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Compare the latest two complete periods (excluding partial cutoff months) and optional segments."""
+    if not re.search(
+        r"\b(?:mom|month[- ]over[- ]month|most\s+recent\s+complete|last\s+two\s+complete|latest\s+two\s+complete|"
+        r"two\s+most\s+recent\s+(?:complete\s+)?(?:months?|periods?)|drove\s+the\s+.*change)\b",
+        question,
+        re.I,
+    ):
+        return None
+    if re.search(r"\b(?:forecast|forecasting|predict|projection)\b", question, re.I):
+        return None
+    context = compact_context if isinstance(compact_context, dict) else {}
+    registry = context.get("metrics_registry") if isinstance(context.get("metrics_registry"), dict) else {}
+    canonical_revenue = registry.get("canonical_revenue") if isinstance(registry.get("canonical_revenue"), dict) else {}
+    period_registry = registry.get("periods") if isinstance(registry.get("periods"), dict) else {}
+    period_values = period_registry.get("values")
+    if not isinstance(period_values, list):
+        return None
+    complete_periods: list[str] = []
+    cutoff_periods: list[str] = []
+    for item in period_values:
+        if not isinstance(item, dict):
+            continue
+        period = str(item.get("period") or item.get("label") or "").strip()[:7]
+        status = str(item.get("status") or item.get("period_status") or "").casefold()
+        excluded = bool(item.get("excluded_from_growth"))
+        if not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", period):
+            continue
+        if status == "complete" and not excluded:
+            complete_periods.append(period)
+        else:
+            cutoff_periods.append(period)
+    complete_periods = sorted(set(complete_periods))
+    cutoff_periods = list(dict.fromkeys(cutoff_periods))
+    if len(complete_periods) < 2:
+        return None
+    prev_period, curr_period = complete_periods[-2], complete_periods[-1]
+
+    active_columns = [
+        item for item in columns
+        if isinstance(item, dict) and item.get("name")
+        and (not item.get("table") or str(item.get("table")).casefold() == "active_dataset")
+    ]
+    active_names = {str(item["name"]).casefold(): str(item["name"]) for item in active_columns}
+    timestamps = [
+        item for item in (schema.get("timestamps") or [])
+        if str(item.get("name") or "").casefold() in active_names
+        and (not item.get("table") or str(item.get("table")).casefold() == "active_dataset")
+    ]
+
+    def _ev_score(item: dict[str, Any]) -> int:
+        tokens = set(re.findall(r"[a-z0-9]+", str(item.get("name") or "").casefold()))
+        score = 8 if tokens & {"purchase", "transaction", "sale", "event", "activity", "created", "occurred"} else 0
+        score += 3 if tokens & {"order", "invoice", "recorded"} else 0
+        score += 1 if tokens & {"date", "time", "timestamp", "at"} else 0
+        score -= 6 if tokens & {"approval", "approved", "delivery", "delivered", "shipment", "shipped", "estimated", "due", "review", "answer", "updated", "modified"} else 0
+        return score
+
+    timestamps.sort(key=lambda item: (-_ev_score(item), str(item.get("name") or "").casefold()))
+    time_column = str(timestamps[0].get("name") or "") if timestamps else ""
+    metric_column, _msql, _mlabel, _mscore = _pick_metric_spec_with_score(question, _norm_tokens(question.casefold()), schema)
+    reg_col = str(canonical_revenue.get("source_column") or "")
+    if reg_col.casefold() in active_names:
+        metric_column = active_names[reg_col.casefold()]
+    elif metric_column and metric_column.casefold() in active_names:
+        metric_column = active_names[metric_column.casefold()]
+    else:
+        return None
+    if not time_column or time_column.casefold() not in active_names:
+        return None
+    time_column = active_names[time_column.casefold()]
+
+    # Order-status eligibility filter if available
+    canonical_orders = registry.get("canonical_orders") if isinstance(registry.get("canonical_orders"), dict) else {}
+    elig_col = str(canonical_orders.get("eligibility_column") or "").strip().casefold()
+    excl_statuses = [str(s).strip().lower() for s in (canonical_orders.get("excluded_statuses") or []) if str(s).strip()]
+    elig_where = ""
+    if elig_col and elig_col in active_names and excl_statuses:
+        excl_sql = ", ".join(_q_lit(s) for s in excl_statuses)
+        elig_where = (
+            f" AND COALESCE(NULLIF(LOWER(TRIM(CAST({_q_ident(active_names[elig_col])} AS VARCHAR))), ''), 'unknown') "
+            f"NOT IN ({excl_sql})"
+        )
+
+    asks_segment = bool(re.search(r"\b(?:segment|segments|driver|drivers|drove|state|region|category|channel|country|by)\b", question, re.I))
+    dim = _pick_dimension_for_question(question.casefold(), _norm_tokens(question.casefold()), schema, allow_high_card_explicit=True, allow_default_fallback=False) if asks_segment else None
+    if asks_segment and dim is None:
+        # Prefer geographic state/region/country then category/segment dimensions across active_dataset
+        dims_list = [d for d in (schema.get("dimensions") or []) if not d.get("table") or str(d.get("table")).casefold() == "active_dataset"]
+        dim = (
+            next((d for d in dims_list if re.search(r"(?:^|_)(?:state|region|country|province)$", str(d.get("name") or ""), re.I)), None)
+            or next((d for d in dims_list if re.search(r"(?:^|_)(?:category|segment|channel)$", str(d.get("name") or ""), re.I)), None)
+            or (dims_list[0] if dims_list else None)
+        )
+
+    m_sql = f"TRY_CAST({_q_ident(metric_column)} AS DOUBLE)"
+    p_expr = f"strftime(TRY_CAST({_q_ident(time_column)} AS TIMESTAMP), '%Y-%m')"
+    base_cte = (
+        f"WITH base AS ("
+        f" SELECT {p_expr} AS period, {m_sql} AS val"
+        + (f", COALESCE(NULLIF(TRIM(CAST({_q_ident(dim['name'])} AS VARCHAR)), ''), 'Unknown') AS seg" if dim else "")
+        + f" FROM active_dataset WHERE {p_expr} IN ({_q_lit(prev_period)}, {_q_lit(curr_period)}) "
+        + f" AND {m_sql} IS NOT NULL{elig_where}"
+        + ")"
+    )
+    if dim:
+        seg_label = _humanize_sql_header(dim["name"])
+        sql = (
+            f"{base_cte}, totals AS ("
+            f" SELECT COALESCE(SUM(CASE WHEN period = {_q_lit(prev_period)} THEN val ELSE 0 END), 0) AS ov_prev,"
+            f" COALESCE(SUM(CASE WHEN period = {_q_lit(curr_period)} THEN val ELSE 0 END), 0) AS ov_curr FROM base"
+            f"), seg_agg AS ("
+            f" SELECT seg,"
+            f" ROUND(COALESCE(SUM(CASE WHEN period = {_q_lit(prev_period)} THEN val ELSE 0 END), 0), 2) AS prev_val,"
+            f" ROUND(COALESCE(SUM(CASE WHEN period = {_q_lit(curr_period)} THEN val ELSE 0 END), 0), 2) AS curr_val"
+            f" FROM base GROUP BY 1"
+            f") "
+            f"SELECT seg AS \"{seg_label}\", "
+            f"prev_val AS \"{prev_period}\", curr_val AS \"{curr_period}\", "
+            f"ROUND(curr_val - prev_val, 2) AS \"Abs Change\", "
+            f"ROUND(100.0 * (curr_val - prev_val) / NULLIF(ABS(prev_val), 0), 2) AS \"MoM Change (%)\", "
+            f"ROUND((SELECT ov_prev FROM totals), 2) AS \"Overall {prev_period}\", "
+            f"ROUND((SELECT ov_curr FROM totals), 2) AS \"Overall {curr_period}\", "
+            f"ROUND((SELECT ov_curr - ov_prev FROM totals), 2) AS \"Overall Abs Change\", "
+            f"ROUND(100.0 * (SELECT ov_curr - ov_prev FROM totals) / NULLIF(ABS((SELECT ov_prev FROM totals)), 0), 2) AS \"Overall Change (%)\" "
+            f"FROM seg_agg "
+            f"ORDER BY CASE WHEN (SELECT ov_curr - ov_prev FROM totals) < 0 THEN (curr_val - prev_val) ELSE -(curr_val - prev_val) END ASC, ABS(curr_val - prev_val) DESC "
+            f"LIMIT 20"
+        )
+    else:
+        sql = (
+            f"{base_cte}, totals AS ("
+            f" SELECT ROUND(COALESCE(SUM(CASE WHEN period = {_q_lit(prev_period)} THEN val ELSE 0 END), 0), 2) AS prev_val,"
+            f" ROUND(COALESCE(SUM(CASE WHEN period = {_q_lit(curr_period)} THEN val ELSE 0 END), 0), 2) AS curr_val FROM base"
+            f") SELECT {_q_lit(prev_period)} AS \"Prior Complete Month\", {_q_lit(curr_period)} AS \"Latest Complete Month\", "
+            f"prev_val AS \"{prev_period}\", curr_val AS \"{curr_period}\", "
+            f"ROUND(curr_val - prev_val, 2) AS \"Abs Change\", "
+            f"ROUND(100.0 * (curr_val - prev_val) / NULLIF(ABS(prev_val), 0), 2) AS \"MoM Change (%)\" FROM totals"
+        )
+    return {
+        "intent": "recent_complete_period_comparison",
+        "sql": sql,
+        "title": f"Month-over-Month Change ({curr_period} vs {prev_period}, Complete Months)",
+        "metric": metric_column,
+        "dimension": dim["name"] if dim else None,
+        "time_col": time_column,
+        "grain": "month",
+        "top_n": 20 if dim else 1,
+        "unit_hint": schema.get("currency_symbol") or "",
+        "unit_hints": {
+            prev_period: "currency",
+            curr_period: "currency",
+            "Abs Change": "currency",
+            "MoM Change (%)": "percent",
+            f"Overall {prev_period}": "currency",
+            f"Overall {curr_period}": "currency",
+            "Overall Abs Change": "currency",
+            "Overall Change (%)": "percent",
+        },
+        "source_columns": {"metric": metric_column},
+        "primary_metric_column": "Abs Change",
+        "prev_period": prev_period,
+        "curr_period": curr_period,
+        "cutoff_periods": cutoff_periods,
+    }
+
+
 def _plan_olist_payment_method(
     question: str,
     table_schemas: list[dict[str, Any]] | None,
@@ -2116,18 +2289,29 @@ def plan_deterministic_analytical_sql(
         q_lower,
     ))
     explicit_dim_in_stat = bool(re.search(r"\b(?:by|per|across|grouped\s+by)\s+[a-z0-9_]+", q_lower))
+    categorical_driver_request = bool(
+        re.search(r"\b(?:categorical|segment|dimension|group)\b", q_lower)
+        and re.search(r"\b(?:impact|effect|significant|significance|driver|drivers|predictor|predictors|feature|features|anova|kruskal|chi)\b", q_lower)
+    )
     if is_stat_or_driver_question and (
-        not explicit_dim_in_stat
+        categorical_driver_request
+        or not explicit_dim_in_stat
         or re.search(r"\b(?:hypothesis|anova|kruskal|chi[- ]?square|t[- ]?test|p[- ]?value|significan|correlat|pearson|spearman|importance|predictor)\b", q_lower)
     ):
         ht_list = summary_ctx.get("hypothesis_tests") if isinstance(summary_ctx, dict) else None
-        if re.search(r"\b(?:hypothesis|anova|kruskal|chi[- ]?square|t[- ]?test|p[- ]?value|significan)\b", q_lower) and isinstance(ht_list, list) and ht_list:
-            return {
-                "intent": "hypothesis_summary",
-                "artifact_rows": ht_list,
-                "sql": None,
-                "title": "Statistical Hypothesis Tests (FDR-Adjusted)",
-            }
+        if (
+            categorical_driver_request
+            or re.search(r"\b(?:hypothesis|anova|kruskal|chi[- ]?square|t[- ]?test|p[- ]?value|significan)\b", q_lower)
+        ):
+            if isinstance(ht_list, list) and ht_list:
+                return {
+                    "intent": "hypothesis_summary",
+                    "artifact_rows": ht_list,
+                    "sql": None,
+                    "title": "Categorical Statistical Hypothesis Tests (FDR-Adjusted)",
+                }
+            # Allow _persisted_artifact_query_result to read hypothesis_tests.csv directly
+            return None
         fi_block = summary_ctx.get("feature_importance") if isinstance(summary_ctx, dict) else None
         if re.search(r"\b(?:driver|drivers|importance|predictor|predictors|feature)\b", q_lower) and isinstance(fi_block, dict) and fi_block.get("features"):
             return {
@@ -2140,6 +2324,9 @@ def plan_deterministic_analytical_sql(
     repeat_rate_plan = _plan_repeat_customer_rate(q_clean, columns, compact_context)
     if repeat_rate_plan:
         return repeat_rate_plan
+    recent_period_cmp = _plan_recent_complete_period_comparison(q_clean, columns, compact_context, schema)
+    if recent_period_cmp:
+        return recent_period_cmp
     complete_period_plan = _plan_complete_period_ranking(q_clean, columns, compact_context, schema)
     if complete_period_plan:
         return complete_period_plan
@@ -2164,6 +2351,15 @@ def plan_deterministic_analytical_sql(
     multitable_plan = _plan_multitable_category_revenue(q_clean, query_schema)
     if multitable_plan:
         return multitable_plan
+
+    if re.search(r"\b(?:quarantin[a-z]*|exclud[a-z]*|drop(?:ped|s)?|remov(?:ed|e|es)|retain(?:ed|s)?|flag(?:ged)?\s+vs)\b", q_lower) and re.search(
+        r"\b(?:outlier[a-z]*|quarantin[a-z]*|rows?|iqr|flag(?:ged)?|impact)\b", q_lower
+    ):
+        return {
+            "intent": "outlier_quarantine_reconciliation",
+            "sql": None,
+            "title": "Quarantined Exclusions vs Retained Statistical Outlier Flags",
+        }
 
     if re.search(
         r"\b(?:how many|number of|count of)\s+(?:the\s+)?(?:rows?|records?|entries|observations)\b|"
@@ -3277,6 +3473,72 @@ def format_deterministic_analyst_response(
                 net_chg = 100.0 * (float(latest_r[col_idx[val_col]]) - float(scored_rows[0][col_idx[val_col]])) / abs(float(scored_rows[0][col_idx[val_col]]))
                 takeaways.append(f"End-to-end change from {scored_rows[0][0]} to {latest_r[0]} is **{net_chg:+.1f}%**{cite}.")
 
+    elif intent == "recent_complete_period_comparison":
+        prev_p = str(plan.get("prev_period") or "").strip()
+        curr_p = str(plan.get("curr_period") or "").strip()
+        if not prev_p or not curr_p:
+            inferred_periods = [
+                m.group(1) for c in cols
+                if (m := re.fullmatch(r"(?:Overall\s+)?(\d{4}-\d{2})", str(c).strip()))
+            ]
+            uniq_p = list(dict.fromkeys(inferred_periods))
+            if len(uniq_p) >= 2:
+                prev_p, curr_p = uniq_p[-2], uniq_p[-1]
+        cutoffs = [str(c) for c in (plan.get("cutoff_periods") or []) if c]
+        abs_col = col_idx.get("Abs Change")
+        pct_col = col_idx.get("MoM Change (%)")
+        ov_abs_col = col_idx.get("Overall Abs Change")
+        ov_pct_col = col_idx.get("Overall Change (%)")
+        ov_prev_col = col_idx.get(f"Overall {prev_p}")
+        ov_curr_col = col_idx.get(f"Overall {curr_p}")
+        if ov_abs_col is not None and ov_pct_col is not None:
+            ov_abs_val = float(first_row[ov_abs_col] or 0)
+            ov_pct_val = float(first_row[ov_pct_col] or 0)
+            ov_prev_s = _fmt_cell(first_row[ov_prev_col], f"Overall {prev_p}", unit_hint, column_units=unit_hints) if ov_prev_col is not None else ""
+            ov_curr_s = _fmt_cell(first_row[ov_curr_col], f"Overall {curr_p}", unit_hint, column_units=unit_hints) if ov_curr_col is not None else ""
+            ov_abs_s = _fmt_cell(ov_abs_val, "Overall Abs Change", unit_hint, column_units=unit_hints)
+            ov_pct_s = _fmt_cell(ov_pct_val, "Overall Change (%)", "", column_units=unit_hints)
+            headline = f"**Complete-month change ({curr_p} vs {prev_p}): {ov_abs_s} ({ov_pct_s}).**{cite}"
+            takeaways.append(f"Total shifted from **{ov_prev_s}** ({prev_p}) to **{ov_curr_s}** ({curr_p}){cite}.")
+            if abs_col is not None:
+                neg_segs = [r for r in rows if isinstance(r[abs_col], (int, float)) and float(r[abs_col]) < 0]
+                pos_segs = sorted([r for r in rows if isinstance(r[abs_col], (int, float)) and float(r[abs_col]) > 0], key=lambda r: float(r[abs_col]), reverse=True)
+                if ov_abs_val < 0 and neg_segs:
+                    neg_list = ", ".join(f"**{r[0]}** ({_fmt_cell(r[abs_col], 'Abs Change', unit_hint, column_units=unit_hints)})" for r in neg_segs[:3])
+                    off_list = ", ".join(f"**{r[0]}** ({_fmt_cell(r[abs_col], 'Abs Change', unit_hint, column_units=unit_hints)})" for r in pos_segs[:2])
+                    msg = f"Largest net decline drivers: {neg_list}"
+                    if off_list:
+                        msg += f"; partially offset by positive growth in {off_list}"
+                    takeaways.append(msg + f"{cite}.")
+                elif ov_abs_val >= 0 and pos_segs:
+                    pos_list = ", ".join(f"**{r[0]}** ({_fmt_cell(r[abs_col], 'Abs Change', unit_hint, column_units=unit_hints)})" for r in pos_segs[:3])
+                    takeaways.append(f"Largest positive growth drivers: {pos_list}{cite}.")
+        elif abs_col is not None and pct_col is not None:
+            abs_val = float(first_row[abs_col] or 0)
+            pct_val = float(first_row[pct_col] or 0)
+            abs_s = _fmt_cell(abs_val, "Abs Change", unit_hint, column_units=unit_hints)
+            pct_s = _fmt_cell(pct_val, "MoM Change (%)", "", column_units=unit_hints)
+            headline = f"**Complete-month change ({curr_p} vs {prev_p}): {abs_s} ({pct_s}).**{cite}"
+        if cutoffs:
+            takeaways.append(f"Excluded incomplete/partial cutoff months: {', '.join(cutoffs[:4])}{cite}.")
+
+    elif intent == "hypothesis_summary":
+        sig_col = col_idx.get("Significant") or col_idx.get("significant")
+        eff_col = col_idx.get("Effect Size") or col_idx.get("effect_size")
+        p_col = col_idx.get("P Value Adjusted") or col_idx.get("p_value_adjusted") or col_idx.get("P Value")
+        top_row = rows[0] if rows else []
+        if top_row:
+            eff_txt = f" (effect size {top_row[eff_col]})" if eff_col is not None and top_row[eff_col] is not None else ""
+            p_txt = f", adjusted p = {top_row[p_col]}" if p_col is not None and top_row[p_col] is not None else ""
+            headline = f"**Strongest statistically significant categorical impact: `{top_row[0]}`{eff_txt}{p_txt}.**{cite}"
+            sig_names = [str(r[0]) for r in rows if sig_col is None or str(r[sig_col]).lower() in {"true", "yes", "1"}]
+            if sig_names:
+                takeaways.append(f"Significant categorical dimensions (FDR-adjusted): {', '.join(f'`{s}`' for s in sig_names[:5])}{cite}.")
+
+    elif intent == "outlier_quarantine_reconciliation":
+        headline = f"**Population scope, quarantined exclusions, and retained statistical IQR outlier flags are tracked separately.**{cite}"
+        add_verified_result_summary()
+
     elif intent == "complete_period_ranking":
         period_col = next((c for c in cols if c.casefold() in {"year month", "period", "month"}), cols[0])
         value_col = _humanize_sql_header(str(plan.get("primary_metric_column") or "Total Revenue"))
@@ -3430,7 +3692,7 @@ def format_deterministic_analyst_response(
 
     sections = [headline, "", headers, sep, *body_lines]
     if takeaways:
-        sections.extend(["", "**Key Takeaways:**", *[f"- {t}" for t in takeaways[:2]]])
+        sections.extend(["", "**Key Takeaways:**", *[f"- {t}" for t in takeaways[:3]]])
     return "\n".join(sections)
 
 
@@ -3672,6 +3934,9 @@ def _compact_payload(payload: dict[str, Any]) -> str:
         "Persisted canonical metrics registry",
         "Population scope and cleaning vs outlier retention",
         "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified delivery status vs review score comparison",
+        "Categorical statistical hypothesis tests (ANOVA / Kruskal-Wallis)",
+        "Verified product category revenue and units sold",
         "Verified monthly revenue with complete-period peak and cutoff flags",
         "Monthly revenue time-series with peak and trough periods",
         "Deterministic time-series forecast and projections",
@@ -4076,7 +4341,7 @@ def build_pipeline_audit_evidence(
 
     # 5. Payment breakdown & category performance
     top_payments: list[str] = []
-    payment_numeric_facts: dict[str, float] = {}   # e.g. {"credit_card": 12542084.0}
+    payment_numeric_facts: dict[str, float] = {}   # e.g. eligible credit_card breakdown from payment_method_breakdown.csv
     payment_method_rows: list[dict[str, Any]] = []
     if dir_path and (dir_path / "payment_method_breakdown.csv").exists():
         try:
@@ -4333,6 +4598,43 @@ def build_pipeline_audit_evidence(
             }
         })
 
+    # Audit item 7: Categorical hypothesis test table (ANOVA / Kruskal-Wallis) for driver significance routing
+    if dir_path and (dir_path / "hypothesis_tests.csv").is_file():
+        try:
+            with (dir_path / "hypothesis_tests.csv").open("r", encoding="utf-8-sig", newline="") as hf:
+                ht_rows = list(csv.DictReader(hf))
+            if ht_rows:
+                parsed_ht = []
+                for r in ht_rows:
+                    dim_n = str(r.get("dimension") or r.get("driver") or "").strip()
+                    if not dim_n:
+                        continue
+                    try:
+                        p_adj = float(r.get("p_value_adjusted") or r.get("p_value") or 1.0)
+                    except (TypeError, ValueError):
+                        p_adj = 1.0
+                    try:
+                        eff = float(r.get("effect_size") or 0.0)
+                    except (TypeError, ValueError):
+                        eff = 0.0
+                    sig_flag = str(r.get("significant") or "").strip().casefold() in {"true", "1", "yes"}
+                    parsed_ht.append({
+                        "dimension": dim_n,
+                        "test": str(r.get("test") or "").strip(),
+                        "p_value_adjusted": round(p_adj, 6),
+                        "effect_size": round(eff, 4),
+                        "significant": sig_flag,
+                        "groups": r.get("groups"),
+                    })
+                parsed_ht.sort(key=lambda item: (0 if item["significant"] else 1, -item["effect_size"], item["p_value_adjusted"]))
+                if parsed_ht:
+                    evidence_items.append({
+                        "label": "Categorical statistical hypothesis tests (ANOVA / Kruskal-Wallis)",
+                        "facts": {"categorical_hypothesis_tests": parsed_ht[:10]},
+                    })
+        except (OSError, csv.Error, UnicodeError):
+            pass
+
     return evidence_items
 
 
@@ -4362,14 +4664,20 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         "Canonical full-population observation window and period growth",
         "Verified monthly revenue with complete-period peak and cutoff flags",
         "Verified product category revenue and units sold",
+        "Verified delivery status vs review score comparison",
+        "Categorical statistical hypothesis tests (ANOVA / Kruskal-Wallis)",
         "RFM customer segmentation summary",
         "Metric verification and reportability",
         "Cohort and RFM analysis",
     }
+
     high_priority_summary = {
         "Persisted canonical metrics registry",
         "Population scope and cleaning vs outlier retention",
         "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified delivery status vs review score comparison",
+        "Categorical statistical hypothesis tests (ANOVA / Kruskal-Wallis)",
+        "Verified product category revenue and units sold",
         "Verified monthly revenue with complete-period peak and cutoff flags",
         "Monthly revenue time-series with peak and trough periods",
         "Deterministic time-series forecast and projections",

@@ -218,13 +218,13 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
 
         # 3. Build Senior Analyst Deliverables Package
         perf_logger.start_step("analyst_package")
-        # Copy cleaned file to run_dir as master_analytics.csv for the analyst package
+        # Copy cleaned file to run_dir as final_analytics_dataset.csv for the analyst package
         import shutil
-        master_csv = run_dir / "master_analytics.csv"
+        master_csv = run_dir / "final_analytics_dataset.csv"
         shutil.copy2(cleaned_path, master_csv)
         try:
             from .governance import apply_governance_outputs
-            apply_governance_outputs(run_dir, run_id=stamp, input_files=[src], master_csv="master_analytics.csv")
+            apply_governance_outputs(run_dir, run_id=stamp, input_files=[src], master_csv="final_analytics_dataset.csv")
         except Exception as exc:
             _json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
             raise RuntimeError(f"Governance/PII masking failed; refusing to publish unmasked exports: {exc}") from exc
@@ -275,7 +275,7 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
             quality=quality_dict,
             profiles=profiles_dict,
             fact_table="orders",
-            analysis_csv="master_analytics.csv",
+            analysis_csv="final_analytics_dataset.csv",
             outlier_summary=outlier_summary,
             date_validation=date_validation,
             schema_validation=schema_validation,

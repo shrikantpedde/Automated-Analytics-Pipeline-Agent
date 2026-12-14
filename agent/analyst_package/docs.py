@@ -542,7 +542,7 @@ def _q(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def analysis_sql(ctx: PackageContext, csv_name: str = "master_analytics.csv") -> str:
+def analysis_sql(ctx: PackageContext, csv_name: str = "final_analytics_dataset.csv") -> str:
     a, f = ctx.analysis, ctx.analysis.fields
     # Scan the complete header/domain before fixing column types. A short prefix can
     # make numeric-looking identifiers fail later when an alphanumeric ID appears.
@@ -1099,7 +1099,7 @@ DESCRIPTIONS = [
     ("chart_distribution.png", "Charts", "Distribution chart."),
     ("chart_correlation.png", "Charts", "Correlation heat-map."),
     ("chart_data_quality.png", "Charts", "Data-quality before/after."),
-    ("master_analytics.csv", "Data", "Cleaned, joined analysis table (also .parquet)."),
+    ("final_analytics_dataset.csv", "Data", "Cleaned, joined canonical master analysis table."),
 ]
 
 

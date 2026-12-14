@@ -123,21 +123,25 @@ def write_json(path: Path, data: Any) -> None:
 
 
 def _materialize_master_analytics_csv(run_dir: Path) -> Path:
-    """Ensure analyst-package consumers can read the canonical master CSV."""
-    target = run_dir / "master_analytics.csv"
+    """Ensure analyst-package consumers can read the canonical master CSV (final_analytics_dataset.csv)."""
+    target = run_dir / "final_analytics_dataset.csv"
     if target.is_file() and target.stat().st_size:
         return target
 
     work_run_dir = run_dir.parent.parent / "work" / run_dir.name
     candidates = [
-        directory / f"master_analytics{suffix}"
+        directory / name
         for directory in (run_dir, work_run_dir)
-        for suffix in (".parquet", ".csv")
+        for name in (
+            "final_analytics_dataset.csv",
+            "master_analytics.csv",
+            "master_analytics.parquet",
+        )
     ]
     source = next((path for path in candidates if path.is_file() and path.stat().st_size), None)
     if source is None:
         raise FileNotFoundError(
-            f"master_analytics.csv, master_analytics.parquet, or a work/{run_dir.name} master was not found"
+            f"final_analytics_dataset.csv, master_analytics.parquet, or a work/{run_dir.name} master was not found"
         )
 
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -154,7 +158,7 @@ def _materialize_master_analytics_csv(run_dir: Path) -> Path:
             connection.close()
 
     if not target.is_file() or target.stat().st_size == 0:
-        raise OSError(f"Could not materialize a non-empty master_analytics.csv in {run_dir}")
+        raise OSError(f"Could not materialize a non-empty final_analytics_dataset.csv in {run_dir}")
     return target
 
 
@@ -556,7 +560,7 @@ def _generic_joined_dataset(
         logging.getLogger(__name__).warning("Dataset KPI cards could not be built.", exc_info=True)
 
     return ({
-        "file": "master_analytics.csv",
+        "file": "final_analytics_dataset.csv",
         "row_count": row_count,
         "grain": f"Fact-table grain: {fact_name}",
         "kpi_cards": cards[:10],
@@ -663,7 +667,8 @@ def analyze_joined_business_metrics(
             kpis["joined_metric_column"] = metric_name
             kpis["joined_metric_agg"] = str(preferred_agg or "sum").casefold()
             if total is not None:
-                findings.append(f"{metric_name.replace('_', ' ').title()} {agg_verb} {_display_number(total, 2)} across {int(row[1] or 0):,} non-null final-join rows.")
+                from .analyst_package.engine import label as _humanize_label
+                findings.append(f"{_humanize_label(metric_name)} {agg_verb} {_display_number(total, 2)} across {int(row[1] or 0):,} non-null final-join rows.")
 
     if revenue and (profit or cost):
         revenue_col = qi(str(revenue["name"]))
@@ -721,7 +726,8 @@ def analyze_joined_business_metrics(
                     kpis["yoy_growth_pct"] = growth
                     kpis["yoy_latest_year"] = latest_year
                     kpis["yoy_prior_year"] = prior_year
-                    label = revenue['name'].replace('_', ' ').title()
+                    from .analyst_package.engine import label as _humanize_label
+                    label = _humanize_label(str(revenue['name']))
                     if lfl and lfl.get("status") == "ok" and lfl["basis"] == "like_for_like":
                         kpis["yoy_basis"], kpis["yoy_months"] = "like_for_like", lfl["months_label"]
                         why = f"{latest_year} data ends {lfl['latest_data_ends']}" + (f"; the partial month {lfl['dropped_partial_month']} is excluded" if lfl.get("dropped_partial_month") else "")
@@ -735,6 +741,7 @@ def analyze_joined_business_metrics(
         try:
             values = con.execute(
                 f"SELECT EXTRACT(MONTH FROM {date_expr})::INTEGER AS month, "
+                f"COUNT(DISTINCT EXTRACT(YEAR FROM {date_expr}))::INTEGER AS year_count, "
                 f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
                 f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1"
@@ -743,10 +750,42 @@ def analyze_joined_business_metrics(
             values = []
             warnings.append(f"Skipped monthly seasonality: {exc}")
         if values:
-            chart_data["seasonality"] = [{"month": int(m), "value": json_safe(v)} for m, v in values]
-            peak_month, peak_value = max(values, key=lambda item: float(item[1] or 0))
-            kpis["seasonality_peak_month"] = int(peak_month)
-            findings.append(f"The strongest month-of-year total is month {int(peak_month)} at {_display_number(peak_value, 2)}; this groups all observed years by calendar month.")
+            import calendar as _calendar
+
+            normalized_values = [
+                (
+                    int(m),
+                    int(yc or 1),
+                    float(v or 0),
+                    float(v or 0) / max(1, int(yc or 1)),
+                )
+                for m, yc, v in values
+            ]
+            max_years = max(item[1] for item in normalized_values)
+            chart_data["seasonality"] = [
+                {
+                    "month": m,
+                    "month_name": _calendar.month_name[m] if 1 <= m <= 12 else f"Month {m}",
+                    "years_observed": yc,
+                    "value": json_safe(avg_v if max_years > 1 else tot_v),
+                    "total_value": json_safe(tot_v),
+                }
+                for m, yc, tot_v, avg_v in normalized_values
+            ]
+            peak_m, peak_yc, peak_tot, peak_avg = max(
+                normalized_values,
+                key=lambda item: item[3] if max_years > 1 else item[2],
+            )
+            peak_name = _calendar.month_name[peak_m] if 1 <= peak_m <= 12 else f"Month {peak_m}"
+            kpis["seasonality_peak_month"] = int(peak_m)
+            if max_years > 1:
+                findings.append(
+                    f"Across multi-year calendar months normalized by years observed, {peak_name} averages the highest {metric_label_or_default if 'metric_label_or_default' in locals() else 'monthly'} total at {_display_number(peak_avg, 2)}/year ({_display_number(peak_tot, 2)} cumulative across {peak_yc} observed year(s))."
+                )
+            else:
+                findings.append(
+                    f"The strongest month-of-year total is {peak_name} at {_display_number(peak_tot, 2)} across the observed period."
+                )
 
         try:
             series = con.execute(
@@ -841,7 +880,8 @@ def analyze_joined_business_metrics(
         if rows and int(rows[1] or 0) >= 2:
             if rows[0] is not None and math.isfinite(float(rows[0])):
                 kpis["regional_variance_pct"] = float(rows[0])
-            findings.append(f"Regional {revenue['name']} ranges from {rows[4]} ({_display_number(rows[5], 2)}) to {rows[2]} ({_display_number(rows[3], 2)}); relative max-to-min spread is {_display_number(rows[0] * 100, 1) if rows[0] is not None else 'not defined'}% of the mean regional total.")
+            from .analyst_package.engine import label as _humanize_label
+            findings.append(f"Regional {_humanize_label(str(revenue['name']))} ranges from {rows[4]} ({_display_number(rows[5], 2)}) to {rows[2]} ({_display_number(rows[3], 2)}); relative max-to-min spread is {_display_number(rows[0] * 100, 1) if rows[0] is not None else 'not defined'}% of the mean regional total.")
             region_rows = con.execute(
                 f"SELECT CAST({region_col} AS VARCHAR) AS region, SUM(CAST({metric_col} AS DOUBLE)) AS metric_total "
                 f"FROM {qi(table)} WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL "
@@ -5636,22 +5676,36 @@ def run_pipeline(
         # ──────────────────────────────────────────────────────────────────────────────
         # MASTER ANALYTICS EXPORT & SQL DOCUMENTATION
         # ──────────────────────────────────────────────────────────────────────────────
-        # Export master analytics
+        # Export ONE canonical master CSV (final_analytics_dataset.csv) and internal Parquet
         master_path = run_dir / "master_analytics"
-        # Export the final relation by its exposed schema.
+        canonical_csv_path = run_dir / "final_analytics_dataset"
         actual_columns = [
             col["name"] for col in columns_for(con, analysis_table)
             if not is_internal_column(str(col["name"]))
         ]
-        # Governance rewrites the canonical Parquet export after PII masking, so keep
-        # it as one file rather than a Hive-partitioned directory at the same path.
-        export_table(con, analysis_table, actual_columns, master_path, format="csv")
+        # Internal Parquet powers read-only DuckDB/Hive Ask AI queries without duplicating huge CSVs.
+        export_table(con, analysis_table, actual_columns, master_path, format="parquet")
+        domain_built_final = bool(
+            domain_plugin
+            and domain_plugin.domain_id == "olist"
+            and domain_analysis.get("detected")
+            and canonical_csv_path.with_suffix(".csv").is_file()
+        )
+        if not domain_built_final:
+            export_table(con, analysis_table, actual_columns, canonical_csv_path, format="csv")
+        # Remove legacy duplicate master_analytics.csv if present so only final_analytics_dataset.csv exists.
+        legacy_master_csv = run_dir / "master_analytics.csv"
+        if legacy_master_csv.is_file():
+            try:
+                legacy_master_csv.unlink()
+            except OSError:
+                pass
         try:
             apply_governance_outputs(
                 run_dir,
                 run_id=run_name,
                 input_files=files,
-                master_csv="master_analytics.csv",
+                master_csv="final_analytics_dataset.csv",
             )
         except Exception as exc:
             write_json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
@@ -5673,57 +5727,59 @@ def run_pipeline(
         write_json(run_dir / "relational_analysis.json", relational_analysis)
 
         # SQL is documented so projections, grain, key checks, and joins are reviewable.
-        sql_lines = ["-- Load each cleaned source CSV as a named view using explicit projections."]
-        for name in clean_tables:
-            source_columns = [
-                column["name"] for column in profiles[name]["columns"]
-                if not is_internal_column(str(column["name"]))
-            ]
-            projection = ", ".join('"' + column.replace('"', '""') + '"' for column in source_columns)
-            source_file = "master_analytics.csv" if is_single_table else f"cleaned_{name}.csv"
-            sql_lines.extend([
-                f"-- Source view for cleaned table {name}; explicit schema column list.",
-                f"CREATE OR REPLACE VIEW {qi(name)} AS "
-                f"SELECT {projection} FROM read_csv_auto("
-                f"{ql(source_file)}, header=true, sample_size=-1);",
-                "",
-            ])
-        sql_lines.extend([
-            "-- DuckDB uses hash joins; ART indexes do not accelerate joins/aggregations.",
-            "-- Keep projections narrow and inspect actual plans with EXPLAIN ANALYZE.",
-            "-- The fact CTE preserves the fact grain; each joined dimension contributes at most 12 non-key, non-sensitive columns.",
-            "CREATE OR REPLACE VIEW master_analytics AS",
-        ])
-        if is_single_table:
-            # Single-table mode: simple SELECT from the cleaned table
-            single_table_name = next(iter(clean_tables))
-            sql_lines.append(f"SELECT {', '.join(master_select)} FROM {qi(single_table_name)};")
-        else:
-            # Multi-table mode: fact CTE with LEFT JOINs
-            sql_lines.extend([
-                f"WITH fact_base AS (SELECT {fact_projection} FROM {qi(fact_name)})",
-                f"SELECT {', '.join(master_select)}",
-                "FROM fact_base f",
-            ])
-            for join, relationship in zip(join_sql, applied_relationships):
+        # When the domain plugin already wrote canonical order-grain master_join_query.sql, preserve it.
+        if not (domain_built_final and (run_dir / "master_join_query.sql").is_file()):
+            sql_lines = ["-- Load each cleaned source CSV as a named view using explicit projections."]
+            for name in clean_tables:
+                source_columns = [
+                    column["name"] for column in profiles[name]["columns"]
+                    if not is_internal_column(str(column["name"]))
+                ]
+                projection = ", ".join('"' + column.replace('"', '""') + '"' for column in source_columns)
+                source_file = "final_analytics_dataset.csv" if is_single_table else f"cleaned_{name}.csv"
                 sql_lines.extend([
-                    f"-- {relationship['cardinality']} relationship: "
-                    f"{relationship['fromTable']}.{relationship['fromColumn']} -> "
-                    f"{relationship['toTable']}.{relationship['toColumn']}; "
-                    f"FK value coverage={relationship['fkValueCoverage']:.1%}. "
-                    "LEFT JOIN preserves unmatched fact rows.",
-                    join,
+                    f"-- Source view for cleaned table {name}; explicit schema column list.",
+                    f"CREATE OR REPLACE VIEW {qi(name)} AS "
+                    f"SELECT {projection} FROM read_csv_auto("
+                    f"{ql(source_file)}, header=true, sample_size=-1);",
+                    "",
                 ])
-            sql_lines[-1] += ";"
-            diagnostic_projection = ", ".join('"' + name.replace(chr(34), chr(34)*2) + '"' for name in fact_columns[:8])
-            sql_lines.append(
-                "-- To inspect its plan in DuckDB, run: EXPLAIN ANALYZE SELECT "
-                f"{diagnostic_projection} FROM master_analytics;"
+            sql_lines.extend([
+                "-- DuckDB uses hash joins; ART indexes do not accelerate joins/aggregations.",
+                "-- Keep projections narrow and inspect actual plans with EXPLAIN ANALYZE.",
+                "-- The fact CTE preserves the fact grain; each joined dimension contributes at most 12 non-key, non-sensitive columns.",
+                "CREATE OR REPLACE VIEW final_analytics_dataset AS",
+            ])
+            if is_single_table:
+                # Single-table mode: simple SELECT from the cleaned table
+                single_table_name = next(iter(clean_tables))
+                sql_lines.append(f"SELECT {', '.join(master_select)} FROM {qi(single_table_name)};")
+            else:
+                # Multi-table mode: fact CTE with LEFT JOINs
+                sql_lines.extend([
+                    f"WITH fact_base AS (SELECT {fact_projection} FROM {qi(fact_name)})",
+                    f"SELECT {', '.join(master_select)}",
+                    "FROM fact_base f",
+                ])
+                for join, relationship in zip(join_sql, applied_relationships):
+                    sql_lines.extend([
+                        f"-- {relationship['cardinality']} relationship: "
+                        f"{relationship['fromTable']}.{relationship['fromColumn']} -> "
+                        f"{relationship['toTable']}.{relationship['toColumn']}; "
+                        f"FK value coverage={relationship['fkValueCoverage']:.1%}. "
+                        "LEFT JOIN preserves unmatched fact rows.",
+                        join,
+                    ])
+                sql_lines[-1] += ";"
+                diagnostic_projection = ", ".join('"' + name.replace(chr(34), chr(34)*2) + '"' for name in fact_columns[:8])
+                sql_lines.append(
+                    "-- To inspect its plan in DuckDB, run: EXPLAIN ANALYZE SELECT "
+                    f"{diagnostic_projection} FROM final_analytics_dataset;"
+                )
+            (run_dir / "master_join_query.sql").write_text(
+                "\n".join(sql_lines) + "\n",
+                encoding="utf-8",
             )
-        (run_dir / "master_join_query.sql").write_text(
-            "\n".join(sql_lines) + "\n",
-            encoding="utf-8",
-        )
 
         # Detect same-named columns whose inferred types disagree.
         type_map: dict[str, dict[str, list[str]]] = {}
@@ -5814,6 +5870,13 @@ def run_pipeline(
                             "metric_impact": impact_map,
                         }
                         if tbl_name in quality and isinstance(quality[tbl_name], dict):
+                            raw_tbl_rows = int(quality[tbl_name].get("raw_rows") or 0)
+                            clean_tbl_rows = int(quality[tbl_name].get("cleaned_rows") or 0)
+                            elig_tbl_rows = max(0, clean_tbl_rows - tbl_total)
+                            quality[tbl_name]["ingestion_retention"] = clean_tbl_rows / max(raw_tbl_rows, 1)
+                            quality[tbl_name]["eligible_rows"] = elig_tbl_rows
+                            quality[tbl_name]["analytical_retention"] = elig_tbl_rows / max(raw_tbl_rows, 1)
+                            quality[tbl_name]["retention"] = quality[tbl_name]["analytical_retention"]
                             quality[tbl_name]["business_rule_quarantined"] = tbl_total
                             quality[tbl_name]["business_rule_quarantine_rules"] = rules_list
                             quality[tbl_name]["business_rule_metric_impact"] = impact_map
@@ -6400,7 +6463,7 @@ def run_pipeline(
                         column for column in profiles[name]["columns"]
                         if not is_internal_column(str(column["name"]))
                     ],
-                    "cleanedFile": "master_analytics.csv" if is_single_table else f"cleaned_{name}.csv",
+                    "cleanedFile": "final_analytics_dataset.csv" if is_single_table else f"cleaned_{name}.csv",
                 }
                 for name in profiles
             ],
@@ -6410,7 +6473,7 @@ def run_pipeline(
             "design": schema_design,
             "powerQueryParameters": {
                 "FolderPath": "directory containing canonical analysis CSVs",
-                "FileName": "master_analytics.csv" if is_single_table else "cleaned_<table>.csv",
+                "FileName": "final_analytics_dataset.csv" if is_single_table else "cleaned_<table>.csv",
             },
         }
         # final_analytics_dataset is an aggregate wide reporting view, excluded from the relational model.
@@ -6434,7 +6497,7 @@ def run_pipeline(
             column for column in columns_for(con, analysis_table)
             if str(column.get("name")) in set(actual_columns)
         ]
-        power_query_schemas.append(("master_analytics.csv", master_schema))
+        power_query_schemas.append(("final_analytics_dataset.csv", master_schema))
         if not is_single_table:
             for source_name, source_table in clean_tables.items():
                 source_schema = [
@@ -6473,7 +6536,7 @@ def run_pipeline(
             "# Power Query refresh parameters", "",
             "1. In Power BI Desktop, create Text parameters named `FolderPath` and `FileName`.",
             "2. Set `FolderPath` to the run-output directory (include the trailing slash).",
-            f"3. Set `FileName` to `{ 'master_analytics.csv' if is_single_table else 'cleaned_<table>.csv' }` for this run.",
+            f"3. Set `FileName` to `{ 'final_analytics_dataset.csv' if is_single_table else 'cleaned_<table>.csv' }` for this run.",
             "4. Open Advanced Editor and paste `power_query_parameters.m`; refresh by changing the parameters.",
             "5. Import tables at their documented grain; create only the validated relationships listed in `model_schema.json`.",
             "No machine-specific path is embedded in the generated M template.",
@@ -6525,7 +6588,7 @@ def run_pipeline(
                 quality=quality,
                 profiles=profiles,
                 fact_table=fact_name,
-                analysis_csv="master_analytics.csv",
+                analysis_csv="final_analytics_dataset.csv",
                 applied_relationships=applied_relationships or model_relationships,
                 outlier_summary=outlier_summary,
                 date_validation=date_validation,
@@ -6811,9 +6874,9 @@ def run_pipeline(
                 if {"order_status", "gmv"}.issubset(mart_columns):
                     add_dax_measure(
                         "Olist Eligible Orders",
-                        "Counts orders after excluding canceled, cancelled, and unavailable statuses.",
+                        "Counts orders after excluding canceled and unavailable statuses.",
                         f"Olist Eligible Orders = CALCULATE([Olist Orders], {mart_ref}[order_status] <> \"canceled\" && {mart_ref}[order_status] <> \"cancelled\" && {mart_ref}[order_status] <> \"unavailable\")",
-                        ["CALCULATE applies the three status filters to the existing report context.", "The base measure counts distinct order IDs."],
+                        ["CALCULATE applies the status exclusion filter to the existing report context.", "The base measure counts distinct order IDs."],
                     )
                 if "gmv" in mart_columns and {"order_status", "order_id"}.issubset(mart_columns):
                     add_dax_measure(
@@ -7483,7 +7546,8 @@ def run_pipeline(
                 from .analyst_package import deck as _fallback_deck
 
                 # Re-attempt package build once cleanly if package had failed or skipped completely
-                if analyst_package_status.get("status") in {"failed", "skipped"} and (run_dir / "master_analytics.csv").is_file():
+                resolved_master_csv = "final_analytics_dataset.csv" if (run_dir / "final_analytics_dataset.csv").is_file() else "master_analytics.csv"
+                if analyst_package_status.get("status") in {"failed", "skipped"} and (run_dir / resolved_master_csv).is_file():
                     analyst_package_status = _fallback_pkg(
                         run_dir,
                         run_id=run_name,
@@ -7491,7 +7555,7 @@ def run_pipeline(
                         quality=quality,
                         profiles=profiles,
                         fact_table=fact_name,
-                        analysis_csv="master_analytics.csv",
+                        analysis_csv=resolved_master_csv,
                         applied_relationships=applied_relationships or model_relationships,
                         outlier_summary=outlier_summary,
                         date_validation=date_validation,

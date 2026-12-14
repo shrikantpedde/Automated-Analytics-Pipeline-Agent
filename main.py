@@ -111,7 +111,7 @@ def _build_analyst_package_from_legacy_run(input_dir: Path, out: Path, result: A
 
     fact_root = out / "parquet" / "hive" / "fact_order_items"
     parquet_glob = str(fact_root / "**" / "*.parquet").replace("\\", "/").replace("'", "''")
-    master_path = out / "master_analytics.csv"
+    master_path = out / "final_analytics_dataset.csv"
     master_sql_path = str(master_path).replace("\\", "/").replace("'", "''")
 
     # First, discover the schema dynamically

@@ -1053,19 +1053,53 @@ def _check_visuals_tables(run_dir: Path) -> list[str]:
             issues.append(f"Missing required chart: {chart}")
         elif chart_path.stat().st_size == 0:
             issues.append(f"Empty chart file: {chart}")
-        else:
-            # Try to verify it's a valid image
-            try:
-                from PIL import Image
-                with Image.open(chart_path) as img:
-                    img.verify()
-            except Exception:
-                issues.append(f"Invalid/corrupt chart: {chart}")
 
     # Check segment charts exist
     segment_charts = list(run_dir.glob("chart_segment_*.png"))
     if not segment_charts:
         issues.append("No segment charts found (chart_segment_*.png)")
+
+    # Verify every expected/generated PNG chart has valid non-zero image dimensions
+    all_pngs = sorted({*(run_dir / name for name in required_charts), *run_dir.glob("*.png")})
+    for chart_path in all_pngs:
+        if not chart_path.is_file():
+            continue
+        if chart_path.stat().st_size == 0:
+            issues.append(f"Empty chart file: {chart_path.name}")
+            continue
+        try:
+            from PIL import Image
+            with Image.open(chart_path) as img:
+                width, height = img.size
+                img.verify()
+            if width <= 0 or height <= 0:
+                issues.append(f"Zero-dimension chart image: {chart_path.name} ({width}x{height})")
+        except Exception:
+            issues.append(f"Invalid/corrupt chart: {chart_path.name}")
+
+    # Verify dashboard_payload.json exists and references valid non-empty charts when running on a full pipeline output
+    payload_path = run_dir / "dashboard_payload.json"
+    if (run_dir / "analysis_summary.json").is_file() or payload_path.exists():
+        if not payload_path.is_file() or payload_path.stat().st_size == 0:
+            issues.append("Missing or empty dashboard_payload.json")
+        else:
+            try:
+                payload_doc = json.loads(payload_path.read_text(encoding="utf-8"))
+                payload_charts = payload_doc.get("charts") if isinstance(payload_doc, dict) else None
+                if not isinstance(payload_charts, list) or not payload_charts:
+                    issues.append("dashboard_payload.json has no charts entries")
+                else:
+                    for entry in payload_charts:
+                        if not isinstance(entry, dict):
+                            issues.append("Invalid non-object chart entry in dashboard_payload.json")
+                            continue
+                        img_ref = entry.get("image") or entry.get("image_file") or entry.get("file")
+                        if isinstance(img_ref, str) and img_ref.strip():
+                            ref_path = (run_dir / Path(img_ref).name).resolve()
+                            if ref_path.parent != run_dir.resolve() or not ref_path.is_file() or ref_path.stat().st_size == 0:
+                                issues.append(f"dashboard_payload.json references missing/empty image: {img_ref}")
+            except Exception as exc:
+                issues.append(f"Unreadable dashboard_payload.json: {exc}")
 
     # Required CSV tables
     required_csvs = [

@@ -37,7 +37,7 @@ def test_run_pipeline_completes_with_utc_metadata(tmp_path: Path):
     run_dir = Path(result["output_dir"])
     assert run_dir.is_dir()
     assert (run_dir / "manifest.json").is_file()
-    assert (run_dir / "master_analytics.csv").is_file()
+    assert (run_dir / "final_analytics_dataset.csv").is_file()
 
 
 def test_enforce_deterministic_sync_reads_parquet_from_sibling_work_dir(tmp_path: Path):
@@ -79,7 +79,7 @@ def test_pipeline_materializes_master_analytics_from_work_parquet(tmp_path: Path
 
     materialized = _materialize_master_analytics_csv(run_dir)
 
-    assert materialized == run_dir / "master_analytics.csv"
+    assert materialized == run_dir / "final_analytics_dataset.csv"
     assert pd.read_csv(materialized).to_dict("records") == [
         {"order_id": "a", "amount": 5.0},
         {"order_id": "b", "amount": 8.0},

@@ -128,7 +128,7 @@ def test_retail_net_revenue_matches_independent_oracle(retail_run, retail):
     sign = pd.read_csv(retail_run / "metric_reconciliation_signoff.csv").iloc[0]
     assert sign["returns_netted"] == "YES" and sign["reconciliation_status"] == "PASS"
     assert sign["net_revenue"] == pytest.approx(oracle_net, abs=0.05)
-    master = pd.read_csv(retail_run / "master_analytics.csv")
+    master = pd.read_csv(retail_run / "final_analytics_dataset.csv")
     assert master["revenue"].sum() == pytest.approx(oracle_net, abs=0.05)
 
 
@@ -137,7 +137,7 @@ def test_reversed_mega_order_never_inflates_net_revenue(retail_run, retail):
     mega_value = 80995 * 2.08
     assert sign["matched_returns"] >= mega_value                     # the cancelled order is netted out ...
     assert sign["gross_sales"] - sign["matched_returns"] == pytest.approx(sign["net_revenue"], abs=0.01)   # bridge ties
-    master = pd.read_csv(retail_run / "master_analytics.csv")
+    master = pd.read_csv(retail_run / "final_analytics_dataset.csv")
     assert "MEGA1" not in set(master[_col(master, "stockcode")].astype(str)) and 80995 not in set(master[_col(master, "quantity")])
     assert sign["unmatched_returns"] == pytest.approx(3 * 9.0, abs=0.01)     # orphan credit note is reported, not netted
     audit = pd.read_csv(retail_run / "matched_returns_audit.csv")
@@ -145,7 +145,7 @@ def test_reversed_mega_order_never_inflates_net_revenue(retail_run, retail):
 
 
 def test_partial_return_is_netted_pro_rata(retail_run):
-    master = pd.read_csv(retail_run / "master_analytics.csv")
+    master = pd.read_csv(retail_run / "final_analytics_dataset.csv")
     row = master[master[_col(master, "invoice")].astype(str) == "900003"].iloc[0]
     assert row[_col(master, "quantity")] == 6 and row["revenue"] == pytest.approx(30.0)
 
@@ -171,7 +171,7 @@ def test_retail_reports_show_the_revenue_bridge_everywhere(retail_run):
 
 
 def test_mixed_date_formats_never_become_null(retail_run, retail):
-    cleaned = pd.read_csv(retail_run / "master_analytics.csv")
+    cleaned = pd.read_csv(retail_run / "final_analytics_dataset.csv")
     assert int(cleaned[_col(cleaned, "invoicedate")].isna().sum()) == 0
     stamps = pd.to_datetime(cleaned[_col(cleaned, "invoicedate")])
     assert stamps.min().date().isoformat() == "2010-01-04" and stamps.max().date().isoformat() == "2011-12-09"
@@ -383,7 +383,7 @@ def test_star_schema_totals_tie_to_the_fact_table(star_run, star_tables):
     assert sign["reconciliation_status"] in {"PASS", "NOT_VERIFIED"}
     recon = pd.read_csv(star_run / "reconciliation_report.csv")
     assert not (recon["status"] == "FAIL").any()
-    master = pd.read_csv(star_run / "master_analytics.csv")
+    master = pd.read_csv(star_run / "final_analytics_dataset.csv")
     amount_col = next(c for c in master.columns if c.lower() in {"sales_amount", "revenue"})
     assert master[amount_col].sum() == pytest.approx(float(fact["sales_amount"].sum()), rel=1e-6)
 
@@ -414,7 +414,7 @@ def survey_run(tmp_path_factory, survey):
 def test_survey_completes_and_parses_every_mixed_format_date(survey_run):
     st = _status(survey_run)
     assert st["status"] == "completed" and not st.get("failed")
-    cleaned = pd.read_csv(survey_run / "master_analytics.csv")
+    cleaned = pd.read_csv(survey_run / "final_analytics_dataset.csv")
     date_col = next(c for c in cleaned.columns if "date" in c.lower())
     assert int(cleaned[date_col].isna().sum()) == 0
 
@@ -422,7 +422,7 @@ def test_survey_completes_and_parses_every_mixed_format_date(survey_run):
 def test_survey_pii_is_masked_everywhere_including_profile_dictionary_charts_and_free_text(survey_run, survey):
     hits = _leaks(survey_run, set(survey["email_id"]), set(survey["Customer Name"]), {str(p) for p in survey["Phone No"]})
     assert hits == {}, f"PII leaked into: {hits}"
-    assert "99999 88888" not in (survey_run / "master_analytics.csv").read_text(encoding="utf-8")
+    assert "99999 88888" not in (survey_run / "final_analytics_dataset.csv").read_text(encoding="utf-8")
     assert not list(survey_run.glob("cleaned_*.csv"))
 
 
@@ -437,7 +437,7 @@ def test_survey_pii_audit_lists_every_pii_column(survey_run):
 
 
 def test_survey_non_pii_analysis_columns_are_preserved(survey_run, survey):
-    master = pd.read_csv(survey_run / "master_analytics.csv")
+    master = pd.read_csv(survey_run / "final_analytics_dataset.csv")
     income = next(c for c in master.columns if "income" in c.lower())
     # Financial amounts are never fabricated: missing incomes stay NULL (the total equals the source total exactly) and
     # the shortfall is disclosed through completeness rather than hidden behind an imputed median.

@@ -98,7 +98,7 @@ def archetype_run(request, tmp_path_factory):
 
 def test_every_row_and_signed_amount_is_preserved(archetype_run):
     _, source, signed_column, run = archetype_run
-    master = pd.read_csv(run / "master_analytics.csv")
+    master = pd.read_csv(run / "final_analytics_dataset.csv")
     column = next(c for c in master.columns if c.lower().replace(" ", "_") == signed_column)
     assert len(master) == len(source)
     assert master[column].sum() == pytest.approx(float(source[signed_column].sum()), abs=0.01)
@@ -128,7 +128,7 @@ def test_no_retail_vocabulary_in_deliverables(archetype_run):
 def test_no_internal_retail_class_column_and_package_integrity(archetype_run):
     import json
     _, _, _, run = archetype_run
-    master = pd.read_csv(run / "master_analytics.csv")
+    master = pd.read_csv(run / "final_analytics_dataset.csv")
     assert not any("revenue_class" in c.lower() for c in master.columns)
     status = json.loads((run / "analyst_package_status.json").read_text(encoding="utf-8"))
     assert not status.get("delivery_blocked"), status.get("warnings")

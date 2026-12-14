@@ -21,11 +21,17 @@ import math
 
 import os
 
+from collections import deque
+
 import re
+
+import secrets
 
 import shutil
 
 import stat
+
+import subprocess
 
 import tempfile
 
@@ -249,9 +255,79 @@ app.add_middleware(
 
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 
-    allow_headers=["Content-Type", "Authorization", "X-API-Token"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-API-Token"],
 
 )
+
+
+_GENERATED_ADMIN_API_KEY: str | None = None
+_AUTH_INIT_LOCK = threading.Lock()
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
+
+
+def _local_no_auth_enabled() -> bool:
+    return os.getenv("ALLOW_LOCAL_NO_AUTH", "false").strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def _configured_admin_api_key() -> str:
+    return (
+        os.getenv("ADMIN_API_KEY", "").strip()
+        or os.getenv("DATAPILOT_API_TOKEN", "").strip()
+    )
+
+
+def _resolve_admin_api_key() -> str:
+    global _GENERATED_ADMIN_API_KEY
+    configured = _configured_admin_api_key()
+    if configured:
+        return configured
+    if _local_no_auth_enabled():
+        return ""
+    with _AUTH_INIT_LOCK:
+        if _GENERATED_ADMIN_API_KEY is None:
+            _GENERATED_ADMIN_API_KEY = secrets.token_urlsafe(32)
+            print(
+                f"[SECURITY] Generated owner ADMIN_API_KEY for this session: {_GENERATED_ADMIN_API_KEY}",
+                flush=True,
+            )
+            logger.warning("ADMIN_API_KEY was unset; generated an ephemeral owner session key (printed once to console).")
+        return _GENERATED_ADMIN_API_KEY
+
+
+def _client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return "127.0.0.1"
+
+
+def _rate_limit_check(request: Request, bucket: str, default_limit: int, env_var: str) -> JSONResponse | None:
+    raw = os.getenv(env_var, "").strip()
+    try:
+        limit = int(raw) if raw else default_limit
+    except ValueError:
+        limit = default_limit
+    if limit <= 0:
+        return None
+    now = time.monotonic()
+    key = f"{bucket}:{_client_ip(request)}"
+    with _RATE_LIMIT_LOCK:
+        dq = _RATE_LIMIT_BUCKETS.setdefault(key, deque())
+        cutoff = now - 60.0
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            retry_after = max(1, int(60.0 - (now - dq[0])))
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+                content={
+                    "error": "rate_limit_exceeded",
+                    "detail": f"Rate limit exceeded for {bucket}. Retry in {retry_after}s.",
+                },
+            )
+        dq.append(now)
+    return None
 
 
 @app.exception_handler(Exception)
@@ -275,32 +351,68 @@ def _is_loopback_bind(request: Request) -> bool:
         return False
 
 
+def _apply_security_headers(response: Response) -> Response:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'",
+    )
+    return response
+
+
 @app.middleware("http")
-async def require_api_token_on_public_bind(request: Request, call_next):
-    """Require an API token for API traffic when the server is publicly bound."""
+async def require_api_token_and_security_headers(request: Request, call_next):
+    """Enforce owner ADMIN_API_KEY auth, per-IP rate limits, disconnect handling, and security headers."""
     path = request.url.path
-    if request.method == "OPTIONS" or not path.startswith("/api/") or path == "/api/health":
-        return await call_next(request)
-    expected = os.getenv("DATAPILOT_API_TOKEN", "").strip()
-    if not expected and _is_loopback_bind(request):
-        return await call_next(request)
-    if not expected:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "api_auth_not_configured", "detail": "Set DATAPILOT_API_TOKEN before exposing the API on a non-local interface."},
-        )
-    supplied = request.headers.get("authorization", "")
-    if supplied.casefold().startswith("bearer "):
-        supplied = supplied[7:].strip()
-    else:
-        supplied = request.headers.get("x-api-token", "")
-    if not supplied or not hmac.compare_digest(supplied, expected):
-        return JSONResponse(
-            status_code=401,
-            headers={"WWW-Authenticate": "Bearer"},
-            content={"error": "unauthorized", "detail": "A valid API bearer token is required."},
-        )
-    return await call_next(request)
+    if request.method != "OPTIONS" and path.startswith("/api/") and path != "/api/health":
+        expected = _resolve_admin_api_key()
+        if expected:
+            supplied = request.headers.get("authorization", "")
+            if supplied.casefold().startswith("bearer "):
+                supplied = supplied[7:].strip()
+            else:
+                supplied = request.headers.get("x-api-key", "") or request.headers.get("x-api-token", "")
+            if not supplied or not hmac.compare_digest(supplied, expected):
+                return _apply_security_headers(
+                    JSONResponse(
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                        content={"error": "unauthorized", "detail": "Valid ADMIN_API_KEY / Bearer token is required."},
+                    )
+                )
+        elif not _local_no_auth_enabled():
+            return _apply_security_headers(
+                JSONResponse(
+                    status_code=503,
+                    content={"error": "api_auth_not_configured", "detail": "ADMIN_API_KEY must be configured."},
+                )
+            )
+
+        if request.method == "POST":
+            if path in {"/api/chat", "/api/ask"}:
+                limited = _rate_limit_check(request, "chat", 60, "DATAPILOT_RATE_LIMIT_CHAT")
+                if limited is not None:
+                    return _apply_security_headers(limited)
+            elif path in {"/api/runs", "/api/uploads"}:
+                limited = _rate_limit_check(request, "runs", 20, "DATAPILOT_RATE_LIMIT_RUNS")
+                if limited is not None:
+                    return _apply_security_headers(limited)
+
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        name = type(exc).__name__
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)) or name in {
+            "ClientDisconnect",
+            "EndOfStream",
+        }:
+            logger.debug("Client disconnected cleanly on %s %s", request.method, path)
+            return Response(status_code=499)
+        raise
+    return _apply_security_headers(response)
 
 _jobs: dict[str, dict[str, Any]] = {}
 
@@ -456,6 +568,28 @@ def _recover_persisted_jobs() -> None:
 def recover_jobs_after_restart() -> None:
     _recover_persisted_jobs()
     _cleanup_generated_storage()
+    if not _local_no_auth_enabled():
+        _resolve_admin_api_key()
+    # Verify sensitive secret files are never tracked by git (without reading them)
+    try:
+        tracked = []
+        for candidate in (".env", "credentials.json", "token.json"):
+            res = subprocess.run(
+                ["git", "ls-files", "--error-unmatch", candidate],
+                cwd=str(PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0:
+                tracked.append(candidate)
+        if tracked:
+            logger.critical(
+                "SECURITY WARNING: Sensitive secret file(s) are tracked in git: %s. Remove them from git tracking immediately!",
+                ", ".join(tracked),
+            )
+    except Exception:
+        pass
 
 
 @app.on_event("startup")
@@ -828,9 +962,9 @@ def _ask_dataset_path(run_dir: Path) -> Path | None:
         *sorted(run_dir.rglob("fact_*.parquet"), key=lambda path: path.as_posix().casefold()),
     ]
     csv_candidates = [
-        *sorted(run_dir.rglob("*cleaned*.csv"), key=lambda path: path.as_posix().casefold()),
-        run_dir / "master_analytics.csv",
         run_dir / "final_analytics_dataset.csv",
+        run_dir / "master_analytics.csv",
+        *sorted(run_dir.rglob("*cleaned*.csv"), key=lambda path: path.as_posix().casefold()),
     ]
     for candidate in (*candidates, *csv_candidates):
         if candidate.is_symlink() or not candidate.is_file():
@@ -1585,6 +1719,10 @@ def _deterministic_chat_fallback(
                     "unit_hints": display_facts.get("unit_hints"),
                     "source_columns": display_facts.get("source_columns"),
                     "primary_metric_column": display_facts.get("primary_metric_column"),
+                    "period_completeness": display_facts.get("period_completeness"),
+                    "prev_period": display_facts.get("prev_period"),
+                    "curr_period": display_facts.get("curr_period"),
+                    "cutoff_periods": display_facts.get("cutoff_periods"),
                 }
                 result_uses_currency = (
                     _ask_context_uses_currency(question, display_facts)
@@ -1999,6 +2137,98 @@ def _persisted_artifact_query_result(
                             "primary_metric_column": "forecast",
                         },
                     }
+        # Quarantined exclusions vs retained IQR outlier flag events reconciliation
+        if (q_words & {"quarantine", "quarantined", "excluded", "exclude", "dropped", "removed", "retained"}) and (
+            q_words & {"outlier", "outliers", "iqr", "quarantine", "quarantined", "flag", "flagged", "row", "rows", "impact"}
+        ):
+            out_flags = 0
+            out_csv = run_dir / "outlier_flags.csv"
+            if out_csv.is_file():
+                try:
+                    with out_csv.open("rb") as fh:
+                        out_flags = max(0, sum(1 for _ in fh) - 1)
+                except OSError:
+                    out_flags = 0
+            quar_rows = 0
+            quar_csv = run_dir / "quarantined_rows.csv"
+            if quar_csv.is_file():
+                try:
+                    with quar_csv.open("rb") as fh:
+                        quar_rows = max(0, sum(1 for _ in fh) - 1)
+                except OSError:
+                    quar_rows = 0
+            recon = _read_json(run_dir / "dataset_reconciliation.json", {})
+            mtotals = recon.get("metric_totals") if isinstance(recon, dict) and isinstance(recon.get("metric_totals"), dict) else {}
+            quar_impact = _finite_number(mtotals.get("quarantined_metric_value"))
+            if out_flags > 0 or quar_rows > 0:
+                rec_row: dict[str, Any] = {
+                    "quarantined_excluded_rows": int(quar_rows),
+                    "retained_iqr_outlier_flag_events": int(out_flags),
+                    "outlier_rows_excluded": 0,
+                }
+                if quar_impact is not None:
+                    rec_row["quarantined_metric_impact"] = round(quar_impact, 2)
+                return {
+                    "status": "ok",
+                    "columns": list(rec_row.keys()),
+                    "rows": [rec_row],
+                    "truncated": False,
+                    "plan": {
+                        "intent": "outlier_quarantine_reconciliation",
+                        "title": "Quarantined Exclusions vs Retained Statistical Outlier Flags",
+                        "unit_hint": "currency" if quar_impact is not None else "",
+                        "primary_metric_column": "quarantined_excluded_rows",
+                    },
+                }
+
+        wants_hypothesis = bool(
+            (q_words & {"hypothesis", "anova", "kruskal", "chi", "ttest", "significant", "significance"})
+            or (
+                (q_words & {"categorical", "segment", "segments", "dimension", "dimensions"})
+                and (q_words & {"impact", "effect", "driver", "drivers", "feature", "features", "predictor", "predictors"})
+            )
+        )
+        if wants_hypothesis:
+            ht_rows: list[dict[str, Any]] = []
+            ht = summary_doc.get("hypothesis_tests")
+            ht_items = ht.get("tests") if isinstance(ht, dict) else (ht if isinstance(ht, list) else [])
+            if not ht_items and (run_dir / "hypothesis_tests.csv").is_file():
+                try:
+                    with (run_dir / "hypothesis_tests.csv").open("r", encoding="utf-8-sig", newline="") as hf:
+                        ht_items = list(csv.DictReader(hf))
+                except Exception:
+                    ht_items = []
+            for item in (ht_items or []):
+                if not isinstance(item, dict):
+                    continue
+                dim_val = str(item.get("dimension") or item.get("driver") or "").strip()
+                if not dim_val:
+                    continue
+                p_adj = _finite_number(item.get("p_value_adjusted", item.get("p_value")))
+                eff_val = _finite_number(item.get("effect_size"))
+                sig_raw = item.get("significant")
+                sig_bool = sig_raw if isinstance(sig_raw, bool) else str(sig_raw or "").strip().casefold() in {"true", "1", "yes"}
+                ht_rows.append({
+                    "dimension": dim_val,
+                    "test": str(item.get("test") or ""),
+                    "p_value_adjusted": round(p_adj if p_adj is not None else 1.0, 6),
+                    "effect_size": round(eff_val, 4) if eff_val is not None else None,
+                    "significant": sig_bool,
+                })
+            ht_rows.sort(key=lambda r: (0 if r["significant"] else 1, -(r["effect_size"] or 0.0), r["p_value_adjusted"]))
+            if ht_rows:
+                return {
+                    "status": "ok",
+                    "columns": ["dimension", "test", "p_value_adjusted", "effect_size", "significant"],
+                    "rows": ht_rows[:10],
+                    "truncated": False,
+                    "plan": {
+                        "intent": "hypothesis_summary",
+                        "title": "Categorical Statistical Hypothesis Tests (FDR-Adjusted)",
+                        "primary_metric_column": "effect_size",
+                    },
+                }
+
         if q_words & {"driver", "drivers", "importance", "predictor", "predictors", "feature", "features"}:
             drv = summary_doc.get("target_drivers") if isinstance(summary_doc.get("target_drivers"), dict) and (summary_doc.get("target_drivers") or {}).get("available") else summary_doc.get("feature_importance")
             if isinstance(drv, dict) and drv.get("available") and isinstance(drv.get("features"), list) and drv["features"]:
@@ -2024,31 +2254,8 @@ def _persisted_artifact_query_result(
                         },
                     }
         if q_words & {"hypothesis", "anova", "kruskal", "chi", "ttest", "significant", "significance"}:
-            ht = summary_doc.get("hypothesis_tests")
-            if isinstance(ht, dict) and ht.get("available") and isinstance(ht.get("tests"), list) and ht["tests"]:
-                ht_rows = [
-                    {
-                        "dimension": str(item.get("dimension") or ""),
-                        "test": str(item.get("test") or ""),
-                        "p_value_adjusted": round(float(item.get("p_value_adjusted", item.get("p_value")) or 1.0), 6),
-                        "effect_size": round(float(item.get("effect_size") or 0), 4) if isinstance(item.get("effect_size"), (int, float)) else None,
-                        "significant": bool(item.get("significant")),
-                    }
-                    for item in ht["tests"][:10]
-                    if isinstance(item, dict)
-                ]
-                if ht_rows:
-                    return {
-                        "status": "ok",
-                        "columns": ["dimension", "test", "p_value_adjusted", "effect_size", "significant"],
-                        "rows": ht_rows,
-                        "truncated": False,
-                        "plan": {
-                            "intent": "hypothesis_summary",
-                            "title": "Statistical Hypothesis Tests (FDR-Adjusted)",
-                            "primary_metric_column": "p_value_adjusted",
-                        },
-                    }
+            # Already attempted above with CSV fallback; retain block only if missed
+            pass
         if q_words & {"correlation", "correlations", "correlate", "correlated", "pearson", "spearman"}:
             eda_doc = _read_json(run_dir / "eda.json", {})
             corr_doc = summary_doc.get("correlations")
@@ -2178,7 +2385,12 @@ def _ask_live_query(
                 "canonical_metrics": {},
                 "rate_limited": False,
             }
-    if planned and planned.get("intent") in {"hypothesis_summary", "feature_importance_summary", "correlation_summary"}:
+    if planned and planned.get("intent") in {
+        "hypothesis_summary",
+        "feature_importance_summary",
+        "correlation_summary",
+        "outlier_quarantine_reconciliation",
+    }:
         if isinstance(planned.get("rows"), list) and planned["rows"]:
             return {
                 "status": "ok",
@@ -2230,7 +2442,8 @@ def _ask_live_query(
         and planned.get("sql")
         and (
             planned.get("intent") in {
-                "row_lookup", "row_count", "payment_method_breakdown", "delivery_review_comparison", "delivery_sla_summary"
+                "row_lookup", "row_count", "payment_method_breakdown", "delivery_review_comparison",
+                "delivery_sla_summary", "recent_complete_period_comparison",
             }
             or bool(planned.get("multitable_category"))
             or (
@@ -3002,6 +3215,8 @@ def _run_directory(run_id: str) -> Path:
         if candidate.is_symlink() or not candidate.is_dir():
             continue
         path = candidate.resolve()
+        if not path.is_relative_to(output_root):
+            continue
         if path.parent == output_root or path.parent.parent == output_root:
             return path
 
@@ -3105,6 +3320,57 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
 
     rows_kept = sum(int(item.get("cleaned_rows", 0) or 0) for item in tables.values())
 
+    quarantined_rows = sum(int(item.get("business_rule_quarantined", 0) or 0) for item in tables.values())
+
+    ingestion_retention = (rows_kept / rows_in) if rows_in else 0.0
+
+    eligible_rows_kept = max(0, rows_kept - quarantined_rows)
+
+    total_row_analytical_retention = (eligible_rows_kept / rows_in) if rows_in else 0.0
+
+    dataset_reconciliation = quality.get("dataset_reconciliation") if isinstance(quality, dict) else None
+    recon_counts = (dataset_reconciliation.get("row_counts") if isinstance(dataset_reconciliation, dict) else None) or {}
+    olist_analysis = _read_json(run_dir / "olist_analysis.json", {}) or {}
+    olist_kpis = (olist_analysis.get("kpis") if isinstance(olist_analysis, dict) else None) or {}
+    olist_elig = (olist_analysis.get("eligibility") if isinstance(olist_analysis, dict) else None) or {}
+
+    raw_orders_funnel = (
+        olist_kpis.get("olist_total_orders")
+        or olist_elig.get("raw_orders")
+        or recon_counts.get("raw_ingested_rows")
+    )
+    elig_orders_funnel = (
+        olist_kpis.get("olist_eligible_orders")
+        or olist_elig.get("eligible_orders_analyzed")
+        or recon_counts.get("eligible_rows")
+    )
+    pos_gmv_orders_funnel = olist_kpis.get("olist_positive_gmv_orders") or olist_elig.get("positive_metric_orders")
+    deliv_ts_orders_funnel = (
+        olist_kpis.get("olist_sla_eligible_delivered_orders")
+        or olist_elig.get("delivered_timestamped_orders")
+    )
+    analytical_retention = total_row_analytical_retention
+    if raw_orders_funnel and elig_orders_funnel and int(raw_orders_funnel) > 0 and int(elig_orders_funnel) <= int(raw_orders_funnel):
+        if quarantined_rows > 0 and int(elig_orders_funnel) < int(raw_orders_funnel):
+            analytical_retention = int(elig_orders_funnel) / int(raw_orders_funnel)
+
+    population_funnel: dict[str, Any] = {
+        "rows_in": rows_in,
+        "rows_kept": rows_kept,
+        "eligible_rows": eligible_rows_kept,
+        "quarantined_rows": quarantined_rows,
+        "ingestion_retention": round(ingestion_retention, 6),
+        "total_row_analytical_retention": round(total_row_analytical_retention, 6),
+        "analytical_retention": round(analytical_retention, 6),
+    }
+    if raw_orders_funnel is not None and elig_orders_funnel is not None:
+        population_funnel["raw_orders"] = int(raw_orders_funnel)
+        population_funnel["eligible_orders"] = int(elig_orders_funnel)
+        if pos_gmv_orders_funnel is not None:
+            population_funnel["positive_gmv_orders"] = int(pos_gmv_orders_funnel)
+        if deliv_ts_orders_funnel is not None:
+            population_funnel["delivered_timestamped_orders"] = int(deliv_ts_orders_funnel)
+
     fact_table = model_schema.get("factTable") if isinstance(model_schema, dict) else None
     fact_stats = tables.get(str(fact_table), {}) if fact_table else {}
     total_rows_value = analysis_summary.get("rows_analysed")
@@ -3168,7 +3434,15 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
 
         "rows_kept": rows_kept,
 
-        "retention": (rows_kept / rows_in) if rows_in else 0,
+        "quarantined_rows": quarantined_rows,
+
+        "ingestion_retention": ingestion_retention,
+
+        "analytical_retention": analytical_retention,
+
+        "population_funnel": population_funnel,
+
+        "retention": analytical_retention if quarantined_rows > 0 else ingestion_retention,
 
         "kpis": _sanitize_public_payload(eda.get("kpis", {})),
 
@@ -3434,6 +3708,13 @@ async def stage_upload(
             suffix = Path(relative.name).suffix.lower()
 
             if suffix != ".zip" and suffix not in ALLOWED_EXTENSIONS:
+
+                if len(files) == 1:
+
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Unsupported file extension '{suffix or '(none)'}'. Upload CSV, Excel, Parquet, JSON, or ZIP datasets.",
+                    )
 
                 continue
 
@@ -4063,8 +4344,8 @@ def get_dashboard_drilldown(
     source_path: Path | None = None
     for candidate in (
         run_dir / "master_analytics.parquet",
-        run_dir / "master_analytics.csv",
         run_dir / "final_analytics_dataset.csv",
+        run_dir / "master_analytics.csv",
     ):
         if candidate.is_file() and not candidate.is_symlink():
             resolved = candidate.resolve()
@@ -4650,10 +4931,20 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
             }
             canonical_orders_info = (run_context.get("metrics_registry") or {}).get("canonical_orders")
             if isinstance(canonical_orders_info, dict) and canonical_orders_info.get("value") is not None:
-                excl_statuses = [str(s) for s in (canonical_orders_info.get("excluded_statuses") or []) if s]
+                excl_statuses = [str(s).strip() for s in (canonical_orders_info.get("excluded_statuses") or []) if str(s).strip()]
+                if {"canceled", "cancelled"} <= {s.casefold() for s in excl_statuses}:
+                    excl_statuses = [s for s in excl_statuses if s.casefold() != "cancelled"]
+                if len(excl_statuses) == 2:
+                    excl_phrase = f"{excl_statuses[0]} and {excl_statuses[1]} orders"
+                elif len(excl_statuses) > 2:
+                    excl_phrase = f"{', '.join(excl_statuses[:-1])}, and {excl_statuses[-1]} orders"
+                elif len(excl_statuses) == 1:
+                    excl_phrase = f"{excl_statuses[0]} orders"
+                else:
+                    excl_phrase = ""
                 live_facts["population_scope"] = (
                     f"n = {int(canonical_orders_info['value']):,} eligible records"
-                    + (f" (excluding {', '.join(excl_statuses)})" if excl_statuses else "")
+                    + (f" (excluding {excl_phrase})" if excl_phrase else "")
                 )
             if plan_meta:
                 live_facts["intent"] = plan_meta.get("intent")
@@ -4661,6 +4952,7 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 live_facts["unit_hint"] = plan_meta.get("unit_hint")
                 for metadata_key in (
                     "unit_hints", "source_columns", "primary_metric_column", "period_completeness",
+                    "prev_period", "curr_period", "cutoff_periods",
                 ):
                     if plan_meta.get(metadata_key) is not None:
                         live_facts[metadata_key] = plan_meta[metadata_key]
@@ -5626,7 +5918,7 @@ def preview_csv(
 
     target = (run_dir / filename).resolve()
 
-    if target.parent != run_dir.resolve() or not target.is_file():
+    if not target.is_relative_to(run_dir.resolve()) or target.parent != run_dir.resolve() or not target.is_file():
 
         raise HTTPException(status_code=404, detail="Output file was not found.")
 
@@ -5880,7 +6172,7 @@ def download_file(run_id: str, filename: str, inline: bool = False) -> FileRespo
 
     target = (run_dir / filename).resolve()
 
-    if target.parent != run_dir.resolve() or not target.is_file():
+    if not target.is_relative_to(run_dir.resolve()) or target.parent != run_dir.resolve() or not target.is_file():
 
         raise HTTPException(status_code=404, detail="Output file was not found.")
 
@@ -6010,10 +6302,14 @@ def download_archive(run_id: str) -> StreamingResponse:
     filename = f"{run_id}_deliverables.zip"
 
     def file_iterator(path: Path, chunk_size: int = 1024 * 1024):
-        """Yield file chunks for streaming response."""
-        with open(path, "rb") as f:
-            while chunk := f.read(chunk_size):
-                yield chunk
+        """Yield file chunks for streaming response while ignoring clean client aborts."""
+        try:
+            with open(path, "rb") as f:
+                while chunk := f.read(chunk_size):
+                    yield chunk
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            logger.debug("Client disconnected during archive download for run %s", run_id)
+            return
 
     return StreamingResponse(
         file_iterator(archive_path),
@@ -6055,7 +6351,7 @@ def view_run_image(run_id: str, filename: str) -> Response:
 
     target = (run_dir / filename).resolve()
 
-    if target.parent != run_dir.resolve():
+    if not target.is_relative_to(run_dir.resolve()) or target.parent != run_dir.resolve():
         raise HTTPException(status_code=404, detail="Generated image was not found.")
 
     if target.is_file():
@@ -6086,7 +6382,7 @@ def model_diagram(run_id: str) -> Response:
     run_dir = _run_directory(run_id)
 
     target = (run_dir / "model_schema.png").resolve()
-    if target.parent != run_dir.resolve():
+    if not target.is_relative_to(run_dir.resolve()) or target.parent != run_dir.resolve():
         raise HTTPException(status_code=404, detail="The model diagram is not available for this run.")
 
     if target.is_file():
@@ -6397,4 +6693,14 @@ async def unknown_api_route(api_path: str) -> JSONResponse:
 if FRONTEND_DIST.is_dir() and (FRONTEND_DIST / "index.html").is_file():
 
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="dashboard")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "agent.api:app",
+        host=os.getenv("DATAPILOT_HOST", "127.0.0.1"),
+        port=int(os.getenv("PORT", "8787")),
+    )
 

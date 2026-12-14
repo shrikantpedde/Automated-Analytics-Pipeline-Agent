@@ -7,8 +7,11 @@ services:
         VITE_API_URL: ${VITE_API_URL:-}
     image: datapilot-ai:local
     ports:
+      # Expose only on host loopback 127.0.0.1 by default
       - "127.0.0.1:${DATAPILOT_PORT:-8000}:8000"
     environment:
+      DATAPILOT_HOST: ${DATAPILOT_HOST:-127.0.0.1}
+      ALLOW_LOCAL_NO_AUTH: ${ALLOW_LOCAL_NO_AUTH:-false}
       PORT: ${PORT:-8000}
       LLM_PROVIDER: ${LLM_PROVIDER:-disabled}
       LLM_MODEL: ${LLM_MODEL:-}

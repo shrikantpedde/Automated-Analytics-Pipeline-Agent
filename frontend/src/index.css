@@ -1445,9 +1445,11 @@ td:first-child { color: #d6deeb; font-variant-numeric: normal; }
 .chart-filter-pill:hover, .chart-filter-pill.selected { border-color: color-mix(in srgb, var(--accent-primary) 52%, var(--border-subtle)); background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-card)); color: var(--accent-primary); }
 .chart-gallery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px; margin-bottom: 8px; }
 .chart-gallery-button { display: grid; min-width: 0; overflow: hidden; padding: 0; border: 1px solid var(--border-subtle); border-radius: 9px; background: var(--bg-card); color: var(--text-primary); text-align: left; cursor: zoom-in; }
-.chart-gallery-button img { display: block; width: 100%; height: min(340px, 34vw); min-height: 190px; object-fit: contain; background: var(--bg-elevated); }
-.chart-gallery-button span { overflow: hidden; padding: 8px 9px; color: var(--text-secondary); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.chart-gallery-button img { display: block; width: 100%; height: min(340px, 34vw); min-height: 210px; object-fit: contain; background: var(--bg-elevated); }
+.chart-gallery-button .run-image-placeholder { display: grid; place-items: center; width: 100%; height: min(340px, 34vw); min-height: 210px; background: var(--bg-elevated); color: var(--text-muted); font-size: 11px; padding: 12px; text-align: center; }
+.chart-gallery-button > span { overflow: hidden; padding: 8px 9px; color: var(--text-secondary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .chart-gallery-button:hover { border-color: color-mix(in srgb, var(--accent-primary) 50%, var(--border-subtle)); }
+.run-image-placeholder { display: grid; place-items: center; width: 100%; min-height: 210px; background: var(--bg-elevated); color: var(--text-muted); font-size: 11px; }
 .chart-gallery-toggle { min-height: 31px; padding: 0 11px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--bg-elevated); color: var(--accent-primary); font-size: 9px; font-weight: 650; }
 .chart-gallery-toggle:hover { border-color: var(--accent-primary); }
 .chart-lightbox { position: fixed; z-index: 1100; inset: 0; display: grid; place-items: center; padding: 5vh 4vw; background: rgba(3, 7, 18, .88); }

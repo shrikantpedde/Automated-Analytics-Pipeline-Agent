@@ -28,7 +28,7 @@ def test_dirty_multitable_run_joins_without_fanout_and_audits_quarantine(tmp_pat
 
     result = run_pipeline(source, output, use_ai=False)
     run_dir = Path(result["output_dir"])
-    master = pd.read_csv(run_dir / "master_analytics.csv")
+    master = pd.read_csv(run_dir / "final_analytics_dataset.csv")
     quarantine = pd.read_csv(run_dir / "quarantined_rows.csv")
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
 

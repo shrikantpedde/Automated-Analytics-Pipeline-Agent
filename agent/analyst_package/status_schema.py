@@ -236,13 +236,14 @@ def run_deterministic_sync_check(
     # multiple API jobs execute on worker threads.
     if source_path.suffix.casefold() == ".parquet":
         sql_text = re.sub(
-            r"read_csv_auto\(\s*'master_analytics\.csv'[^)]*\)",
+            r"read_csv_auto\(\s*'(?:final_analytics_dataset|master_analytics)\.csv'[^)]*\)",
             lambda _match: f"read_parquet({source_path_sql})",
             sql_text,
             count=1,
             flags=re.IGNORECASE,
         )
     else:
+        sql_text = sql_text.replace("'final_analytics_dataset.csv'", source_path_sql)
         sql_text = sql_text.replace("'master_analytics.csv'", source_path_sql)
     try:
         statement_objs = conn.extract_statements(sql_text)
@@ -285,15 +286,16 @@ def run_deterministic_sync_check(
                 if 0 in query_results and query_results[0]:
                     sql_kpis = query_results[0][0]
                     expected = {
-                        "Total Orders": sql_kpis.get("records"),
-                        "Total Gmv": sql_kpis.get("total_measure"),
-                        "Median Gmv": sql_kpis.get("median_value"),
-                        "90th Percentile Gmv": sql_kpis.get("p90_value"),
-                        "Gmv Missing": round(sql_kpis.get("missing_share", 0) * 100, 2),
+                        "total orders": sql_kpis.get("records"),
+                        "total gmv": sql_kpis.get("total_measure"),
+                        "median gmv": sql_kpis.get("median_value"),
+                        "90th percentile gmv": sql_kpis.get("p90_value"),
+                        "gmv missing": round(sql_kpis.get("missing_share", 0) * 100, 2),
                     }
                     for kpi in kpi_rows:
-                        if kpi["kpi"] in expected:
-                            sql_val = expected[kpi["kpi"]]
+                        kpi_key = str(kpi["kpi"]).strip().casefold()
+                        if kpi_key in expected:
+                            sql_val = expected[kpi_key]
                             excel_val = kpi["value"]
                             # Normalize for comparison
                             if isinstance(sql_val, (int, float)) and isinstance(excel_val, (int, float, str)):

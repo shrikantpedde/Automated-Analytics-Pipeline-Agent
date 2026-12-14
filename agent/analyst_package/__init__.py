@@ -1202,7 +1202,7 @@ def build_analyst_package(
     quality: dict[str, Any] | None = None,
     profiles: dict[str, Any] | None = None,
     fact_table: str = "",
-    analysis_csv: str = "master_analytics.csv",
+    analysis_csv: str = "final_analytics_dataset.csv",
     hints: dict[str, Any] | None = None,
     applied_relationships: list[dict[str, Any]] | None = None,
     outlier_summary: dict[str, Any] | None = None,
@@ -1231,6 +1231,10 @@ def build_analyst_package(
     status: dict[str, Any] = {"status": "ok", "files": [], "warnings": [], "failed": {}}
 
     src = run_dir / analysis_csv
+    if not src.exists() and analysis_csv == "final_analytics_dataset.csv" and (run_dir / "master_analytics.csv").is_file():
+        src = run_dir / "master_analytics.csv"
+    elif not src.exists() and analysis_csv == "master_analytics.csv" and (run_dir / "final_analytics_dataset.csv").is_file():
+        src = run_dir / "final_analytics_dataset.csv"
     if not src.exists():
         status.update(status="skipped", run_id=run_id, warnings=[f"{analysis_csv} not found; analyst package skipped."])
         return ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
@@ -1625,7 +1629,7 @@ def build_analyst_package(
             pool.submit(guard, "Category aggregations", lambda: _write_category_tables(run_dir, ctx)): ("category", None),
             pool.submit(guard, "Charts", lambda: make_charts(ctx, run_dir)): ("charts", None),
             pool.submit(guard, "Advanced metrics", write_advanced_metrics): ("advanced_metrics", None),
-            pool.submit(guard, "analysis_queries.sql", lambda: (run_dir / "analysis_queries.sql").write_text(analysis_sql(ctx, analysis_csv), encoding="utf-8")): ("sql", None),
+            pool.submit(guard, "analysis_queries.sql", lambda: (run_dir / "analysis_queries.sql").write_text(analysis_sql(ctx, src.name), encoding="utf-8")): ("sql", None),
             pool.submit(guard, "reconciliation_report.md", lambda: (run_dir / "reconciliation_report.md").write_text(reconciliation_markdown(ctx), encoding="utf-8")): ("reconciliation_md", None),
             pool.submit(guard, "Assumptions", lambda: _write_assumptions(run_dir, ctx)): ("assumptions", None),
         }
@@ -1659,7 +1663,7 @@ def build_analyst_package(
         "Excel workbook": lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx),
         "Excel interactive dashboard": lambda: build_excel_dashboard(run_dir / "excel_interactive_dashboard.xlsx", ctx),
         "Executive insight report": lambda: build_executive_report(run_dir, ctx),
-        "Analysis notebook": lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, analysis_csv),
+        "Analysis notebook": lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, src.name),
         "Executive presentation": lambda: _deck.build_deck(run_dir / "executive_presentation.pptx", ctx),
     }
     output_name_map = {

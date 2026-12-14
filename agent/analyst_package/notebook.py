@@ -24,7 +24,7 @@ def _code(text: str) -> dict:
     return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": text.strip("\n").splitlines(True)}
 
 
-def build_notebook(path: Path, ctx: PackageContext, csv_name: str = "master_analytics.csv") -> Path:
+def build_notebook(path: Path, ctx: PackageContext, csv_name: str = "final_analytics_dataset.csv") -> Path:
     a, f = ctx.analysis, ctx.analysis.fields
     cfg = {"DATA_FILE": csv_name, "METRIC": f.metric, "AGG": f.metric_agg, "DATE": f.date, "DIMS": list(f.dims[:3]), "ORDER_ID": f.order,
         "CUSTOMER": f.entity}

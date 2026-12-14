@@ -76,16 +76,21 @@ _ACRONYMS = {
     "aov", "roas", "ctr", "cvr", "ltv", "cac", "yoy", "mom", "url", "api", "sql",
 }
 
+_SCHEMA_WORD_TYPOS = {
+    "lenght": "length",
+}
+
 
 def label(name: str) -> str:
     text = str(name)
     if "__" in text:  # dimension__column from the master join
         text = text.split("__", 1)[1]
     words = re.sub(r"\s+", " ", text.replace("_", " ")).strip().split(" ")
+    normalized_words = [_SCHEMA_WORD_TYPOS.get(word.casefold(), word) for word in words if word]
     # Title-case, but keep identifiers and numerals readable: "customer id" -> "Customer ID", "retail ii" -> "Retail II".
     return " ".join(
         word.upper() if word.casefold() in _ACRONYMS or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", word)
-        else word.capitalize() for word in words if word)
+        else word.capitalize() for word in normalized_words)
 
 
 def phrase_label(name: str | None) -> str:
@@ -96,10 +101,11 @@ def phrase_label(name: str | None) -> str:
     if "__" in text:
         text = text.split("__", 1)[1]
     words = re.sub(r"\s+", " ", text.replace("_", " ")).strip().split(" ")
+    normalized_words = [_SCHEMA_WORD_TYPOS.get(word.casefold(), word) for word in words if word]
     return " ".join(
         word.upper() if word.casefold() in _ACRONYMS or re.fullmatch(r"(?i)ii|iii|iv|vi|vii|viii|ix|xi|xii", word)
         else word.lower()
-        for word in words if word
+        for word in normalized_words
     ) or "records"
 
 
@@ -1229,6 +1235,16 @@ def feature_importance(
 
     excluded_roles = {"identifier", "geographic_identifier", "geolocation_coordinate", "free_text", "internal_metadata"}
     exclude_cols = {target, f.date, f.order, f.entity} if f.date else {target, f.order, f.entity}
+    target_snake = snake(str(target))
+    is_monetary_target = target_snake in {
+        "gmv", "revenue", "sales", "total_sales", "gross_sales", "net_sales",
+        "payment_value", "order_total", "total", "amount", "profit",
+    }
+    accounting_leakage = {
+        "payment_value", "unit_price", "price", "item_price", "line_total",
+        "freight_value", "freight", "shipping", "subtotal", "total", "order_total",
+        "tax", "discount", "gross_sales", "net_sales", "total_sales", "revenue", "gmv",
+    }
     feature_cols: list[str] = []
     for c in df.columns:
         if c in exclude_cols or is_internal_column(str(c)) or _is_analysis_diagnostic(str(c)):
@@ -1237,6 +1253,8 @@ def feature_importance(
         if sc == "entity_value_tier" or sc.endswith("_analysis") or pd.api.types.is_datetime64_any_dtype(df[c]):
             continue
         if is_derived_pair(str(c), str(target))[0]:
+            continue
+        if is_monetary_target and sc in accounting_leakage:
             continue
         sample_vals = df[c].dropna().head(100).tolist()
         if classify_column_role(str(c), sample_vals, str(df[c].dtype)) in excluded_roles:
@@ -1501,6 +1519,7 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
     )
     sigma_y = float(np.std(y, ddof=1)) if len(y) >= 2 else 0.0
     mape_positive = bool(((res.get("validation") or {}).get("mape") or 0.0) > 0.0)
+    non_negative_series = bool(len(y) and float(np.min(y)) >= 0.0)
 
     hw_ok = False
     try:
@@ -1524,6 +1543,10 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
                     fallback_margin = max(abs(val) * 0.02, 1e-3) * math.sqrt(i + 1)
                     ci_lo = val - fallback_margin
                     ci_hi = val + fallback_margin
+                if non_negative_series:
+                    val = max(0.0, val)
+                    ci_lo = max(0.0, ci_lo)
+                    ci_hi = max(ci_hi, val)
                 res["forecast"].append({
                     "period": f"Forecast +{i + 1}{grain}",
                     "value": val,
@@ -1556,11 +1579,17 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
                 for i in range(horizon):
                     val = float(forecast_vals[i])
                     margin = max(1.96 * float(se[i]), abs(val) * 0.01 if mape_positive else 0.0)
+                    ci_lo = float(val - margin)
+                    ci_hi = float(val + margin)
+                    if non_negative_series:
+                        val = max(0.0, val)
+                        ci_lo = max(0.0, ci_lo)
+                        ci_hi = max(ci_hi, val)
                     res["forecast"].append({
                         "period": f"Forecast +{i + 1}{grain}",
                         "value": val,
-                        "ci_lower": float(val - margin),
-                        "ci_upper": float(val + margin),
+                        "ci_lower": ci_lo,
+                        "ci_upper": ci_hi,
                         "method": "linear_trend",
                     })
                 res["method"] = "linear_trend_with_CI"
@@ -2510,7 +2539,12 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
 
     c = a.corr
     if c.get("available"):
-        strong = [p for p in c["pairs"] if abs(p["pearson"]) >= 0.5][:3]
+        strong = [
+            p for p in c["pairs"]
+            if abs(p["pearson"]) >= 0.5
+            and (is_derived_pair(str(p.get("x") or ""), str(p.get("y") or ""), p.get("pearson"))[1] or "")
+            not in {"known direct or ratio derivation", "deterministic accounting identity or component derivation", "deterministic accounting-identity component collinearity"}
+        ][:3]
         for p in strong:
             tag = " (near-duplicate measure; probably derived)" if p["possibly_derived"] else ""
             sample_note = (
@@ -2655,11 +2689,15 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         first_fc = fc_block["forecast"][0]
         last_fc = fc_block["forecast"][-1]
         val_fc = fc_block.get("validation") or {}
-        mape_txt = f" (holdout MAPE={val_fc['mape'] * 100:.1f}%)" if isinstance(val_fc.get("mape"), (int, float)) else ""
-        add("Forecast", f"Short-horizon {mlp} projection: {fmt_num(last_fc['value'])} by {last_fc['period']}",
-            f"{fc_block.get('method', 'Time-series')} projects {fmt_num(first_fc['value'])} next period and {fmt_num(last_fc['value'])} at {last_fc['period']} (95% CI {fmt_num(last_fc['ci_lower'])} to {fmt_num(last_fc['ci_upper'])}){mape_txt}.",
-            "Use forecast intervals for capacity/budget buffers and track holdout error each refresh.",
-            "Forecast", 61, "Medium")
+        mape_val = val_fc.get("mape")
+        if isinstance(mape_val, (int, float)) and float(mape_val) > 0.25:
+            pass
+        else:
+            mape_txt = f" (holdout MAPE={float(mape_val) * 100:.1f}%)" if isinstance(mape_val, (int, float)) else ""
+            add("Forecast", f"Short-horizon {mlp} projection: {fmt_num(last_fc['value'])} by {last_fc['period']}",
+                f"{fc_block.get('method', 'Time-series')} projects {fmt_num(first_fc['value'])} next period and {fmt_num(last_fc['value'])} at {last_fc['period']} (95% CI {fmt_num(last_fc['ci_lower'])} to {fmt_num(last_fc['ci_upper'])}){mape_txt}.",
+                "Use forecast intervals for capacity/budget buffers and track holdout error each refresh.",
+                "Forecast", 61, "Medium")
 
     out.sort(key=lambda i: -i["priority"])
     for i, item in enumerate(out, 1):
@@ -2823,8 +2861,14 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
     )
     c = a.corr
     if c.get("available"):
-        p = next((p for p in c["pairs"] if abs(p["pearson"]) >= 0.5 and p.get("eligible_for_test")
-                  and any(token in compact(p["x"] + p["y"]) for token in _common_levers)), None)
+        p = next((
+            p for p in c["pairs"]
+            if abs(p["pearson"]) >= 0.5
+            and p.get("eligible_for_test")
+            and not p.get("possibly_derived")
+            and not is_derived_pair(str(p.get("x") or ""), str(p.get("y") or ""), p.get("pearson"))[0]
+            and any(token in compact(p["x"] + p["y"]) for token in _common_levers)
+        ), None)
         if p:
             add(f"Test the link between {label(p['x'])} and {label(p['y'])}", "Design a controlled experiment or a regression with confounders before acting on this relationship.",
                 f"They correlate at r={p['pearson']:+.2f}; causality is unproven.", "Low", "Medium", "Analytics", "Experiment uplift", "Correlation")
