@@ -600,6 +600,13 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     for c in charts[:4]:
         lines.append(f"![{Path(c).stem.replace('_', ' ').title()}]({c})")
     lines.append("")
+    custom_kpis = (ctx.metrics_registry or {}).get("custom_kpis") or []
+    if custom_kpis:
+        lines.extend([_sec("Domain-Specific KPIs (DuckDB Executed)"), "| KPI | Value | Unit | Grain |", "| --- | ---: | --- | --- |"])
+        for ckpi in custom_kpis[:8]:
+            if isinstance(ckpi, dict) and ckpi.get("value") is not None:
+                lines.append(f"| {ckpi.get('name', ckpi.get('key', ''))} | {fmt_num(ckpi['value'])} | {ckpi.get('unit', '')} | {ckpi.get('grain', '')} |")
+        lines.append("")
     lines.append(_sec("Recommendations"))
     for r in ctx.recommendations[:6]:
         lines.append(f"{r['priority']}. **{r['title']}**: {r['action']} — Impact: {r['impact']}, Effort: {r['effort']}, KPI: {r['kpi_to_track']}")
@@ -710,16 +717,5 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         [*([schema_diagram] if schema_diagram.is_file() else []), *[run_dir / c for c in charts if (run_dir / c).is_file()]],
     )
     written.append("business_report.docx")
-
-    # Keep the business report useful on its own and distinct from the executive insight PDF.
-    from ..report_styling import pdf_report
-    business_pdf = run_dir / "business_report.pdf"
-    pdf_report(
-        business_pdf,
-        "Executive Business Report",
-        docx_lines,
-        [run_dir / c for c in charts if (run_dir / c).is_file()],
-    )
-    written.append(business_pdf.name)
 
     return written

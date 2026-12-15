@@ -195,7 +195,7 @@ def run_deterministic_sync_check(
     Re-executes every query in analysis_queries.sql against the source data
     and cross-checks results against:
     - analysis_workbook.xlsx (KPI sheet, Trend sheet, Segment sheets)
-    - business_report.pdf (KPI table, via text extraction)
+    - executive_insight_report.pdf (KPI table, via text extraction)
     - analysis_notebook.ipynb (via code cell outputs)
 
     Returns:

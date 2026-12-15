@@ -1012,8 +1012,8 @@ def correlations(df: pd.DataFrame, f: Fields, max_cols: int = 10) -> dict[str, A
     source_rows = len(df)
     sub = df[cols].astype(float)
     sampled = len(sub) > 200_000
-    if sampled:
-        sub = sub.sample(200_000, random_state=7)
+    if len(sub) > 25_000:
+        sub = sub.sample(25_000, random_state=7)
     sub = sub.loc[:, sub.std(skipna=True) > 0]
     cols = list(sub.columns)
     if len(cols) < 2:
@@ -1060,6 +1060,8 @@ def hypothesis_tests(df: pd.DataFrame, f: Fields, dim: str, *, target_col: str |
     d = df[[dim, metric_col]].dropna()
     if len(d) < 30:
         return {"available": False, "reason": "insufficient sample size"}
+    if len(d) > 20_000:
+        d = d.sample(20_000, random_state=42)
 
     segments = d[dim].astype("string").fillna("(missing)").unique()
     n_segments = len(segments)
@@ -1235,6 +1237,8 @@ def feature_importance(
     target = target_col or f.metric
     if not target or target not in df.columns:
         return {"available": False, "status": "skipped", "reason": "no target column"}
+    if len(df) > 25_000:
+        df = df.sample(n=25_000, random_state=42)
 
     excluded_roles = {"identifier", "geographic_identifier", "geolocation_coordinate", "free_text", "internal_metadata"}
     exclude_cols = {target, f.date, f.order, f.entity} if f.date else {target, f.order, f.entity}
@@ -1262,10 +1266,11 @@ def feature_importance(
         sample_vals = df[c].dropna().head(100).tolist()
         if classify_column_role(str(c), sample_vals, str(df[c].dtype)) in excluded_roles:
             continue
-        if df[c].nunique(dropna=True) <= 1:
+        nu = int(df[c].nunique(dropna=True))
+        if nu <= 1:
             continue
         # Drop extremely high-cardinality text identifiers that are noisy as features
-        if not pd.api.types.is_numeric_dtype(df[c]) and df[c].nunique(dropna=True) > max(50, int(len(df) * 0.5)):
+        if not pd.api.types.is_numeric_dtype(df[c]) and nu > max(50, int(len(df) * 0.5)):
             continue
         feature_cols.append(str(c))
 
@@ -1294,8 +1299,8 @@ def feature_importance(
         X = df.loc[valid_mask, feature_cols].copy()
         y_raw = y.loc[valid_mask].copy()
 
-    if len(X) > 8000:
-        idx = np.random.RandomState(42).choice(len(X), 8000, replace=False)
+    if len(X) > 5000:
+        idx = np.random.RandomState(42).choice(len(X), 5000, replace=False)
         X = X.iloc[idx].reset_index(drop=True)
         y_raw = y_raw.iloc[idx].reset_index(drop=True)
 
@@ -1333,7 +1338,7 @@ def feature_importance(
         prep = ColumnTransformer(transformers=transformers, remainder="drop")
         encoded_feature_names = num_cols + cat_cols
 
-        n_repeats = 3
+        n_repeats = 2
         if is_classification:
             le = LabelEncoder()
             y_enc = le.fit_transform(y_raw.astype(str))
@@ -1347,7 +1352,7 @@ def feature_importance(
             )
             clf = Pipeline([
                 ("prep", prep),
-                ("model", RandomForestClassifier(n_estimators=50, max_depth=6, random_state=42, class_weight="balanced", n_jobs=1)),
+                ("model", RandomForestClassifier(n_estimators=35, max_depth=6, random_state=42, class_weight="balanced", n_jobs=1)),
             ])
             clf.fit(X_train, y_train)
             y_pred = clf.predict(X_val)
@@ -1369,7 +1374,7 @@ def feature_importance(
             )
             reg = Pipeline([
                 ("prep", prep),
-                ("model", RandomForestRegressor(n_estimators=40, max_depth=6, random_state=42, n_jobs=1)),
+                ("model", RandomForestRegressor(n_estimators=35, max_depth=6, random_state=42, n_jobs=1)),
             ])
             reg.fit(X_train, y_train)
             y_pred = reg.predict(X_val)
@@ -2102,6 +2107,7 @@ def analyze(
     semantic_profile: dict[str, Any] | None = None,
     metric_verification: dict[str, Any] | None = None,
     raw_status_counts: dict[str, int] | None = None,
+    skip_customer_rfm: bool = False,
 ) -> Analysis:
     f, df = detect_fields(df, hints, semantic_profile=semantic_profile, metric_verification=metric_verification)
     n = len(df)
@@ -2143,7 +2149,7 @@ def analyze(
             cross = {"d1": eligible_dims[0], "d2": eligible_dims[1], "table": ct}
     dist = distribution(df, f)
     corr = correlations(df, f)
-    cust = customer_analysis(df, f)
+    cust = {} if skip_customer_rfm else customer_analysis(df, f)
     concentration = whale_core_split(df, f)
     baskets = basket_pairs(df, f)
     domain = str((semantic_profile or {}).get("domain") or "")
@@ -2171,7 +2177,7 @@ def analyze(
     # ---- Feature importance / driver analysis -----------------------------------------
     feature_importance_result = feature_importance(df, f)
     target_drivers_result = (
-        feature_importance(df, f, target_col=target_column)
+        feature_importance(df, f, target_col=target_column, max_features=8)
         if target_column and target_column != f.metric
         else {}
     )
@@ -3000,8 +3006,10 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
             and any(token in compact(p["x"] + p["y"]) for token in _common_levers)
         ), None)
         if p:
-            add(f"Test the link between {label(p['x'])} and {label(p['y'])}", "Design a controlled experiment or a regression with confounders before acting on this relationship.",
-                f"They correlate at r={p['pearson']:+.2f}; causality is unproven.", "Low", "Medium", "Analytics", "Experiment uplift", "Correlation")
+            grain_txt = f"{f.order}-level" if f.order else (f"{f.entity}-level" if f.entity else "record-level")
+            add(f"Investigate driver link between {label(p['x'])} and {label(p['y'])}",
+                f"Segment {label(p['y'])} across quartiles of {label(p['x'])} at {grain_txt} grain (observed r={p['pearson']:+.2f}) while controlling for mix shifts before adjusting operating thresholds.",
+                f"Strong descriptive association (r={p['pearson']:+.2f}); segment attribution isolates operational leverage.", "Low", "Medium", "Operations / Analytics", f"{label(p['y'])} by {label(p['x'])} quartile", "Correlation")
 
     bad = a.missing[(a.missing["missing_pct"] >= 0.2) & (a.missing["missing"] > 0)].head(3)
     if len(bad):

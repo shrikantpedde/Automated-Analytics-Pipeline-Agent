@@ -4020,7 +4020,39 @@ def _profile_columns(profile: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _compact_payload(payload: dict[str, Any]) -> str:
+def _question_relevance_score(item: dict[str, Any], question: str) -> int:
+    """Count domain-agnostic keyword stem overlaps between a user question and an evidence block."""
+    if not question or not isinstance(item, dict):
+        return 0
+    stop = {
+        "the", "and", "for", "with", "from", "that", "this", "what", "which", "where", "when",
+        "are", "was", "were", "have", "has", "had", "does", "did", "can", "could", "would",
+        "should", "into", "about", "there", "their", "them", "they", "show", "give", "tell",
+    }
+    q_tokens = [tok for tok in re.findall(r"[a-z0-9]+", question.casefold()) if len(tok) >= 3 and tok not in stop]
+    if not q_tokens:
+        return 0
+    stems: set[str] = set()
+    for tok in q_tokens:
+        stems.add(tok)
+        if tok.endswith("s") and len(tok) > 4:
+            stems.add(tok[:-1])
+        if tok.endswith("ed") and len(tok) > 5:
+            stems.add(tok[:-2])
+        if tok.endswith("ing") and len(tok) > 6:
+            stems.add(tok[:-3])
+        if tok in {"review", "reviews", "rating", "ratings"}:
+            stems.update({"review", "rating", "score", "late", "delay", "delivery"})
+        elif tok in {"why", "cause", "driver", "drivers", "low", "drop", "reason", "reasons"}:
+            stems.update({"driver", "impact", "correlation", "significant", "topic", "keyword", "delay"})
+    haystack = (
+        f"{item.get('label') or ''} "
+        f"{json.dumps(item.get('facts') or {}, ensure_ascii=False, default=str)[:900]}"
+    ).casefold()
+    return sum(1 for s in stems if s in haystack)
+
+
+def _compact_payload(payload: dict[str, Any], *, question: str = "") -> str:
     """Keep serialized model context below the configured 1,400-token estimate."""
     preserve_48 = {"monthly_totals", "periods", "series", "monthly", "monthly_revenue", "forecast", "rows"}
     preserve_24 = {"groups", "top_categories", "payment_methods", "segments", "delivery_review_rows"}
@@ -4066,10 +4098,11 @@ def _compact_payload(payload: dict[str, Any]) -> str:
     payload["numeric_statistics"] = payload["numeric_statistics"][:6]
     payload["summary"] = compact_values(payload.get("summary", {}), key="summary")
     payload["model_schema"] = compact_values(payload.get("model_schema", {}), key="model_schema")
-    payload["available_columns"] = [str(column)[:96] for column in payload.get("available_columns", [])[:100]]
+    orig_avail_cols = [str(column)[:96] for column in payload.get("available_columns", [])[:100]]
+    payload["available_columns"] = orig_avail_cols
     for limit in (100, 50, 20, 10, 5, 1, 0):
         payload["schema"] = payload["schema"][:limit]
-        payload["available_columns"] = payload["available_columns"][:limit]
+        payload["available_columns"] = orig_avail_cols[:max(limit, min(len(orig_avail_cols), 30))]
         text = encode()
         if len(text) <= MAX_CONTEXT_CHARS:
             omitted = max(0, original_schema_count - len(payload["schema"]))
@@ -4078,6 +4111,10 @@ def _compact_payload(payload: dict[str, Any]) -> str:
                 text = encode()
             if len(text) <= MAX_CONTEXT_CHARS:
                 return text
+    payload["available_columns"] = []
+    text = encode()
+    if len(text) <= MAX_CONTEXT_CHARS:
+        return text
 
     # Progressive trimming: shed secondary metadata BEFORE touching question_evidence / live SQL!
     if isinstance(payload.get("summary"), dict):
@@ -4140,9 +4177,19 @@ def _compact_payload(payload: dict[str, Any]) -> str:
             payload["summary"] = sum_box
         live_ev = [item for item in q_ev if isinstance(item, dict) and item.get("label") == "Live DuckDB analytical query result"]
         kpi_ev = [item for item in q_ev if isinstance(item, dict) and item.get("label") == "Stored analysis summary KPIs"]
-        other_low = [item for item in q_ev if item not in live_ev and item not in kpi_ev and str(item.get("label") or "") not in priority_labels]
-        other_hi = [item for item in q_ev if item not in live_ev and item not in kpi_ev and str(item.get("label") or "") in priority_labels]
-        other_ev = [*other_low, *other_hi]
+        remaining_ev = [item for item in q_ev if item not in live_ev and item not in kpi_ev]
+        if question:
+            other_ev = sorted(
+                remaining_ev,
+                key=lambda item: (
+                    _question_relevance_score(item, question),
+                    1 if str(item.get("label") or "") in priority_labels else 0,
+                ),
+            )
+        else:
+            other_low = [item for item in remaining_ev if str(item.get("label") or "") not in priority_labels]
+            other_hi = [item for item in remaining_ev if str(item.get("label") or "") in priority_labels]
+            other_ev = [*other_low, *other_hi]
         for ev_limit in (8, 6, 4, 3, 2, 1, 0):
             # Prefer live DuckDB result + stored KPIs + trailing (most specific) question evidence
             tail = other_ev[-ev_limit:] if ev_limit > 0 else []
@@ -4840,10 +4887,34 @@ def build_pipeline_audit_evidence(
         except (OSError, csv.Error, UnicodeError):
             pass
 
+    # Audit item 8: Free-text keyword/topic mining and Geospatial Haversine enrichment (when present)
+    if dir_path and (dir_path / "text_mining_topics.csv").is_file():
+        try:
+            with (dir_path / "text_mining_topics.csv").open("r", encoding="utf-8-sig", newline="") as tf:
+                tm_rows = [dict(r) for _, r in zip(range(12), csv.DictReader(tf))]
+            if tm_rows:
+                evidence_items.append({
+                    "label": "Free-text / comment topic mining and sentiment keywords",
+                    "facts": {"top_text_topics": tm_rows},
+                })
+        except (OSError, csv.Error, UnicodeError):
+            pass
+
+    if dir_path and (dir_path / "geospatial_haversine_analysis.json").is_file():
+        try:
+            geo_raw = json.loads((dir_path / "geospatial_haversine_analysis.json").read_text(encoding="utf-8"))
+            if isinstance(geo_raw, dict) and geo_raw.get("summary"):
+                evidence_items.append({
+                    "label": "Geospatial Haversine distance impact on delivery and cost",
+                    "facts": geo_raw.get("summary") if isinstance(geo_raw.get("summary"), dict) else {"summary": geo_raw.get("summary")},
+                })
+        except (OSError, ValueError, TypeError):
+            pass
+
     return evidence_items
 
 
-def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, Any]) -> str:
+def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, Any], *, question: str = "") -> str:
     """Add question-specific DuckDB and audit evidence while keeping the prompt within budget."""
     compact_evidence: list[dict[str, Any]] = []
     raw_evidence = evidence.get("evidence", []) or []
@@ -4887,18 +4958,32 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         "Verified monthly revenue with complete-period peak and cutoff flags",
         "Monthly revenue time-series with peak and trough periods",
         "Deterministic time-series forecast and projections",
+        "Verified delivery driver statistical and feature analyses",
+        "Free-text / comment topic mining and sentiment keywords",
+        "Geospatial Haversine distance impact on delivery and cost",
         "Executive summary findings, top categories, and payment breakdowns",
     }
-    summary_evidence = [
-        item for item in other_evidence
-        if isinstance(item, dict) and item.get("label") in verified_summary_labels
-    ]
-    summary_evidence.sort(key=lambda item: 1 if str(item.get("label") or "") in high_priority_summary else 0)
-    question_evidence = [
-        item for item in other_evidence
-        if item not in summary_evidence
-    ]
-    preserved = [*summary_evidence[:15], *question_evidence[: max(0, 15 - len(summary_evidence))]]
+    if question:
+        scored_other = sorted(
+            other_evidence,
+            key=lambda item: (
+                _question_relevance_score(item, question),
+                1 if str(item.get("label") or "") in high_priority_summary else 0,
+            ),
+            reverse=True,
+        )
+        preserved = list(reversed(scored_other[:15]))
+    else:
+        summary_evidence = [
+            item for item in other_evidence
+            if isinstance(item, dict) and item.get("label") in verified_summary_labels
+        ]
+        summary_evidence.sort(key=lambda item: 1 if str(item.get("label") or "") in high_priority_summary else 0)
+        question_evidence = [
+            item for item in other_evidence
+            if item not in summary_evidence
+        ]
+        preserved = [*summary_evidence[:15], *question_evidence[: max(0, 15 - len(summary_evidence))]]
     prioritized = [*preserved[:15], *live_results[:1]]
     ev_preserve_48 = {"monthly_totals", "periods", "series", "monthly", "forecast", "rows"}
     ev_preserve_24 = {"groups", "top_categories", "payment_methods", "segments", "delivery_review_rows"}
@@ -4959,7 +5044,7 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         payload.pop("categorical_top_values", None)
     payload["sample_rows"] = payload.get("sample_rows", [])[:MAX_SAMPLE_ROWS]
     payload["numeric_statistics"] = payload.get("numeric_statistics", [])[:8]
-    return _compact_payload(payload)
+    return _compact_payload(payload, question=question)
 
 
 def build_compact_dataset_context(
@@ -5031,7 +5116,7 @@ def build_compact_dataset_context(
                     reader = (
                         f"read_parquet({_ql(resolved.as_posix())})"
                         if resolved.suffix.casefold() == ".parquet"
-                        else f"read_csv_auto({_ql(resolved.as_posix())}, sample_size=20480)"
+                        else f"read_csv_auto({_ql(resolved.as_posix())}, sample_size=1024)"
                     )
                     described_by_path[resolved_key] = [
                         (str(row[0]), str(row[1]).upper())

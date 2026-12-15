@@ -119,7 +119,8 @@ def test_all_deliverables_written(built):
     chart_count = len(list(run_dir.glob("*.png")))
     with zipfile.ZipFile(run_dir / "business_report.docx") as archive:
         assert sum(name.startswith("word/media/") for name in archive.namelist()) >= chart_count
-    assert (run_dir / "business_report.pdf").read_bytes().count(b"/Subtype /Image") >= chart_count
+    assert (run_dir / "executive_insight_report.pdf").read_bytes().count(b"/Subtype /Image") >= chart_count
+    assert (run_dir / "quality_report.pdf").is_file() and (run_dir / "quality_report.pdf").stat().st_size > 0
     for name in EXPECTED:
         assert (run_dir / name).exists() and (run_dir / name).stat().st_size > 0, name
     assert not status["failed"]

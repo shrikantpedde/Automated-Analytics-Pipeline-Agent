@@ -1,6 +1,7 @@
 """Async multi-provider chat routing, cooldown management, and response cache."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
@@ -21,17 +22,71 @@ from .config import Settings
 
 logger = logging.getLogger(__name__)
 
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_LOOP_HTTP_CLIENTS: dict[int, httpx.AsyncClient] = {}
+_LOOP_HTTP_CLIENTS_LOCK = threading.Lock()
+
+
+class _TimeoutBoundHttpClient:
+    """Wrap a pooled AsyncClient to apply per-call timeout while reusing TLS sockets."""
+
+    def __init__(self, client: httpx.AsyncClient, timeout: Any) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        kwargs.setdefault("timeout", self._timeout)
+        return await self._client.post(url, **kwargs)
+
+    async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        kwargs.setdefault("timeout", self._timeout)
+        return await self._client.get(url, **kwargs)
+
+
+@contextlib.asynccontextmanager
+async def _http_client(timeout: Any):
+    if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            yield client
+        return
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        async with _ORIG_HTTPX_ASYNC_CLIENT(timeout=timeout) as client:
+            yield client
+        return
+    with _LOOP_HTTP_CLIENTS_LOCK:
+        client = _LOOP_HTTP_CLIENTS.get(loop_id)
+        if client is None or client.is_closed:
+            client = _ORIG_HTTPX_ASYNC_CLIENT(
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+                timeout=timeout,
+            )
+            _LOOP_HTTP_CLIENTS[loop_id] = client
+    yield _TimeoutBoundHttpClient(client, timeout)
+
+
+def _strip_think_blocks(text: str) -> str:
+    """Remove model reasoning blocks (<think>...</think>) cleanly before JSON/prose parsing."""
+    raw = str(text or "")
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE).strip()
+    return cleaned or raw.strip()
+
 GROQ_CHAT_MAX_COMPLETION_TOKENS = 800
 ASK_MAX_OUTPUT_TOKENS = 800
 MODEL_UNAVAILABLE_HTTP_STATUSES = frozenset({404, 410})
 OLLAMA_CONNECT_TIMEOUT_SECONDS = 0.25
-MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 12.0
-MAX_PROVIDER_ROUTING_SECONDS = 55.0
-MIN_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = 45.0
-MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS = 45.0
-MAX_ASK_AI_ANSWER_ROUTING_SECONDS = 120.0
-MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS = 45.0
-MAX_ASK_AI_SQL_ROUTING_SECONDS = 120.0
+OLLAMA_PROBE_TIMEOUT_SECONDS = 0.3
+OLLAMA_PROBE_TTL_SECONDS = 60.0
+CIRCUIT_BREAKER_COOLDOWN_SECONDS = 120.0
+HEDGED_RACE_DELAY_SECONDS = 2.5
+MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 8.0
+MAX_PROVIDER_ROUTING_SECONDS = 25.0
+MIN_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = 8.0
+MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS = 8.0
+MAX_ASK_AI_ANSWER_ROUTING_SECONDS = 25.0
+MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS = 8.0
+MAX_ASK_AI_SQL_ROUTING_SECONDS = 25.0
 MAX_ASK_AI_ATTEMPT_TIMEOUT_SECONDS = MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS
 MAX_ASK_AI_ROUTING_SECONDS = MAX_ASK_AI_ANSWER_ROUTING_SECONDS
 
@@ -109,11 +164,224 @@ _PROVIDER_MODEL_FIELDS = {
 _SUPPORTED_PROVIDER_ORDER = tuple(_PROVIDER_KEY_FIELDS)
 _PROVIDER_ORDER = ("freellmapi", "groq", "gemini", "nvidia", "cloudflare", "openrouter", "openai", "anthropic", "ollama")
 _ASK_AI_PROVIDER_ORDER = ("gemini", "groq", "openai", "anthropic", "openrouter", "nvidia", "cloudflare", "freellmapi", "ollama")
+_FAST_TIER_ORDER = ("cloudflare", "gemini", "groq", "openrouter", "openai", "anthropic", "nvidia", "freellmapi", "ollama")
+_SQL_TIER_ORDER = ("groq", "cloudflare", "gemini", "openrouter", "openai", "anthropic", "nvidia", "freellmapi", "ollama")
+_SYNTHESIS_TIER_ORDER = ("gemini", "nvidia", "groq", "openrouter", "cloudflare", "openai", "anthropic", "freellmapi", "ollama")
+_TIER_MODEL_HINTS: dict[str, dict[str, tuple[str, ...]]] = {
+    "sql": {
+        "groq": ("llama-3.3-70b-versatile", "openai/gpt-oss-20b"),
+        "cloudflare": ("@cf/meta/llama-3.1-8b-instruct-fast", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+        "gemini": ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash"),
+    },
+    "fast": {
+        "cloudflare": ("@cf/meta/llama-3.1-8b-instruct-fast", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+        "gemini": ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash"),
+        "groq": ("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b"),
+        "nvidia": ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",),
+    },
+    "synthesis": {
+        "gemini": ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.8-flash"),
+        "nvidia": ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",),
+        "groq": ("llama-3.3-70b-versatile",),
+        "cloudflare": ("@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast"),
+    },
+    "planning": {
+        "gemini": ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.8-flash"),
+        "nvidia": ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",),
+        "groq": ("llama-3.3-70b-versatile",),
+        "cloudflare": ("@cf/meta/llama-3.1-8b-instruct-fast", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+    },
+}
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on", "enabled"})
 _COOLDOWN_LOCK = threading.RLock()
 _PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
 _NVIDIA_MODEL_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
+
+
+@dataclass
+class ProviderHealthState:
+    provider: str
+    status: str = "HEALTHY"  # HEALTHY | DEGRADED | OPEN
+    ewma_latency_ms: float | None = None
+    cooldown_until: float = 0.0
+    last_error: str | None = None
+    last_failure_reason: str | None = None
+    consecutive_failures: int = 0
+    last_probe_at: float = 0.0
+    probe_ok: bool | None = None
+
+
+class ProviderHealthRegistry:
+    """Thread-safe in-memory health, EWMA latency, and circuit breaker tracker."""
+
+    def __init__(self, *, degraded_ewma_ms: float = 4500.0) -> None:
+        self._lock = threading.RLock()
+        self._states: dict[str, ProviderHealthState] = {}
+        self._degraded_ewma_ms = degraded_ewma_ms
+
+    def clear(self) -> None:
+        with self._lock:
+            self._states.clear()
+
+    def _get(self, provider: str) -> ProviderHealthState:
+        key = str(provider or "").strip().casefold()
+        state = self._states.get(key)
+        if state is None:
+            state = ProviderHealthState(provider=key)
+            self._states[key] = state
+        return state
+
+    def is_open(self, provider: str, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._states.get(str(provider or "").strip().casefold())
+            if state is None or state.status != "OPEN":
+                return False
+            if current < state.cooldown_until:
+                return True
+            state.status = "DEGRADED"
+            state.cooldown_until = 0.0
+            return False
+
+    def status_of(self, provider: str, now: float | None = None) -> str:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._states.get(str(provider or "").strip().casefold())
+            if state is None:
+                return "HEALTHY"
+            if state.status == "OPEN" and current >= state.cooldown_until:
+                state.status = "DEGRADED"
+                state.cooldown_until = 0.0
+            return state.status
+
+    def record_success(self, provider: str, latency_ms: float, *, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        measured = max(0.0, float(latency_ms))
+        with self._lock:
+            state = self._get(provider)
+            if state.ewma_latency_ms is None:
+                state.ewma_latency_ms = round(measured, 2)
+            else:
+                state.ewma_latency_ms = round(0.3 * measured + 0.7 * state.ewma_latency_ms, 2)
+            state.consecutive_failures = 0
+            state.cooldown_until = 0.0
+            state.last_error = None
+            state.last_failure_reason = None
+            state.status = "DEGRADED" if state.ewma_latency_ms > self._degraded_ewma_ms else "HEALTHY"
+            if state.provider == "ollama":
+                state.last_probe_at = current
+                state.probe_ok = True
+
+    def open_circuit(
+        self,
+        provider: str,
+        *,
+        cooldown_seconds: float = CIRCUIT_BREAKER_COOLDOWN_SECONDS,
+        reason: str | None = None,
+        error_text: str | None = None,
+        now: float | None = None,
+        probe_ok: bool | None = None,
+    ) -> float:
+        current = time.monotonic() if now is None else now
+        duration = max(0.0, float(cooldown_seconds))
+        with self._lock:
+            state = self._get(provider)
+            state.consecutive_failures += 1
+            if duration > 0:
+                state.status = "OPEN"
+                state.cooldown_until = max(state.cooldown_until, current + duration)
+            else:
+                state.status = "DEGRADED"
+            state.last_failure_reason = reason or state.last_failure_reason
+            if error_text:
+                state.last_error = error_text[:240]
+            if probe_ok is not None:
+                state.probe_ok = probe_ok
+                state.last_probe_at = current
+            return duration
+
+    def mark_degraded(self, provider: str, *, reason: str | None = None, error_text: str | None = None) -> ProviderHealthState:
+        with self._lock:
+            state = self._get(provider)
+            state.consecutive_failures += 1
+            if state.status != "OPEN":
+                state.status = "DEGRADED"
+            if reason:
+                state.last_failure_reason = reason
+            if error_text:
+                state.last_error = error_text[:240]
+            return state
+
+    def get_ollama_cached_probe(self, ttl_seconds: float = OLLAMA_PROBE_TTL_SECONDS, now: float | None = None) -> bool | None:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._states.get("ollama")
+            if state is None or state.probe_ok is None:
+                return None
+            if (current - state.last_probe_at) >= ttl_seconds:
+                return None
+            if state.status == "OPEN" and current < state.cooldown_until:
+                return False
+            return bool(state.probe_ok)
+
+    def record_ollama_probe(
+        self,
+        ok: bool,
+        *,
+        latency_ms: float | None = None,
+        reason: str | None = None,
+        ttl_seconds: float = OLLAMA_PROBE_TTL_SECONDS,
+        now: float | None = None,
+    ) -> None:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._get("ollama")
+            state.last_probe_at = current
+            state.probe_ok = bool(ok)
+            if ok:
+                state.status = "HEALTHY"
+                state.cooldown_until = 0.0
+                state.consecutive_failures = 0
+                state.last_error = None
+                state.last_failure_reason = None
+                if latency_ms is not None:
+                    measured = max(0.0, float(latency_ms))
+                    state.ewma_latency_ms = round(measured, 2) if state.ewma_latency_ms is None else round(0.3 * measured + 0.7 * state.ewma_latency_ms, 2)
+            else:
+                state.status = "OPEN"
+                state.cooldown_until = current + ttl_seconds
+                state.last_failure_reason = reason or "ollama_unavailable"
+
+    def snapshot(self, now: float | None = None) -> dict[str, dict[str, Any]]:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            out: dict[str, dict[str, Any]] = {}
+            for name, state in sorted(self._states.items()):
+                effective_status = state.status
+                remaining = 0.0
+                if state.status == "OPEN":
+                    if current < state.cooldown_until:
+                        remaining = round(state.cooldown_until - current, 2)
+                    else:
+                        effective_status = "DEGRADED"
+                out[name] = {
+                    "status": effective_status,
+                    "ewma_latency_ms": state.ewma_latency_ms,
+                    "cooldown_until": round(state.cooldown_until, 3) if effective_status == "OPEN" else 0.0,
+                    "cooldown_remaining_seconds": remaining,
+                    "consecutive_failures": state.consecutive_failures,
+                    "last_failure_reason": state.last_failure_reason,
+                }
+            return out
+
+
+PROVIDER_HEALTH_REGISTRY = ProviderHealthRegistry()
+
+
+def get_provider_health_snapshot() -> dict[str, dict[str, Any]]:
+    """Return a serializable snapshot of provider health and circuit-breaker states."""
+    return PROVIDER_HEALTH_REGISTRY.snapshot()
 
 
 def _split_api_keys(value: Any) -> list[str]:
@@ -157,6 +425,7 @@ def _provider_order(
     environ: Mapping[str, str],
     *,
     ask_ai: bool = False,
+    task: str | None = None,
 ) -> list[str]:
     preferred = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
     fields_set = getattr(settings, "model_fields_set", set())
@@ -164,6 +433,7 @@ def _provider_order(
     settings_ask_ai = str(getattr(settings, "ask_ai_provider_order", "") or "").strip()
     env_global = str(environ.get("LLM_PROVIDER_ORDER", "") or "").strip()
     settings_global = str(getattr(settings, "llm_provider_order", "") or "").strip()
+    has_explicit_order = False
     if ask_ai:
         if (
             "llm_provider_order" in fields_set
@@ -172,18 +442,85 @@ def _provider_order(
             and not (environ is not os.environ and env_ask_ai)
         ):
             configured = settings_global
+            has_explicit_order = True
         else:
             configured = (env_ask_ai or settings_ask_ai) or (env_global or settings_global)
+            has_explicit_order = bool(configured)
     else:
         configured = env_global or settings_global
+        has_explicit_order = bool(configured)
     explicit = [item.strip().casefold() for item in re.split(r"[,\r\n]+", configured) if item.strip()]
     ordered = [provider for provider in explicit if provider in _SUPPORTED_PROVIDER_ORDER or provider == "ollama"]
-    if not ordered and not ask_ai:
-        ordered = ([preferred] if preferred in _PROVIDER_KEY_FIELDS or preferred == "ollama" else [])
+    if not ordered and (
+        (not ask_ai and not task)
+        or (task and not has_explicit_order and "llm_provider" in fields_set and preferred not in {"", "disabled", "freellmapi"})
+    ):
+        if preferred in (_SUPPORTED_PROVIDER_ORDER + ("ollama",)):
+            ordered = [preferred]
     if preferred == "ollama" and "ollama" in ordered and not (ask_ai and (env_ask_ai or settings_ask_ai)):
         ordered = ["ollama", *(provider for provider in ordered if provider != "ollama")]
-    fallback_order = _ASK_AI_PROVIDER_ORDER if ask_ai else _PROVIDER_ORDER
+    explicit_non_legacy = bool(ordered) and ordered[0] != "freellmapi"
+    has_explicit_task_override = explicit_non_legacy and (
+        bool(env_ask_ai or settings_ask_ai)
+        or (not task and has_explicit_order)
+    )
+    if not task and (bool(env_ask_ai or settings_ask_ai) or has_explicit_order):
+        has_explicit_task_override = True
+    if task == "fast":
+        return list(dict.fromkeys([
+            *(["ollama"] if (preferred == "ollama" and "ollama" in ordered) else []),
+            *_FAST_TIER_ORDER,
+        ]))
+    if task == "sql":
+        fallback_order = _SQL_TIER_ORDER
+        return (
+            list(dict.fromkeys([*ordered, *(p for p in fallback_order if p not in ordered)]))
+            if has_explicit_task_override
+            else list(dict.fromkeys([
+                *(["ollama"] if (preferred == "ollama" and "ollama" in ordered) else []),
+                *fallback_order,
+            ]))
+        )
+    elif task in {"synthesis", "planning"}:
+        fallback_order = _SYNTHESIS_TIER_ORDER
+        return (
+            list(dict.fromkeys([*ordered, *(p for p in fallback_order if p not in ordered)]))
+            if has_explicit_task_override
+            else list(dict.fromkeys([
+                *(["ollama"] if (preferred == "ollama" and "ollama" in ordered) else []),
+                *fallback_order,
+            ]))
+        )
+    else:
+        fallback_order = _ASK_AI_PROVIDER_ORDER if ask_ai else _PROVIDER_ORDER
     return list(dict.fromkeys([*ordered, *(provider for provider in fallback_order if provider not in ordered)]))
+
+
+def _boost_tier_models(models: list[ProviderModelCandidate], task: str | None) -> list[ProviderModelCandidate]:
+    if not task or task not in _TIER_MODEL_HINTS or len(models) <= 1:
+        return models
+    hints = _TIER_MODEL_HINTS[task]
+    grouped: dict[str, list[ProviderModelCandidate]] = {}
+    provider_seq: list[str] = []
+    for item in models:
+        if item.provider not in grouped:
+            grouped[item.provider] = []
+            provider_seq.append(item.provider)
+        grouped[item.provider].append(item)
+    out: list[ProviderModelCandidate] = []
+    for prov in provider_seq:
+        items = grouped[prov]
+        preferred_names = tuple(name.casefold() for name in hints.get(prov, ()))
+        if preferred_names and len(items) > 1:
+            items = sorted(
+                items,
+                key=lambda c: (
+                    0 if c.model.casefold() in preferred_names else 1,
+                    preferred_names.index(c.model.casefold()) if c.model.casefold() in preferred_names else 999,
+                ),
+            )
+        out.extend(items)
+    return out
 
 
 def _provider_attempt_sequence(
@@ -192,13 +529,25 @@ def _provider_attempt_sequence(
     *,
     include_ollama: bool,
     ask_ai: bool = False,
+    task: str | None = None,
 ) -> list[ProviderModelCandidate | str]:
-    """Order provider candidates and interleave local Ollama where configured."""
+    """Order provider candidates by tier/EWMA health and interleave local Ollama where configured."""
+    ordered_candidates = _boost_tier_models(candidates, task)
     grouped: dict[str, list[ProviderModelCandidate]] = {}
-    for candidate in candidates:
+    for candidate in ordered_candidates:
         grouped.setdefault(candidate.provider, []).append(candidate)
+    base_order = _provider_order(settings, os.environ, ask_ai=ask_ai, task=task)
+    health_snap = PROVIDER_HEALTH_REGISTRY.snapshot()
+    if health_snap and str(getattr(settings, "llm_provider", "") or "").strip().casefold() != "ollama":
+        degraded_non_ollama = [
+            p for p in base_order
+            if p != "ollama" and (health_snap.get(p) or {}).get("status") == "DEGRADED"
+        ]
+        if degraded_non_ollama:
+            healthy_or_fresh = [p for p in base_order if p not in degraded_non_ollama]
+            base_order = [*healthy_or_fresh, *degraded_non_ollama]
     sequence: list[ProviderModelCandidate | str] = []
-    for provider in _provider_order(settings, os.environ, ask_ai=ask_ai):
+    for provider in base_order:
         if provider == "ollama":
             if include_ollama:
                 sequence.append("ollama")
@@ -274,8 +623,7 @@ def _provider_http_timeout(
         if settings is not None
         else MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS
     )
-    if ask_ai and timeout >= 10.0:
-        timeout = min(MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS, max(15.0, timeout))
+    timeout = min(timeout, MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS if ask_ai else MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS)
     effective_connect = min(connect_seconds, 0.25) if _is_local_provider_url(base_url) else connect_seconds
     connect_timeout = min(timeout, effective_connect)
     return httpx.Timeout(connect=connect_timeout, read=timeout, write=timeout, pool=connect_timeout)
@@ -499,9 +847,10 @@ def provider_model_candidates(
 
 
 def clear_provider_cooldowns() -> None:
-    """Clear in-memory provider cooldowns; primarily useful for isolated tests."""
+    """Clear in-memory provider cooldowns and circuit breakers; useful for isolated tests."""
     with _COOLDOWN_LOCK:
         _PROVIDER_MODEL_COOLDOWNS.clear()
+        PROVIDER_HEALTH_REGISTRY.clear()
 
 
 def clear_nvidia_model_cache() -> None:
@@ -511,14 +860,19 @@ def clear_nvidia_model_cache() -> None:
 
 
 def provider_model_cooling(candidate: ProviderModelCandidate) -> bool:
+    if PROVIDER_HEALTH_REGISTRY.is_open(candidate.provider):
+        return True
     key = (candidate.provider, candidate.key_hash, candidate.model)
+    model_wide_key = (candidate.provider, "*", candidate.model)
     now = time.monotonic()
     with _COOLDOWN_LOCK:
-        until = _PROVIDER_MODEL_COOLDOWNS.get(key, 0.0)
-        if until <= now:
-            _PROVIDER_MODEL_COOLDOWNS.pop(key, None)
-            return False
-        return True
+        for check_key in (key, model_wide_key):
+            until = _PROVIDER_MODEL_COOLDOWNS.get(check_key, 0.0)
+            if until > now:
+                return True
+            if check_key in _PROVIDER_MODEL_COOLDOWNS:
+                _PROVIDER_MODEL_COOLDOWNS.pop(check_key, None)
+        return False
 
 
 def active_ask_ai_provider_info(
@@ -587,12 +941,16 @@ def _provider_cooldown_policy(
             "payment required", "account limit", "hard limit",
         ))
         configured_rate_cooldown = getattr(settings, "llm_rate_limit_cooldown_seconds", None)
+        settings_fields = getattr(settings, "model_fields_set", set())
+        explicit_rate_limit = "llm_cooldown_rate_limit_seconds" in settings_fields
         seconds = (
             settings.llm_cooldown_quota_seconds
             if quota
             else configured_rate_cooldown
             if configured_rate_cooldown is not None
             else settings.llm_cooldown_rate_limit_seconds
+            if explicit_rate_limit
+            else CIRCUIT_BREAKER_COOLDOWN_SECONDS
         )
         return float(seconds), quota
     if status in {401, 403}:
@@ -601,19 +959,20 @@ def _provider_cooldown_policy(
         key_wide = any(term in message for term in (
             "restricted", "organization", "suspended", "disabled", "deactivated",
             "blocked", "quota", "billing", "permission", "unauthorized", "invalid_api_key",
+            "api_key_invalid", "api key not valid", "expired",
         ))
         return float(settings.llm_cooldown_auth_seconds), key_wide
     if status in MODEL_UNAVAILABLE_HTTP_STATUSES:
         return float(settings.llm_cooldown_missing_model_seconds), False
     if _is_local_connect_error(error, candidate):
-        return float(getattr(settings, "llm_cooldown_local_connect_seconds", 300)), True
+        return float(max(CIRCUIT_BREAKER_COOLDOWN_SECONDS, getattr(settings, "llm_cooldown_local_connect_seconds", 300))), True
     if (
-        status in {503, 504}
-        or isinstance(error, (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError))
+        status in {502, 503, 504}
+        or isinstance(error, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError))
         or "timeout" in type(error).__name__.casefold()
         or "timed out" in message
     ):
-        return float(settings.llm_cooldown_transient_seconds), False
+        return float(CIRCUIT_BREAKER_COOLDOWN_SECONDS), False
     return 0.0, False
 
 
@@ -624,10 +983,25 @@ def cool_provider_candidate(
     environ: Mapping[str, str] | None = None,
     *,
     discover_nvidia: bool = True,
+    has_fallback_providers: bool = True,
 ) -> float:
-    """Mark a failed model, or all models for a key on key-wide quota/auth errors."""
+    """Mark a failed model and open the provider circuit breaker for breaker faults."""
     seconds, key_wide = _provider_cooldown_policy(error, settings, candidate=candidate)
+    status = _provider_status(error)
+    failure_reason = _failover_reason(status, error)
+    is_breaker_fault = (
+        status in {429, 502, 503, 504}
+        or isinstance(error, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, OllamaUnavailable))
+        or "timeout" in type(error).__name__.casefold()
+        or "timed out" in str(error).casefold()
+    )
     if seconds <= 0:
+        if not isinstance(error, ValueError):
+            PROVIDER_HEALTH_REGISTRY.mark_degraded(
+                candidate.provider,
+                reason=failure_reason,
+                error_text=redact_provider_secrets(str(error), settings, environ),
+            )
         return 0.0
     until = time.monotonic() + seconds
     if candidate.provider == "ollama":
@@ -642,9 +1016,83 @@ def cool_provider_candidate(
         ) if key_wide else (candidate.model,)
     if key_wide and not models:
         models = (candidate.model,)
+    all_provider_models = (
+        provider_models(
+            candidate.provider,
+            settings,
+            environ,
+            credential=ProviderCredential(candidate.provider, candidate.api_key, candidate.base_url),
+            discover_nvidia=False,
+        )
+        if candidate.provider != "ollama"
+        else (candidate.model,)
+    )
+    now_mono = time.monotonic()
+    all_models_dead = False
     with _COOLDOWN_LOCK:
+        if status in MODEL_UNAVAILABLE_HTTP_STATUSES and candidate.provider != "ollama":
+            # A 404/410 model-not-found applies to all keys for that provider+model.
+            _PROVIDER_MODEL_COOLDOWNS[(candidate.provider, "*", candidate.model)] = max(
+                until, now_mono + CIRCUIT_BREAKER_COOLDOWN_SECONDS
+            )
         for model in models:
             _PROVIDER_MODEL_COOLDOWNS[(candidate.provider, candidate.key_hash, model)] = until
+        if status in MODEL_UNAVAILABLE_HTTP_STATUSES and candidate.provider != "ollama":
+            all_models_dead = all(
+                max(
+                    _PROVIDER_MODEL_COOLDOWNS.get((candidate.provider, "*", m), 0.0),
+                    _PROVIDER_MODEL_COOLDOWNS.get((candidate.provider, candidate.key_hash, m), 0.0),
+                ) > now_mono
+                for m in all_provider_models
+            )
+    model_count = max(1, len(models if key_wide else all_provider_models))
+    has_other_models = model_count > 1
+    total_provider_combos = max(1, int(candidate.key_count or 1)) * model_count
+    network_fault = (
+        isinstance(error, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, OllamaUnavailable))
+        or "timeout" in type(error).__name__.casefold()
+        or "timed out" in str(error).casefold()
+    )
+    if is_breaker_fault and (
+        network_fault
+        or (candidate.key_count <= 1 and (has_fallback_providers or not has_other_models))
+        or (status in {502, 503, 504} and candidate.key_count <= 1 and not has_other_models)
+    ):
+        PROVIDER_HEALTH_REGISTRY.open_circuit(
+            candidate.provider,
+            cooldown_seconds=max(seconds, CIRCUIT_BREAKER_COOLDOWN_SECONDS)
+            if (status in {429, 502, 503, 504} or isinstance(error, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ReadError)))
+            else seconds,
+            reason=failure_reason,
+            error_text=redact_provider_secrets(str(error), settings, environ),
+        )
+    elif status in MODEL_UNAVAILABLE_HTTP_STATUSES and candidate.provider != "ollama" and all_models_dead:
+        PROVIDER_HEALTH_REGISTRY.open_circuit(
+            candidate.provider,
+            cooldown_seconds=max(seconds, CIRCUIT_BREAKER_COOLDOWN_SECONDS),
+            reason=failure_reason,
+            error_text=redact_provider_secrets(str(error), settings, environ),
+        )
+    elif seconds > 0:
+        state = PROVIDER_HEALTH_REGISTRY.mark_degraded(
+            candidate.provider,
+            reason=failure_reason,
+            error_text=redact_provider_secrets(str(error), settings, environ),
+        )
+        # If all configured keys and models of a multi-key provider keep failing, or upstream 502/503/504 repeats, open circuit.
+        if (
+            (status in {502, 503, 504} and state.consecutive_failures >= 2)
+            or (
+                (is_breaker_fault or status in {400, 401, 403, 404})
+                and state.consecutive_failures >= max(2, total_provider_combos)
+            )
+        ):
+            PROVIDER_HEALTH_REGISTRY.open_circuit(
+                candidate.provider,
+                cooldown_seconds=max(seconds, CIRCUIT_BREAKER_COOLDOWN_SECONDS),
+                reason=failure_reason,
+                error_text=redact_provider_secrets(str(error), settings, environ),
+            )
     return seconds
 
 
@@ -671,6 +1119,7 @@ SYSTEM_PROMPT = (
     "result. If the requested metric or dimension is absent, explain that it cannot be computed and name relevant available "
     "columns. Format numeric values with thousands separators and two decimal places when fractional. "
     "Never infer or add the currency glyphs £, $, €, or ₹ unless that exact glyph is present in the relevant evidence number. "
+    "If dataset_context specifies a run currency code or symbol (for example BRL / R$ or INR / ₹), ALWAYS output amounts in that exact currency and NEVER output $ or USD when the run currency is non-USD. "
     "Never compute ratios or multiples in your head if they are not explicitly provided in verified evidence. "
     "Never mix incompatible population grains or denominators: never pair net/eligible metrics (such as eligible GMV or eligible orders) with raw unexcluded row counts, never report retained outlier flag counts as excluded or quarantined rows (outliers are flagged and retained unless quarantined), and for SLA/delivery-late rates use the canonical delivered timestamp-complete denominator (late / total timestamped orders, never late / on-time). "
     "Always disclose the exact population scope and denominator (for example, `n = ... eligible records` or `n = ... timestamped delivered eligible orders`) so totals and shares reconcile cleanly. "
@@ -945,7 +1394,7 @@ async def _groq_answer(
         "response_format": {"type": "json_object"},
     }
     timeout = _provider_http_timeout(settings, base_url=base_url or settings.groq_base_url, ask_ai=True)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with _http_client(timeout) as client:
         response = await client.post((base_url or settings.groq_base_url).rstrip("/") + "/chat/completions", headers=headers, json=payload)
         # Some Groq model families reject JSON mode despite accepting the same
         # prompt as ordinary text. Retry that request once without the mode.
@@ -1004,7 +1453,7 @@ async def _openai_compatible_answer(
     }
     timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=True)
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with _http_client(timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
         if response.status_code == 400 and _groq_rejected_json_mode(response):
             payload.pop("response_format", None)
@@ -1041,7 +1490,7 @@ async def _gemini_answer(
     }
     url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
     timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=True)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with _http_client(timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
         raise _http_provider_error("gemini", response)
@@ -1087,7 +1536,7 @@ async def _anthropic_answer(
     }
     url = f"{(candidate.base_url or 'https://api.anthropic.com/v1').rstrip('/')}/messages"
     timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=True)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with _http_client(timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
         raise _http_provider_error("anthropic", response)
@@ -1140,7 +1589,7 @@ async def _openai_compatible_sql(
     }
     timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=ask_ai)
     headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with _http_client(timeout) as client:
         response = await client.post(candidate.base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
         if response.status_code == 400 and _groq_rejected_json_mode(response):
             payload.pop("response_format", None)
@@ -1187,7 +1636,7 @@ async def _gemini_sql(
     headers = {"x-goog-api-key": candidate.api_key, "Content-Type": "application/json"}
     url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
     timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=ask_ai)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with _http_client(timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
         raise _http_provider_error(candidate.provider, response)
@@ -1239,7 +1688,7 @@ async def _anthropic_sql(
     }
     url = f"{(candidate.base_url or 'https://api.anthropic.com/v1').rstrip('/')}/messages"
     timeout = _provider_http_timeout(settings, base_url=candidate.base_url, ask_ai=ask_ai)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with _http_client(timeout) as client:
         response = await client.post(url, headers=headers, json=payload)
     if response.is_error:
         raise _http_provider_error(candidate.provider, response)
@@ -1309,29 +1758,125 @@ async def _ollama_sql(
     return _validated_sql_output(parsed, str(body.get("model") or model))
 
 
+_SCHEMA_INSPECTION_SQL_RE = re.compile(r"^(?:DESCRIBE|DESC|SHOW|PRAGMA|EXPLAIN)\b", re.IGNORECASE)
+
+
+def sanitize_sql_text(raw_sql: str | None) -> tuple[str | None, bool]:
+    """Strip markdown fences/comments/trailing semicolons and flag DESCRIBE/SHOW introspection."""
+    if raw_sql is None:
+        return None, False
+    cleaned = str(raw_sql).strip()
+    if not cleaned:
+        return None, False
+    cleaned = re.sub(r"^\s*```(?:sql|duckdb)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned).strip()
+    while True:
+        updated = re.sub(r"^\s*(?:--[^\n]*(?:\n|$)|/\*.*?\*/\s*)", "", cleaned, flags=re.DOTALL).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = re.sub(r"(?:--[^\n]*|\s)+$", "", cleaned).strip()
+    while cleaned.endswith(";"):
+        cleaned = cleaned[:-1].rstrip()
+    if not cleaned:
+        return None, False
+    if _SCHEMA_INSPECTION_SQL_RE.match(cleaned):
+        return cleaned, True
+    return cleaned, False
+
+
 def _validated_sql_output(payload: dict[str, Any], model: str) -> _SQLGenerationOutput:
     if "sql" not in payload:
         raise ValueError("SQL-generation JSON must contain a `sql` field.")
-    sql = payload["sql"]
-    if sql is not None and (not isinstance(sql, str) or not sql.strip()):
+    raw_sql = payload["sql"]
+    if raw_sql is not None and (not isinstance(raw_sql, str) or not raw_sql.strip()):
         raise ValueError("SQL-generation JSON must contain a SQL string or null.")
-    return _SQLGenerationOutput(sql, model, _sql_generation_metadata(payload))
+    sanitized, is_introspection = sanitize_sql_text(raw_sql)
+    metadata = _sql_generation_metadata(payload)
+    if is_introspection and sanitized:
+        metadata["intercepted_schema_query"] = sanitized
+        return _SQLGenerationOutput(None, model, metadata)
+    return _SQLGenerationOutput(sanitized, model, metadata)
+
+
+async def probe_ollama_health(settings: Settings, *, force: bool = False) -> bool:
+    """Probe local Ollama `/api/tags` with a strict 300ms timeout and cache for 60 seconds."""
+    if not force:
+        cached = PROVIDER_HEALTH_REGISTRY.get_ollama_cached_probe(OLLAMA_PROBE_TTL_SECONDS)
+        if cached is not None:
+            return cached
+    base_url = str(getattr(settings, "ollama_chat_base_url", "") or "http://localhost:11434").rstrip("/")
+    model_name = str(getattr(settings, "ollama_chat_model", "") or "").strip() or "qwen2.5:3b"
+    probe_timeout = httpx.Timeout(
+        connect=OLLAMA_PROBE_TIMEOUT_SECONDS,
+        read=OLLAMA_PROBE_TIMEOUT_SECONDS,
+        write=OLLAMA_PROBE_TIMEOUT_SECONDS,
+        pool=OLLAMA_PROBE_TIMEOUT_SECONDS,
+    )
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=probe_timeout) as client:
+            response = await asyncio.wait_for(
+                client.get(base_url + "/api/tags"),
+                timeout=OLLAMA_PROBE_TIMEOUT_SECONDS,
+            )
+        response.raise_for_status()
+        body = response.json()
+    except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError, ValueError):
+        PROVIDER_HEALTH_REGISTRY.record_ollama_probe(
+            False,
+            reason="ollama_offline_or_cold",
+            ttl_seconds=OLLAMA_PROBE_TTL_SECONDS,
+        )
+        logger.debug("Skipping Ollama candidate because local /api/tags probe did not respond within 300ms.")
+        return False
+    models = body.get("models") if isinstance(body, dict) else None
+    if not isinstance(models, list):
+        PROVIDER_HEALTH_REGISTRY.record_ollama_probe(
+            False,
+            reason="ollama_invalid_model_list",
+            ttl_seconds=OLLAMA_PROBE_TTL_SECONDS,
+        )
+        return False
+    available = {
+        str(item.get("name") or item.get("model") or "").strip().casefold()
+        for item in models if isinstance(item, dict)
+    }
+    if model_name.casefold() not in available:
+        PROVIDER_HEALTH_REGISTRY.record_ollama_probe(
+            False,
+            reason=f"ollama_model_missing:{model_name}",
+            ttl_seconds=OLLAMA_PROBE_TTL_SECONDS,
+        )
+        logger.debug("Skipping Ollama candidate because its configured model is not installed.")
+        return False
+    latency_ms = (time.monotonic() - started) * 1000.0
+    PROVIDER_HEALTH_REGISTRY.record_ollama_probe(
+        True,
+        latency_ms=latency_ms,
+        ttl_seconds=OLLAMA_PROBE_TTL_SECONDS,
+    )
+    return True
 
 
 async def _require_ollama_model(base_url: str, model_name: str) -> None:
     """Skip local Ollama quickly when its server or configured model is unavailable."""
     probe_timeout = httpx.Timeout(
         connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
-        read=0.5,
-        write=0.5,
+        read=OLLAMA_PROBE_TIMEOUT_SECONDS,
+        write=OLLAMA_PROBE_TIMEOUT_SECONDS,
         pool=OLLAMA_CONNECT_TIMEOUT_SECONDS,
     )
     try:
         async with httpx.AsyncClient(timeout=probe_timeout) as client:
-            response = await client.get(base_url.rstrip("/") + "/api/tags")
+            response = await asyncio.wait_for(
+                client.get(base_url.rstrip("/") + "/api/tags"),
+                timeout=OLLAMA_PROBE_TIMEOUT_SECONDS,
+            )
         response.raise_for_status()
         body = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError, ValueError) as exc:
+        PROVIDER_HEALTH_REGISTRY.record_ollama_probe(False, reason="ollama_offline")
         raise OllamaUnavailable("Ollama is offline or its model list is unavailable.") from exc
     if not isinstance(body, dict) or not isinstance(body.get("models"), list):
         raise OllamaUnavailable("Ollama returned an invalid model list.")
@@ -1344,30 +1889,8 @@ async def _require_ollama_model(base_url: str, model_name: str) -> None:
 
 
 async def _ollama_candidate_available(settings: Settings) -> bool:
-    """Include Ollama only when its server and configured model respond within 0.5 seconds."""
-    base_url = str(getattr(settings, "ollama_chat_base_url", "") or "http://localhost:11434").rstrip("/")
-    model_name = str(getattr(settings, "ollama_chat_model", "") or "").strip() or "qwen2.5:3b"
-    timeout = httpx.Timeout(connect=0.2, read=0.2, write=0.2, pool=0.2)
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await asyncio.wait_for(
-                client.get(base_url + "/api/tags"),
-                timeout=0.5,
-            )
-        response.raise_for_status()
-        body = response.json()
-    except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
-        logger.debug("Skipping Ollama candidate because the local health check did not respond.")
-        return False
-    models = body.get("models") if isinstance(body, dict) else None
-    available = {
-        str(item.get("name") or item.get("model") or "").strip().casefold()
-        for item in models if isinstance(item, dict)
-    } if isinstance(models, list) else set()
-    if model_name.casefold() not in available:
-        logger.debug("Skipping Ollama candidate because its configured model is not installed.")
-        return False
-    return True
+    """Include Ollama only when its server and configured model respond within 300ms."""
+    return await probe_ollama_health(settings, force=False)
 
 
 def _http_provider_error(provider: str, response: httpx.Response) -> httpx.HTTPStatusError:
@@ -1455,10 +1978,7 @@ async def _groq_sql(
         raise ValueError("Groq returned invalid SQL-generation JSON.") from exc
     if not isinstance(parsed, dict) or "sql" not in parsed:
         raise ValueError("Groq SQL-generation JSON must contain a `sql` field.")
-    sql = parsed["sql"]
-    if sql is not None and (not isinstance(sql, str) or not sql.strip()):
-        raise ValueError("Groq SQL-generation JSON must contain a SQL string or null.")
-    return _SQLGenerationOutput(sql, str(body.get("model") or model), _sql_generation_metadata(parsed))
+    return _validated_sql_output(parsed, str(body.get("model") or model))
 
 
 def _groq_rejected_json_mode(response: httpx.Response) -> bool:
@@ -1500,7 +2020,7 @@ def _extract_sql_json(content: str) -> dict[str, Any]:
             continue
         if isinstance(parsed, dict) and "sql" in parsed:
             return parsed
-    direct_sql = re.search(r"(?im)^\s*(SELECT|WITH)\b", cleaned)
+    direct_sql = re.search(r"(?im)^\s*(SELECT|WITH|DESCRIBE|DESC|SHOW|PRAGMA|EXPLAIN)\b", cleaned)
     if direct_sql:
         sql = cleaned[direct_sql.start():].strip()
         if sql:
@@ -1539,6 +2059,144 @@ def _sql_generation_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _execute_hedged_candidates(
+    candidates_list: list[ProviderModelCandidate | str],
+    run_one: Callable[[ProviderModelCandidate | str], Awaitable[tuple[bool, Any, dict[str, Any] | None]]],
+    on_failure: Callable[[ProviderModelCandidate | str, Exception], dict[str, Any]],
+    *,
+    is_cooling: Callable[[ProviderModelCandidate | str], bool],
+    deadline: float,
+    hedge_delay: float = HEDGED_RACE_DELAY_SECONDS,
+    allow_hedge: bool = True,
+    max_in_flight: int = 2,
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Run ordered candidates with 2.5s hedged parallel racing across distinct providers."""
+    attempts: list[dict[str, Any]] = []
+    consumed: set[int] = set()
+
+    def _provider_name(item: ProviderModelCandidate | str) -> str:
+        return "ollama" if item == "ollama" else item.provider
+
+    def _next_index(exclude_providers: set[str] | None = None) -> int | None:
+        for idx, candidate in enumerate(candidates_list):
+            if idx in consumed:
+                continue
+            prov = _provider_name(candidate)
+            if exclude_providers and prov in exclude_providers:
+                continue
+            if is_cooling(candidate):
+                consumed.add(idx)
+                continue
+            return idx
+        return None
+
+    async def _invoke_wrapped(idx: int) -> tuple[int, bool, Any, dict[str, Any] | None, float]:
+        item = candidates_list[idx]
+        started = time.monotonic()
+        ok, value, reject_attempt = await run_one(item)
+        return idx, ok, value, reject_attempt, (time.monotonic() - started) * 1000.0
+
+    while time.monotonic() < deadline:
+        primary_idx = _next_index()
+        if primary_idx is None:
+            break
+        consumed.add(primary_idx)
+        primary_item = candidates_list[primary_idx]
+        primary_provider = _provider_name(primary_item)
+        primary_task = asyncio.create_task(_invoke_wrapped(primary_idx))
+        task_to_idx: dict[asyncio.Task[Any], int] = {primary_task: primary_idx}
+
+        secondary_idx = (
+            _next_index(exclude_providers={primary_provider})
+            if allow_hedge and hedge_delay > 0
+            else None
+        )
+        wait_slice = min(hedge_delay, max(0.0, deadline - time.monotonic())) if secondary_idx is not None else max(0.0, deadline - time.monotonic())
+        done, pending = await asyncio.wait({primary_task}, timeout=wait_slice)
+
+        race_tasks: set[asyncio.Task[Any]] = {primary_task}
+        if primary_task not in done and secondary_idx is not None and time.monotonic() < deadline and not is_cooling(candidates_list[secondary_idx]):
+            consumed.add(secondary_idx)
+            secondary_task = asyncio.create_task(_invoke_wrapped(secondary_idx))
+            task_to_idx[secondary_task] = secondary_idx
+            race_tasks.add(secondary_task)
+
+        while race_tasks and time.monotonic() < deadline:
+            remaining = max(0.01, deadline - time.monotonic())
+            in_flight_provs = {_provider_name(candidates_list[task_to_idx[t]]) for t in race_tasks if t in task_to_idx}
+            can_hedge_more = (
+                allow_hedge
+                and hedge_delay > 0
+                and len(race_tasks) < max_in_flight
+                and _next_index(exclude_providers=in_flight_provs) is not None
+            )
+            wait_step = min(hedge_delay, remaining) if can_hedge_more else remaining
+            completed, still_pending = await asyncio.wait(
+                race_tasks,
+                timeout=wait_step,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not completed:
+                if can_hedge_more and time.monotonic() < deadline:
+                    next_idx = _next_index(exclude_providers=in_flight_provs)
+                    if next_idx is not None:
+                        consumed.add(next_idx)
+                        nt = asyncio.create_task(_invoke_wrapped(next_idx))
+                        task_to_idx[nt] = next_idx
+                        race_tasks.add(nt)
+                        continue
+                for p in still_pending:
+                    p.cancel()
+                await asyncio.gather(*still_pending, return_exceptions=True)
+                race_tasks.clear()
+                break
+
+            race_tasks = set(still_pending)
+            for finished in completed:
+                failed_idx = task_to_idx.pop(finished, primary_idx)
+                try:
+                    f_idx, ok, value, reject_attempt, elapsed_ms = finished.result()
+                except Exception as exc:
+                    failed_item = candidates_list[failed_idx]
+                    attempts.append(on_failure(failed_item, exc))
+                    while allow_hedge and race_tasks and len(race_tasks) < max_in_flight and time.monotonic() < deadline:
+                        in_flight_provs = {_provider_name(candidates_list[task_to_idx[t]]) for t in race_tasks if t in task_to_idx}
+                        next_idx = _next_index(exclude_providers=in_flight_provs)
+                        if next_idx is None:
+                            break
+                        consumed.add(next_idx)
+                        nt = asyncio.create_task(_invoke_wrapped(next_idx))
+                        task_to_idx[nt] = next_idx
+                        race_tasks.add(nt)
+                    continue
+                if ok:
+                    for loser in race_tasks:
+                        loser.cancel()
+                    if race_tasks:
+                        await asyncio.gather(*race_tasks, return_exceptions=True)
+                    winner_item = candidates_list[f_idx]
+                    PROVIDER_HEALTH_REGISTRY.record_success(_provider_name(winner_item), elapsed_ms)
+                    return value, attempts
+                if reject_attempt is not None:
+                    attempts.append(reject_attempt)
+                    while allow_hedge and race_tasks and len(race_tasks) < max_in_flight and time.monotonic() < deadline:
+                        in_flight_provs = {_provider_name(candidates_list[task_to_idx[t]]) for t in race_tasks if t in task_to_idx}
+                        next_idx = _next_index(exclude_providers=in_flight_provs)
+                        if next_idx is None:
+                            break
+                        consumed.add(next_idx)
+                        nt = asyncio.create_task(_invoke_wrapped(next_idx))
+                        task_to_idx[nt] = next_idx
+                        race_tasks.add(nt)
+        # Cancel any leftover timed-out tasks before next iteration
+        for leftover in race_tasks:
+            leftover.cancel()
+        if race_tasks:
+            await asyncio.gather(*race_tasks, return_exceptions=True)
+
+    return None, attempts
+
+
 async def generate_readonly_sql(
     question: str,
     query_context_json: str,
@@ -1550,6 +2208,7 @@ async def generate_readonly_sql(
     routing_deadline: float | None = None,
     preferred_provider: str | None = None,
     excluded_providers: set[str] | frozenset[str] | None = None,
+    task: str = "sql",
 ) -> dict[str, Any]:
     """Generate one catalog-grounded analytical query through a configured provider."""
     routing_seconds = (
@@ -1609,6 +2268,7 @@ async def generate_readonly_sql(
         candidates,
         include_ollama=include_ollama,
         ask_ai=ask_ai,
+        task=task,
     )
     has_configured_providers = bool(sequence)
     if preferred_provider:
@@ -1629,181 +2289,171 @@ async def generate_readonly_sql(
             raise ChatProviderError("Configured providers could not generate a valid analytical query.", [])
         return {"sql": None, "provider": "unconfigured", "model": None}
 
-    attempts: list[dict[str, Any]] = []
-    for provider_attempt in sequence:
-        if time.monotonic() >= deadline:
-            break
-        if provider_attempt == "ollama":
-            ollama_candidate = ProviderModelCandidate(
+    def _is_cooling(item: ProviderModelCandidate | str) -> bool:
+        if item == "ollama":
+            ollama_cand = ProviderModelCandidate(
                 provider="ollama",
                 api_key="local",
                 model=settings.ollama_chat_model.strip() or "qwen2.5:3b",
                 base_url=settings.ollama_chat_base_url.rstrip("/"),
             )
-            if provider_model_cooling(ollama_candidate):
-                continue
-            try:
-                generated = await _run_provider_attempt(
-                    lambda: _generate_ollama_sql(
-                        question,
-                        query_context_json,
-                        settings,
-                        repair_error=repair_error,
-                        previous_sql=previous_sql,
-                        ask_ai=ask_ai,
-                    ),
+            return provider_model_cooling(ollama_cand)
+        return provider_model_cooling(item)
+
+    async def _run_sql_item(item: ProviderModelCandidate | str) -> tuple[bool, Any, dict[str, Any] | None]:
+        if item == "ollama":
+            generated = await _run_provider_attempt(
+                lambda: _generate_ollama_sql(
+                    question,
+                    query_context_json,
                     settings,
-                    deadline=deadline,
-                    max_timeout_seconds=attempt_timeout_seconds,
+                    repair_error=repair_error,
+                    previous_sql=previous_sql,
                     ask_ai=ask_ai,
-                )
-                if ask_ai and generated.get("sql") is None:
-                    attempts.append({
-                        "provider": "ollama",
-                        "model": settings.ollama_chat_model.strip() or "qwen2.5:3b",
-                        "status_code": None,
-                        "failure_reason": "no_sql_for_required_live_query",
-                        "reason": "Ollama returned no SQL for a request requiring a live query.",
-                    })
-                    continue
-                generated["routing_diagnostics"] = {
-                    "failover_count": len(attempts),
-                    "failover_reason": attempts[-1].get("failure_reason") if attempts else None,
-                    "attempted_providers": list(dict.fromkeys(
-                        a["provider"] for a in attempts if a.get("provider")
-                    )),
-                }
-                return generated
-            except Exception as exc:
-                cool_provider_candidate(ollama_candidate, exc, settings, discover_nvidia=False)
-                status_code = _provider_status(exc)
-                attempts.append({
+                ),
+                settings,
+                deadline=deadline,
+                max_timeout_seconds=attempt_timeout_seconds,
+                ask_ai=ask_ai,
+            )
+            if generated.get("intercepted_schema_query"):
+                return True, {**generated, "sql": None}, None
+            if ask_ai and generated.get("sql") is None:
+                return False, None, {
                     "provider": "ollama",
-                    "model": ollama_candidate.model,
-                    "status_code": status_code,
-                    "failure_reason": _failover_reason(status_code, exc),
-                    "reason": str(exc)[:500],
-                })
-                continue
-        candidate = provider_attempt
-        if provider_model_cooling(candidate):
-            continue
-        try:
-            if candidate.provider == "groq":
-                keyed_settings = settings.model_copy(update={
-                    "groq_api_key": candidate.api_key,
-                    "groq_base_url": candidate.base_url,
-                })
-                generated = await _run_provider_attempt(
-                    lambda: _groq_sql(
-                        question,
-                        query_context_json,
-                        keyed_settings,
-                        model=candidate.model,
-                        repair_error=repair_error,
-                        previous_sql=previous_sql,
-                        ask_ai=ask_ai,
-                    ),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=attempt_timeout_seconds,
-                    ask_ai=ask_ai,
-                )
-            elif candidate.provider == "gemini":
-                generated = await _run_provider_attempt(
-                    lambda: _gemini_sql(
-                        question, query_context_json, candidate,
-                        repair_error=repair_error, previous_sql=previous_sql,
-                        ask_ai=ask_ai, **_provider_call_settings(_gemini_sql, settings),
-                    ),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=attempt_timeout_seconds,
-                    ask_ai=ask_ai,
-                )
-            elif candidate.provider == "anthropic":
-                generated = await _run_provider_attempt(
-                    lambda: _anthropic_sql(
-                        question, query_context_json, candidate,
-                        repair_error=repair_error, previous_sql=previous_sql,
-                        ask_ai=ask_ai, **_provider_call_settings(_anthropic_sql, settings),
-                    ),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=attempt_timeout_seconds,
-                    ask_ai=ask_ai,
-                )
-            else:
-                generated = await _run_provider_attempt(
-                    lambda: _openai_compatible_sql(
-                        question, query_context_json, candidate,
-                        repair_error=repair_error, previous_sql=previous_sql,
-                        ask_ai=ask_ai, **_provider_call_settings(_openai_compatible_sql, settings),
-                    ),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=attempt_timeout_seconds,
-                    ask_ai=ask_ai,
-                )
-            sql, used_model = generated
-            if ask_ai and sql is None:
-                attempts.append({
-                    "provider": candidate.provider,
-                    "model": candidate.model,
-                    "key_index": candidate.key_index,
-                    "key_count": candidate.key_count,
+                    "model": settings.ollama_chat_model.strip() or "qwen2.5:3b",
                     "status_code": None,
                     "failure_reason": "no_sql_for_required_live_query",
-                    "reason": "Provider returned no SQL for a request requiring a live query.",
-                })
-                logger.debug(
-                    "SQL-generation attempt %s:%s key #%s/%s returned no query for a live Ask AI request",
-                    candidate.provider,
-                    candidate.model,
-                    candidate.key_index,
-                    candidate.key_count,
-                )
-                continue
-            metadata = getattr(generated, "metadata", {})
-            return {
-                "sql": sql,
-                "provider": candidate.provider,
-                "model": used_model,
-                "routing_diagnostics": {
-                    "key_index": candidate.key_index,
-                    "key_count": candidate.key_count,
-                    "failover_count": len(attempts),
-                    "failover_reason": attempts[-1]["failure_reason"] if attempts else None,
-                    "attempted_providers": list(dict.fromkeys(
-                        a["provider"] for a in attempts if a.get("provider")
-                    )),
-                },
-                **(metadata if isinstance(metadata, dict) else {}),
-            }
-        except Exception as exc:
-            status_code = _provider_status(exc)
-            cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
-            safe_reason = " ".join(redact_provider_secrets(str(exc), settings).split())
-            failure_reason = _failover_reason(status_code, exc)
-            attempts.append({
-                "provider": candidate.provider,
-                "model": candidate.model,
-                "key_index": candidate.key_index,
-                "key_count": candidate.key_count,
-                "status_code": status_code,
-                "failure_reason": failure_reason,
-                "reason": safe_reason[:500],
+                    "reason": "Ollama returned no SQL for a request requiring a live query.",
+                }
+            return True, generated, None
+
+        cand = item
+        if cand.provider == "groq":
+            keyed_settings = settings.model_copy(update={
+                "groq_api_key": cand.api_key,
+                "groq_base_url": cand.base_url,
             })
-            logger.debug(
-                "SQL-generation attempt %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
-                candidate.provider,
-                candidate.model,
-                candidate.key_index,
-                candidate.key_count,
-                failure_reason,
-                int(cooldown_seconds),
-                safe_reason[:500],
+            generated = await _run_provider_attempt(
+                lambda: _groq_sql(
+                    question, query_context_json, keyed_settings,
+                    model=cand.model, repair_error=repair_error, previous_sql=previous_sql, ask_ai=ask_ai,
+                ),
+                settings, deadline=deadline, max_timeout_seconds=attempt_timeout_seconds, ask_ai=ask_ai,
             )
+        elif cand.provider == "gemini":
+            generated = await _run_provider_attempt(
+                lambda: _gemini_sql(
+                    question, query_context_json, cand,
+                    repair_error=repair_error, previous_sql=previous_sql, ask_ai=ask_ai,
+                    **_provider_call_settings(_gemini_sql, settings),
+                ),
+                settings, deadline=deadline, max_timeout_seconds=attempt_timeout_seconds, ask_ai=ask_ai,
+            )
+        elif cand.provider == "anthropic":
+            generated = await _run_provider_attempt(
+                lambda: _anthropic_sql(
+                    question, query_context_json, cand,
+                    repair_error=repair_error, previous_sql=previous_sql, ask_ai=ask_ai,
+                    **_provider_call_settings(_anthropic_sql, settings),
+                ),
+                settings, deadline=deadline, max_timeout_seconds=attempt_timeout_seconds, ask_ai=ask_ai,
+            )
+        else:
+            generated = await _run_provider_attempt(
+                lambda: _openai_compatible_sql(
+                    question, query_context_json, cand,
+                    repair_error=repair_error, previous_sql=previous_sql, ask_ai=ask_ai,
+                    **_provider_call_settings(_openai_compatible_sql, settings),
+                ),
+                settings, deadline=deadline, max_timeout_seconds=attempt_timeout_seconds, ask_ai=ask_ai,
+            )
+        sql, used_model = generated
+        metadata = getattr(generated, "metadata", {}) or {}
+        if metadata.get("intercepted_schema_query"):
+            return True, {
+                "sql": None,
+                "provider": cand.provider,
+                "model": used_model,
+                **metadata,
+            }, None
+        if ask_ai and sql is None:
+            logger.debug(
+                "SQL-generation attempt %s:%s key #%s/%s returned no query for a live Ask AI request",
+                cand.provider, cand.model, cand.key_index, cand.key_count,
+            )
+            return False, None, {
+                "provider": cand.provider,
+                "model": cand.model,
+                "key_index": cand.key_index,
+                "key_count": cand.key_count,
+                "status_code": None,
+                "failure_reason": "no_sql_for_required_live_query",
+                "reason": "Provider returned no SQL for a request requiring a live query.",
+            }
+        return True, {
+            "sql": sql,
+            "provider": cand.provider,
+            "model": used_model,
+            **(metadata if isinstance(metadata, dict) else {}),
+        }, None
+
+    has_fallback_sql_providers = len({"ollama" if item == "ollama" else item.provider for item in sequence}) > 1
+
+    def _on_sql_failure(item: ProviderModelCandidate | str, exc: Exception) -> dict[str, Any]:
+        if item == "ollama":
+            ollama_cand = ProviderModelCandidate(
+                provider="ollama",
+                api_key="local",
+                model=settings.ollama_chat_model.strip() or "qwen2.5:3b",
+                base_url=settings.ollama_chat_base_url.rstrip("/"),
+            )
+            cool_provider_candidate(ollama_cand, exc, settings, discover_nvidia=False)
+            status_code = _provider_status(exc)
+            return {
+                "provider": "ollama",
+                "model": ollama_cand.model,
+                "status_code": status_code,
+                "failure_reason": _failover_reason(status_code, exc),
+                "reason": str(exc)[:500],
+            }
+        cand = item
+        status_code = _provider_status(exc)
+        cooldown_seconds = cool_provider_candidate(cand, exc, settings, has_fallback_providers=has_fallback_sql_providers)
+        safe_reason = " ".join(redact_provider_secrets(str(exc), settings).split())
+        failure_reason = _failover_reason(status_code, exc)
+        logger.debug(
+            "SQL-generation attempt %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
+            cand.provider, cand.model, cand.key_index, cand.key_count, failure_reason, int(cooldown_seconds), safe_reason[:500],
+        )
+        return {
+            "provider": cand.provider,
+            "model": cand.model,
+            "key_index": cand.key_index,
+            "key_count": cand.key_count,
+            "status_code": status_code,
+            "failure_reason": failure_reason,
+            "reason": safe_reason[:500],
+        }
+
+    winner, attempts = await _execute_hedged_candidates(
+        sequence,
+        _run_sql_item,
+        _on_sql_failure,
+        is_cooling=_is_cooling,
+        deadline=deadline,
+        hedge_delay=HEDGED_RACE_DELAY_SECONDS,
+        allow_hedge=bool(ask_ai),
+    )
+    if winner is not None:
+        winner["routing_diagnostics"] = {
+            "failover_count": len(attempts),
+            "failover_reason": attempts[-1].get("failure_reason") if attempts else None,
+            "attempted_providers": list(dict.fromkeys(
+                a["provider"] for a in attempts if a.get("provider")
+            )),
+        }
+        return winner
     raise ChatProviderError("Configured providers could not generate a valid analytical query.", attempts)
 
 
@@ -2796,8 +3446,9 @@ async def route_dataset_chat(
     routing_deadline: float | None = None,
     preferred_provider: str | None = None,
     excluded_providers: set[str] | frozenset[str] | None = None,
-) -> dict[str, str]:
-    """Try Ask AI providers within the shared request budget; never fall back to templates if an API key is configured."""
+    task: str = "synthesis",
+) -> dict[str, Any]:
+    """Try Ask AI providers within the shared request budget with 2.5s hedged racing."""
     deadline = routing_deadline if routing_deadline is not None else (
         time.monotonic() + _ask_ai_routing_budget_seconds(settings, MAX_ASK_AI_ANSWER_ROUTING_SECONDS)
     )
@@ -2816,13 +3467,10 @@ async def route_dataset_chat(
                         if isinstance(payload["facts"].get(list_key), list):
                             payload["facts"][list_key] = payload["facts"][list_key][:5]
                 if len(context_json) > MAX_CONTEXT_CHARS or has_sample_rows:
-                    # Enforce the compact, row-free context for oversized/direct
-                    # callers while preserving already bounded evidence verbatim.
                     payload["sample_rows"] = []
                     context_json = _compact_payload(payload)
         except (TypeError, ValueError, json.JSONDecodeError):
             pass
-    attempts: list[dict[str, Any]] = []
     candidates = provider_model_candidates(settings, discover_nvidia=False)
     provider = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
     if provider in {"openai-compatible", "lmstudio"}:
@@ -2842,7 +3490,13 @@ async def route_dataset_chat(
         candidates,
         include_ollama=ollama_available,
         ask_ai=True,
+        task=task,
     )
+    if skip_groq:
+        sequence = [
+            item for item in sequence
+            if item == "ollama" or (isinstance(item, ProviderModelCandidate) and item.provider != "groq")
+        ]
     has_configured_llm = bool(candidates) or ollama_available
     if preferred_provider:
         normalized_pref = preferred_provider.strip().casefold()
@@ -2857,142 +3511,153 @@ async def route_dataset_chat(
             if (item == "ollama" and "ollama" not in excluded_norm)
             or (isinstance(item, ProviderModelCandidate) and item.provider not in excluded_norm)
         ]
-    for provider_attempt in sequence:
-        if time.monotonic() >= deadline:
-            break
-        if provider_attempt == "ollama":
-            ollama_candidate = ProviderModelCandidate(
+
+    def _is_cooling(item: ProviderModelCandidate | str) -> bool:
+        if item == "ollama":
+            ollama_cand = ProviderModelCandidate(
                 provider="ollama",
                 api_key="local",
                 model=settings.ollama_chat_model.strip() or "qwen2.5:3b",
                 base_url=settings.ollama_chat_base_url.rstrip("/"),
             )
-            if provider_model_cooling(ollama_candidate):
-                continue
-            try:
-                answer, model = await _run_provider_attempt(
-                    lambda: _ollama_answer(question, context_json, settings),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
-                    ask_ai=True,
-                )
-                return {"answer": answer, "provider": "ollama", "model": model}
-            except OllamaUnavailable as exc:
-                cool_provider_candidate(ollama_candidate, exc, settings, discover_nvidia=False)
-                attempts.append({
-                    "provider": "ollama", "status_code": None,
-                    "failure_reason": "local_provider_unavailable", "reason": str(exc)[:200],
-                })
-            except Exception as exc:
-                cool_provider_candidate(ollama_candidate, exc, settings, discover_nvidia=False)
-                status_code = _provider_status(exc)
-                attempts.append({
-                    "provider": "ollama", "status_code": status_code,
-                    "failure_reason": _failover_reason(status_code, exc), "reason": str(exc)[:500],
-                })
-            continue
-        candidate = provider_attempt
-        if skip_groq and candidate.provider == "groq":
-            continue
-        if provider_model_cooling(candidate):
-            continue
-        try:
-            if candidate.provider == "groq":
-                keyed_settings = settings.model_copy(update={"groq_api_key": candidate.api_key})
-                answer, used_model = await _run_provider_attempt(
-                    lambda: _groq_answer(
-                        question, context_json, keyed_settings, model=candidate.model,
-                    ),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
-                    ask_ai=True,
-                )
-            elif candidate.provider == "gemini":
-                answer, used_model = await _run_provider_attempt(
-                    lambda: _gemini_answer(question, context_json, candidate, **_provider_call_settings(_gemini_answer, settings)),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
-                    ask_ai=True,
-                )
-            elif candidate.provider == "anthropic":
-                answer, used_model = await _run_provider_attempt(
-                    lambda: _anthropic_answer(question, context_json, candidate, **_provider_call_settings(_anthropic_answer, settings)),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
-                    ask_ai=True,
-                )
-            else:
-                answer, used_model = await _run_provider_attempt(
-                    lambda: _openai_compatible_answer(
-                        candidate.provider, question, context_json, candidate, **_provider_call_settings(_openai_compatible_answer, settings),
-                    ),
-                    settings,
-                    deadline=deadline,
-                    max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
-                    ask_ai=True,
-                )
-            failover_reason = attempts[-1].get("failure_reason") if attempts else None
-            logger.info(
-                "Ask AI provider selected: %s:%s key #%s/%s (failover_reason=%s)",
-                candidate.provider,
-                used_model,
-                candidate.key_index,
-                candidate.key_count,
-                failover_reason or "none",
-            )
-            return {
-                "answer": answer,
-                "provider": candidate.provider,
-                "model": used_model,
-                "active_provider_model": f"{candidate.provider}:{used_model}",
-                "active_key_index": candidate.key_index,
-                "active_key_count": candidate.key_count,
-                "failover_reason": failover_reason,
-                "routing_diagnostics": {
-                    "provider": candidate.provider,
-                    "model": used_model,
-                    "key_index": candidate.key_index,
-                    "key_count": candidate.key_count,
-                    "failover_count": len(attempts),
-                    "failover_reason": failover_reason,
-                    "attempted_providers": list(dict.fromkeys(
-                        a["provider"] for a in attempts if a.get("provider")
-                    )),
-                },
-            }
-        except Exception as exc:
-            status_code = _provider_status(exc)
-            cooldown_seconds = cool_provider_candidate(
-                candidate,
-                exc,
+            return provider_model_cooling(ollama_cand)
+        return provider_model_cooling(item)
+
+    async def _run_answer_item(item: ProviderModelCandidate | str) -> tuple[bool, Any, dict[str, Any] | None]:
+        if item == "ollama":
+            answer, used_model = await _run_provider_attempt(
+                lambda: _ollama_answer(question, context_json, settings),
                 settings,
-                discover_nvidia=False,
+                deadline=deadline,
+                max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                ask_ai=True,
             )
-            safe_error = " ".join(redact_provider_secrets(str(exc), settings).split())
-            failure_reason = _failover_reason(status_code, exc)
-            attempts.append({
-                "provider": candidate.provider,
-                "model": candidate.model,
-                "key_index": candidate.key_index,
-                "key_count": candidate.key_count,
+            return True, {
+                "answer": answer,
+                "provider": "ollama",
+                "model": used_model,
+                "active_provider_model": f"ollama:{used_model}",
+                "active_key_index": 1,
+                "active_key_count": 1,
+            }, None
+
+        cand = item
+        if cand.provider == "groq":
+            keyed_settings = settings.model_copy(update={"groq_api_key": cand.api_key})
+            answer, used_model = await _run_provider_attempt(
+                lambda: _groq_answer(question, context_json, keyed_settings, model=cand.model),
+                settings,
+                deadline=deadline,
+                max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                ask_ai=True,
+            )
+        elif cand.provider == "gemini":
+            answer, used_model = await _run_provider_attempt(
+                lambda: _gemini_answer(question, context_json, cand, **_provider_call_settings(_gemini_answer, settings)),
+                settings,
+                deadline=deadline,
+                max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                ask_ai=True,
+            )
+        elif cand.provider == "anthropic":
+            answer, used_model = await _run_provider_attempt(
+                lambda: _anthropic_answer(question, context_json, cand, **_provider_call_settings(_anthropic_answer, settings)),
+                settings,
+                deadline=deadline,
+                max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                ask_ai=True,
+            )
+        else:
+            answer, used_model = await _run_provider_attempt(
+                lambda: _openai_compatible_answer(
+                    cand.provider, question, context_json, cand,
+                    **_provider_call_settings(_openai_compatible_answer, settings),
+                ),
+                settings,
+                deadline=deadline,
+                max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
+                ask_ai=True,
+            )
+        return True, {
+            "answer": answer,
+            "provider": cand.provider,
+            "model": used_model,
+            "active_provider_model": f"{cand.provider}:{used_model}",
+            "active_key_index": cand.key_index,
+            "active_key_count": cand.key_count,
+        }, None
+
+    has_fallback_answer_providers = len({"ollama" if item == "ollama" else item.provider for item in sequence}) > 1
+
+    def _on_answer_failure(item: ProviderModelCandidate | str, exc: Exception) -> dict[str, Any]:
+        if item == "ollama":
+            ollama_cand = ProviderModelCandidate(
+                provider="ollama",
+                api_key="local",
+                model=settings.ollama_chat_model.strip() or "qwen2.5:3b",
+                base_url=settings.ollama_chat_base_url.rstrip("/"),
+            )
+            cool_provider_candidate(ollama_cand, exc, settings, discover_nvidia=False)
+            status_code = _provider_status(exc)
+            return {
+                "provider": "ollama",
+                "model": ollama_cand.model,
                 "status_code": status_code,
-                "failure_reason": failure_reason,
-                "reason": safe_error[:500],
-            })
-            logger.debug(
-                "Ask AI provider attempt %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
-                candidate.provider,
-                candidate.model,
-                candidate.key_index,
-                candidate.key_count,
-                failure_reason,
-                int(cooldown_seconds),
-                safe_error[:500],
-            )
+                "failure_reason": "local_provider_unavailable" if isinstance(exc, OllamaUnavailable) else _failover_reason(status_code, exc),
+                "reason": str(exc)[:500],
+            }
+        cand = item
+        status_code = _provider_status(exc)
+        cooldown_seconds = cool_provider_candidate(
+            cand, exc, settings, discover_nvidia=False, has_fallback_providers=has_fallback_answer_providers,
+        )
+        safe_error = " ".join(redact_provider_secrets(str(exc), settings).split())
+        failure_reason = _failover_reason(status_code, exc)
+        logger.debug(
+            "Ask AI provider attempt %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
+            cand.provider, cand.model, cand.key_index, cand.key_count, failure_reason, int(cooldown_seconds), safe_error[:500],
+        )
+        return {
+            "provider": cand.provider,
+            "model": cand.model,
+            "key_index": cand.key_index,
+            "key_count": cand.key_count,
+            "status_code": status_code,
+            "failure_reason": failure_reason,
+            "reason": safe_error[:500],
+        }
+
+    winner, attempts = await _execute_hedged_candidates(
+        sequence,
+        _run_answer_item,
+        _on_answer_failure,
+        is_cooling=_is_cooling,
+        deadline=deadline,
+        hedge_delay=HEDGED_RACE_DELAY_SECONDS,
+        allow_hedge=True,
+    )
+    if winner is not None:
+        failover_reason = attempts[-1].get("failure_reason") if attempts else None
+        logger.info(
+            "Ask AI provider selected: %s key #%s/%s (failover_reason=%s)",
+            winner["active_provider_model"],
+            winner.get("active_key_index", 1),
+            winner.get("active_key_count", 1),
+            failover_reason or "none",
+        )
+        winner["failover_reason"] = failover_reason
+        winner["routing_diagnostics"] = {
+            "provider": winner["provider"],
+            "model": winner["model"],
+            "key_index": winner.get("active_key_index", 1),
+            "key_count": winner.get("active_key_count", 1),
+            "failover_count": len(attempts),
+            "failover_reason": failover_reason,
+            "attempted_providers": list(dict.fromkeys(
+                a["provider"] for a in attempts if a.get("provider")
+            )),
+        }
+        return winner
 
     if attempts:
         failure_summary = "; ".join(
@@ -3079,3 +3744,281 @@ async def route_dataset_chat(
     if answer is None:
         answer = _local_clarification_answer(question, context_json)
     return {"answer": answer, "provider": "local-deterministic", "model": "computed-dataset-metrics"}
+
+
+async def _raw_openai_compatible_completion(
+    provider: str,
+    system_prompt: str,
+    user_prompt: str,
+    candidate: ProviderModelCandidate,
+    *,
+    json_mode: bool = True,
+    max_tokens: int = 1800,
+    temperature: float = 0.1,
+    timeout_seconds: float = MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
+) -> tuple[str, str]:
+    headers = {"Authorization": f"Bearer {candidate.api_key}", "Content-Type": "application/json"}
+    base_url = candidate.base_url or (
+        "https://api.groq.com/openai/v1" if provider == "groq" else "https://api.openai.com/v1"
+    )
+    payload: dict[str, Any] = {
+        "model": candidate.model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": temperature,
+    }
+    if provider == "groq":
+        payload["max_completion_tokens"] = max_tokens
+    else:
+        payload["max_tokens"] = max_tokens
+    if json_mode and "gpt-oss" not in candidate.model.casefold() and "@preset/" not in candidate.model.casefold():
+        payload["response_format"] = {"type": "json_object"}
+    effective_connect = min(2.0, 0.25 if _is_local_provider_url(base_url) else 2.0)
+    timeout = httpx.Timeout(connect=effective_connect, read=timeout_seconds, write=timeout_seconds, pool=effective_connect)
+    async with _http_client(timeout) as client:
+        response = await client.post(base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
+        if response.status_code == 400 and _groq_rejected_json_mode(response):
+            payload.pop("response_format", None)
+            response = await client.post(base_url.rstrip("/") + "/chat/completions", headers=headers, json=payload)
+    if response.is_error:
+        raise _http_provider_error(provider, response)
+    body = response.json()
+    content = body["choices"][0]["message"]["content"]
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError(f"{provider} returned empty content.")
+    return content, str(body.get("model") or candidate.model)
+
+
+async def _raw_gemini_completion(
+    system_prompt: str,
+    user_prompt: str,
+    candidate: ProviderModelCandidate,
+    *,
+    json_mode: bool = True,
+    max_tokens: int = 1800,
+    temperature: float = 0.1,
+    timeout_seconds: float = MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
+) -> tuple[str, str]:
+    headers = {"x-goog-api-key": candidate.api_key, "Content-Type": "application/json"}
+    gen_cfg: dict[str, Any] = {"maxOutputTokens": max_tokens, "temperature": temperature}
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": gen_cfg,
+    }
+    url = f"{candidate.base_url.rstrip('/')}/models/{candidate.model}:generateContent"
+    timeout = httpx.Timeout(connect=2.0, read=timeout_seconds, write=timeout_seconds, pool=2.0)
+    async with _http_client(timeout) as client:
+        response = await client.post(url, headers=headers, json=payload)
+    if response.is_error:
+        raise _http_provider_error("gemini", response)
+    body = response.json()
+    parts = body["candidates"][0]["content"]["parts"]
+    text = "".join(str(part.get("text") or "") for part in parts if isinstance(part, dict))
+    if not text.strip():
+        raise ValueError("Gemini returned empty content.")
+    return text, candidate.model
+
+
+async def _raw_anthropic_completion(
+    system_prompt: str,
+    user_prompt: str,
+    candidate: ProviderModelCandidate,
+    *,
+    max_tokens: int = 1800,
+    temperature: float = 0.1,
+    timeout_seconds: float = MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
+) -> tuple[str, str]:
+    headers = {
+        "x-api-key": candidate.api_key,
+        "anthropic-version": "2023-06-01",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": candidate.model,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "system": system_prompt,
+        "messages": [{"role": "user", "content": user_prompt}],
+    }
+    url = f"{(candidate.base_url or 'https://api.anthropic.com/v1').rstrip('/')}/messages"
+    timeout = httpx.Timeout(connect=2.0, read=timeout_seconds, write=timeout_seconds, pool=2.0)
+    async with _http_client(timeout) as client:
+        response = await client.post(url, headers=headers, json=payload)
+    if response.is_error:
+        raise _http_provider_error("anthropic", response)
+    body = response.json()
+    text = "".join(
+        str(part.get("text") or "")
+        for part in body["content"]
+        if isinstance(part, dict) and part.get("type") == "text"
+    )
+    if not text.strip():
+        raise ValueError("Anthropic returned empty content.")
+    return text, str(body.get("model") or candidate.model)
+
+
+async def complete_prompt_task(
+    system_prompt: str,
+    user_prompt: str,
+    settings: Settings,
+    *,
+    task: str = "synthesis",
+    json_mode: bool = True,
+    max_tokens: int = 1800,
+    temperature: float = 0.1,
+    timeout_seconds: float = MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS,
+    total_budget_seconds: float = 18.0,
+    allow_ollama: bool = True,
+    ask_ai: bool = False,
+    hedge_delay: float = HEDGED_RACE_DELAY_SECONDS,
+) -> dict[str, Any]:
+    """Execute a structured or conversational LLM prompt via tiered hedged routing."""
+    deadline = time.monotonic() + max(1.0, float(total_budget_seconds))
+    candidates = provider_model_candidates(settings, discover_nvidia=False)
+    ollama_ok = await _ollama_candidate_available(settings) if allow_ollama else False
+    sequence = _provider_attempt_sequence(
+        settings,
+        candidates,
+        include_ollama=ollama_ok,
+        ask_ai=ask_ai,
+        task=task,
+    )
+    if len(sequence) > 1:
+        # Interleave one candidate per provider first so every provider tier is tried before retrying backup keys.
+        first_by_prov: list[ProviderModelCandidate | str] = []
+        seen_prov: set[str] = set()
+        backup_items: list[ProviderModelCandidate | str] = []
+        for item in sequence:
+            prov_key = "ollama" if item == "ollama" else item.provider
+            if prov_key not in seen_prov:
+                seen_prov.add(prov_key)
+                first_by_prov.append(item)
+            else:
+                backup_items.append(item)
+        sequence = [*first_by_prov, *backup_items]
+    if not sequence:
+        raise ChatProviderError("No configured LLM providers available for task.", [])
+
+    def _is_cooling(item: ProviderModelCandidate | str) -> bool:
+        if item == "ollama":
+            return PROVIDER_HEALTH_REGISTRY.is_open("ollama")
+        return provider_model_cooling(item)
+
+    async def _run_item(item: ProviderModelCandidate | str) -> tuple[bool, Any, dict[str, Any] | None]:
+        t_start = time.monotonic()
+        if item == "ollama":
+            model_name = settings.ollama_chat_model.strip() or "qwen2.5:3b"
+            base_url = settings.ollama_chat_base_url.rstrip("/")
+            await _require_ollama_model(base_url, model_name)
+            text, used_model = await _raw_openai_compatible_completion(
+                "ollama", system_prompt, user_prompt,
+                ProviderModelCandidate(provider="ollama", api_key="local", model=model_name, base_url=base_url + "/v1"),
+                json_mode=json_mode, max_tokens=max_tokens, temperature=temperature, timeout_seconds=timeout_seconds,
+            )
+            PROVIDER_HEALTH_REGISTRY.record_success("ollama", (time.monotonic() - t_start) * 1000.0)
+            return True, {"text": _strip_think_blocks(text), "provider": "ollama", "model": used_model}, None
+
+        cand = item
+        attempt_limit = min(timeout_seconds, max(0.5, deadline - time.monotonic()))
+        if cand.provider == "gemini":
+            coro = _raw_gemini_completion(
+                system_prompt, user_prompt, cand,
+                json_mode=json_mode, max_tokens=max_tokens, temperature=temperature, timeout_seconds=attempt_limit,
+            )
+        elif cand.provider == "anthropic":
+            coro = _raw_anthropic_completion(
+                system_prompt, user_prompt, cand,
+                max_tokens=max_tokens, temperature=temperature, timeout_seconds=attempt_limit,
+            )
+        else:
+            coro = _raw_openai_compatible_completion(
+                cand.provider, system_prompt, user_prompt, cand,
+                json_mode=json_mode, max_tokens=max_tokens, temperature=temperature, timeout_seconds=attempt_limit,
+            )
+        text, used_model = await asyncio.wait_for(coro, timeout=attempt_limit)
+        PROVIDER_HEALTH_REGISTRY.record_success(cand.provider, (time.monotonic() - t_start) * 1000.0)
+        return True, {"text": _strip_think_blocks(text), "provider": cand.provider, "model": used_model}, None
+
+    def _on_fail(item: ProviderModelCandidate | str, exc: Exception) -> dict[str, Any]:
+        if item == "ollama":
+            cand = ProviderModelCandidate(
+                provider="ollama",
+                api_key="local",
+                model=settings.ollama_chat_model.strip() or "qwen2.5:3b",
+                base_url=settings.ollama_chat_base_url.rstrip("/"),
+            )
+        else:
+            cand = item
+        status_code = _provider_status(exc)
+        cool_provider_candidate(cand, exc, settings, discover_nvidia=False)
+        return {
+            "provider": cand.provider,
+            "model": cand.model,
+            "status_code": status_code,
+            "failure_reason": _failover_reason(status_code, exc),
+            "reason": redact_provider_secrets(str(exc), settings)[:300],
+        }
+
+    winner, attempts = await _execute_hedged_candidates(
+        sequence,
+        _run_item,
+        _on_fail,
+        is_cooling=_is_cooling,
+        deadline=deadline,
+        hedge_delay=max(0.0, float(hedge_delay)),
+        allow_hedge=True,
+        max_in_flight=4,
+    )
+    if winner is not None:
+        return winner
+    raise ChatProviderError("All providers failed for prompt task.", attempts)
+
+
+_SYNC_LOOP_LOCK = threading.Lock()
+_SYNC_EVENT_LOOP: asyncio.AbstractEventLoop | None = None
+_SYNC_EVENT_THREAD: threading.Thread | None = None
+
+
+def _get_sync_event_loop() -> asyncio.AbstractEventLoop:
+    global _SYNC_EVENT_LOOP, _SYNC_EVENT_THREAD
+    with _SYNC_LOOP_LOCK:
+        if _SYNC_EVENT_LOOP is not None and _SYNC_EVENT_THREAD is not None and _SYNC_EVENT_THREAD.is_alive():
+            return _SYNC_EVENT_LOOP
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            loop.call_soon(ready.set)
+            loop.run_forever()
+
+        thread = threading.Thread(target=_runner, name="datapilot-llm-sync-loop", daemon=True)
+        thread.start()
+        ready.wait(timeout=2.0)
+        _SYNC_EVENT_LOOP = loop
+        _SYNC_EVENT_THREAD = thread
+        return loop
+
+
+def complete_prompt_task_sync(
+    system_prompt: str,
+    user_prompt: str,
+    settings: Settings,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Thread-safe synchronous bridge reusing one daemon event loop to avoid Windows Proactor close stalls."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    loop = _get_sync_event_loop()
+    fut = asyncio.run_coroutine_threadsafe(
+        complete_prompt_task(system_prompt, user_prompt, settings, **kwargs),
+        loop,
+    )
+    return fut.result()

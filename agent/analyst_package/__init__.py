@@ -83,7 +83,7 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
     "analysis_summary.json",
     "metrics_registry.json",
     "business_report.docx",
-    "business_report.pdf",
+    "quality_report.pdf",
     "executive_insight_report.md",
     "executive_insight_report.pdf",
     "executive_presentation.pptx",
@@ -467,6 +467,8 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
 
     run_dir = path.parent
     parquet_path = run_dir / (path.stem + ".parquet")
+    if not parquet_path.is_file() and (run_dir / "master_analytics.parquet").is_file():
+        parquet_path = run_dir / "master_analytics.parquet"
     source_sql = (
         f"read_parquet({ql(str(parquet_path))})" if parquet_path.is_file()
         else f"read_csv_auto({ql(str(path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
@@ -1116,7 +1118,7 @@ def _verify_package(run_dir: Path) -> VerificationResult:
                 invalid[docx_path.name] = f"Report embeds {embedded_images} of {max_embedded_charts} expected PNG charts."
         except Exception as exc:
             invalid[docx_path.name] = f"DOCX package could not be inspected: {type(exc).__name__}: {exc}"
-    pdf_path = run_dir / "business_report.pdf"
+    pdf_path = run_dir / "executive_insight_report.pdf"
     if pdf_path.is_file() and pdf_path.stat().st_size:
         try:
             image_objects = pdf_path.read_bytes().count(b"/Subtype /Image")
@@ -1254,6 +1256,8 @@ def build_analyst_package(
             profiles.setdefault(profile_name, fallback_profile)
             quality.setdefault(profile_name, fallback_quality)
         parquet_path = run_dir / (src.stem + ".parquet")
+        if not parquet_path.is_file() and (run_dir / "master_analytics.parquet").is_file():
+            parquet_path = run_dir / "master_analytics.parquet"
         resolved_domain = domain
         if not resolved_domain:
             _sem_doc = _read_json(run_dir / "semantic_profile.json")
@@ -1321,10 +1325,25 @@ def build_analyst_package(
             # Preserve the legacy adaptive fallback only for that unverified compatibility path.
             semantic_for_engine["primary_metric"] = None
 
+        cohort_payload = cohort_rfm or _read_json(run_dir / "cohort_rfm.json")
+        cohort_rfm_block = (cohort_payload.get("rfm") or {}) if isinstance(cohort_payload, dict) else {}
+        cohort_summary = (cohort_rfm_block.get("summary") or {}) if isinstance(cohort_rfm_block, dict) else {}
+        has_enough_entities = (
+            "customer_count" not in cohort_summary
+            or int(cohort_summary.get("customer_count") or 0) >= 100
+        )
+        full_rfm_available = (
+            isinstance(cohort_payload, dict)
+            and cohort_payload.get("status") in {"ok", "partial"}
+            and isinstance(cohort_payload.get("rfm"), dict)
+            and bool(cohort_payload["rfm"].get("segments"))
+            and has_enough_entities
+        )
         analysis: Analysis = analyze(
             df, hints, sampled=sampled, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
             raw_status_counts=raw_status_counts,
+            skip_customer_rfm=full_rfm_available,
         )
         frame = analysis.analyzed_frame if analysis.analyzed_frame is not None else detect_fields(
             df, hints, semantic_profile=semantic_for_engine,
@@ -1341,13 +1360,6 @@ def build_analyst_package(
                     kpi["formula"] = definition["exact_expression"]
                     kpi["source_columns"] = ", ".join(definition.get("source_columns") or [])
                     kpi["definition"] = f"Verified derived measure; formula: {definition['exact_expression']}."
-        cohort_payload = cohort_rfm or _read_json(run_dir / "cohort_rfm.json")
-        full_rfm_available = (
-            isinstance(cohort_payload, dict)
-            and cohort_payload.get("status") in {"ok", "partial"}
-            and isinstance(cohort_payload.get("rfm"), dict)
-            and bool(cohort_payload["rfm"].get("segments"))
-        )
         if full_rfm_available:
             audit_context.pop("rfm_block", None)
             try:  # one RFM source: engine insights/recommendations must quote the same segment counts as the RFM table
@@ -1428,46 +1440,45 @@ def build_analyst_package(
         (getattr(ctx.product_revenue, "attrs", {}) or {}).get("entity_label_lookups") or {}
     )
 
-    # Build strategic insights from analysis if not provided
+    # Run strategic LLM/insights synthesis in parallel with deterministic governance tables
+    _insights_future = None
+    _insights_pool = None
     if not ctx.strategic_insights:
-        try:
-            settings = Settings()
-            # Prepare quality dict for build_insights
-            quality_dict = {
-                "rows": len(frame),
-                "columns": frame.shape[1],
-                "missing_pct": float(frame.isna().mean().mean() * 100) if len(frame) > 0 else 0.0,
-            }
-            # Get semantic profile from audit context
-            semantic_profile = audit_context.get("semantic_profile", {})
-            metric_verification = audit_context.get("metric_verification", {})
-            # Get diagnostics from analysis
-            diagnostics = {
-                "trend": analysis.timeseries.get("trend", {}),
-                "pareto_concentration": [{"dimension": s.get("dim"), "top_contributors": [{"group": str(s["table"].index[0]), "share_of_positive_target_pct": float(s.get("top1_share", 0) * 100)}] if s.get("top1_share") else [], "group_count": s.get("n_segments"), "groups_for_80_pct": s.get("n_for_80pct")} for s in analysis.segments if s.get("top1_share")],
-                "target_metric": {"column": analysis.fields.metric},
-                "metric_verification": metric_verification,
-                "metric_block": {"reason": analysis.metric_block_reason} if analysis.metric_block_reason else None,
-            }
-            # Business context from domain
-            business_context = f"Domain: {domain or 'General'}. Dataset has {len(frame):,} rows and {frame.shape[1]} columns."
-            insights_result = build_strategic_insights(
-                frame=frame,
-                quality=quality_dict,
-                settings=settings,
-                diagnostics=diagnostics,
-                cohort_rfm=cohort_payload,
-                business_context=business_context,
-                semantic_profile=semantic_profile,
-                metric_verification=metric_verification,
-                use_ai=use_ai,
-            )
-            ctx.strategic_insights = insights_result.get("strategic_insights", [])
-            ctx.chart_titles = insights_result.get("chart_titles", ctx.chart_titles)
-        except Exception as e:
-            log.warning("Failed to build strategic insights: %s", e, exc_info=True)
-            # Fall back to deterministic insights from engine
-            ctx.strategic_insights = _build_strategic_from_analysis(analysis)
+        _insights_pool = ThreadPoolExecutor(max_workers=1)
+        def _compute_strategic() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            try:
+                settings = Settings()
+                quality_dict = {
+                    "rows": len(frame),
+                    "columns": frame.shape[1],
+                    "missing_pct": float(frame.isna().mean().mean() * 100) if len(frame) > 0 else 0.0,
+                }
+                semantic_profile = audit_context.get("semantic_profile", {})
+                metric_verification = audit_context.get("metric_verification", {})
+                diagnostics = {
+                    "trend": analysis.timeseries.get("trend", {}),
+                    "pareto_concentration": [{"dimension": s.get("dim"), "top_contributors": [{"group": str(s["table"].index[0]), "share_of_positive_target_pct": float(s.get("top1_share", 0) * 100)}] if s.get("top1_share") else [], "group_count": s.get("n_segments"), "groups_for_80_pct": s.get("n_for_80pct")} for s in analysis.segments if s.get("top1_share")],
+                    "target_metric": {"column": analysis.fields.metric},
+                    "metric_verification": metric_verification,
+                    "metric_block": {"reason": analysis.metric_block_reason} if analysis.metric_block_reason else None,
+                }
+                business_context = f"Domain: {domain or 'General'}. Dataset has {len(frame):,} rows and {frame.shape[1]} columns."
+                insights_result = build_strategic_insights(
+                    frame=frame,
+                    quality=quality_dict,
+                    settings=settings,
+                    diagnostics=diagnostics,
+                    cohort_rfm=cohort_payload,
+                    business_context=business_context,
+                    semantic_profile=semantic_profile,
+                    metric_verification=metric_verification,
+                    use_ai=use_ai,
+                )
+                return insights_result.get("strategic_insights", []), insights_result.get("chart_titles", ctx.chart_titles)
+            except Exception as e:
+                log.warning("Failed to build strategic insights: %s", e, exc_info=True)
+                return _build_strategic_from_analysis(analysis), ctx.chart_titles
+        _insights_future = _insights_pool.submit(_compute_strategic)
 
     if extra_insights:
         ctx.extra_insights = [{"id": f"PIP-{i:02d}", "category": "Pipeline", "title": _clean_insight_title(str(t)), "finding": _public_business_text(str(t)), "so_what": "Supporting finding from the domain pipeline; review alongside the analyst insights above and reconcile any figure that differs.",
@@ -1476,11 +1487,10 @@ def build_analyst_package(
     ctx.audit = _public_business_value(ctx.audit)
     ctx.insights[:] = _public_business_value(ctx.insights)
     ctx.extra_insights = _public_business_value(ctx.extra_insights)
-    ctx.strategic_insights = _public_business_value(ctx.strategic_insights)
     ctx.recommendations[:] = _public_business_value(ctx.recommendations)
-    ctx.chart_titles = _public_business_value(ctx.chart_titles)
 
-    # Reconciliation assertion for product revenue totals
+    # Charts, grouped tables, and independent CSV exports use the same immutable
+    # analysis context, so prepare them together before generating reports.
     def _verify_revenue_reconciliation() -> None:
         """Assert that report totals match full DuckDB/Parquet totals."""
         try:
@@ -1528,6 +1538,48 @@ def build_analyst_package(
                     log.exception("Could not persist analyst-package traceback for %s", name)
             return None
 
+    def write_csv(name: str, data: pd.DataFrame) -> None:
+        _csv_safe(data).to_csv(run_dir / name, index=False, encoding="utf-8")
+        with status_lock:
+            status["files"].append(name)
+
+    # ---- governance tables (sequential on main thread to avoid 4-thread GIL contention) ----
+    ctx.scorecard = guard(
+        "DQ scorecard",
+        lambda: table_scorecard(quality, profiles, date_validation, analysis_column_count=len(ctx.frame.columns)),
+    ) if quality else pd.DataFrame()
+    ctx.scorecard = ctx.scorecard if ctx.scorecard is not None else pd.DataFrame()
+    ctx.column_quality = (guard("Column quality", lambda: column_quality(quality, profiles)) if profiles else pd.DataFrame())
+    ctx.column_quality = ctx.column_quality if ctx.column_quality is not None else pd.DataFrame()
+    ctx.cleaning_log = (guard("Cleaning log", lambda: cleaning_log(quality, applied_relationships, outlier_summary, date_validation)) if quality else pd.DataFrame())
+    ctx.cleaning_log = ctx.cleaning_log if ctx.cleaning_log is not None else pd.DataFrame()
+    ctx.dictionary = (guard(
+        "Data dictionary",
+        lambda: build_dictionary(profiles, quality, analysis, ctx.audit.get("semantic_profile"), ctx.audit.get("metric_definition")),
+    ) if profiles else pd.DataFrame())
+    ctx.dictionary = ctx.dictionary if ctx.dictionary is not None else pd.DataFrame()
+    ctx.overall_dq = overall_score(ctx.scorecard) if not ctx.scorecard.empty else {}
+    ctx.issues = guard("Issues register", lambda: issues_register(
+        quality, profiles, min_retention=min_retention, outlier_summary=outlier_summary, date_validation=date_validation, schema_validation=schema_validation,
+        applied_relationships=applied_relationships, drift=drift, business_warnings=business_warnings, colq=ctx.column_quality)) if quality else pd.DataFrame()
+    ctx.issues = ctx.issues if ctx.issues is not None else pd.DataFrame()
+    audit_issue_rows = audit_issues(ctx.audit, fact_table or "(analysis)")
+    if not audit_issue_rows.empty:
+        ctx.issues = pd.concat([ctx.issues, audit_issue_rows], ignore_index=True)
+        ctx.issues["issue_id"] = [f"DQ-{i:03d}" for i in range(1, len(ctx.issues) + 1)]
+    ctx.scorecard = _public_business_frame(ctx.scorecard)
+    ctx.column_quality = _public_business_frame(ctx.column_quality)
+    ctx.cleaning_log = _public_business_frame(ctx.cleaning_log)
+    ctx.issues = _public_business_frame(ctx.issues)
+    ctx.dictionary = _public_business_frame(ctx.dictionary)
+    ctx.reconciliation = _public_business_value(ctx.reconciliation)
+    fact_rows = ctx.table_rows.get(fact_table, (None, None))[1] if fact_table else None
+    ctx.reconciliation = guard("Reconciliation", lambda: reconcile(ctx, fact_rows)) or []
+    ctx.assumptions = build_assumptions(ctx)
+    guard("Quality recommendations", lambda: _quality_recommendations(ctx))
+
+    # Build structured dashboard payload now (after assumptions are populated, using no strategic_insights)
+    # while _insights_future finishes concurrently in background.
     payload_path = guard(
         "Structured dashboard payload",
         lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx),
@@ -1539,45 +1591,6 @@ def build_analyst_package(
             ready_result.setdefault("output_dir", str(run_dir))
             ready_result["files"] = sorted(path for path in run_dir.iterdir() if path.is_file())
             on_core_ready(ready_result)
-
-    def write_csv(name: str, data: pd.DataFrame) -> None:
-        _csv_safe(data).to_csv(run_dir / name, index=False, encoding="utf-8")
-        with status_lock:
-            status["files"].append(name)
-
-    # ---- governance tables ---------------------------------------------------------------
-    ctx.scorecard = guard(
-        "DQ scorecard",
-        lambda: table_scorecard(quality, profiles, date_validation, analysis_column_count=len(ctx.frame.columns)),
-    ) if quality else pd.DataFrame()
-    ctx.scorecard = ctx.scorecard if ctx.scorecard is not None else pd.DataFrame()
-    ctx.overall_dq = overall_score(ctx.scorecard) if not ctx.scorecard.empty else {}
-    ctx.column_quality = guard("Column quality", lambda: column_quality(quality, profiles)) if profiles else pd.DataFrame()
-    ctx.column_quality = ctx.column_quality if ctx.column_quality is not None else pd.DataFrame()
-    ctx.cleaning_log = guard("Cleaning log", lambda: cleaning_log(quality, applied_relationships, outlier_summary, date_validation)) if quality else pd.DataFrame()
-    ctx.cleaning_log = ctx.cleaning_log if ctx.cleaning_log is not None else pd.DataFrame()
-    ctx.issues = guard("Issues register", lambda: issues_register(
-        quality, profiles, min_retention=min_retention, outlier_summary=outlier_summary, date_validation=date_validation, schema_validation=schema_validation,
-        applied_relationships=applied_relationships, drift=drift, business_warnings=business_warnings, colq=ctx.column_quality)) if quality else pd.DataFrame()
-    ctx.issues = ctx.issues if ctx.issues is not None else pd.DataFrame()
-    audit_issue_rows = audit_issues(ctx.audit, fact_table or "(analysis)")
-    if not audit_issue_rows.empty:
-        ctx.issues = pd.concat([ctx.issues, audit_issue_rows], ignore_index=True)
-        ctx.issues["issue_id"] = [f"DQ-{i:03d}" for i in range(1, len(ctx.issues) + 1)]
-    ctx.dictionary = guard("Data dictionary", lambda: build_dictionary(
-        profiles, quality, analysis, ctx.audit.get("semantic_profile"), ctx.audit.get("metric_definition")
-    )) if profiles else pd.DataFrame()
-    ctx.dictionary = ctx.dictionary if ctx.dictionary is not None else pd.DataFrame()
-    ctx.scorecard = _public_business_frame(ctx.scorecard)
-    ctx.column_quality = _public_business_frame(ctx.column_quality)
-    ctx.cleaning_log = _public_business_frame(ctx.cleaning_log)
-    ctx.issues = _public_business_frame(ctx.issues)
-    ctx.dictionary = _public_business_frame(ctx.dictionary)
-    ctx.reconciliation = _public_business_value(ctx.reconciliation)
-    fact_rows = ctx.table_rows.get(fact_table, (None, None))[1] if fact_table else None
-    ctx.reconciliation = guard("Reconciliation", lambda: reconcile(ctx, fact_rows)) or []
-    ctx.assumptions = build_assumptions(ctx)
-    guard("Quality recommendations", lambda: _quality_recommendations(ctx))
 
     if qa_context_holder is not None:
         qa_context_holder.update({
@@ -1592,8 +1605,37 @@ def build_analyst_package(
             "domain": ctx.domain,
         })
 
-    # Charts, grouped tables, and independent CSV exports use the same immutable
-    # analysis context, so prepare them together before generating reports.
+    # Charts, grouped tables, and independent CSV exports run while strategic insights finish in background.
+    cat_res = guard("Category aggregations", lambda: _write_category_tables(run_dir, ctx))
+    status["files"].extend(cat_res or [])
+    chart_paths = guard("Charts", lambda: make_charts(ctx, run_dir)) or []
+    ctx.chart_files = sorted({p.name for p in chart_paths} | {p.name for p in run_dir.glob("*.png") if p.is_file()})
+    status["files"].extend(ctx.chart_files)
+
+    def write_advanced_metrics() -> pd.DataFrame:
+        legacy_path = run_dir / "advanced_metrics.csv"
+        legacy = pd.read_csv(legacy_path) if legacy_path.is_file() else None
+        metrics = _advanced_metrics_frame(analysis, legacy)
+        write_csv("advanced_metrics.csv", metrics)
+        return metrics
+
+    advanced_metrics = guard("Advanced metrics", write_advanced_metrics)
+    advanced_metrics = advanced_metrics if isinstance(advanced_metrics, pd.DataFrame) else pd.DataFrame()
+    if guard("analysis_queries.sql", lambda: (run_dir / "analysis_queries.sql").write_text(analysis_sql(ctx, src.name), encoding="utf-8")) is not None:
+        status["files"].append("analysis_queries.sql")
+    guard("reconciliation_report.md", lambda: (run_dir / "reconciliation_report.md").write_text(reconciliation_markdown(ctx), encoding="utf-8"))
+    if guard("Assumptions", lambda: _write_assumptions(run_dir, ctx)) is not None:
+        status["files"].append("assumptions_and_limitations.md")
+
+    if _insights_future is not None:
+        try:
+            ctx.strategic_insights, ctx.chart_titles = _insights_future.result()
+        finally:
+            if _insights_pool is not None:
+                _insights_pool.shutdown(wait=False)
+    ctx.strategic_insights = _public_business_value(ctx.strategic_insights)
+    ctx.chart_titles = _public_business_value(ctx.chart_titles)
+
     recs = pd.DataFrame(ctx.recommendations)
     rec_columns = ["priority", "id", "title", "action", "rationale", "impact", "effort", "owner", "kpi_to_track", "evidence"]
     ins = pd.DataFrame(ctx.insights + ctx.extra_insights)
@@ -1618,52 +1660,81 @@ def build_analyst_package(
             frame_out = pd.DataFrame(columns=columns)
         write_csv(name, frame_out)
 
-    def write_advanced_metrics() -> pd.DataFrame:
-        legacy_path = run_dir / "advanced_metrics.csv"
-        legacy = pd.read_csv(legacy_path) if legacy_path.is_file() else None
-        metrics = _advanced_metrics_frame(analysis, legacy)
-        write_csv("advanced_metrics.csv", metrics)
-        return metrics
-
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        jobs: dict[Any, tuple[str, Any]] = {
-            pool.submit(guard, "Category aggregations", lambda: _write_category_tables(run_dir, ctx)): ("category", None),
-            pool.submit(guard, "Charts", lambda: make_charts(ctx, run_dir)): ("charts", None),
-            pool.submit(guard, "Advanced metrics", write_advanced_metrics): ("advanced_metrics", None),
-            pool.submit(guard, "analysis_queries.sql", lambda: (run_dir / "analysis_queries.sql").write_text(analysis_sql(ctx, src.name), encoding="utf-8")): ("sql", None),
-            pool.submit(guard, "reconciliation_report.md", lambda: (run_dir / "reconciliation_report.md").write_text(reconciliation_markdown(ctx), encoding="utf-8")): ("reconciliation_md", None),
-            pool.submit(guard, "Assumptions", lambda: _write_assumptions(run_dir, ctx)): ("assumptions", None),
-        }
-        for item in csv_outputs:
-            job = pool.submit(guard, item[0], lambda item=item: export_csv(item))
-            jobs[job] = ("csv", item[0])
-        job_results: dict[str, Any] = {}
-        for future in as_completed(jobs):
-            kind, file_name = jobs[future]
-            result = future.result()
-            if kind == "category":
-                status["files"].extend(result or [])
-            elif kind == "charts":
-                chart_paths = result or []
-                ctx.chart_files = sorted({p.name for p in chart_paths} | {p.name for p in run_dir.glob("*.png") if p.is_file()})
-                status["files"].extend(ctx.chart_files)
-            elif kind == "advanced_metrics":
-                job_results["advanced_metrics"] = result
-            elif kind in {"sql", "assumptions"} and result is not None:
-                status["files"].append("analysis_queries.sql" if kind == "sql" else "assumptions_and_limitations.md")
-    advanced_metrics = job_results.get("advanced_metrics")
-    advanced_metrics = advanced_metrics if isinstance(advanced_metrics, pd.DataFrame) else pd.DataFrame()
+    for item in csv_outputs:
+        guard(item[0], lambda item=item: export_csv(item))
 
     # Build interactive dashboard payload/HTML first while ctx.dashboard_frame is still alive,
     # then drop the raw unexcluded frame from RAM before heavy workbook/PDF/PPTX exporters run.
     dashboard_tasks: dict[str, Callable[[], Any]] = {
         "Interactive dashboard": lambda: build_dashboard_html(run_dir / "interactive_dashboard.html", ctx),
-        "Structured dashboard payload": lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx),
     }
+    if payload_path is None or not (run_dir / "dashboard_payload.json").is_file():
+        dashboard_tasks["Structured dashboard payload"] = lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx)
+    def _build_quality_report_pdf() -> str:
+        from ..report_styling import pdf_report
+        q_sections: list[str] = [
+            "## 1. Data Quality Scorecard",
+            f"Run {run_id} analysed {len(ctx.table_rows) or 1} table(s); "
+            f"overall DQ score improved from {ctx.overall_dq.get('before', 'n/a')} to {ctx.overall_dq.get('after', 'n/a')}.",
+        ]
+        if ctx.scorecard is not None and not ctx.scorecard.empty:
+            q_sections.append("TABLE_HEADER | Table | Raw Rows | Clean Rows | Columns | DQ Before | DQ After")
+            for _, row in ctx.scorecard.head(20).iterrows():
+                q_sections.append(
+                    f"TABLE | {row.get('table', '')} | {row.get('rows_raw', '')} | {row.get('rows_clean', '')} | "
+                    f"{row.get('columns', '')} | {row.get('dq_score_before', '')} | {row.get('dq_score_after', '')}"
+                )
+        q_sections.append("## 2. Metric Verification & Reconciliation")
+        for line in ctx.audit_lines():
+            q_sections.append(f"- {line}")
+        if ctx.reconciliation:
+            q_sections.append("TABLE_HEADER | Check | Expected | Actual | Difference | Status")
+            for rec in ctx.reconciliation[:20]:
+                q_sections.append(
+                    f"TABLE | {rec.get('check', '')} | {rec.get('expected', '')} | {rec.get('actual', '')} | "
+                    f"{rec.get('difference', '')} | {rec.get('status', '')}"
+                )
+        q_sections.append("## 3. Cleaning Audit & Open Data Issues")
+        if ctx.cleaning_log is not None and not ctx.cleaning_log.empty:
+            for _, row in ctx.cleaning_log.head(25).iterrows():
+                q_sections.append(
+                    f"- [{row.get('stage', '')}] {row.get('table', '')}.{row.get('column', '')}: {row.get('rule', '')} — {row.get('detail', '')}"
+                )
+        if ctx.issues is not None and not ctx.issues.empty:
+            for _, row in ctx.issues.head(20).iterrows():
+                q_sections.append(
+                    f"- {row.get('issue_id', 'ISSUE')} ({row.get('severity', 'Medium')}): {row.get('description', '')}"
+                )
+        else:
+            q_sections.append("- No open blocking data quality issues logged.")
+        q_sections.append("## 4. Schema & Profile Summary")
+        if ctx.column_quality is not None and not ctx.column_quality.empty:
+            q_sections.append("TABLE_HEADER | Table | Column | Type | Nulls | Null % | Distinct")
+            for _, row in ctx.column_quality.head(40).iterrows():
+                q_sections.append(
+                    f"TABLE | {row.get('table', '')} | {row.get('column', '')} | {row.get('type', '')} | "
+                    f"{row.get('null_count', '')} | {row.get('null_percent', '')}% | {row.get('distinct_count', '')}"
+                )
+        _candidate_charts = [
+            run_dir / "chart_data_quality.png",
+            run_dir / "chart_distribution.png",
+            *[run_dir / c for c in (ctx.chart_files or [])],
+        ]
+        q_charts: list[Path] = []
+        for _cp in _candidate_charts:
+            if _cp.is_file() and _cp.stat().st_size > 0 and _cp not in q_charts:
+                q_charts.append(_cp)
+            if len(q_charts) >= 2:
+                break
+        target = run_dir / "quality_report.pdf"
+        pdf_report(target, "Data Quality, Profile & Audit Report", q_sections, q_charts)
+        return target.name
+
     heavy_tasks: dict[str, Callable[[], Any]] = {
         "Excel workbook": lambda: build_workbook(run_dir / "analysis_workbook.xlsx", ctx),
         "Excel interactive dashboard": lambda: build_excel_dashboard(run_dir / "excel_interactive_dashboard.xlsx", ctx),
         "Executive insight report": lambda: build_executive_report(run_dir, ctx),
+        "Quality report PDF": _build_quality_report_pdf,
         "Analysis notebook": lambda: build_notebook(run_dir / "analysis_notebook.ipynb", ctx, src.name),
         "Executive presentation": lambda: _deck.build_deck(run_dir / "executive_presentation.pptx", ctx),
     }
@@ -1672,14 +1743,20 @@ def build_analyst_package(
         "Interactive dashboard": "interactive_dashboard.html",
         "Structured dashboard payload": "dashboard_payload.json",
         "Excel interactive dashboard": "excel_interactive_dashboard.xlsx",
+        "Quality report PDF": "quality_report.pdf",
         "Analysis notebook": "analysis_notebook.ipynb",
         "Executive presentation": "executive_presentation.pptx",
     }
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = {pool.submit(guard, name, build): name for name, build in dashboard_tasks.items()}
-        for future in as_completed(futures):
-            name = futures[future]
-            result = future.result()
+    all_build_tasks: dict[str, Callable[[], Any]] = {
+        **dashboard_tasks,
+        **heavy_tasks,
+    }
+    # Run pure-Python deliverables sequentially to avoid CPython GIL contention.
+    for name, build in all_build_tasks.items():
+        result = guard(name, build)
+        if name == "Executive insight report":
+            status["files"].extend(result or [])
+        else:
             output_name = output_name_map[name]
             if result or ((run_dir / output_name).is_file() and (run_dir / output_name).stat().st_size > 0):
                 status["files"].append(output_name)
@@ -1695,18 +1772,6 @@ def build_analyst_package(
     ctx.dashboard_frame = None
     dashboard_frame = None
     gc.collect()
-
-    with ThreadPoolExecutor(max_workers=min(3, len(heavy_tasks))) as pool:
-        futures = {pool.submit(guard, name, build): name for name, build in heavy_tasks.items()}
-        for future in as_completed(futures):
-            name = futures[future]
-            result = future.result()
-            if name == "Executive insight report":
-                status["files"].extend(result or [])
-            else:
-                output_name = output_name_map[name]
-                if result or ((run_dir / output_name).is_file() and (run_dir / output_name).stat().st_size > 0):
-                    status["files"].append(output_name)
     # Retry any critical deliverable serially if a concurrent task failed (e.g. thread contention)
     target_wb = run_dir / "analysis_workbook.xlsx"
     if not target_wb.is_file() or target_wb.stat().st_size == 0:
@@ -1716,6 +1781,9 @@ def build_analyst_package(
         retry_rep = guard("Executive insight report (retry)", lambda: build_executive_report(run_dir, ctx))
         if retry_rep:
             status["files"].extend(retry_rep)
+    if not (run_dir / "quality_report.pdf").is_file() or (run_dir / "quality_report.pdf").stat().st_size == 0:
+        if guard("Quality report PDF (retry)", _build_quality_report_pdf):
+            status["files"].append("quality_report.pdf")
     presentation_path = run_dir / "executive_presentation.pptx"
     if not presentation_path.is_file() or presentation_path.stat().st_size == 0:
         if guard("executive_presentation.pptx (retry)", lambda: _deck.build_deck(presentation_path, ctx)):

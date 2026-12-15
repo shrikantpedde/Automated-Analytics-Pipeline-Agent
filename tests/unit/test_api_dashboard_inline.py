@@ -17,6 +17,7 @@ def _write_approved_package(run_dir: Path) -> None:
         "status": "completed",
         "qa_audit": {"overall": "PASS", "checks": {"reconciliation": {"status": "PASS"}}},
     }), encoding="utf-8")
+    (run_dir / "quality_report.pdf").write_bytes(b"%PDF-quality")
 
 
 def test_html_dashboard_can_be_embedded_inline(tmp_path: Path, monkeypatch):
@@ -38,7 +39,7 @@ def test_inline_pdf_allows_same_origin_framing(tmp_path: Path, monkeypatch):
     run_id = "run_20261112_174714"
     run_dir = tmp_path / run_id
     run_dir.mkdir()
-    report = run_dir / "business_report.pdf"
+    report = run_dir / "executive_insight_report.pdf"
     report.write_bytes(b"%PDF-test")
     _write_approved_package(run_dir)
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
@@ -156,7 +157,7 @@ def test_download_archive_is_cached_until_run_artifacts_change(tmp_path: Path, m
     run_id = "run_20261116_020202"
     run_dir = tmp_path / run_id
     run_dir.mkdir()
-    report = run_dir / "business_report.pdf"
+    report = run_dir / "executive_insight_report.pdf"
     report.write_bytes(b"report-one")
     _write_approved_package(run_dir)
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
@@ -182,14 +183,14 @@ def test_download_archive_is_cached_until_run_artifacts_change(tmp_path: Path, m
     assert refreshed_caches[0] != cache_path
     assert refreshed_caches[0].stat().st_mtime_ns >= first_cache_mtime
     with zipfile.ZipFile(BytesIO(refreshed.content)) as archive:
-        assert archive.read("business_report.pdf") == b"report-two-updated"
+        assert archive.read("executive_insight_report.pdf") == b"report-two-updated"
 
 
 def test_file_download_refuses_unverified_partial_run_even_with_override(tmp_path: Path, monkeypatch):
     run_id = "run_20261116_020203"
     run_dir = tmp_path / run_id
     run_dir.mkdir()
-    report = run_dir / "business_report.pdf"
+    report = run_dir / "executive_insight_report.pdf"
     report.write_bytes(b"report")
     (run_dir / "analyst_package_status.json").write_text(json.dumps({
         "status": "partial",
@@ -208,7 +209,8 @@ def test_download_archive_refuses_a_failed_verified_package(tmp_path: Path, monk
     run_id = "run_20261116_030303"
     run_dir = tmp_path / run_id
     run_dir.mkdir()
-    (run_dir / "business_report.pdf").write_bytes(b"report")
+    (run_dir / "executive_insight_report.pdf").write_bytes(b"report")
+    (run_dir / "quality_report.pdf").write_bytes(b"quality")
     (run_dir / "analyst_package_status.json").write_text(json.dumps({
         "status": "failed",
         "verification": {"missing": ["analysis_workbook.xlsx"], "empty": [], "invalid": {}},
@@ -226,7 +228,8 @@ def test_email_run_returns_actionable_error_when_smtp_is_missing(tmp_path: Path,
     run_id = "run_20261112_174713"
     run_dir = tmp_path / run_id
     run_dir.mkdir()
-    (run_dir / "business_report.pdf").write_bytes(b"report")
+    (run_dir / "executive_insight_report.pdf").write_bytes(b"report")
+    (run_dir / "quality_report.pdf").write_bytes(b"quality")
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
     monkeypatch.setenv("SMTP_USER", "")
     monkeypatch.setenv("SMTP_PASS", "")

@@ -416,6 +416,7 @@ def test_constrained_container_caps_duckdb_and_configures_disk_spill(tmp_path: P
     assert duckdb_config == {
         "memory_limit": "256MB",
         "temp_directory": str((tmp_path / "spill").resolve()),
+        "TimeZone": "UTC",
     }
 
 

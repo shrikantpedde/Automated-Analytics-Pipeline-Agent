@@ -36,7 +36,7 @@ EFFORT_FILL = {"Low": "C6F6D5", "Medium": "FEEBC8", "High": "FED7D7"}
 THIN = Side(style="thin", color="D9DEE5")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "Calibri"
-MAX_SAMPLE_ROWS = 5_000
+MAX_SAMPLE_ROWS = 1_000
 log = logging.getLogger(__name__)
 
 

@@ -83,3 +83,124 @@ export async function api<T>(path: string, init?: RequestInit, timeoutMs = 30000
     callerSignal?.removeEventListener("abort", abortFromCaller);
   }
 }
+
+export type ChatStreamCallbacks<T> = {
+  onStage?: (stage: string, message: string) => void;
+  onToken?: (delta: string) => void;
+  onDone?: (payload: T) => void;
+};
+
+export async function streamChat<T>(
+  path: string,
+  payload: Record<string, unknown>,
+  callbacks: ChatStreamCallbacks<T> = {},
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 45_000;
+  const controller = new AbortController();
+  const callerSignal = options.signal;
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  const abortFromCaller = () => controller.abort();
+  if (callerSignal?.aborted) controller.abort();
+  else callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
+
+  try {
+    const response = await fetch(apiUrl(path), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream, application/json",
+      },
+      body: JSON.stringify({ ...payload, stream: true }),
+      signal: controller.signal,
+    });
+
+    const contentType = response.headers.get("content-type")?.toLowerCase() || "";
+    if (!response.ok) {
+      const rawErr = await response.text();
+      let body: unknown = null;
+      try {
+        body = rawErr.trim() ? JSON.parse(rawErr) : null;
+      } catch {
+        body = null;
+      }
+      throw new Error(responseMessage(body, response.status));
+    }
+
+    if (/application\/(?:[\w.+-]*\+)?json\b/.test(contentType)) {
+      const jsonBody = (await response.json()) as T;
+      callbacks.onDone?.(jsonBody);
+      return jsonBody;
+    }
+
+    if (!response.body || !contentType.includes("text/event-stream")) {
+      throw new Error("The streaming chat endpoint did not return SSE or JSON.");
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let finalPayload: T | null = null;
+
+    const processFrame = (rawFrame: string) => {
+      const lines = rawFrame.split(/\r?\n/);
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (!dataLines.length) return;
+      const rawData = dataLines.join("\n");
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        return;
+      }
+      if (eventName === "stage" && parsed && typeof parsed === "object") {
+        const rec = parsed as Record<string, unknown>;
+        callbacks.onStage?.(String(rec.stage || ""), String(rec.message || ""));
+      } else if (eventName === "token" && parsed && typeof parsed === "object") {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec.delta === "string") callbacks.onToken?.(rec.delta);
+      } else if (eventName === "error") {
+        throw new Error(responseMessage(parsed, 502));
+      } else if (eventName === "done") {
+        finalPayload = parsed as T;
+        callbacks.onDone?.(finalPayload);
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        if (frame.trim()) processFrame(frame);
+      }
+    }
+    if (buffer.trim()) processFrame(buffer);
+    if (finalPayload === null) {
+      throw new Error("The chat stream ended before delivering a final response.");
+    }
+    return finalPayload;
+  } catch (error) {
+    if (callerSignal?.aborted) {
+      throw new Error("Request stopped by user.");
+    }
+    if (controller.signal.aborted) {
+      throw new Error(`The API request timed out after ${Math.ceil(timeoutMs / 1000)} seconds.`);
+    }
+    if (error instanceof Error) throw error;
+    throw new Error(String(error));
+  } finally {
+    window.clearTimeout(timeout);
+    callerSignal?.removeEventListener("abort", abortFromCaller);
+  }
+}

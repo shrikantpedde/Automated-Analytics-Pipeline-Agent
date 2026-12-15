@@ -93,7 +93,7 @@ def verification_run_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     worksheet.append(["Gmv Missing", 0, "Percent of missing revenue values"])
     workbook.save(run_dir / "analysis_workbook.xlsx")
 
-    pdf_path = run_dir / "business_report.pdf"
+    pdf_path = run_dir / "executive_insight_report.pdf"
     pdf = canvas.Canvas(str(pdf_path), pagesize=letter)
     pdf.setTitle("Executive insight verification report")
     pdf.setFont("Helvetica-Bold", 18)
@@ -109,6 +109,7 @@ def verification_run_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     pdf.setFont("Helvetica", 11)
     pdf.drawString(72, 716, "All values in this report reconcile to the included SQL query and workbook.")
     pdf.save()
+    (run_dir / "quality_report.pdf").write_bytes(pdf_path.read_bytes())
 
     document = Document()
     document.add_heading("Executive Insight", level=1)
@@ -148,7 +149,8 @@ def verification_run_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "analyst_package_status.json",
         "analysis_queries.sql",
         "analysis_workbook.xlsx",
-        "business_report.pdf",
+        "executive_insight_report.pdf",
+        "quality_report.pdf",
         "analysis_notebook.ipynb",
         "interactive_dashboard.html",
         "00_README_deliverables_index.md",
@@ -223,7 +225,7 @@ class TestFakeConfidence:
     def test_no_fake_confidence_in_pdf_text(self, verification_run_dir: Path):
         from pypdf import PdfReader
 
-        pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(verification_run_dir / "business_report.pdf").pages)
+        pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(verification_run_dir / "executive_insight_report.pdf").pages)
         fake_pattern = re.compile(r"\b\d{1,2}%\s*confidence\b", re.IGNORECASE)
         assert not fake_pattern.findall(pdf_text)
 
@@ -367,7 +369,8 @@ class TestDeterministicSync:
             "analyst_package_status.json",
             "analysis_queries.sql",
             "analysis_workbook.xlsx",
-            "business_report.pdf",
+            "executive_insight_report.pdf",
+            "quality_report.pdf",
             "analysis_notebook.ipynb",
             "interactive_dashboard.html",
             "00_README_deliverables_index.md",
@@ -424,8 +427,8 @@ class TestDeterministicSync:
 
     def test_pdf_renders_without_overflow(self, verification_run_dir: Path):
         """PDF must render without layout overflow (validated by reportlab build success)."""
-        pdf_path = verification_run_dir / "business_report.pdf"
-        assert pdf_path.exists(), "business_report.pdf not generated"
+        pdf_path = verification_run_dir / "executive_insight_report.pdf"
+        assert pdf_path.exists(), "executive_insight_report.pdf not generated"
         assert pdf_path.stat().st_size > 10000, "PDF too small, likely empty/corrupted"
 
         # Verify PDF has expected structure (page count, images)

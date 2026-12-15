@@ -304,32 +304,50 @@ def _parse_number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+_DATE_PREFILTER_RE = re.compile(
+    r"(?:\d{4}[-/.]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|"
+    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b)",
+    re.I,
+)
+
+
 def _date_parse(sample: pd.Series) -> tuple[float, tuple[str, ...]]:
     if sample.empty:
         return 0.0, ()
     if pd.api.types.is_datetime64_any_dtype(sample.dtype):
         return 1.0, ("native_datetime",)
+    if pd.api.types.is_bool_dtype(sample.dtype) or pd.api.types.is_float_dtype(sample.dtype):
+        return 0.0, ()
+    if pd.api.types.is_integer_dtype(sample.dtype):
+        non_null_ints = sample.dropna()
+        if non_null_ints.empty or not ((non_null_ints >= 19_000_000) & (non_null_ints <= 21_009_999)).any():
+            return 0.0, ()
     strings = sample.astype("string").str.strip()
     strings = strings[strings.ne("") & strings.notna()]
     if strings.empty:
+        return 0.0, ()
+    strings = strings.iloc[:250]
+    if not bool(strings.astype(str).str.contains(_DATE_PREFILTER_RE).any()):
         return 0.0, ()
     try:
         parsed = pd.to_datetime(strings, format="mixed", errors="coerce", utc=True)
     except (TypeError, ValueError):
         parsed = pd.to_datetime(strings, errors="coerce", utc=True)
     rate = float(parsed.notna().mean()) if len(parsed) else 0.0
+    if rate <= 0.0:
+        return 0.0, ()
     patterns: set[str] = set()
-    for raw in strings.astype(str):
-        if re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", raw):
-            patterns.add("iso_date")
-        if re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", raw):
-            patterns.add("slash_date")
-        if re.search(r"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b", raw):
-            patterns.add("dot_date")
-        if re.search(r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b", raw, re.I):
-            patterns.add("text_month_date")
-        if re.search(r"\d\s*:\s*\d", raw):
-            patterns.add("time_component")
+    raw_list = strings.astype(str).tolist()
+    if any(re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", raw) for raw in raw_list):
+        patterns.add("iso_date")
+    if any(re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", raw) for raw in raw_list):
+        patterns.add("slash_date")
+    if any(re.search(r"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b", raw) for raw in raw_list):
+        patterns.add("dot_date")
+    if any(re.search(r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b", raw, re.I) for raw in raw_list):
+        patterns.add("text_month_date")
+    if any(re.search(r"\d\s*:\s*\d", raw) for raw in raw_list):
+        patterns.add("time_component")
     if len(patterns - {"time_component"}) > 1:
         patterns.add("mixed_date_formats")
     return rate, tuple(sorted(patterns))

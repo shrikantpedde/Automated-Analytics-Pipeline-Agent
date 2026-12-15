@@ -22,6 +22,7 @@ import math
 import os
 
 from collections import deque
+from contextlib import asynccontextmanager
 
 import re
 
@@ -94,6 +95,7 @@ from agent.chat_context import (
     missing_schema_capability,
     validate_read_only_analytical_sql,
 )
+_DEFAULT_BUILD_PIPELINE_AUDIT_EVIDENCE = build_pipeline_audit_evidence
 from agent.llm_router import (
     CHAT_RESPONSE_CACHE,
     ChatProviderError,
@@ -152,6 +154,15 @@ if not dotenv_disabled():
 
 logger = logging.getLogger("datapilot.api")
 
+
+def _run_coro_sync(coro: Any) -> Any:
+    """Execute a coroutine on the shared router background loop without per-call Proactor teardown."""
+    from agent.llm_router import _get_sync_event_loop
+
+    loop = _get_sync_event_loop()
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    return future.result()
+
 def _strict_json_value(value: Any) -> Any:
     """Recursively convert non-finite numeric values to JSON null."""
     if value is None or isinstance(value, (str, bool, int)):
@@ -188,7 +199,25 @@ class JSONResponse(StarletteJSONResponse):
         ).encode("utf-8")
 
 
-app = FastAPI(title="DataPilot AI local API", version="1.0.0", default_response_class=JSONResponse)
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    """Run lightweight non-blocking startup probes (300ms Ollama check)."""
+    try:
+        from agent.llm_router import probe_ollama_health
+
+        settings = load_settings(PROJECT_ROOT / ".env")
+        await probe_ollama_health(settings, force=True)
+    except Exception:
+        logger.debug("Startup Ollama health probe skipped.")
+    yield
+
+
+app = FastAPI(
+    title="DataPilot AI local API",
+    version="1.0.0",
+    default_response_class=JSONResponse,
+    lifespan=_app_lifespan,
+)
 
 
 class ChartConfig(BaseModel):
@@ -209,6 +238,8 @@ class ChatResponse(BaseModel):
     provider: str = ""
     model: str | None = None
     active_provider_model: str | None = None
+    intent: str | None = None
+    suggested_questions: list[str] = Field(default_factory=list)
     citations: list[str] = Field(default_factory=list)
     run_id: str | None = None
     session_id: str | None = None
@@ -236,6 +267,7 @@ class ChatRequest(BaseModel):
     session_id: str | None = Field(default=None, max_length=64)
     run_id: str | None = Field(default=None, max_length=32)
     dataset_context: str = Field(default="", max_length=4000)
+    stream: bool = False
 
 cors_origins = [
     origin.strip()
@@ -638,6 +670,24 @@ def _cached_ask_run_context(
         "cohort_rfm": _read_json(run_dir / "cohort_rfm.json", {}) or {},
         "quality_report": _read_json(run_dir / "quality_report.json", {}) or {},
     }
+
+
+@lru_cache(maxsize=32)
+def _cached_ask_pipeline_audit_evidence(
+    workspace: str,
+    run_id: str,
+    run_dir_name: str,
+    fingerprint: str,
+) -> list[dict[str, Any]]:
+    run_context = _cached_ask_run_context(workspace, run_id, run_dir_name, fingerprint)
+    from agent.chat_context import build_pipeline_audit_evidence as _build_audit
+
+    return _build_audit(
+        Path(run_dir_name),
+        summary=run_context.get("analysis_summary"),
+        quality=run_context.get("quality_report"),
+        model_schema=run_context.get("model_schema"),
+    )
 
 
 @lru_cache(maxsize=256)
@@ -1325,31 +1375,87 @@ def _ask_query_context(
     if isinstance(canonical_orders, dict) and canonical_orders.get("value") is not None:
         distinct_orders = canonical_orders["value"]
     full_population_metrics["distinct_orders"] = distinct_orders
+    canonical_reg = (metrics_registry or compact_context.get("metrics_registry") or {}).get("canonical_revenue") or {}
+    context_currency = context_data.get("currency") if isinstance(context_data, dict) else None
+    currency_code = str(
+        canonical_reg.get("currency_code")
+        or (context_currency.get("code") if isinstance(context_currency, dict) else "")
+        or ""
+    ).strip().upper()
+    currency_symbol = str(
+        canonical_reg.get("currency_symbol")
+        or (context_currency.get("symbol") if isinstance(context_currency, dict) else "")
+        or ""
+    ).strip()
+    currency_instruction = (
+        f"CRITICAL: Dataset currency is {currency_code}"
+        + (f" ({currency_symbol})" if currency_symbol else "")
+        + (". NEVER output $ or USD." if currency_code != "USD" else ". Use $ for USD amounts.")
+        if currency_code
+        else "Dataset unit/currency is numeric/neutral unless otherwise stated in schema."
+    )
+    raw_samples = query_schema.get("categorical_samples", {})
+    compact_samples = {
+        str(col): list(vals)[:6]
+        for col, vals in list(raw_samples.items())[:24]
+        if isinstance(vals, list) and vals
+    } if isinstance(raw_samples, dict) else {}
+    compact_registry = {
+        key: (metrics_registry or compact_context.get("metrics_registry", {})).get(key)
+        for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "custom_kpis", "country_shares")
+        if isinstance(metrics_registry or compact_context.get("metrics_registry"), dict)
+        and (metrics_registry or compact_context.get("metrics_registry")).get(key) is not None
+    }
+    primary_cols = [
+        {
+            "name": str(column.get("name") or ""),
+            "type": str(column.get("type") or "UNKNOWN"),
+            "unit": _column_unit_class(str(column.get("name") or ""), str(column.get("type") or "")),
+        }
+        for column in columns
+        if isinstance(column, dict) and column.get("name")
+        and (not column.get("table") or column.get("table") == "active_dataset")
+    ] or [
+        {**column, "unit": _column_unit_class(str(column.get("name") or ""), str(column.get("type") or ""))}
+        for column in columns[:40] if isinstance(column, dict)
+    ]
     payload = {
         "run_id": run_id,
         "table_name": query_schema.get("table_name", "active_dataset"),
-        "columns": [
-            {**column, "unit": _column_unit_class(str(column.get("name") or ""), str(column.get("type") or ""))}
-            for column in columns if isinstance(column, dict)
-        ],
+        "currency": {"code": currency_code or None, "symbol": currency_symbol or None},
+        "currency_instruction": currency_instruction,
+        "columns": primary_cols,
         "tables": tables,
         "registered_duckdb_view_names": [table["name"] for table in tables if table.get("name")],
         "registered_columns_by_view": {table["name"]: [column["name"] for column in table["columns"]] for table in tables if table.get("name")},
         "verified_join_keys": verified_joins,
-        "categorical_samples": query_schema.get("categorical_samples", {}),
+        "categorical_samples": compact_samples,
         "verified_run_summary": context_data.get("summary", {}),
-        "verified_audit_and_kpi_evidence": evidence.get("evidence", [])[:10],
         "canonical_full_population_metrics": full_population_metrics,
-        "metrics_registry": metrics_registry or compact_context.get("metrics_registry", {}),
+        "metrics_registry": compact_registry,
         "question": question,
     }
     payload = filter_internal_agent_columns(payload, include_internal="_agent_" in question.casefold())
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    sql_context_limit = 32_000
+    sql_context_limit = 12_000
     if len(encoded) > sql_context_limit:
-        payload["verified_audit_and_kpi_evidence"] = []
-        payload["categorical_samples"] = {}
         payload["verified_run_summary"] = {}
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(encoded) > sql_context_limit:
+        payload["categorical_samples"] = {
+            k: list(v)[:3] for k, v in list((payload.get("categorical_samples") or {}).items())[:8]
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(encoded) > sql_context_limit:
+        payload["canonical_full_population_metrics"] = {}
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(encoded) > sql_context_limit:
+        # registered_columns_by_view already carries per-table columns; strip redundant table column copies
+        payload["tables"] = [
+            {k: v for k, v in tbl.items() if k != "columns"}
+            for tbl in (payload.get("tables") or [])
+            if isinstance(tbl, dict)
+        ]
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return encoded
 
@@ -1962,9 +2068,19 @@ def _persisted_artifact_query_result(
             },
         }
 
-    if (q_words & {"review", "reviews", "rating", "score", "scores"}) and (
-        q_words & {"deliver", "delivered", "delivery", "deliveries", "late", "delayed", "time"}
-    ) and not re.search(r"\b(?:by|per)\s+(?:month|week|day|year|quarter|state|category)\b", q_lower):
+    is_review_driver_question = bool(
+        (q_words & {"review", "reviews", "rating", "ratings", "score", "scores"})
+        and (
+            q_words
+            & {
+                "deliver", "delivered", "delivery", "deliveries", "late", "delayed", "time",
+                "why", "low", "lower", "bad", "poor", "drop", "driver", "drivers",
+                "cause", "causes", "reason", "reasons", "explain", "compare", "difference",
+            }
+        )
+        and not re.search(r"\b(?:by|per)\s+(?:month|week|day|year|quarter|state|category)\b", q_lower)
+    )
+    if is_review_driver_question:
         rows: list[dict[str, Any]] = []
         late_csv = run_dir / "late_delivery_vs_review.csv"
         if late_csv.exists():
@@ -1997,6 +2113,11 @@ def _persisted_artifact_query_result(
                 if late is not None:
                     rows.append({"delivery_status": "late", "average_review_score": round(late, 4)})
         if rows:
+            driver_summary = (
+                delivery_analysis.get("delivery_timing_impact")
+                if isinstance(delivery_analysis, dict) and isinstance(delivery_analysis.get("delivery_timing_impact"), dict)
+                else {}
+            )
             return {
                 "status": "ok",
                 "columns": list(rows[0].keys()),
@@ -2004,9 +2125,10 @@ def _persisted_artifact_query_result(
                 "truncated": False,
                 "plan": {
                     "intent": "delivery_review_comparison",
-                    "title": "On-Time vs Late Delivery Review Scores",
+                    "title": "On-Time vs Late Delivery Review Scores & Drivers",
                     "unit_hint": "score",
                     "primary_metric_column": "average_review_score",
+                    **({"driver_metrics": driver_summary} if driver_summary else {}),
                 },
             }
 
@@ -2690,6 +2812,14 @@ def _ask_live_query(
                 and (
                     bool(planned.get("multitable_kpi"))
                     or bool(re.search(r"\b(?:19|20)\d{2}\b", question))
+                    or (
+                        bool((metrics_registry or {}).get("canonical_revenue"))
+                        and not re.search(
+                            r"\b(?:by|per|group|top|bottom|compare|vs|split|filter|where|fee|discount|senior|month|week|day|year|quarter|state|category|segment|product|payment)\b",
+                            question,
+                            re.I,
+                        )
+                    )
                 )
             )
             or (
@@ -2740,11 +2870,57 @@ def _ask_live_query(
             quoted_excl = ", ".join("'" + s.replace("'", "''") + "'" for s in excl)
             active_dataset_where = f"LOWER(COALESCE(CAST({_sql_ident(actual_elig_col)} AS VARCHAR), '')) NOT IN ({quoted_excl})"
 
+    def _local_schema_summary_result(intercepted_stmt: str) -> dict[str, Any]:
+        from agent.chat_context import _column_unit_class
+
+        table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
+        schema_rows: list[dict[str, Any]] = []
+        for tbl in table_schemas:
+            if not isinstance(tbl, dict):
+                continue
+            tname = str(tbl.get("name") or "active_dataset")
+            for col in tbl.get("columns", []):
+                if isinstance(col, dict) and col.get("name"):
+                    schema_rows.append({
+                        "table_name": tname,
+                        "column_name": str(col["name"]),
+                        "data_type": str(col.get("type") or "UNKNOWN"),
+                        "unit_class": _column_unit_class(str(col["name"]), str(col.get("type") or "")),
+                    })
+        if not schema_rows:
+            for col in visible_columns:
+                if isinstance(col, dict) and col.get("name"):
+                    schema_rows.append({
+                        "table_name": str(col.get("table") or "active_dataset"),
+                        "column_name": str(col["name"]),
+                        "data_type": str(col.get("type") or "UNKNOWN"),
+                        "unit_class": _column_unit_class(str(col["name"]), str(col.get("type") or "")),
+                    })
+        return {
+            "status": "ok",
+            "sql": f"-- Locally intercepted schema introspection ({intercepted_stmt[:120]})",
+            "plan": {
+                "intent": "schema_lookup",
+                "title": "Registered DuckDB Table & Column Catalog",
+                "unit_hints": {"table_name": "text", "column_name": "text", "data_type": "text", "unit_class": "text"},
+            },
+            "columns": ["table_name", "column_name", "data_type", "unit_class"],
+            "rows": schema_rows[:80],
+            "truncated": len(schema_rows) > 80,
+            "canonical_metrics": canonical_metrics,
+            "rate_limited": rate_limited,
+        }
+
     def _run_validated(raw_sql: str, *, timeout_seconds: float = ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS) -> dict[str, Any]:
+        from agent.llm_router import sanitize_sql_text
+
+        cleaned_sql, is_introspect = sanitize_sql_text(str(raw_sql))
+        if is_introspect and cleaned_sql:
+            return _local_schema_summary_result(cleaned_sql)
         table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
         allowed_tables = [str(item["name"]) for item in table_schemas if isinstance(item, dict) and item.get("name")]
         validated = validate_read_only_analytical_sql(
-            str(raw_sql),
+            cleaned_sql or str(raw_sql),
             allowed_tables=allowed_tables or {"active_dataset"},
         )
         primary_columns = [column for column in visible_columns if not column.get("table") or column.get("table") == "active_dataset"]
@@ -2768,7 +2944,20 @@ def _ask_live_query(
     must_run_canonical_deterministic = bool(
         planned
         and planned.get("sql")
-        and planned.get("intent") == "recent_complete_period_comparison"
+        and (
+            planned.get("intent") == "recent_complete_period_comparison"
+            or (
+                planned.get("intent") == "kpi_summary"
+                and not is_complex_query
+                and bool((metrics_registry or {}).get("canonical_revenue"))
+                and bool(re.search(r"\b(?:eligible\s+revenue|total\s+eligible|net\s+merchandise\s+revenue)\b", question, re.I))
+                and not re.search(
+                    r"\b(?:by|per|group|top|bottom|compare|vs|split|filter|where|fee|discount|senior|month|week|day|year|quarter|state|category|segment|product|payment)\b",
+                    question,
+                    re.I,
+                )
+            )
+        )
     )
     if not llm_sql_configured or must_run_canonical_deterministic:
         if (force_deterministic_plan or must_run_canonical_deterministic) and planned:
@@ -2842,7 +3031,7 @@ def _ask_live_query(
             if accepts_kwargs or k in sig_params
         }
         try:
-            return asyncio.run(generate_readonly_sql(question, query_context or {}, settings, **filtered_kwargs))
+            return _run_coro_sync(generate_readonly_sql(question, query_context or {}, settings, **filtered_kwargs))
         except TypeError as exc:
             if "unexpected keyword argument" not in str(exc):
                 raise
@@ -2850,7 +3039,7 @@ def _ask_live_query(
                 k: v for k, v in filtered_kwargs.items()
                 if k not in {"ask_ai", "routing_deadline", "preferred_provider", "excluded_providers"}
             }
-            return asyncio.run(generate_readonly_sql(question, query_context or {}, settings, **stripped))
+            return _run_coro_sync(generate_readonly_sql(question, query_context or {}, settings, **stripped))
 
     def _apply_generated_plan_metadata(payload: dict[str, Any], base_plan: dict[str, Any] | None) -> dict[str, Any]:
         merged = dict(base_plan or {})
@@ -2919,6 +3108,11 @@ def _ask_live_query(
                 if tried and str(tried).casefold() != used_provider:
                     exhausted_sql_providers.add(str(tried).casefold())
             active_plan = _apply_generated_plan_metadata(generated, planned)
+            intercepted_stmt = generated.get("intercepted_schema_query")
+            if intercepted_stmt and not sql:
+                res_schema = _local_schema_summary_result(str(intercepted_stmt))
+                res_schema["plan"] = _apply_generated_plan_metadata(generated, res_schema.get("plan"))
+                return res_schema
             if not sql:
                 if (
                     supports_sql_escalation
@@ -2955,8 +3149,14 @@ def _ask_live_query(
                             query_context = _ask_query_context(
                                 run_id, question, compact_context, evidence, canonical_metrics, metrics_registry,
                             )
+                        available_col_hint = ", ".join(
+                            f"{c.get('table', 'active_dataset')}.{c.get('name')}"
+                            for c in visible_columns[:60]
+                            if isinstance(c, dict) and c.get("name")
+                        )
+                        detailed_repair_error = f"{first_error} | Available registered columns: [{available_col_hint}]"
                         repaired = _call_generate_readonly_sql(
-                            repair_error=str(first_error),
+                            repair_error=detailed_repair_error,
                             previous_sql=str(sql),
                             ask_ai=True,
                             routing_deadline=routing_deadline,
@@ -3929,6 +4129,8 @@ def health() -> dict[str, Any]:
 
     settings = load_settings(PROJECT_ROOT / ".env")
 
+    from agent.llm_router import get_provider_health_snapshot
+
     configuration_error = llm_configuration_error(settings)
     active_info = active_ask_ai_provider_info(settings)
     active_provider = str(active_info.get("provider") or settings.llm_provider)
@@ -3952,6 +4154,8 @@ def health() -> dict[str, Any]:
         "llm_configured": configuration_error is None,
 
         "llm_configuration_message": configuration_error,
+
+        "provider_health": get_provider_health_snapshot(),
 
     }
 
@@ -4982,43 +5186,188 @@ def _ask_chat_timeout_fallback(request: ChatRequest) -> dict[str, Any] | JSONRes
     )
 
 
-ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 135.0
+ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 45.0
 
 
 def _with_ask_chat_timeout(handler: Any) -> Any:
     """Keep the HTTP response within the backend budget even on cold-run work."""
     @wraps(handler)
-    async def bounded(request: ChatRequest) -> dict[str, Any] | JSONResponse:
+    async def bounded(*args: Any, **kwargs: Any) -> Any:
+        request = kwargs.get("request") or (args[0] if args else None)
         try:
-            return await asyncio.wait_for(handler(request), timeout=ASK_CHAT_BACKEND_TIMEOUT_SECONDS)
+            return await asyncio.wait_for(handler(*args, **kwargs), timeout=ASK_CHAT_BACKEND_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             try:
-                return await asyncio.to_thread(_ask_chat_timeout_fallback, request)
+                if isinstance(request, ChatRequest):
+                    return await asyncio.to_thread(_ask_chat_timeout_fallback, request)
             except Exception:
                 logger.exception("Ask AI timeout fallback failed")
-                return {
-                    "answer": "I could not finish the model response. No verified run summary was available.",
-                    "provider": "deterministic DuckDB fallback",
-                    "model": None,
-                    "citations": [],
-                    "run_id": request.session_id or request.run_id,
-                    "session_id": request.session_id or request.run_id,
-                    "evidence": [],
-                    "charts": [],
-                    "insights": [],
-                    "error": None,
-                }
+            return {
+                "answer": "I could not finish the model response. No verified run summary was available.",
+                "provider": "deterministic DuckDB fallback",
+                "model": None,
+                "citations": [],
+                "run_id": (request.session_id or request.run_id) if isinstance(request, ChatRequest) else None,
+                "session_id": (request.session_id or request.run_id) if isinstance(request, ChatRequest) else None,
+                "evidence": [],
+                "charts": [],
+                "insights": [],
+                "error": None,
+            }
 
     return bounded
 
 
+_PURE_GREETING_RE = re.compile(
+    r"^\s*(?:hi+|hey+|hello+|hola|yo+|sup|howdy|good\s+(?:morning|afternoon|evening)|"
+    r"thanks?(?:\s+you)?|thank\s+you|ok(?:ay)?|cool|start|menu|help|\?+|"
+    r"what\s+can\s+(?:you|i)\s+(?:do|ask)(?:\s+here)?\??|who\s+are\s+you\??|"
+    r"please\s+respond\s+with\s+a\s+greeting\.?|"
+    r"what\s+questions\s+can\s+i\s+ask\??)\s*[!.]*\s*$",
+    re.IGNORECASE,
+)
+_ANALYTICAL_KEYWORD_RE = re.compile(
+    r"\b(?:total|sum|average|mean|median|min|max|revenue|sales|gmv|freight|price|cost|profit|"
+    r"orders?|customers?|states?|country|countries|city|cities|category|categories|"
+    r"payment|review|reviews|score|sla|breach|delivery|late|delay|cohort|retention|"
+    r"top\s+\d+|bottom\s+\d+|rank|trend|monthly|growth|compare|comparison|correlat\w*|"
+    r"how\s+many|which\s+\w+|why\s+\w+|breakdown|percentage|percent|share|ratio)\b",
+    re.IGNORECASE,
+)
+_METADATA_LOOKUP_RE = re.compile(
+    r"\b(?:what\s+columns|list\s+columns|show\s+(?:the\s+)?(?:columns|schema|tables)|"
+    r"model\s+schema|table\s+(?:list|names|schema)|column\s+(?:list|names|types)|"
+    r"data\s+quality\s+score(?:card)?|dq\s+score(?:card)?|quality\s+scorecard|"
+    r"metrics?\s+registry|registered\s+metrics?|canonical\s+metrics?\s+registry|"
+    r"what\s+currency|which\s+currency|date\s+range\s+of\s+(?:the\s+)?dataset|"
+    r"dataset\s+metadata|schema\s+summary|data\s+dictionary)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_chat_intent(question: str) -> str:
+    """Classify incoming /api/chat messages in <1ms before SQL generation."""
+    cleaned = str(question or "").strip()
+    if not cleaned:
+        return "GREETING_OR_HELP"
+    if _PURE_GREETING_RE.match(cleaned):
+        return "GREETING_OR_HELP"
+    if len(cleaned) <= 2 and not _ANALYTICAL_KEYWORD_RE.search(cleaned):
+        return "GREETING_OR_HELP"
+    if _METADATA_LOOKUP_RE.search(cleaned) and not re.search(
+        r"\b(?:top\s+\d+|bottom\s+\d+|by\s+\w+|group\s+by|how\s+many|compare|trend|vs)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return "METADATA_OR_REGISTRY_LOOKUP"
+    return "ANALYTICAL_QUERY"
+
+
+def _extract_suggested_questions(
+    run_dir: Path,
+    run_context: dict[str, Any],
+    currency_code: str | None = None,
+) -> list[str]:
+    """Build 3 clickable analytical questions derived from the active run's insights.csv & registry."""
+    suggestions: list[str] = []
+    seen: set[str] = set()
+
+    def _add(q: str) -> None:
+        cleaned = re.sub(r"\s+", " ", str(q or "")).strip()
+        if not cleaned:
+            return
+        if not cleaned.endswith("?"):
+            cleaned += "?"
+        key = cleaned.casefold()
+        if key not in seen and len(cleaned) <= 140:
+            seen.add(key)
+            suggestions.append(cleaned)
+
+    insights_csv = run_dir / "insights.csv"
+    insights_rows: list[dict[str, str]] = []
+    if insights_csv.is_file():
+        try:
+            with insights_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+                insights_rows = list(csv.DictReader(handle))
+        except (OSError, csv.Error):
+            insights_rows = []
+
+    registry = run_context.get("metrics_registry") if isinstance(run_context.get("metrics_registry"), dict) else {}
+    canonical = registry.get("canonical_revenue") or {}
+    metric_label = str(canonical.get("label") or "primary metric").strip()
+    geo_shares = registry.get("country_shares") or {}
+    geo_dim = str(geo_shares.get("dimension") or "").replace("_", " ").strip()
+
+    for row in insights_rows:
+        if len(suggestions) >= 3:
+            break
+        cat = str(row.get("category") or "").strip().casefold()
+        title = str(row.get("title") or "").strip()
+        finding = str(row.get("finding") or "").strip()
+        if not title:
+            continue
+        if "segment" in cat or "pareto" in cat or "concentration" in cat:
+            dim_name = geo_dim or "top segments"
+            _add(f"Which {dim_name} values drive the highest share of {metric_label} ({title[:48]})")
+        elif "trend" in cat or "season" in cat or "anomaly" in cat:
+            _add(f"Explain the monthly trend and peak period for {metric_label}")
+        elif "sla" in title.casefold() or "delivery" in title.casefold() or "review" in title.casefold() or "late" in finding.casefold():
+            _add("How do delivery delays or SLA breaches impact outcomes and review scores")
+        elif "freight" in title.casefold() or "cost" in title.casefold() or "risk" in cat:
+            _add("Which segments show the highest cost or risk ratio relative to revenue")
+        elif "overview" in cat:
+            _add(f"What is the total {metric_label}" + (f" ({currency_code})" if currency_code else "") + " across eligible records")
+        else:
+            _add(f"Break down the key drivers behind {title[:72]}")
+
+    if len(suggestions) < 3 and metric_label:
+        _add(f"What is the total {metric_label}" + (f" in {currency_code}" if currency_code else ""))
+    if len(suggestions) < 3 and geo_dim:
+        _add(f"Show top 5 {geo_dim} by {metric_label}")
+    if len(suggestions) < 3:
+        _add(f"What are the top drivers and anomalies affecting {metric_label}")
+    return suggestions[:3]
+
+
+def _read_scorecard_rows(run_dir: Path, limit: int = 15) -> list[dict[str, Any]]:
+    scorecard_path = run_dir / "data_quality_scorecard.csv"
+    if not scorecard_path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        with scorecard_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                cleaned: dict[str, Any] = {}
+                for k, v in row.items():
+                    try:
+                        cleaned[k] = float(v) if "." in str(v) else int(v)
+                    except (TypeError, ValueError):
+                        cleaned[k] = v
+                rows.append(cleaned)
+                if len(rows) >= limit:
+                    break
+    except (OSError, csv.Error):
+        return []
+    return rows
+
+
+def _sse_event(event: str, payload: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        jsonable_encoder(_strict_json_value(payload)),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+    return f"event: {event}\ndata: {encoded}\n\n"
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 @_with_ask_chat_timeout
-async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
-    """Answer using cached run metadata and bounded DuckDB evidence."""
+async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
+    """Answer using fast-path intent classification, DuckDB SQL, LLM synthesis, and optional SSE streaming."""
     question = request.question.strip()
-    if len(question) < 3:
-        return _chat_error(422, "invalid_question", "Enter a question with at least three non-space characters.")
+    if not question:
+        return _chat_error(422, "invalid_question", "Enter a message or question.")
     requested_run_id = request.session_id or request.run_id
     if not requested_run_id:
         return _chat_error(409, "no_active_run", "Upload and analyze a dataset before asking a question.")
@@ -5030,606 +5379,929 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     parquet_path = run_dir / "master_analytics.parquet"
     if not parquet_path.exists():
         return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
-    dataset_sources = _ask_dataset_sources(run_dir)
 
+    accept_header = str(http_request.headers.get("accept", "") or "").casefold()
+    wants_stream = bool(getattr(request, "stream", False)) or ("text/event-stream" in accept_header)
+    settings = load_settings(PROJECT_ROOT / ".env")
+    dataset_sources = _ask_dataset_sources(run_dir)
+    intent = _classify_chat_intent(question)
     normalized_question = re.sub(r"\s+", " ", question).strip().casefold()
     cache_key = CHAT_RESPONSE_CACHE.key(run_dir.name, normalized_question)
-    cached = CHAT_RESPONSE_CACHE.get(cache_key)
-    if cached is not None:
-        _remember_chat_follow_up(request.session_id, run_dir.name, question)
-        return cached
 
-    question = _resolve_chat_follow_up(question, run_dir.name, request.session_id)
+    async def _run_pipeline_turn(emit_stage: Any | None = None) -> dict[str, Any]:
+        cached = CHAT_RESPONSE_CACHE.get(cache_key)
+        if cached is not None:
+            _remember_chat_follow_up(request.session_id, run_dir.name, question)
+            return cached
 
-    settings = load_settings(PROJECT_ROOT / ".env")
-    evidence: dict[str, Any] = {"evidence": []}
-    try:
+        resolved_question = _resolve_chat_follow_up(question, run_dir.name, request.session_id)
+        if emit_stage:
+            await emit_stage("routing", "Routing query...")
+
         metadata_fingerprint = _metadata_fingerprint(run_dir)
         parquet_fingerprint = _parquet_fingerprint(parquet_path)
-        evidence_task = asyncio.to_thread(
-            _cached_question_evidence,
-            run_dir.name,
-            str(parquet_path.resolve()),
-            parquet_fingerprint,
-            normalized_question,
-        )
-        context_task = asyncio.to_thread(
-            _cached_ask_dataset_context,
-            *_ask_cache_scope(run_dir),
-            str(run_dir),
-            str(parquet_path.resolve()),
-            parquet_fingerprint,
-            metadata_fingerprint,
-            False,
-            tuple(
-                (name, str(path), _parquet_fingerprint(path))
-                for name, path in dataset_sources.items()
-                if name != "active_dataset"
-            ),
-        )
-        evidence, compact_context = await asyncio.gather(evidence_task, context_task)
-        compact_context = copy.deepcopy(compact_context)
-        evidence = json.loads(json.dumps(evidence, ensure_ascii=False, allow_nan=False))
         run_context = _cached_ask_run_context(*_ask_cache_scope(run_dir), str(run_dir), metadata_fingerprint)
+        registry = run_context.get("metrics_registry") or {}
         relational = run_context.get("relational_analysis") or {}
         summary = run_context.get("analysis_summary") or {}
-        currency = relational.get("currency") if isinstance(relational, dict) else None
-        if not isinstance(currency, dict) or not currency.get("code"):
-            context_currency = compact_context.get("context", {}).get("currency")
-            currency = context_currency if isinstance(context_currency, dict) else None
-        if (not isinstance(currency, dict) or not currency.get("code")) and isinstance(summary, dict):
-            summary_currency = summary.get("currency")
-            if isinstance(summary_currency, dict) and summary_currency.get("code"):
-                currency = summary_currency
-            elif summary.get("currency_code"):
-                currency = {"code": str(summary["currency_code"])}
-        from .currency import dashboard_currency
-        currency = dashboard_currency(currency if isinstance(currency, dict) else None)
-        evidence["currency"] = currency
-        summary_kpis = _summary_kpi_facts(run_context["analysis_summary"])
-        if summary_kpis:
-            evidence.setdefault("evidence", []).append({
-                "id": f"E{len(evidence.get('evidence', [])) + 1}",
-                "label": "Stored analysis summary KPIs",
-                "facts": {"kpis": summary_kpis},
-            })
-        
-        # Attach comprehensive pipeline audit & metadata items
-        audit_items = build_pipeline_audit_evidence(
-            run_dir,
-            summary=run_context.get("analysis_summary"),
-            quality=run_context.get("quality_report"),
-            model_schema=run_context.get("model_schema"),
-        )
-        for item in audit_items:
-            evidence.setdefault("evidence", []).append({
-                "id": f"E{len(evidence.get('evidence', [])) + 1}",
-                "label": item["label"],
-                "facts": item["facts"],
-            })
-        registry = run_context.get("metrics_registry") or {}
-        if isinstance(registry, dict) and registry:
-            evidence.setdefault("evidence", []).append({
-                "id": f"E{len(evidence.get('evidence', [])) + 1}",
-                "label": "Persisted canonical metrics registry",
-                "facts": {
-                    key: registry[key]
-                    for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "periods")
-                    if key in registry
-                },
-            })
-        metric_verification = run_context.get("metric_verification") or {}
-        if metric_verification:
-            verification_items: list[dict[str, Any]] = []
-            if isinstance(metric_verification, dict):
-                candidates = metric_verification.get("tables") or {}
-                if isinstance(candidates, dict):
-                    verification_items = [
-                        {
-                            "table": str(name),
-                            "metric_name": value.get("metric_name"),
-                            "reportable": value.get("reportable"),
-                            "status": value.get("status"),
-                            "findings": value.get("findings", [])[:5] if isinstance(value.get("findings"), list) else [],
-                        }
-                        for name, value in candidates.items()
-                        if isinstance(value, dict)
-                    ]
-                if not verification_items:
-                    verification_items = [{
-                        key: metric_verification.get(key)
-                        for key in ("metric_name", "reportable", "status", "findings")
-                        if key in metric_verification
-                    }]
-            evidence.setdefault("evidence", []).append({
-                "id": f"E{len(evidence.get('evidence', [])) + 1}",
-                "label": "Metric verification and reportability",
-                "facts": {"metrics": verification_items[:10]},
-            })
-        cohort_rfm = run_context.get("cohort_rfm") or {}
-        rfm = cohort_rfm.get("rfm") if isinstance(cohort_rfm, dict) else None
-        if isinstance(rfm, dict):
-            evidence.setdefault("evidence", []).append({
-                "id": f"E{len(evidence.get('evidence', [])) + 1}",
-                "label": "Cohort and RFM analysis",
-                "facts": {
-                    "status": cohort_rfm.get("status"),
-                    "reason": cohort_rfm.get("reason"),
-                    "summary": rfm.get("summary"),
-                    "segments": rfm.get("segments"),
-                    "retention": cohort_rfm.get("retention"),
-                    "caveats": cohort_rfm.get("caveats", []),
-                },
-            })
-        coverage_notes = _partial_period_notes(run_dir)
-        if coverage_notes:
-            evidence.setdefault("evidence", []).append({
-                "id": f"E{len(evidence.get('evidence', [])) + 1}",
-                "label": "Observed partial-period coverage",
-                "facts": {"coverage_notes": coverage_notes},
-            })
-        from agent.llm_router import MAX_ASK_AI_ANSWER_ROUTING_SECONDS, _ask_ai_routing_budget_seconds
 
-        routing_deadline = time.monotonic() + _ask_ai_routing_budget_seconds(
-            settings,
-            MAX_ASK_AI_ANSWER_ROUTING_SECONDS,
+        # Determine locked currency/unit only when dataset metadata declares or infers a currency
+        canonical_rev = registry.get("canonical_revenue") if isinstance(registry, dict) else {}
+        raw_rel_currency = relational.get("currency") if isinstance(relational, dict) else None
+        currency: dict[str, Any] | None = None
+        if isinstance(canonical_rev, dict) and canonical_rev.get("currency_code"):
+            currency = {
+                "code": str(canonical_rev["currency_code"]).upper(),
+                "symbol": canonical_rev.get("currency_symbol") or (raw_rel_currency.get("symbol") if isinstance(raw_rel_currency, dict) else None),
+            }
+        elif isinstance(raw_rel_currency, dict) and str(raw_rel_currency.get("code") or "").strip():
+            currency = dict(raw_rel_currency)
+        if isinstance(currency, dict):
+            from .currency import dashboard_currency
+            currency = dashboard_currency(currency)
+        currency_code = str(currency.get("code") or "").strip().upper() if isinstance(currency, dict) else ""
+        currency_symbol = str(currency.get("symbol") or "").strip() if isinstance(currency, dict) else ""
+        currency_instruction = (
+            f"CRITICAL: Dataset currency is {currency_code}"
+            + (f" ({currency_symbol})" if currency_symbol else "")
+            + (". NEVER output $ or USD." if currency_code != "USD" else ". Format USD amounts with $.")
+            if currency_code
+            else "Dataset metric unit is numeric/count unless otherwise indicated."
         )
-        try:
-            live_query = await asyncio.to_thread(
-                _ask_live_query,
-                question,
-                run_dir.name,
-                dataset_sources if len(dataset_sources) > 1 else parquet_path.resolve(),
-                compact_context,
-                evidence,
-                settings,
-                run_context.get("metrics_registry"),
-                allow_row_count_query=True,
-                routing_deadline=routing_deadline,
+        suggested_questions = _extract_suggested_questions(run_dir, run_context, currency_code or None)
+
+        # ---- Fast Path 1: GREETING_OR_HELP (<300ms target, zero SQL) ----
+        if intent == "GREETING_OR_HELP":
+            if emit_stage:
+                await emit_stage("synthesizing", "Synthesizing dataset overview...")
+            periods = (registry.get("periods") or {}) if isinstance(registry, dict) else {}
+            canonical_orders = (registry.get("canonical_orders") or {}) if isinstance(registry, dict) else {}
+            row_count_val = (
+                canonical_orders.get("value")
+                or summary.get("rows_analysed")
+                or summary.get("rows_analyzed")
+                or summary.get("total_rows")
             )
-        except Exception:
-            logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)
-            live_query = {"status": "failed"}
-        if live_query and live_query.get("error") == "read_only_sql_blocked":
-            return {
-                "answer": str(live_query.get("refusal") or "Read-only guard: data-modification and DDL statements are blocked."),
-                "provider": "read-only-sql-guard",
-                "model": None,
-                "citations": [],
-                "run_id": run_dir.name,
-                "session_id": run_dir.name,
-                "evidence": evidence.get("evidence", []),
-                "charts": [],
-                "insights": [],
-                "error": None,
+            date_range = None
+            complete_periods = periods.get("complete_periods") or periods.get("all_periods") or []
+            if isinstance(complete_periods, list) and complete_periods:
+                first_p = complete_periods[0].get("period") or complete_periods[0].get("label") if isinstance(complete_periods[0], dict) else None
+                last_p = complete_periods[-1].get("period") or complete_periods[-1].get("label") if isinstance(complete_periods[-1], dict) else None
+                if first_p and last_p:
+                    date_range = f"{first_p} to {last_p}"
+            overview_facts: dict[str, Any] = {
+                "row_count": int(row_count_val) if isinstance(row_count_val, (int, float)) else row_count_val,
+                "date_range": date_range or "not specified",
+                "currency_code": currency_code or "numeric/count",
+                "currency_symbol": currency_symbol or None,
+                "table_count": len(dataset_sources),
+                "primary_metric": canonical_rev.get("label") if isinstance(canonical_rev, dict) else None,
+                "suggested_questions": suggested_questions,
             }
-        if live_query and live_query.get("status") == "schema_refusal":
-            return {
-                "answer": str(live_query.get("message") or "The active dataset does not support this request."),
-                "provider": "schema-validation",
-                "model": None,
-                "citations": [],
-                "run_id": run_dir.name,
-                "session_id": run_dir.name,
-                "evidence": evidence.get("evidence", []),
-                "charts": [],
-                "insights": [],
-                "error": None,
+            ev_list = [{"id": "E1", "label": "Active dataset overview", "facts": overview_facts}]
+            greeting_ev = {
+                "currency": currency,
+                "currency_instruction": currency_instruction,
+                "evidence": ev_list,
+                "metrics_registry": {
+                    key: registry[key]
+                    for key in ("canonical_revenue", "canonical_orders", "canonical_customers")
+                    if isinstance(registry, dict) and key in registry
+                },
             }
-        if live_query and live_query.get("status") == "unavailable" and live_query.get("intent") == "statistical_unavailable":
-            return {
-                "answer": str(
-                    live_query.get("message")
-                    or "No precomputed statistical significance, driver, or correlation artifact was found, and a safe DuckDB query could not be generated for this question."
-                ),
-                "provider": "statistical-guard",
-                "model": None,
-                "citations": [],
-                "run_id": run_dir.name,
-                "session_id": run_dir.name,
-                "evidence": evidence.get("evidence", []),
-                "charts": [],
-                "insights": [],
-                "error": None,
-            }
-        if live_query and live_query.get("status") == "ok":
-            live_query = _enrich_entity_labels(run_dir, live_query)
-            live_query = _prepare_top_n_query_result(question, live_query)
-            plan_meta = live_query.get("plan") if isinstance(live_query.get("plan"), dict) else {}
-            live_facts: dict[str, Any] = {
-                "columns": live_query.get("columns", []),
-                "rows": live_query.get("rows", []),
-                "truncated": live_query.get("truncated", False),
-            }
-            canonical_orders_info = (run_context.get("metrics_registry") or {}).get("canonical_orders")
-            if isinstance(canonical_orders_info, dict) and canonical_orders_info.get("value") is not None:
-                excl_statuses = [str(s).strip() for s in (canonical_orders_info.get("excluded_statuses") or []) if str(s).strip()]
-                if {"canceled", "cancelled"} <= {s.casefold() for s in excl_statuses}:
-                    excl_statuses = [s for s in excl_statuses if s.casefold() != "cancelled"]
-                if len(excl_statuses) == 2:
-                    excl_phrase = f"{excl_statuses[0]} and {excl_statuses[1]} orders"
-                elif len(excl_statuses) > 2:
-                    excl_phrase = f"{', '.join(excl_statuses[:-1])}, and {excl_statuses[-1]} orders"
-                elif len(excl_statuses) == 1:
-                    excl_phrase = f"{excl_statuses[0]} orders"
-                else:
-                    excl_phrase = ""
-                live_facts["population_scope"] = (
-                    f"n = {int(canonical_orders_info['value']):,} eligible records"
-                    + (f" (excluding {excl_phrase})" if excl_phrase else "")
+            greeting_ev["_verified_numeric_values"] = [
+                format(value, "f") for value in sorted(_harvest_all_context_numbers(greeting_ev))
+            ]
+            greeting_ctx_json = json.dumps(
+                {
+                    "question_evidence": ev_list,
+                    "dataset_overview": overview_facts,
+                    "currency": currency,
+                    "currency_instruction": currency_instruction,
+                    "instruction": (
+                        "Respond warmly and concisely in 2-3 sentences introducing the active dataset "
+                        "(row count, date range if known, and detected currency/unit) and invite the user to pick one of the 3 suggested questions. Cite [E1]."
+                    ),
+                },
+                ensure_ascii=False,
+                default=str,
+                allow_nan=False,
+            )
+            import inspect as _inspect_greet
+            route_params = _inspect_greet.signature(route_dataset_chat).parameters
+            greet_kwargs: dict[str, Any] = {}
+            if "task" in route_params:
+                greet_kwargs["task"] = "fast"
+            ans_text = ""
+            prov_name = "fast-greeting"
+            model_name: str | None = None
+            try:
+                greet_res = await asyncio.wait_for(
+                    route_dataset_chat(resolved_question, greeting_ctx_json, settings, **greet_kwargs),
+                    timeout=8.0,
                 )
-            if plan_meta:
-                live_facts["intent"] = plan_meta.get("intent")
-                live_facts["title"] = plan_meta.get("title")
-                live_facts["unit_hint"] = plan_meta.get("unit_hint")
-                for metadata_key in (
-                    "unit_hints", "source_columns", "primary_metric_column", "period_completeness",
-                    "prev_period", "curr_period", "cutoff_periods", "total_eligible_value",
-                    "denominator_label", "denominator_note", "dimension",
-                ):
-                    if plan_meta.get(metadata_key) is not None:
-                        live_facts[metadata_key] = plan_meta[metadata_key]
-            if live_query.get("top_n_summary"):
-                live_facts["top_n_summary"] = live_query["top_n_summary"]
-            if live_query.get("canonical_metrics"):
-                live_facts["canonical_metrics"] = live_query["canonical_metrics"]
-            if plan_meta.get("answer_summary") and not re.search(r"\d", str(plan_meta["answer_summary"])):
-                live_facts["summary_hint"] = str(plan_meta["answer_summary"])[:300]
-            if plan_meta.get("unit_hints"):
-                live_facts["unit_hints"] = plan_meta["unit_hints"]
-            evidence.setdefault("evidence", []).append({
-                "id": f"E{len(evidence.get('evidence', [])) + 1}",
-                "label": "Live DuckDB analytical query result",
-                "facts": live_facts,
-            })
-        evidence = filter_internal_agent_columns(evidence)
-        evidence["_verified_active_run_context"] = _verified_active_run_context_facts(
-            compact_context.get("context")
-        )
-        if isinstance(compact_context.get("context"), dict):
-            if _ask_context_uses_currency(question, live_query):
-                compact_context["context"]["currency"] = {
-                    **currency,
-                    "usage": "Apply only to monetary measures; counts, ratios, rates, and flags are unitless.",
-                }
-            else:
-                compact_context["context"].pop("currency", None)
-        provider_context = context_with_question_evidence(compact_context["context"], evidence)
-        try:
-            prompt_context = json.loads(provider_context)
-        except (TypeError, json.JSONDecodeError):
-            prompt_context = provider_context
-        verification_payload = {
-            "active_run_context": compact_context.get("context"),
-            "prompt_context": prompt_context,
-            "query_result": live_query,
-            "live_query": live_query,
-            "evidence": evidence.get("evidence", []),
-            "question": question,
-        }
-        evidence["_verified_prompt_numeric_context"] = verification_payload
-        evidence["_verified_numeric_values"] = [
-            format(value, "f")
-            for value in sorted(_harvest_all_context_numbers(verification_payload))
-        ]
-    except FileNotFoundError:
-        return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
-    except Exception:
-        logger.exception("Could not prepare Ask AI context for run %s", run_dir.name)
-        from agent.llm_router import configured_provider_credentials
+                cand = _unwrap_chat_answer(greet_res.get("answer"))
+                if cand and not unverified_numeric_claims(re.sub(r"\[E\d+\]", "", cand), greeting_ev, allow_rounding=True, question=resolved_question):
+                    ans_text = cand
+                    if not re.search(r"\[(E\d+)\]", ans_text):
+                        ans_text = ans_text.rstrip() + " [E1]"
+                    prov_name = str(greet_res.get("provider") or "fast-greeting")
+                    model_name = greet_res.get("model")
+            except Exception:
+                ans_text = ""
+            if not ans_text:
+                row_txt = f"{int(overview_facts['row_count']):,}" if isinstance(overview_facts.get("row_count"), int) else "the active"
+                date_txt = f" spanning {date_range}" if date_range else ""
+                cur_txt = f" in **{currency_code}**" if currency_code else ""
+                ans_text = (
+                    f"Hello! I am ready to analyze your dataset covering **{row_txt} records**{date_txt}{cur_txt} [E1]. "
+                    f"Try one of these questions:\n" + "\n".join(f"- {q}" for q in suggested_questions)
+                )
+            cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", ans_text))) or ["E1"]
+            out_payload = {
+                "answer": ans_text,
+                "provider": prov_name,
+                "model": model_name,
+                "active_provider_model": f"{prov_name}:{model_name or 'fast'}",
+                "intent": intent,
+                "suggested_questions": suggested_questions,
+                "citations": cites,
+                "run_id": run_dir.name,
+                "session_id": run_dir.name,
+                "evidence": ev_list,
+                "charts": [],
+                "insights": [],
+                "error": None,
+            }
+            _remember_chat_follow_up(request.session_id, run_dir.name, question)
+            CHAT_RESPONSE_CACHE.set(cache_key, out_payload)
+            return out_payload
 
-        if configured_provider_credentials(settings):
-            return _chat_error(500, "context_preparation_error", "Could not prepare Ask AI context for this dataset run.")
+        # ---- Fast Path 2: METADATA_OR_REGISTRY_LOOKUP (zero SQL, LLM natural phrasing) ----
+        if intent == "METADATA_OR_REGISTRY_LOOKUP":
+            if emit_stage:
+                await emit_stage("synthesizing", "Reading metadata registry...")
+            scorecard_rows = _read_scorecard_rows(run_dir)
+            model_schema = run_context.get("model_schema") or {}
+            meta_ev: list[dict[str, Any]] = [
+                {
+                    "id": "E1",
+                    "label": "Canonical metrics registry",
+                    "facts": registry if isinstance(registry, dict) else {},
+                },
+                {
+                    "id": "E2",
+                    "label": "Data quality scorecard",
+                    "facts": {"scorecard": scorecard_rows},
+                },
+                {
+                    "id": "E3",
+                    "label": "Model schema catalog",
+                    "facts": {
+                        "fact_table": model_schema.get("factTable"),
+                        "tables": [
+                            {"name": t.get("name"), "rows": t.get("rows"), "columns": [c.get("name") for c in (t.get("columns") or [])[:40]]}
+                            for t in (model_schema.get("tables") or []) if isinstance(t, dict)
+                        ],
+                        "relationships": model_schema.get("relationships", [])[:20],
+                    },
+                },
+            ]
+            meta_wrapper: dict[str, Any] = {
+                "currency": currency,
+                "currency_instruction": currency_instruction,
+                "evidence": meta_ev,
+                "metrics_registry": registry,
+            }
+            meta_wrapper["_verified_numeric_values"] = [
+                format(v, "f") for v in sorted(_harvest_all_context_numbers(meta_wrapper))
+            ]
+            meta_ctx_json = json.dumps(
+                {
+                    "question_evidence": meta_ev,
+                    "currency": currency,
+                    "currency_instruction": currency_instruction,
+                },
+                ensure_ascii=False,
+                default=str,
+                allow_nan=False,
+            )
+            import inspect as _inspect_meta
+            route_params = _inspect_meta.signature(route_dataset_chat).parameters
+            meta_kwargs: dict[str, Any] = {}
+            if "task" in route_params:
+                meta_kwargs["task"] = "fast"
+            try:
+                meta_res = await asyncio.wait_for(
+                    route_dataset_chat(resolved_question, meta_ctx_json, settings, **meta_kwargs),
+                    timeout=12.0,
+                )
+                ans = _unwrap_chat_answer(meta_res.get("answer"))
+                if ans and not unverified_numeric_claims(re.sub(r"\[E\d+\]", "", ans), meta_wrapper, allow_rounding=True, question=resolved_question):
+                    cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", ans))) or ["E1"]
+                    out_payload = {
+                        "answer": ans,
+                        "provider": str(meta_res.get("provider") or "configured provider"),
+                        "model": meta_res.get("model"),
+                        "active_provider_model": str(meta_res.get("active_provider_model") or f"{meta_res.get('provider')}:{meta_res.get('model')}"),
+                        "intent": intent,
+                        "suggested_questions": suggested_questions,
+                        "citations": cites,
+                        "run_id": run_dir.name,
+                        "session_id": run_dir.name,
+                        "evidence": meta_ev,
+                        "charts": [],
+                        "insights": [],
+                        "error": None,
+                    }
+                    _remember_chat_follow_up(request.session_id, run_dir.name, question)
+                    CHAT_RESPONSE_CACHE.set(cache_key, out_payload)
+                    return out_payload
+            except Exception:
+                pass
+            # If metadata lookup couldn't be synthesized by LLM cleanly, fall through cleanly to standard analytical path!
+
+        # ---- Standard ANALYTICAL_QUERY Path ----
+        evidence_inner: dict[str, Any] = {"evidence": []}
         try:
-            run_context = _cached_ask_run_context(
+            evidence_task = asyncio.to_thread(
+                _cached_question_evidence,
+                run_dir.name,
+                str(parquet_path.resolve()),
+                parquet_fingerprint,
+                normalized_question,
+            )
+            context_task = asyncio.to_thread(
+                _cached_ask_dataset_context,
                 *_ask_cache_scope(run_dir),
                 str(run_dir),
-                _metadata_fingerprint(run_dir),
+                str(parquet_path.resolve()),
+                parquet_fingerprint,
+                metadata_fingerprint,
+                False,
+                tuple(
+                    (name, str(path), _parquet_fingerprint(path))
+                    for name, path in dataset_sources.items()
+                    if name != "active_dataset"
+                ),
             )
-            summary_kpis = _summary_kpi_facts(run_context.get("analysis_summary") or {})
+            evidence_inner, compact_context = await asyncio.gather(evidence_task, context_task)
+            compact_context = copy.deepcopy(compact_context)
+            evidence_inner = json.loads(json.dumps(evidence_inner, ensure_ascii=False, allow_nan=False))
+            if currency_code:
+                evidence_inner["currency"] = currency
+            else:
+                evidence_inner.pop("currency", None)
+            summary_kpis = _summary_kpi_facts(run_context["analysis_summary"])
             if summary_kpis:
-                evidence["evidence"].append({
-                    "id": "E1",
+                evidence_inner.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence_inner.get('evidence', [])) + 1}",
                     "label": "Stored analysis summary KPIs",
                     "facts": {"kpis": summary_kpis},
                 })
-            audit_items = build_pipeline_audit_evidence(
-                run_dir,
-                summary=run_context.get("analysis_summary"),
-                quality=run_context.get("quality_report"),
-                model_schema=run_context.get("model_schema"),
-            )
-            for item in audit_items[:9]:
-                evidence["evidence"].append({
-                    "id": f"E{len(evidence['evidence']) + 1}",
+
+            if build_pipeline_audit_evidence is _DEFAULT_BUILD_PIPELINE_AUDIT_EVIDENCE:
+                audit_items = copy.deepcopy(_cached_ask_pipeline_audit_evidence(
+                    *_ask_cache_scope(run_dir),
+                    str(run_dir),
+                    metadata_fingerprint,
+                ))
+            else:
+                audit_items = build_pipeline_audit_evidence(
+                    run_dir,
+                    summary=run_context.get("analysis_summary"),
+                    quality=run_context.get("quality_report"),
+                    model_schema=run_context.get("model_schema"),
+                )
+            for item in audit_items:
+                evidence_inner.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence_inner.get('evidence', [])) + 1}",
                     "label": item["label"],
                     "facts": item["facts"],
                 })
-        except Exception:
-            logger.exception("Could not load stored Ask AI fallback evidence for run %s", run_dir.name)
-        fallback = _deterministic_chat_fallback(
-            run_dir.name,
-            filter_internal_agent_columns(evidence),
-            reason="I could not prepare the full Ask AI context, so I am using stored run evidence.",
-            question=question,
-        )
-        CHAT_RESPONSE_CACHE.set(cache_key, fallback)
-        return fallback
+            if isinstance(registry, dict) and registry:
+                evidence_inner.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence_inner.get('evidence', [])) + 1}",
+                    "label": "Persisted canonical metrics registry",
+                    "facts": {
+                        key: registry[key]
+                        for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "periods", "custom_kpis")
+                        if key in registry
+                    },
+                })
+            metric_verification = run_context.get("metric_verification") or {}
+            if metric_verification:
+                verification_items: list[dict[str, Any]] = []
+                if isinstance(metric_verification, dict):
+                    candidates = metric_verification.get("tables") or {}
+                    if isinstance(candidates, dict):
+                        verification_items = [
+                            {
+                                "table": str(name),
+                                "metric_name": value.get("metric_name"),
+                                "reportable": value.get("reportable"),
+                                "status": value.get("status"),
+                                "findings": value.get("findings", [])[:5] if isinstance(value.get("findings"), list) else [],
+                            }
+                            for name, value in candidates.items()
+                            if isinstance(value, dict)
+                        ]
+                    if not verification_items:
+                        verification_items = [{
+                            key: metric_verification.get(key)
+                            for key in ("metric_name", "reportable", "status", "findings")
+                            if key in metric_verification
+                        }]
+                evidence_inner.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence_inner.get('evidence', [])) + 1}",
+                    "label": "Metric verification and reportability",
+                    "facts": {"metrics": verification_items[:10]},
+                })
+            cohort_rfm = run_context.get("cohort_rfm") or {}
+            rfm = cohort_rfm.get("rfm") if isinstance(cohort_rfm, dict) else None
+            if isinstance(rfm, dict):
+                evidence_inner.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence_inner.get('evidence', [])) + 1}",
+                    "label": "Cohort and RFM analysis",
+                    "facts": {
+                        "status": cohort_rfm.get("status"),
+                        "reason": cohort_rfm.get("reason"),
+                        "summary": rfm.get("summary"),
+                        "segments": rfm.get("segments"),
+                        "retention": cohort_rfm.get("retention"),
+                        "caveats": cohort_rfm.get("caveats", []),
+                    },
+                })
+            coverage_notes = _partial_period_notes(run_dir)
+            if coverage_notes:
+                evidence_inner.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence_inner.get('evidence', [])) + 1}",
+                    "label": "Observed partial-period coverage",
+                    "facts": {"coverage_notes": coverage_notes},
+                })
+            from agent.llm_router import MAX_ASK_AI_ANSWER_ROUTING_SECONDS, _ask_ai_routing_budget_seconds
 
-    from agent.llm_router import configured_provider_credentials
-    import inspect as _inspect
-
-    has_configured_llm = bool(configured_provider_credentials(settings))
-    evidence_ids = {str(item.get("id")) for item in evidence.get("evidence", []) if item.get("id")}
-    no_evidence_phrases = r"\b(?:not enough evidence|cannot determine|does not contain|is not available|not available from this data)\b"
-
-    def _prepare_verified_chat_answer(raw_result: dict[str, Any]) -> tuple[str, list[str], list[str], str | None]:
-        candidate_ans = _unwrap_chat_answer(raw_result.get("answer"))
-        candidate_ans = _format_ask_period_response(candidate_ans, question)
-        candidate_ans = _surface_partial_period_note(candidate_ans, question, _partial_period_notes(run_dir), evidence)
-        candidate_ans = _ensure_mom_drivers_answer(candidate_ans, question, live_query, evidence)
-        candidate_ans = _unwrap_chat_answer(candidate_ans)
-        if candidate_ans.lstrip().startswith("{") or re.search(r'"answer"\s*:', candidate_ans):
-            m_json = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', candidate_ans, re.DOTALL)
-            if m_json:
-                try:
-                    candidate_ans = json.loads(f'"{m_json.group(1)}"').strip()
-                except json.JSONDecodeError:
-                    candidate_ans = m_json.group(1).replace("\\n", "\n").replace('\\"', '"').strip()
-        if not candidate_ans or candidate_ans.lstrip().startswith("{") or re.search(r'"answer"\s*:', candidate_ans):
-            return "", [], [], "malformed_or_empty_response"
-
-        cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", candidate_ans)))
-        if any(citation not in evidence_ids for citation in cites):
-            candidate_ans = re.sub(
-                r"\[E\d+\]",
-                lambda m: m.group(0) if m.group(0)[1:-1] in evidence_ids else "",
-                candidate_ans,
-            ).strip()
-            cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", candidate_ans)))
-        if evidence_ids and not cites and not re.search(no_evidence_phrases, candidate_ans, re.IGNORECASE):
-            first_id = sorted(evidence_ids, key=lambda x: int(x[1:]) if x[1:].isdigit() else 999)[0]
-            candidate_ans = candidate_ans.rstrip() + f" [{first_id}]"
-            cites = [first_id]
-
-        answer_without_cites = re.sub(r"\[E\d+\]", "", candidate_ans)
-        if raw_result.get("provider") in {"local-deterministic-sql", "local-deterministic"}:
-            return candidate_ans, cites, [], None
-        rejected = unverified_numeric_claims(
-            answer_without_cites, evidence, allow_rounding=True, question=question,
-        )
-        return candidate_ans, cites, rejected, None
-
-    route_parameters = _inspect.signature(route_dataset_chat).parameters
-    accepts_route_kwargs = any(
-        parameter.kind == _inspect.Parameter.VAR_KEYWORD
-        for parameter in route_parameters.values()
-    )
-    route_kwargs: dict[str, Any] = {}
-    if (
-        live_query
-        and live_query.get("rate_limited")
-        and (accepts_route_kwargs or "skip_groq" in route_parameters)
-    ):
-        route_kwargs["skip_groq"] = True
-    if accepts_route_kwargs or "routing_deadline" in route_parameters:
-        route_kwargs["routing_deadline"] = routing_deadline
-    supports_provider_escalation = accepts_route_kwargs or "excluded_providers" in route_parameters
-    supports_preferred_provider = accepts_route_kwargs or "preferred_provider" in route_parameters
-
-    exhausted_providers: set[str] = set()
-    if live_query and live_query.get("rate_limited"):
-        exhausted_providers.add("groq")
-
-    result: dict[str, Any] | None = None
-    answer = ""
-    cited_ids: list[str] = []
-    last_failure_exc: Exception | None = None
-    last_rejected_tokens: list[str] = []
-    last_format_error: str | None = None
-
-    while time.monotonic() < routing_deadline:
-        iter_kwargs = dict(route_kwargs)
-        if supports_provider_escalation and exhausted_providers:
-            iter_kwargs["excluded_providers"] = set(exhausted_providers)
-        try:
-            remaining_budget = max(0.01, routing_deadline - time.monotonic())
-            candidate_res = await asyncio.wait_for(
-                route_dataset_chat(question, provider_context, settings, **iter_kwargs),
-                timeout=remaining_budget,
+            routing_deadline = time.monotonic() + _ask_ai_routing_budget_seconds(
+                settings,
+                MAX_ASK_AI_ANSWER_ROUTING_SECONDS,
             )
-        except (asyncio.TimeoutError, ChatProviderError, Exception) as exc:
-            last_failure_exc = exc
-            if isinstance(exc, asyncio.TimeoutError):
-                logger.info("Ask AI answer synthesis reached its deadline for run %s", run_dir.name)
-            elif isinstance(exc, ChatProviderError):
-                logger.warning("Ask AI providers failed during synthesis for run %s: %s", run_dir.name, exc)
-            else:
-                logger.exception("Ask AI provider request failed for run %s", run_dir.name)
-            break
-
-        current_provider = str(candidate_res.get("provider") or "").strip()
-        diag = candidate_res.get("routing_diagnostics") if isinstance(candidate_res.get("routing_diagnostics"), dict) else {}
-        for tried in diag.get("attempted_providers", []):
-            if tried and str(tried).casefold() != current_provider.casefold():
-                exhausted_providers.add(str(tried).casefold())
-
-        if current_provider == "local-deterministic":
-            if has_configured_llm:
-                last_failure_exc = ChatProviderError(
-                    "Configured LLM providers failed without producing a verified AI answer.",
-                    [],
-                )
-                break
-            from agent.llm_router import deterministic_local_answer
-
-            full_local = deterministic_local_answer(
-                question,
-                json.dumps(
-                    {"question_evidence": filter_internal_agent_columns(evidence).get("evidence", [])},
-                    ensure_ascii=False,
-                    default=str,
-                ),
-            )
-            if full_local and (
-                not str(candidate_res.get("answer") or "").strip()
-                or len(full_local) >= len(str(candidate_res.get("answer") or ""))
-            ):
-                candidate_res = {**candidate_res, "answer": full_local}
-        if current_provider in {"local-deterministic", "local-deterministic-sql"}:
-            if has_configured_llm:
-                last_failure_exc = ChatProviderError(
-                    "Configured LLM providers failed without producing a verified AI answer.",
-                    [],
-                )
-                break
-            cand_ans, cand_cites, _cand_rej, _cand_fmt = _prepare_verified_chat_answer(candidate_res)
-            result = candidate_res
-            answer = cand_ans or str(candidate_res.get("answer") or "")
-            cited_ids = cand_cites
-            break
-
-        cand_ans, cand_cites, rejected_tokens, format_error = _prepare_verified_chat_answer(candidate_res)
-        if cand_ans and not format_error and not rejected_tokens:
-            result = candidate_res
-            answer = cand_ans
-            cited_ids = cand_cites
-            break
-
-        # Up to 1 self-repair retry on the SAME provider before escalating.
-        if current_provider and provider_context and time.monotonic() < routing_deadline - 1.0:
-            if rejected_tokens:
-                logger.warning(
-                    "Numeric claim in /api/chat answer not verified (%s) on %s; retrying once with exact SQL/registry context for run %s",
-                    rejected_tokens[:6],
-                    current_provider,
-                    run_dir.name,
-                )
-                correction_detail = (
-                    f"Your previous draft contained unverified numeric tokens ({', '.join(rejected_tokens[:8])}). "
-                    "Rewrite using ONLY exact numbers from the executed DuckDB query result table and verified canonical metrics evidence, citing evidence IDs like [E1]."
-                )
-            else:
-                logger.warning(
-                    "Empty or malformed /api/chat answer on %s; retrying once for run %s",
-                    current_provider,
-                    run_dir.name,
-                )
-                correction_detail = (
-                    "Your previous response was empty or contained malformed JSON syntax. "
-                    'Return JSON only matching {"answer": "..."} using verified evidence and evidence IDs like [E1].'
-                )
-            retry_question = f"{question}\n\n[VERIFICATION CORRECTION REQUIRED: {correction_detail}]"
-            retry_kwargs = dict(iter_kwargs)
-            if supports_preferred_provider:
-                retry_kwargs["preferred_provider"] = current_provider
+            if emit_stage:
+                await emit_stage("duckdb", "Querying DuckDB...")
             try:
-                retry_result = await asyncio.wait_for(
-                    route_dataset_chat(retry_question, provider_context, settings, **retry_kwargs),
-                    timeout=max(0.5, routing_deadline - time.monotonic()),
+                live_query = await asyncio.to_thread(
+                    _ask_live_query,
+                    resolved_question,
+                    run_dir.name,
+                    dataset_sources if len(dataset_sources) > 1 else parquet_path.resolve(),
+                    compact_context,
+                    evidence_inner,
+                    settings,
+                    run_context.get("metrics_registry"),
+                    allow_row_count_query=True,
+                    routing_deadline=routing_deadline,
                 )
-                retry_ans, retry_cites, retry_rejected, retry_fmt = _prepare_verified_chat_answer(retry_result)
-                if retry_ans and not retry_fmt and not retry_rejected:
-                    result = retry_result
-                    answer = retry_ans
-                    cited_ids = retry_cites
+            except Exception:
+                logger.exception("Could not run a live Ask AI query for run %s", run_dir.name)
+                live_query = {"status": "failed"}
+            if live_query and live_query.get("error") == "read_only_sql_blocked":
+                return {
+                    "answer": str(live_query.get("refusal") or "Read-only guard: data-modification and DDL statements are blocked."),
+                    "provider": "read-only-sql-guard",
+                    "model": None,
+                    "intent": intent,
+                    "suggested_questions": suggested_questions,
+                    "citations": [],
+                    "run_id": run_dir.name,
+                    "session_id": run_dir.name,
+                    "evidence": evidence_inner.get("evidence", []),
+                    "charts": [],
+                    "insights": [],
+                    "error": None,
+                }
+            if live_query and live_query.get("status") == "schema_refusal":
+                return {
+                    "answer": str(live_query.get("message") or "The active dataset does not support this request."),
+                    "provider": "schema-validation",
+                    "model": None,
+                    "intent": intent,
+                    "suggested_questions": suggested_questions,
+                    "citations": [],
+                    "run_id": run_dir.name,
+                    "session_id": run_dir.name,
+                    "evidence": evidence_inner.get("evidence", []),
+                    "charts": [],
+                    "insights": [],
+                    "error": None,
+                }
+            if live_query and live_query.get("status") == "unavailable" and live_query.get("intent") == "statistical_unavailable":
+                return {
+                    "answer": str(
+                        live_query.get("message")
+                        or "No precomputed statistical significance, driver, or correlation artifact was found, and a safe DuckDB query could not be generated for this question."
+                    ),
+                    "provider": "statistical-guard",
+                    "model": None,
+                    "intent": intent,
+                    "suggested_questions": suggested_questions,
+                    "citations": [],
+                    "run_id": run_dir.name,
+                    "session_id": run_dir.name,
+                    "evidence": evidence_inner.get("evidence", []),
+                    "charts": [],
+                    "insights": [],
+                    "error": None,
+                }
+            if live_query and live_query.get("status") == "ok":
+                live_query = _enrich_entity_labels(run_dir, live_query)
+                live_query = _prepare_top_n_query_result(resolved_question, live_query)
+                plan_meta = live_query.get("plan") if isinstance(live_query.get("plan"), dict) else {}
+                live_facts: dict[str, Any] = {
+                    "columns": live_query.get("columns", []),
+                    "rows": live_query.get("rows", []),
+                    "truncated": live_query.get("truncated", False),
+                }
+                canonical_orders_info = (run_context.get("metrics_registry") or {}).get("canonical_orders")
+                if isinstance(canonical_orders_info, dict) and canonical_orders_info.get("value") is not None:
+                    excl_statuses = [str(s).strip() for s in (canonical_orders_info.get("excluded_statuses") or []) if str(s).strip()]
+                    if {"canceled", "cancelled"} <= {s.casefold() for s in excl_statuses}:
+                        excl_statuses = [s for s in excl_statuses if s.casefold() != "cancelled"]
+                    if len(excl_statuses) == 2:
+                        excl_phrase = f"{excl_statuses[0]} and {excl_statuses[1]} orders"
+                    elif len(excl_statuses) > 2:
+                        excl_phrase = f"{', '.join(excl_statuses[:-1])}, and {excl_statuses[-1]} orders"
+                    elif len(excl_statuses) == 1:
+                        excl_phrase = f"{excl_statuses[0]} orders"
+                    else:
+                        excl_phrase = ""
+                    live_facts["population_scope"] = (
+                        f"n = {int(canonical_orders_info['value']):,} eligible records"
+                        + (f" (excluding {excl_phrase})" if excl_phrase else "")
+                    )
+                if plan_meta:
+                    live_facts["intent"] = plan_meta.get("intent")
+                    live_facts["title"] = plan_meta.get("title")
+                    live_facts["unit_hint"] = plan_meta.get("unit_hint")
+                    for metadata_key in (
+                        "unit_hints", "source_columns", "primary_metric_column", "period_completeness",
+                        "prev_period", "curr_period", "cutoff_periods", "total_eligible_value",
+                        "denominator_label", "denominator_note", "dimension",
+                    ):
+                        if plan_meta.get(metadata_key) is not None:
+                            live_facts[metadata_key] = plan_meta[metadata_key]
+                if live_query.get("top_n_summary"):
+                    live_facts["top_n_summary"] = live_query["top_n_summary"]
+                if live_query.get("canonical_metrics"):
+                    live_facts["canonical_metrics"] = live_query["canonical_metrics"]
+                if plan_meta.get("answer_summary") and not re.search(r"\d", str(plan_meta["answer_summary"])):
+                    live_facts["summary_hint"] = str(plan_meta["answer_summary"])[:300]
+                if plan_meta.get("unit_hints"):
+                    live_facts["unit_hints"] = plan_meta["unit_hints"]
+                evidence_inner.setdefault("evidence", []).append({
+                    "id": f"E{len(evidence_inner.get('evidence', [])) + 1}",
+                    "label": "Live DuckDB analytical query result",
+                    "facts": live_facts,
+                })
+            # Resolve env DATAPILOT_CURRENCY for verifier metadata when dataset metadata omitted currency,
+            # while only stamping it into LLM prompt context when the query/result itself is monetary.
+            from .currency import dashboard_currency as _dash_cur
+            env_currency = _dash_cur(None) if not currency_code else None
+            verifier_currency = currency if currency_code else (
+                env_currency if isinstance(env_currency, dict) and str(env_currency.get("code") or "").strip() else None
+            )
+            prompt_uses_env_currency = bool(
+                verifier_currency
+                and not currency_code
+                and live_query
+                and live_query.get("status") == "ok"
+                and _ask_context_uses_currency(resolved_question, live_query)
+            )
+            if prompt_uses_env_currency and isinstance(verifier_currency, dict):
+                currency = verifier_currency
+                currency_code = str(currency["code"]).strip().upper()
+                currency_symbol = str(currency.get("symbol") or "").strip()
+                currency_instruction = (
+                    f"CRITICAL: Dataset currency is {currency_code}"
+                    + (f" ({currency_symbol})" if currency_symbol else "")
+                    + (". NEVER output $ or USD." if currency_code != "USD" else ". Format USD amounts with $.")
+                )
+            evidence_inner = filter_internal_agent_columns(evidence_inner)
+            evidence_inner["_verified_active_run_context"] = _verified_active_run_context_facts(
+                compact_context.get("context")
+            )
+            if verifier_currency:
+                evidence_inner["currency"] = verifier_currency
+            else:
+                evidence_inner.pop("currency", None)
+            if isinstance(compact_context.get("context"), dict):
+                if currency_code:
+                    compact_context["context"]["currency"] = {
+                        **currency,
+                        "usage": currency_instruction,
+                    }
+                    compact_context["context"]["currency_instruction"] = currency_instruction
+                else:
+                    compact_context["context"].pop("currency", None)
+                    compact_context["context"].pop("currency_instruction", None)
+            provider_context = context_with_question_evidence(
+                compact_context["context"], evidence_inner, question=resolved_question
+            )
+            try:
+                prompt_context = json.loads(provider_context)
+            except (TypeError, json.JSONDecodeError):
+                prompt_context = provider_context
+            verification_payload = {
+                "active_run_context": compact_context.get("context"),
+                "prompt_context": prompt_context,
+                "metrics_registry": registry,
+                **({"currency": currency} if currency_code else {}),
+                "query_result": live_query,
+                "live_query": live_query,
+                "evidence": evidence_inner.get("evidence", []),
+                "question": resolved_question,
+            }
+            evidence_inner["_verified_prompt_numeric_context"] = verification_payload
+            evidence_inner["_verified_numeric_values"] = [
+                format(value, "f")
+                for value in sorted(_harvest_all_context_numbers(verification_payload))
+            ]
+        except FileNotFoundError:
+            return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
+        except Exception:
+            logger.exception("Could not prepare Ask AI context for run %s", run_dir.name)
+            from agent.llm_router import configured_provider_credentials
+
+            if configured_provider_credentials(settings):
+                return _chat_error(500, "context_preparation_error", "Could not prepare Ask AI context for this dataset run.")
+            try:
+                run_context_fb = _cached_ask_run_context(
+                    *_ask_cache_scope(run_dir),
+                    str(run_dir),
+                    _metadata_fingerprint(run_dir),
+                )
+                summary_kpis = _summary_kpi_facts(run_context_fb.get("analysis_summary") or {})
+                if summary_kpis:
+                    evidence_inner["evidence"].append({
+                        "id": "E1",
+                        "label": "Stored analysis summary KPIs",
+                        "facts": {"kpis": summary_kpis},
+                    })
+                audit_items = build_pipeline_audit_evidence(
+                    run_dir,
+                    summary=run_context_fb.get("analysis_summary"),
+                    quality=run_context_fb.get("quality_report"),
+                    model_schema=run_context_fb.get("model_schema"),
+                )
+                for item in audit_items[:9]:
+                    evidence_inner["evidence"].append({
+                        "id": f"E{len(evidence_inner['evidence']) + 1}",
+                        "label": item["label"],
+                        "facts": item["facts"],
+                    })
+            except Exception:
+                logger.exception("Could not load stored Ask AI fallback evidence for run %s", run_dir.name)
+            fallback = _deterministic_chat_fallback(
+                run_dir.name,
+                filter_internal_agent_columns(evidence_inner),
+                reason="I could not prepare the full Ask AI context, so I am using stored run evidence.",
+                question=resolved_question,
+            )
+            fallback["intent"] = intent
+            fallback["suggested_questions"] = suggested_questions
+            CHAT_RESPONSE_CACHE.set(cache_key, fallback)
+            return fallback
+
+        from agent.llm_router import configured_provider_credentials
+        import inspect as _inspect
+
+        if emit_stage:
+            await emit_stage("synthesizing", "Synthesizing answer...")
+
+        has_configured_llm = bool(configured_provider_credentials(settings))
+        evidence_ids = {str(item.get("id")) for item in evidence_inner.get("evidence", []) if item.get("id")}
+        no_evidence_phrases = r"\b(?:not enough evidence|cannot determine|does not contain|is not available|not available from this data)\b"
+
+        def _prepare_verified_chat_answer(raw_result: dict[str, Any]) -> tuple[str, list[str], list[str], str | None]:
+            candidate_ans = _unwrap_chat_answer(raw_result.get("answer"))
+            candidate_ans = _format_ask_period_response(candidate_ans, resolved_question)
+            candidate_ans = _surface_partial_period_note(candidate_ans, resolved_question, _partial_period_notes(run_dir), evidence_inner)
+            candidate_ans = _ensure_mom_drivers_answer(candidate_ans, resolved_question, live_query, evidence_inner)
+            candidate_ans = _unwrap_chat_answer(candidate_ans)
+            if candidate_ans.lstrip().startswith("{") or re.search(r'"answer"\s*:', candidate_ans):
+                m_json = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', candidate_ans, re.DOTALL)
+                if m_json:
+                    try:
+                        candidate_ans = json.loads(f'"{m_json.group(1)}"').strip()
+                    except json.JSONDecodeError:
+                        candidate_ans = m_json.group(1).replace("\\n", "\n").replace('\\"', '"').strip()
+            if not candidate_ans or candidate_ans.lstrip().startswith("{") or re.search(r'"answer"\s*:', candidate_ans):
+                return "", [], [], "malformed_or_empty_response"
+
+            cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", candidate_ans)))
+            if any(citation not in evidence_ids for citation in cites):
+                candidate_ans = re.sub(
+                    r"\[E\d+\]",
+                    lambda m: m.group(0) if m.group(0)[1:-1] in evidence_ids else "",
+                    candidate_ans,
+                ).strip()
+                cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", candidate_ans)))
+            if evidence_ids and not cites and not re.search(no_evidence_phrases, candidate_ans, re.IGNORECASE):
+                first_id = sorted(evidence_ids, key=lambda x: int(x[1:]) if x[1:].isdigit() else 999)[0]
+                candidate_ans = candidate_ans.rstrip() + f" [{first_id}]"
+                cites = [first_id]
+
+            answer_without_cites = re.sub(r"\[E\d+\]", "", candidate_ans)
+            if raw_result.get("provider") in {"local-deterministic-sql", "local-deterministic"}:
+                return candidate_ans, cites, [], None
+            rejected = unverified_numeric_claims(
+                answer_without_cites, evidence_inner, allow_rounding=True, question=resolved_question,
+            )
+            return candidate_ans, cites, rejected, None
+
+        route_parameters = _inspect.signature(route_dataset_chat).parameters
+        accepts_route_kwargs = any(
+            parameter.kind == _inspect.Parameter.VAR_KEYWORD
+            for parameter in route_parameters.values()
+        )
+        route_kwargs: dict[str, Any] = {}
+        if (
+            live_query
+            and live_query.get("rate_limited")
+            and (accepts_route_kwargs or "skip_groq" in route_parameters)
+        ):
+            route_kwargs["skip_groq"] = True
+        if accepts_route_kwargs or "routing_deadline" in route_parameters:
+            route_kwargs["routing_deadline"] = routing_deadline
+        if accepts_route_kwargs or "task" in route_parameters:
+            route_kwargs["task"] = "fast" if (live_query and live_query.get("status") == "ok") else "synthesis"
+        supports_provider_escalation = accepts_route_kwargs or "excluded_providers" in route_parameters
+        supports_preferred_provider = accepts_route_kwargs or "preferred_provider" in route_parameters
+
+        exhausted_providers: set[str] = set()
+        if live_query and live_query.get("rate_limited"):
+            exhausted_providers.add("groq")
+
+        result: dict[str, Any] | None = None
+        answer = ""
+        cited_ids: list[str] = []
+        last_failure_exc: Exception | None = None
+        last_rejected_tokens: list[str] = []
+        last_format_error: str | None = None
+
+        while time.monotonic() < routing_deadline:
+            iter_kwargs = dict(route_kwargs)
+            if supports_provider_escalation and exhausted_providers:
+                iter_kwargs["excluded_providers"] = set(exhausted_providers)
+            try:
+                remaining_budget = max(0.01, routing_deadline - time.monotonic())
+                candidate_res = await asyncio.wait_for(
+                    route_dataset_chat(resolved_question, provider_context, settings, **iter_kwargs),
+                    timeout=remaining_budget,
+                )
+            except (asyncio.TimeoutError, ChatProviderError, Exception) as exc:
+                last_failure_exc = exc
+                if isinstance(exc, asyncio.TimeoutError):
+                    logger.info("Ask AI answer synthesis reached its deadline for run %s", run_dir.name)
+                elif isinstance(exc, ChatProviderError):
+                    logger.warning("Ask AI providers failed during synthesis for run %s: %s", run_dir.name, exc)
+                else:
+                    logger.exception("Ask AI provider request failed for run %s", run_dir.name)
+                break
+
+            current_provider = str(candidate_res.get("provider") or "").strip()
+            diag = candidate_res.get("routing_diagnostics") if isinstance(candidate_res.get("routing_diagnostics"), dict) else {}
+            for tried in diag.get("attempted_providers", []):
+                if tried and str(tried).casefold() != current_provider.casefold():
+                    exhausted_providers.add(str(tried).casefold())
+
+            if current_provider == "local-deterministic":
+                if has_configured_llm:
+                    last_failure_exc = ChatProviderError(
+                        "Configured LLM providers failed without producing a verified AI answer.",
+                        [],
+                    )
                     break
-                last_rejected_tokens = retry_rejected or rejected_tokens
-                last_format_error = retry_fmt or format_error
-            except Exception as retry_exc:
-                last_failure_exc = retry_exc
+                from agent.llm_router import deterministic_local_answer
+
+                full_local = deterministic_local_answer(
+                    resolved_question,
+                    json.dumps(
+                        {"question_evidence": filter_internal_agent_columns(evidence_inner).get("evidence", [])},
+                        ensure_ascii=False,
+                        default=str,
+                    ),
+                )
+                if full_local and (
+                    not str(candidate_res.get("answer") or "").strip()
+                    or len(full_local) >= len(str(candidate_res.get("answer") or ""))
+                ):
+                    candidate_res = {**candidate_res, "answer": full_local}
+            if current_provider in {"local-deterministic", "local-deterministic-sql"}:
+                if has_configured_llm:
+                    last_failure_exc = ChatProviderError(
+                        "Configured LLM providers failed without producing a verified AI answer.",
+                        [],
+                    )
+                    break
+                cand_ans, cand_cites, _cand_rej, _cand_fmt = _prepare_verified_chat_answer(candidate_res)
+                result = candidate_res
+                answer = cand_ans or str(candidate_res.get("answer") or "")
+                cited_ids = cand_cites
+                break
+
+            cand_ans, cand_cites, rejected_tokens, format_error = _prepare_verified_chat_answer(candidate_res)
+            if cand_ans and not format_error and not rejected_tokens:
+                result = candidate_res
+                answer = cand_ans
+                cited_ids = cand_cites
+                break
+
+            if current_provider and provider_context and time.monotonic() < routing_deadline - 1.0:
+                if rejected_tokens:
+                    logger.warning(
+                        "Numeric claim in /api/chat answer not verified (%s) on %s; retrying once with exact SQL/registry context for run %s",
+                        rejected_tokens[:6],
+                        current_provider,
+                        run_dir.name,
+                    )
+                    correction_detail = (
+                        f"Your previous draft contained unverified numeric or currency tokens ({', '.join(rejected_tokens[:8])}). "
+                        f"{currency_instruction} "
+                        "Rewrite using ONLY exact numbers from the executed DuckDB query result table and verified canonical metrics evidence, citing evidence IDs like [E1]."
+                    )
+                else:
+                    logger.warning(
+                        "Empty or malformed /api/chat answer on %s; retrying once for run %s",
+                        current_provider,
+                        run_dir.name,
+                    )
+                    correction_detail = (
+                        "Your previous response was empty or contained malformed JSON syntax. "
+                        'Return JSON only matching {"answer": "..."} using verified evidence and evidence IDs like [E1].'
+                    )
+                retry_question = f"{resolved_question}\n\n[VERIFICATION CORRECTION REQUIRED: {correction_detail}]"
+                retry_kwargs = dict(iter_kwargs)
+                if supports_preferred_provider:
+                    retry_kwargs["preferred_provider"] = current_provider
+                try:
+                    retry_result = await asyncio.wait_for(
+                        route_dataset_chat(retry_question, provider_context, settings, **retry_kwargs),
+                        timeout=max(0.5, routing_deadline - time.monotonic()),
+                    )
+                    retry_ans, retry_cites, retry_rejected, retry_fmt = _prepare_verified_chat_answer(retry_result)
+                    if retry_ans and not retry_fmt and not retry_rejected:
+                        result = retry_result
+                        answer = retry_ans
+                        cited_ids = retry_cites
+                        break
+                    last_rejected_tokens = retry_rejected or rejected_tokens
+                    last_format_error = retry_fmt or format_error
+                except Exception as retry_exc:
+                    last_failure_exc = retry_exc
+                    last_rejected_tokens = rejected_tokens
+                    last_format_error = format_error
+            else:
                 last_rejected_tokens = rejected_tokens
                 last_format_error = format_error
-        else:
-            last_rejected_tokens = rejected_tokens
-            last_format_error = format_error
 
-        if last_rejected_tokens:
-            _log_rejected_numeric_tokens("Ask AI", run_dir.name, last_rejected_tokens)
-        if (
-            supports_provider_escalation
-            and has_configured_llm
-            and current_provider
-            and current_provider.casefold() not in exhausted_providers
-            and time.monotonic() < routing_deadline - 1.0
-        ):
-            exhausted_providers.add(current_provider.casefold())
-            logger.warning(
-                "Provider %s failed verification/formatting for run %s after self-repair; escalating to next configured LLM provider.",
-                current_provider,
-                run_dir.name,
-            )
-            continue
-        break
-
-    if result is None:
-        if has_configured_llm:
-            if isinstance(last_failure_exc, asyncio.TimeoutError):
-                return _chat_error(
-                    504,
-                    "llm_timeout",
-                    "Configured LLM providers timed out before producing a verified Ask AI answer.",
-                )
             if last_rejected_tokens:
-                return _chat_error(
-                    502,
-                    "numeric_verification_failed",
-                    f"All configured LLM providers failed numeric claim verification ({', '.join(last_rejected_tokens[:5])}).",
+                _log_rejected_numeric_tokens("Ask AI", run_dir.name, last_rejected_tokens)
+            if (
+                supports_provider_escalation
+                and has_configured_llm
+                and current_provider
+                and current_provider.casefold() not in exhausted_providers
+                and time.monotonic() < routing_deadline - 1.0
+            ):
+                exhausted_providers.add(current_provider.casefold())
+                logger.warning(
+                    "Provider %s failed verification/formatting for run %s after self-repair; escalating to next configured LLM provider.",
+                    current_provider,
+                    run_dir.name,
                 )
-            if isinstance(last_failure_exc, ChatProviderError):
+                continue
+            break
+
+        if result is None:
+            if has_configured_llm:
+                if isinstance(last_failure_exc, asyncio.TimeoutError):
+                    return _chat_error(
+                        504,
+                        "llm_timeout",
+                        "Configured LLM providers timed out before producing a verified Ask AI answer.",
+                    )
+                if last_rejected_tokens:
+                    return _chat_error(
+                        502,
+                        "numeric_verification_failed",
+                        f"All configured LLM providers failed numeric claim verification ({', '.join(last_rejected_tokens[:5])}).",
+                    )
+                if isinstance(last_failure_exc, ChatProviderError):
+                    return _chat_error(
+                        502,
+                        "llm_provider_error",
+                        str(last_failure_exc),
+                        provider_error={"attempts": last_failure_exc.attempts},
+                    )
+                if last_format_error:
+                    return _chat_error(
+                        502,
+                        "llm_invalid_response",
+                        "Configured LLM providers returned an empty or malformed response.",
+                    )
                 return _chat_error(
                     502,
                     "llm_provider_error",
-                    str(last_failure_exc),
-                    provider_error={"attempts": last_failure_exc.attempts},
+                    "All configured LLM providers failed to produce a verified Ask AI answer.",
                 )
-            if last_format_error:
-                return _chat_error(
-                    502,
-                    "llm_invalid_response",
-                    "Configured LLM providers returned an empty or malformed response.",
-                )
-            return _chat_error(
-                502,
-                "llm_provider_error",
-                "All configured LLM providers failed to produce a verified Ask AI answer.",
+
+            fallback_reason = "The configured language models were unavailable, so here is the verified run summary."
+            if isinstance(last_failure_exc, asyncio.TimeoutError):
+                fallback_reason = "The model did not finish in time, so here is the verified run summary."
+            elif last_rejected_tokens:
+                fallback_reason = "The configured model returned a numerical claim that could not be verified."
+            elif last_format_error:
+                fallback_reason = "The model response was malformed JSON and could not be formatted cleanly."
+            result = _deterministic_chat_fallback(
+                run_dir.name,
+                filter_internal_agent_columns(evidence_inner),
+                reason=fallback_reason,
+                question=resolved_question,
             )
+            answer = str(result.get("answer") or "I cannot verify a numerical answer from the active run's evidence.").strip()
+            cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
 
-        fallback_reason = "The configured language models were unavailable, so here is the verified run summary."
-        if isinstance(last_failure_exc, asyncio.TimeoutError):
-            fallback_reason = "The model did not finish in time, so here is the verified run summary."
-        elif last_rejected_tokens:
-            fallback_reason = "The configured model returned a numerical claim that could not be verified."
-        elif last_format_error:
-            fallback_reason = "The model response was malformed JSON and could not be formatted cleanly."
-        result = _deterministic_chat_fallback(
-            run_dir.name,
-            filter_internal_agent_columns(evidence),
-            reason=fallback_reason,
-            question=question,
-        )
-        answer = str(result.get("answer") or "I cannot verify a numerical answer from the active run's evidence.").strip()
-        cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+        payload = {
+            "answer": answer,
+            "provider": str(result.get("provider") or "configured provider"),
+            "model": result.get("model"),
+            "active_provider_model": str(
+                result.get("active_provider_model")
+                or f"{result.get('provider') or 'configured provider'}:{result.get('model') or 'unknown'}"
+            ),
+            "intent": intent,
+            "suggested_questions": suggested_questions,
+            "citations": cited_ids,
+            "run_id": run_dir.name,
+            "session_id": run_dir.name,
+            "evidence": evidence_inner.get("evidence", []),
+            "charts": [],
+            "insights": [],
+            "error": None,
+        }
+        _remember_chat_follow_up(request.session_id, run_dir.name, question)
+        CHAT_RESPONSE_CACHE.set(cache_key, payload)
+        return payload
 
-    payload = {
-        "answer": answer,
-        "provider": str(result.get("provider") or "configured provider"),
-        "model": result.get("model"),
-        "active_provider_model": str(
-            result.get("active_provider_model")
-            or f"{result.get('provider') or 'configured provider'}:{result.get('model') or 'unknown'}"
-        ),
-        "citations": cited_ids,
-        "run_id": run_dir.name,
-        "session_id": run_dir.name,
-        "evidence": evidence.get("evidence", []),
-        "charts": [],
-        "insights": [],
-        "error": None,
-    }
-    _remember_chat_follow_up(request.session_id, run_dir.name, question)
-    CHAT_RESPONSE_CACHE.set(cache_key, payload)
-    return payload
+    if not wants_stream:
+        return await _run_pipeline_turn(None)
+
+    async def _sse_generator():
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def _emit_stage(stage: str, message: str) -> None:
+            await queue.put(_sse_event("stage", {"stage": stage, "message": message}))
+
+        async def _worker() -> None:
+            try:
+                outcome = await _run_pipeline_turn(_emit_stage)
+                if isinstance(outcome, JSONResponse):
+                    body = json.loads(outcome.body.decode("utf-8"))
+                    await queue.put(_sse_event("error", body))
+                elif isinstance(outcome, dict):
+                    full_answer = str(outcome.get("answer") or "")
+                    # Stream verified answer tokens in responsive word/phrase chunks
+                    tokens = re.findall(r"\S+\s*|\n+", full_answer)
+                    chunk_buf = ""
+                    for tok in tokens:
+                        chunk_buf += tok
+                        if len(chunk_buf) >= 18 or "\n" in tok:
+                            await queue.put(_sse_event("token", {"delta": chunk_buf}))
+                            chunk_buf = ""
+                            await asyncio.sleep(0)
+                    if chunk_buf:
+                        await queue.put(_sse_event("token", {"delta": chunk_buf}))
+                    await queue.put(_sse_event("done", outcome))
+            except Exception as exc:
+                await queue.put(_sse_event("error", {"error": {"code": "stream_error", "message": str(exc)[:300]}}))
+            finally:
+                await queue.put(None)
+
+        worker_task = asyncio.create_task(_worker())
+        try:
+            while True:
+                chunk = await queue.get()
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            if not worker_task.done():
+                worker_task.cancel()
+
+    return StreamingResponse(
+        _sse_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 def _chat_error(
@@ -5925,7 +6597,9 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     "label": "Live DuckDB analytical query result",
                     "facts": live_facts,
                 })
-            provider_context = context_with_question_evidence(compact_context["context"], evidence)
+            provider_context = context_with_question_evidence(
+                compact_context["context"], evidence, question=question
+            )
             try:
                 _prompt_obj = json.loads(provider_context)
             except (TypeError, json.JSONDecodeError):
@@ -5959,7 +6633,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             ask_route_kwargs: dict[str, Any] = {}
             if query_result and query_result.get("rate_limited") and "skip_groq" in inspect.signature(route_dataset_chat).parameters:
                 ask_route_kwargs["skip_groq"] = True
-            result = asyncio.run(route_dataset_chat(
+            result = _run_coro_sync(route_dataset_chat(
                 question,
                 provider_context,
                 settings,
@@ -6034,7 +6708,7 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     f"tokens ({', '.join(rejected_tokens[:8])}). Rewrite using ONLY exact numbers from the executed DuckDB "
                     f"query result table and verified canonical metrics evidence, citing evidence IDs like [E1].]"
                 )
-                retry_res = asyncio.run(route_dataset_chat(retry_q, provider_context, settings, **ask_route_kwargs))
+                retry_res = _run_coro_sync(route_dataset_chat(retry_q, provider_context, settings, **ask_route_kwargs))
                 retry_ans = _ensure_mom_drivers_answer(
                     _surface_partial_period_note(
                         _format_ask_period_response(_unwrap_chat_answer(retry_res.get("answer")), question),
@@ -6761,7 +7435,8 @@ def download_archive(run_id: str) -> StreamingResponse:
         required_files = (
             "00_README_deliverables_index.md", "advanced_metrics.csv", "analysis_notebook.ipynb",
             "analysis_queries.sql", "analysis_summary.json", "analysis_workbook.xlsx",
-            "analyst_package_status.json", "assumptions_and_limitations.md", "business_report.docx", "business_report.pdf",
+            "analyst_package_status.json", "assumptions_and_limitations.md", "business_report.docx",
+            "executive_insight_report.pdf", "quality_report.pdf",
         )
         absent_or_empty = [
             name for name in required_files

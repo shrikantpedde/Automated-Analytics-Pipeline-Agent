@@ -585,8 +585,8 @@ def analysis_sql(ctx: PackageContext, csv_name: str = "final_analytics_dataset.c
            AVG(records) OVER (ORDER BY period ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) AS next3_avg,
            AVG(records) OVER (ORDER BY period ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS prior3_avg,
            LEAD(records) OVER (ORDER BY period) AS next_records,
-           PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY records) FILTER (WHERE records > 0) OVER () AS median_vol,
-           PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY active_days) FILTER (WHERE records > 0) OVER () AS median_active_days
+           QUANTILE_CONT(records, 0.5) FILTER (WHERE records > 0) OVER () AS median_vol,
+           QUANTILE_CONT(active_days, 0.5) FILTER (WHERE records > 0) OVER () AS median_active_days
     FROM dense_monthly
 ), marked AS (
     SELECT *, CASE
@@ -694,13 +694,13 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
     files: list[Path] = []
     files_lock = threading.Lock()
 
-    # 130 DPI keeps exports crisp while reducing chart render and package time.
-    CHART_DPI = 130
+    # Avoid double layout render passes: bbox_inches="tight" handles margin fitting in save().
+    CHART_DPI = 96
     MIN_WIDTH_PX = 1200
 
     def save(fig, name: str, *, pyplot_managed: bool = False) -> None:
         p = out_dir / name
-        fig.savefig(p, dpi=CHART_DPI, bbox_inches="tight")
+        fig.savefig(p, dpi=CHART_DPI)
         # These first-pass charts use independent Figure instances and do not
         # register with pyplot's process-global figure manager.
         if pyplot_managed:
@@ -754,7 +754,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
                 loc="left", fontweight="bold", color=INK, pad=10,
             )
             ax.legend(frameon=False, loc="upper left", fontsize=8.5)
-            fig.tight_layout()
+            fig.subplots_adjust(left=0.09, right=0.97, top=0.87, bottom=0.22)
             save(fig, "chart_trend.png")
     def render_segments() -> None:
         for k, seg in enumerate(a.segments[:2], start=1):
@@ -789,7 +789,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             hi_x = max(1e-6, max_abs * 1.30)
             ax.set_xlim(lo_x, hi_x)
             ax.set_title(f"{ml} by {label(seg['dim'])}", loc="left", fontweight="bold", color=INK, pad=10)
-            fig.tight_layout()
+            fig.subplots_adjust(left=0.22, right=0.95, top=0.86, bottom=0.14)
             save(fig, f"chart_segment_{k}_{re.sub(r'[^a-z0-9]+', '_', snake(seg['dim']))[:24]}.png")
 
     def render_distribution() -> None:
@@ -805,6 +805,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.xaxis.set_major_formatter(fm)
         ax.set_title(f"Distribution of {ml} ({h['clipped_to']})", loc="left", fontweight="bold", color=INK)
         ax.legend(frameon=False, fontsize=8)
+        fig.subplots_adjust(left=0.09, right=0.97, top=0.86, bottom=0.18)
         save(fig, "chart_distribution.png")
 
     def render_correlation() -> None:
@@ -834,7 +835,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.set_title("Correlation matrix (Pearson)", loc="left", fontweight="bold", color=INK)
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, format=FuncFormatter(lambda v, _: f"{v:.2f}"))
         cbar.ax.tick_params(labelsize=8.5)
-        fig.tight_layout()
+        fig.subplots_adjust(left=0.18, right=0.92, top=0.88, bottom=0.24)
         save(fig, "chart_correlation.png")
 
     def render_quality() -> None:
@@ -856,16 +857,13 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.grid(axis="y", visible=False)
         ax.set_title("Data-quality score by table", loc="left", fontweight="bold", color=INK, pad=18)
         ax.legend(frameon=False, fontsize=8, loc="lower right", bbox_to_anchor=(1.0, 1.01), ncol=2)
-        fig.tight_layout(pad=1.2)
+        fig.subplots_adjust(left=0.22, right=0.96, top=0.80, bottom=0.14)
         save(fig, "chart_data_quality.png")
 
-    # Exact aggregates and chart metadata are prepared before rendering; only
-    # independent Figure instances are drawn concurrently.
+    # Render charts sequentially on the calling thread to avoid Matplotlib/CPython GIL contention.
     chart_jobs = (render_trend, render_segments, render_distribution, render_correlation, render_quality)
-    with ThreadPoolExecutor(max_workers=len(chart_jobs)) as pool:
-        futures = [pool.submit(job) for job in chart_jobs]
-        for future in futures:
-            future.result()
+    for job in chart_jobs:
+        job()
 
     # Keep a stable chart contract for downstream reports. When a dataset does not
     # support a business view, these charts explain the limitation using observed
@@ -1090,7 +1088,7 @@ DESCRIPTIONS = [
     ("category_performance.csv", "Decisions", "Aggregated performance by the dataset's detected business category."),
     ("category_revenue.csv", "Decisions", "Revenue or primary-measure aggregation by detected category."),
     ("business_report.docx", "START HERE", "Editable business report with evidence-backed executive findings and generated charts."),
-    ("business_report.pdf", "START HERE", "Shareable business report with evidence-backed executive findings and generated charts."),
+    ("quality_report.pdf", "Data quality", "Consolidated data quality, profiling, EDA summary, and cleaning audit PDF report."),
     ("recommendations.csv", "Decisions", "Prioritised action list with impact, effort, owner and KPI to track."),
     ("insights.csv", "Decisions", "Every insight with finding, so-what, evidence tab and confidence."),
     ("kpi_definitions.csv", "Decisions", "KPI dictionary: definition, formula, source columns."),

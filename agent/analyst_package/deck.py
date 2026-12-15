@@ -110,10 +110,16 @@ def _write_speaker_notes(prs, ctx) -> None:
         question = next((q for key, q in _NOTE_QUESTIONS if key in title.casefold()), "What would change this conclusion? Point to the caveat that bounds the figure and to the reconciliation file that proves it.")
         parts = [f"Slide {number} — {title}.", "Say: " + (" • ".join(say) if say else "Introduce the topic and the question the data was asked."),]
         if number == 1:
+            _cs = (getattr(ctx, "metrics_registry", None) or {}).get("country_shares") or {}
+            _geo_lbl = str(_cs.get("geo_label") or str(_cs.get("dimension") or "Geographic Segment").replace("_", " ").title())
+            _share_prefix = str(
+                _cs.get("share_label")
+                or ("Country Share" if str(_cs.get("geo_level") or "") == "country" else f"{_geo_lbl} Share")
+            )
             registry_lines = [
                 line for line in ctx.audit_lines()
-                if line.startswith(("Canonical headline revenue:", "Canonical country share:",
-                                    "Country share reconciliation adjustment:", "Latest complete period:",
+                if line.startswith(("Canonical headline revenue:", f"{_share_prefix}:",
+                                    f"{_share_prefix} reconciliation adjustment:", "Latest complete period:",
                                     "Canonical bridge step:"))
             ]
             if registry_lines:

@@ -159,15 +159,21 @@ class PackageContext:
                     f"{money_text(float(metric_totals['primary_revenue_value']), cur)}."
                 )
             country_shares = metrics_registry.get("country_shares") or {}
+            _dim_name = str(country_shares.get("dimension") or "").strip()
+            _geo_label = str(country_shares.get("geo_label") or (_dim_name.replace("_", " ").title() if _dim_name else "Geographic Segment"))
+            _share_label = str(
+                country_shares.get("share_label")
+                or ("Country Share" if str(country_shares.get("geo_level") or "") == "country" else f"{_geo_label} Share")
+            )
             for country in (country_shares.get("values") or [])[:10]:
                 if country.get("share_pct") is not None:
                     lines.append(
-                        f"Canonical country share: {country.get('label')} = {float(country['share_pct']):.2f}% "
+                        f"{_share_label}: {country.get('label')} = {float(country['share_pct']):.2f}% "
                         f"of {canonical.get('label') or 'canonical revenue'}."
                     )
             for adjustment in country_shares.get("reconciliation_adjustments") or []:
                 lines.append(
-                    f"Country share reconciliation adjustment: {adjustment.get('label')} = "
+                    f"{_share_label} reconciliation adjustment: {adjustment.get('label')} = "
                     f"{money_text(float(adjustment.get('value') or 0), cur, decimals=2)}."
                 )
             registered_periods = metrics_registry.get("periods") or {}
@@ -244,7 +250,12 @@ class PackageContext:
             if message:
                 lines.append(f"Caveat — {message}")
         entity_name = str(getattr(self.analysis.fields, "entity", None) or "").lower()
-        is_commerce_entity = (not self.domain or self.domain in {"retail", "ecommerce"}) and (
+        dom_low = str(self.domain or "").strip().casefold()
+        is_commerce_entity = (
+            not dom_low
+            or dom_low in {"retail", "ecommerce", "e-commerce", "commerce", "olist", "general", "general tabular", "general_tabular"}
+            or any(k in dom_low for k in ("retail", "commerce", "consumer", "store", "shop"))
+        ) and (
             not entity_name or any(t in entity_name for t in ("customer", "client", "buyer", "shopper", "user", "account"))
         )
         cohort_tag = "RFM" if is_commerce_entity else "Entity segmentation"

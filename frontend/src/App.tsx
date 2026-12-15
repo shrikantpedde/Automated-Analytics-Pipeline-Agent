@@ -2,7 +2,7 @@ import {
   AlertCircle, ArrowDownToLine, ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, BarChart3, Check,
   CheckCircle2, ChevronRight, Database, Eye, FileSpreadsheet, FileText,
   FolderOpen, GitFork, Key, Layers, Layers3, LoaderCircle, Mail,
-  Moon, Network, Plus, Search, Send, ShieldCheck, Sparkles, Sun, Table2, Upload, X,
+  Moon, Network, Plus, RotateCcw, Search, Send, ShieldCheck, Sparkles, Square, Sun, Table2, Upload, X,
   LayoutGrid
 } from "lucide-react";
 import {
@@ -15,7 +15,7 @@ import type { MetricsRegistry } from "./dashboard/types";
 import remarkGfm from "remark-gfm";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { Badge, Button, Card, ProgressBar } from "./components/ui";
-import { api, apiUrl } from "./services/api";
+import { api, apiUrl, streamChat } from "./services/api";
 import { fmtExact } from "./dashboard/engine";
 
 export function uploadTimeoutMs(totalBytes: number): number {
@@ -413,6 +413,8 @@ type AskResponse = {
   provider: string;
   model?: string | null;
   active_provider_model?: string;
+  intent?: string;
+  suggested_questions?: string[];
   citations: string[];
   run_id: string;
   evidence: Array<{ id: string; label: string; facts: Record<string, unknown> }>;
@@ -2161,7 +2163,7 @@ export default function App() {
   );
 }
 
-function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
+export function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
   open: boolean;
   onClose: () => void;
   runId: string | null;
@@ -2169,6 +2171,9 @@ function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
   onProviderActive?: (provider: string, model?: string | null) => void;
 }) {
   const [question, setQuestion] = useState("");
+  const [submittedQuestion, setSubmittedQuestion] = useState("");
+  const [progressStage, setProgressStage] = useState("");
+  const [streamedText, setStreamedText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [response, setResponse] = useState<AskResponse | null>(null);
@@ -2176,6 +2181,7 @@ function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
   const busyRef = useRef(false);
   const currentRunIdRef = useRef(runId);
   currentRunIdRef.current = runId;
+  const abortControllerRef = useRef<AbortController | null>(null);
   const answerCache = useRef(new Map<string, AskResponse>());
   const cacheKey = (value: string) => `${runId || ""}\u0000${value.trim().replace(/\s+/g, " ").toLowerCase()}`;
   const columns = useMemo(() => {
@@ -2240,74 +2246,106 @@ function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
   }, [open, onClose]);
 
   useEffect(() => {
+    abortControllerRef.current?.abort();
     setQuestion("");
+    setSubmittedQuestion("");
+    setProgressStage("");
+    setStreamedText("");
     setResponse(null);
     setError("");
     answerCache.current.clear();
   }, [runId]);
 
-  const selectStarter = (prompt: string) => {
-    setQuestion(prompt);
-    setError("");
-    const cached = answerCache.current.get(cacheKey(prompt));
-    setResponse(cached || null);
-  };
-
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const executePrompt = async (promptText: string) => {
+    const trimmed = promptText.trim();
     if (!runId) {
       setError("Upload and analyze a dataset before asking a question.");
       return;
     }
-    if (question.trim().length < 3 || busyRef.current || busy) return;
+    if (trimmed.length < 1 || busyRef.current || busy) return;
     const submittedRunId = runId;
-    const key = cacheKey(question);
+    const key = cacheKey(trimmed);
+    setSubmittedQuestion(trimmed);
     const cached = answerCache.current.get(key);
     if (cached) {
       setError("");
+      setProgressStage("");
+      setStreamedText("");
       setResponse(cached);
       return;
     }
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     busyRef.current = true;
     setBusy(true);
     setError("");
     setResponse(null);
+    setStreamedText("");
+    setProgressStage("Routing query...");
     try {
       const tableContext = catalogTables.length ? `Available source tables: ${catalogTables.slice(0, 25).map((table) => table.name).join(", ")}. ` : "";
       const columnContext = safeAskColumns.length ? `Available business metrics and dimensions: ${safeAskColumns.map((column) => column.name).join(", ")}` : "";
       const datasetContext = `${tableContext}${columnContext}`.slice(0, 4000);
-      const answer = await api<AskResponse>("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: runId, question: question.trim(), dataset_context: datasetContext }),
-      }, 60000);
+      const answer = await streamChat<AskResponse>(
+        "/api/chat",
+        { session_id: runId, question: trimmed, dataset_context: datasetContext },
+        {
+          onStage: (_stage, msg) => {
+            if (currentRunIdRef.current === submittedRunId && msg) setProgressStage(msg);
+          },
+          onToken: (delta) => {
+            if (currentRunIdRef.current === submittedRunId) setStreamedText((prev) => prev + delta);
+          },
+        },
+        { signal: controller.signal, timeoutMs: 45_000 },
+      );
       if (currentRunIdRef.current !== submittedRunId) return;
       const safeAnswer: AskResponse = {
         ...answer,
         citations: Array.isArray(answer?.citations) ? answer.citations.filter((citation): citation is string => typeof citation === "string") : [],
         evidence: Array.isArray(answer?.evidence) ? answer.evidence.filter((item) => Boolean(item) && typeof item.id === "string" && typeof item.facts === "object") : [],
+        suggested_questions: Array.isArray(answer?.suggested_questions) ? answer.suggested_questions.filter((item): item is string => typeof item === "string") : [],
         charts: Array.isArray(answer?.charts) ? answer.charts : [],
         insights: Array.isArray(answer?.insights) ? answer.insights.filter((item): item is string => typeof item === "string") : [],
       };
       answerCache.current.set(key, safeAnswer);
-      const nonLlmProviders = new Set(["local-deterministic-sql", "schema-validation", "statistical-guard", "configured provider"]);
+      const nonLlmProviders = new Set(["local-deterministic-sql", "schema-validation", "statistical-guard", "configured provider", "fast-greeting"]);
       if (safeAnswer.provider && !nonLlmProviders.has(safeAnswer.provider)) {
         onProviderActive?.(safeAnswer.provider, safeAnswer.model ?? null);
       }
+      setProgressStage("");
+      setStreamedText("");
       setResponse(safeAnswer);
       if (answerCache.current.size > 50) {
         const oldest = answerCache.current.keys().next().value;
         if (oldest !== undefined) answerCache.current.delete(oldest);
       }
-      setResponse(safeAnswer);
     } catch (failure) {
       if (currentRunIdRef.current !== submittedRunId) return;
       const message = failure instanceof Error ? failure.message : String(failure);
+      setProgressStage("");
       setError(message || "The Ask AI request failed without an error message.");
     } finally {
+      abortControllerRef.current = null;
       busyRef.current = false;
       setBusy(false);
     }
+  };
+
+  const selectStarter = (prompt: string) => {
+    setQuestion(prompt);
+    setError("");
+    void executePrompt(prompt);
+  };
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await executePrompt(question);
+  };
+
+  const stopRequest = () => {
+    abortControllerRef.current?.abort();
   };
 
   if (!open) return null;
@@ -2320,7 +2358,15 @@ function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
         <header className="ask-ai-header">
           <div><span className="eyebrow">DATASET Q&amp;A</span><h2 id="ask-ai-title"><Sparkles size={17} />Ask AI</h2><p>Answers use verified aggregates from the active run.</p></div>
           <div className="ask-ai-header-actions">
-            {(response || error) && <button className="ask-ai-back" type="button" onClick={() => { setResponse(null); setError(""); }}><ArrowLeft size={14} />Back</button>}
+            {(response || error || submittedQuestion) && (
+              <button
+                className="ask-ai-back"
+                type="button"
+                onClick={() => { setResponse(null); setError(""); setSubmittedQuestion(""); setStreamedText(""); setProgressStage(""); }}
+              >
+                <ArrowLeft size={14} />Back
+              </button>
+            )}
             <button className="icon-button" type="button" onClick={onClose} aria-label="Close Ask AI"><X size={16} /></button>
           </div>
         </header>
@@ -2333,20 +2379,74 @@ function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: {
                   <ul>{catalogTables.map((table) => <li key={table.name}><span>{table.name}</span><small>{table.columnCount} fields</small></li>)}</ul>
                 ) : <p>No source-table catalog is available yet.</p>}
               </details>
-              {!response && !busy && <div className="ask-ai-starters"><h3>Start with a dataset question</h3>{starters.length ? starters.map((prompt) => <button key={prompt} type="button" onClick={() => selectStarter(prompt)}>{prompt}<ArrowRight size={13} /></button>) : <p>Dataset columns are still loading. You can enter a question below.</p>}</div>}
-              {busy && <div className="ask-ai-loading" role="status"><LoaderCircle size={18} className="spin" /><div><strong>Analyzing the active dataset</strong><span>Computing DuckDB evidence and preparing a cited answer…</span></div><i /><i /><i /></div>}
-              {error && <div className="ask-ai-error" role="alert"><AlertCircle size={15} /><span>{error}</span></div>}
-              {response && <article className="ask-ai-answer"><div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}</small></div><div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={safeMarkdownUrl} components={markdownComponents(runId)}>{response.answer}</ReactMarkdown></div>{citedEvidence.length > 0 && <details className="ask-ai-sources"><summary>Dataset evidence ({citedEvidence.length})</summary>{citedEvidence.map((item) => <div key={item.id}><strong>[{item.id}] {item.label}</strong><pre>{JSON.stringify(item.facts, null, 2)}</pre></div>)}</details>}</article>}
+              {submittedQuestion && (response || busy || error) && (
+                <div className="ask-ai-user-turn" style={{ padding: "8px 12px", borderRadius: 8, background: "var(--surface-2, rgba(148,163,184,0.12))", marginBottom: 10 }}>
+                  <small style={{ opacity: 0.7, display: "block" }}>You</small>
+                  <strong>{submittedQuestion}</strong>
+                </div>
+              )}
+              {!response && !busy && !error && <div className="ask-ai-starters"><h3>Start with a dataset question</h3>{starters.length ? starters.map((prompt) => <button key={prompt} type="button" onClick={() => selectStarter(prompt)}>{prompt}<ArrowRight size={13} /></button>) : <p>Dataset columns are still loading. You can enter a question below.</p>}</div>}
+              {busy && (
+                <div className="ask-ai-loading" role="status">
+                  <LoaderCircle size={18} className="spin" />
+                  <div style={{ flex: 1 }}>
+                    <strong>{progressStage || "Analyzing the active dataset"}</strong>
+                    <span>Streaming grounded DuckDB &amp; LLM response…</span>
+                  </div>
+                  <button type="button" className="ask-ai-stop-btn" onClick={stopRequest} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <Square size={12} /> Stop
+                  </button>
+                </div>
+              )}
+              {busy && streamedText && (
+                <article className="ask-ai-answer">
+                  <div className="ask-ai-answer-meta"><span>Streaming…</span></div>
+                  <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={safeMarkdownUrl} components={markdownComponents(runId)}>{streamedText}</ReactMarkdown></div>
+                </article>
+              )}
+              {error && (
+                <div className="ask-ai-error" role="alert">
+                  <AlertCircle size={15} />
+                  <span style={{ flex: 1 }}>{error}</span>
+                  {submittedQuestion && (
+                    <button type="button" className="ask-ai-retry-btn" onClick={() => void executePrompt(submittedQuestion)} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <RotateCcw size={12} /> Retry
+                    </button>
+                  )}
+                </div>
+              )}
+              {response && (
+                <article className="ask-ai-answer">
+                  <div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}</small></div>
+                  <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={safeMarkdownUrl} components={markdownComponents(runId)}>{response.answer}</ReactMarkdown></div>
+                  {response.suggested_questions && response.suggested_questions.length > 0 && (
+                    <div className="ask-ai-starters" style={{ marginTop: 12 }}>
+                      <h3>Suggested next questions</h3>
+                      {response.suggested_questions.map((sq) => (
+                        <button key={sq} type="button" onClick={() => selectStarter(sq)}>{sq}<ArrowRight size={13} /></button>
+                      ))}
+                    </div>
+                  )}
+                  {citedEvidence.length > 0 && <details className="ask-ai-sources"><summary>Dataset evidence ({citedEvidence.length})</summary>{citedEvidence.map((item) => <div key={item.id}><strong>[{item.id}] {item.label}</strong><pre>{JSON.stringify(item.facts, null, 2)}</pre></div>)}</details>}
+                </article>
+              )}
             </div>
             <form className="ask-ai-form" onSubmit={submit}>
               <label htmlFor="ask-ai-question">Ask about this dataset</label>
               <textarea id="ask-ai-question" ref={inputRef} value={question} onChange={(event) => setQuestion(event.target.value)} onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
-                  if (!busy && question.trim().length >= 3) event.currentTarget.form?.requestSubmit();
+                  if (!busy && question.trim().length >= 1) event.currentTarget.form?.requestSubmit();
                 }
-              }} placeholder="Ask a question about the active dataset…" maxLength={2000} rows={3} disabled={busy} />
-              <div><small>{question.length}/2000</small><button type="submit" disabled={busy || question.trim().length < 3}><Send size={14} />{busy ? "Working…" : "Ask question"}</button></div>
+              }} placeholder="Ask anything or type 'hi' for an overview…" maxLength={2000} rows={3} disabled={busy} />
+              <div>
+                <small>{question.length}/2000</small>
+                {busy ? (
+                  <button type="button" onClick={stopRequest}><Square size={14} />Stop</button>
+                ) : (
+                  <button type="submit" disabled={busy || question.trim().length < 1}><Send size={14} />Ask question</button>
+                )}
+              </div>
             </form>
           </>
         )}
@@ -3965,8 +4065,9 @@ function Deliverables({
 
   // Files produced by the senior-analyst package are grouped by name so they never get buried among cleaned data.
   const analystNames = new Set([
-    "analysis_workbook.xlsx", "excel_interactive_dashboard.xlsx", "executive_insight_report.pdf", "executive_insight_report.md",
+    "analysis_workbook.xlsx", "excel_interactive_dashboard.xlsx", "executive_insight_report.pdf", "executive_insight_report.md", "quality_report.pdf",
     "00_README_deliverables_index.md", "recommendations.csv", "insights.csv", "kpi_definitions.csv", "data_quality_scorecard.csv",
+    "metrics_registry.json", "semantic_plan.json", "qa_audit_report.json",
     "column_quality.csv", "cleaning_log.csv", "data_issues_register.csv", "data_dictionary.csv", "reconciliation_report.csv",
     "analysis_queries.sql", "assumptions_and_limitations.md", "analysis_summary.json", "dashboard_payload.json", "data_lineage.md", "analyst_package_status.json",
   ]);

@@ -213,8 +213,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     """Create the schema-validated payload with full rollups and bounded row samples."""
     # Reuse the cached payload once assumptions/reconciliation are ready so
     # dashboard_payload.json and interactive_dashboard.html avoid repeated full-table cube scans.
-    cache_ready = bool(getattr(ctx, "assumptions", None))
-    if cache_ready and getattr(ctx, "dashboard_payload", None) is not None:
+    if getattr(ctx, "dashboard_payload", None) is not None:
         return ctx.dashboard_payload
     # Interactive filters and drill-down records must describe the same source
     # population as the full-source cube, before statistical-only exclusions or
@@ -458,7 +457,12 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             if valid_mask.any():
                 seg_series = frame.loc[valid_mask, source].astype("string")
                 if order_col:
-                    vol_groups = frame.loc[valid_mask, order_col].groupby(seg_series).nunique().sort_values(ascending=False)
+                    vol_groups = (
+                        frame.loc[valid_mask, [order_col, source]]
+                        .drop_duplicates(subset=[order_col, source])[source]
+                        .astype("string")
+                        .value_counts()
+                    )
                     vol_label = "Order Volume"
                 else:
                     vol_groups = seg_series.value_counts().sort_values(ascending=False)
@@ -475,8 +479,6 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                         "total_value": vol_total,
                     })
     if date_key and metric_values is not None:
-        dates = parse_dates(frame[fields.date])
-        timeline = pd.DataFrame({"date": dates, "value": metric_values}).dropna(subset=["date", "value"])
         if registered_periods:
             charts.append({
                 "key": "metric_trend",
@@ -486,18 +488,21 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                 "values": [_number(item.get("value")) for item in registered_periods],
                 "total_value": _number(canonical_revenue.get("value")) or 0.0,
             })
-        elif not timeline.empty:
-            timeline["period"] = timeline["date"].dt.to_period(ctx.analysis.timeseries.get("grain", "M")).astype(str)
-            grouped = timeline.groupby("period")["value"].agg(agg).dropna()
-            if not grouped.empty:
-                charts.append({
-                    "key": "metric_trend",
-                    "title": f"Track {metric_label} over time",
-                    "dimension": date_key,
-                    "labels": grouped.index.tolist(),
-                    "values": [_number(value) or 0.0 for value in grouped.to_list()],
-                    "total_value": _number(grouped.sum()) or 0.0,
-                })
+        else:
+            dates = frame[fields.date] if pd.api.types.is_datetime64_any_dtype(frame[fields.date]) else parse_dates(frame[fields.date])
+            timeline = pd.DataFrame({"date": dates, "value": metric_values}).dropna(subset=["date", "value"])
+            if not timeline.empty:
+                timeline["period"] = timeline["date"].dt.to_period(ctx.analysis.timeseries.get("grain", "M")).astype(str)
+                grouped = timeline.groupby("period")["value"].agg(agg).dropna()
+                if not grouped.empty:
+                    charts.append({
+                        "key": "metric_trend",
+                        "title": f"Track {metric_label} over time",
+                        "dimension": date_key,
+                        "labels": grouped.index.tolist(),
+                        "values": [_number(value) or 0.0 for value in grouped.to_list()],
+                        "total_value": _number(grouped.sum()) or 0.0,
+                    })
 
     caveats = [*ctx.audit_lines(), *ctx.assumptions]
     ts_series = (ctx.analysis.timeseries or {}).get("series") if isinstance(ctx.analysis.timeseries, dict) else None
@@ -505,7 +510,12 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         partial_periods = [str(period) for period, is_partial in ts_series["partial"].items() if bool(is_partial)]
         if partial_periods:
             latest_partial = partial_periods[-1]
-            observed_dates = parse_dates(frame[fields.date], utc=True).dropna()
+            date_series = frame[fields.date]
+            observed_dates = (
+                date_series.dt.tz_localize(timezone.utc) if pd.api.types.is_datetime64_any_dtype(date_series) and getattr(date_series.dt, "tz", None) is None
+                else date_series if pd.api.types.is_datetime64_any_dtype(date_series)
+                else parse_dates(date_series, utc=True)
+            ).dropna()
             if not observed_dates.empty:
                 last_observed = observed_dates.max()
                 observed_period = str(last_observed.tz_localize(None).to_period(ctx.analysis.timeseries.get("grain", "M")))
@@ -530,7 +540,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     primary_revenue_label = str(canonical_revenue.get("label") or metric_totals.get("primary_revenue_label") or (f"Primary Metric: {fields.metric}" if fields.metric else "Primary Metric"))
     primary_revenue_value = _number(canonical_revenue.get("value"))
     payload = {
-        "metadata": {
+        "metadata": as_jsonable({
             "generated_at": _utc_timestamp(ctx.generated_at),
             "dataset_version": str(ctx.run_id),
             "row_count_raw": int(ctx.source_row_count or len(frame)),
@@ -543,15 +553,14 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             "primary_revenue_value": primary_revenue_value,
             "kpi_definitions": definitions,
             "caveats": caveats,
-        },
-        "metrics_registry": metrics_registry,
-        "filters": {"date_field": date_key, "dimensions": filter_dims},
-        "kpis": kpis,
-        "charts": charts,
-        "records": records,
+        }),
+        "metrics_registry": as_jsonable(metrics_registry),
+        "filters": as_jsonable({"date_field": date_key, "dimensions": filter_dims}),
+        "kpis": as_jsonable(kpis),
+        "charts": as_jsonable(charts),
+        "records": as_jsonable(records),
         "rollup": full_rollup,
     }
-    payload = as_jsonable(payload)
 
     errors = sorted(Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(payload),
                     key=lambda error: list(map(str, error.absolute_path)))
@@ -559,7 +568,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         details = "; ".join(f"{'/'.join(map(str, error.absolute_path)) or '<root>'}: {error.message}" for error in errors[:10])
         raise ValueError(f"dashboard_payload.json failed schema validation: {details}")
 
-    if cache_ready and hasattr(ctx, "dashboard_payload_lock"):
+    if hasattr(ctx, "dashboard_payload_lock"):
         with ctx.dashboard_payload_lock:
             if ctx.dashboard_payload is None:
                 ctx.dashboard_payload = payload

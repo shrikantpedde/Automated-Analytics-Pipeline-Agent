@@ -12,11 +12,31 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_NEXT_VALIDATE = "Validate with a randomized holdout test before scaling; agree owner, success metric and review date."
-
-
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(text).casefold()).strip()
+
+
+def _operational_next_step(ctx: Any, text: str, rationale: str = "") -> str:
+    """Derive a domain- and grain-explicit next action without generic holdout boilerplate."""
+    combined = f"{text} {rationale}".casefold()
+    analysis = getattr(ctx, "analysis", None)
+    fields = getattr(analysis, "fields", None)
+    metric = str(getattr(fields, "metric", None) or "primary metric").replace("_", " ")
+    order_col = getattr(fields, "order", None)
+    entity_col = getattr(fields, "entity", None)
+    grain = f"{order_col}-level" if order_col else (f"{entity_col}-level" if entity_col else "record-level")
+
+    if any(k in combined for k in ("sla", "late", "delay", "delivery", "transit", "distance_km")):
+        return f"Audit late-order clusters at {grain} grain, isolate carrier/origin-destination legs exceeding SLA threshold, and track weekly on-time %."
+    if any(k in combined for k in ("freight", "shipping", "margin", "cost", "pricing")):
+        return f"Review high freight-to-price lanes and free-shipping thresholds at {grain} grain; measure net contribution effect on {metric}."
+    if any(k in combined for k in ("retention", "churn", "repeat", "cohort", "at risk", "lapsed")):
+        return f"Launch targeted second-order/renewal outreach on identified repeat cohorts ({grain} -> entity grain) and track 30-day cohort retention."
+    if any(k in combined for k in ("review", "score", "sentiment", "complaint", "ticket")):
+        return f"Prioritize operational remediation on top free-text complaint drivers tied to low scores; track {metric} and score recovery weekly."
+    if any(k in combined for k in ("missing", "null", "timestamp", "reconcil", "orphan", "quarantine")):
+        return f"Resolve upstream schema/ingestion gaps flagged in data_issues_register.csv at {grain} grain and re-run deterministic reconciliation."
+    return f"Assign segment owner for {metric} at {grain} grain, set target threshold from baseline percentiles, and review variance against source records."
 
 
 _THEMES = (
@@ -63,8 +83,8 @@ def build_executive_decisions(ctx: Any, n: int = 3) -> list[dict[str, Any]]:
         headline = ins.get("executive_headline", "Executive finding")
         action = ins.get("actionable_recommendation") or ins.get("prescriptive_action") or f"Act on: {headline}"
         proof = ins.get("statistical_proof", "Deterministic metric")
-        push(action, f"{ins.get('observation', ins.get('finding', headline))} | Financial Impact: {ins.get('financial_impact', 'not quantified')} | Evidence: {proof}",
-             _confidence(proof), _NEXT_VALIDATE)
+        rationale = f"{ins.get('observation', ins.get('finding', headline))} | Financial Impact: {ins.get('financial_impact', 'not quantified')} | Evidence: {proof}"
+        push(action, rationale, _confidence(proof), _operational_next_step(ctx, action, rationale))
 
     for rec in sorted(getattr(ctx, "recommendations", None) or [], key=lambda r: (r.get("priority") is None, r.get("priority", 99))):
         action = rec.get("action") or rec.get("title")
@@ -76,7 +96,8 @@ def build_executive_decisions(ctx: Any, n: int = 3) -> list[dict[str, Any]]:
     for ins in getattr(ctx, "insights", None) or []:
         title, so_what = ins.get("title"), ins.get("so_what")
         if title and so_what:
-            push(f"Act on: {title}", f"{ins.get('finding', title)} | So what: {so_what}", str(ins.get("confidence") or "Medium"), _NEXT_VALIDATE)
+            rationale = f"{ins.get('finding', title)} | So what: {so_what}"
+            push(f"Act on: {title}", rationale, str(ins.get("confidence") or "Medium"), _operational_next_step(ctx, str(title), rationale))
 
     issues = getattr(ctx, "issues", None)
     metric = getattr(getattr(getattr(ctx, "analysis", None), "fields", None), "metric", None) or "the primary metric"
@@ -93,8 +114,9 @@ def build_executive_decisions(ctx: Any, n: int = 3) -> list[dict[str, Any]]:
              f"Owner: {top_issue.get('recommended_follow_up') and 'data owner' or 'data owner'}; confirm the fix and re-run the pipeline.")
     push(f"Agree an owner, a target and a monthly review for {metric}", "Targets and ownership turn a descriptive pack into a managed KPI; none are defined in the source data.",
          "Medium", "Set the target in the dashboard KPI cards and review monthly with the metric owner.")
-    push("Validate any change with a controlled test before rolling it out", "All relationships in this pack are associative; observational data cannot prove cause and effect.",
-         "High", _NEXT_VALIDATE)
+    push(f"Establish baseline variance checks across key segments for {metric}",
+         "Segment-level monitoring prevents aggregate stability from masking regional, channel, or operational drift.",
+         "Medium", _operational_next_step(ctx, str(metric), "segment baseline monitoring"))
     push("Re-run this analysis on the next data refresh and compare against this baseline", "A single snapshot cannot show whether a change persisted.",
          "Medium", "Schedule the refresh and keep this run as the baseline.")
     return out

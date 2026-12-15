@@ -865,9 +865,22 @@ def run_hive_analytics(
         (output_dir / "relational_analysis.json").write_text(
             json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8"
         )
+        portable_files: list[str] = []
+        for file in parquet_files:
+            try:
+                rel = file.relative_to(output_dir).as_posix()
+                portable_files.append(f"./{rel}")
+            except ValueError:
+                portable_files.append(f"./{file.name}")
+        portable_file_list = ", ".join(_ql(item) for item in portable_files)
+        portable_reader_sql = (
+            f"read_parquet([{portable_file_list}], hive_partitioning = true, union_by_name = true)"
+            if portable_files
+            else "read_parquet('./master_analytics.parquet', hive_partitioning = true, union_by_name = true)"
+        )
         (output_dir / "relational_analysis.sql").write_text(
             "-- Queries executed automatically over the generated Hive-partitioned Parquet export.\n"
-            f"CREATE OR REPLACE VIEW _hive_fact AS SELECT * FROM {reader_sql};\n\n"
+            f"CREATE OR REPLACE VIEW _hive_fact AS SELECT * FROM {portable_reader_sql};\n\n"
             + "\n\n".join(query_sql) + "\n",
             encoding="utf-8",
         )

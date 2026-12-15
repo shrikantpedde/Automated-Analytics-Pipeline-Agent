@@ -24,7 +24,7 @@ from src.analytics_guardrails import classify_column_role
 
 TOP_VALUES = 12
 MAX_CUBE_ROWS = 30_000
-MAX_EXCEL_DATA_ROWS = 10_000
+MAX_EXCEL_DATA_ROWS = 6_250
 MAX_LEN = 100
 NAVY, SLATE, BLUE, LIGHT, INPUT = "#1B365D", "#4A5568", "#2A78D6", "#EFF6FF", "#FFF4C2"
 
@@ -52,7 +52,10 @@ def _esc(ref: str) -> str:
 
 
 def _clean_str(s: pd.Series) -> pd.Series:
-    return s.astype("string").fillna("(missing)").str.slice(0, MAX_LEN)
+    vals = s.astype("string").fillna("(missing)")
+    if vals.empty or int(vals.str.len().max() or 0) <= MAX_LEN:
+        return vals
+    return vals.str.slice(0, MAX_LEN)
 
 
 def _safe_aggregate(values: pd.Series, is_sum: bool) -> float:
@@ -561,7 +564,9 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
 
     # Enterprise three-tier tabs; the legacy Dashboard/Data/Lists views above stay
     # intact for existing consumers while these sheets provide the governed model.
-    safe_columns = presentation_columns(ctx.frame, ctx.safe_columns, ctx.analysis.fields)
+    safe_columns = presentation_columns(
+        ctx.frame, ctx.safe_columns, ctx.analysis.fields, limit=14, wide_threshold=16
+    )
     clean_headers: list[str] = []
     source_for_header: dict[str, str] = {}
     for source_column in safe_columns:
@@ -601,7 +606,6 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     )
 
     clean_ws.freeze_panes(1, 0)
-    clean_ws.set_column(0, max(0, len(clean_headers) - 2), 20)
     clean_ws.set_column(len(clean_headers) - 1, len(clean_headers) - 1, None, None, {"hidden": True})
     clean_ws.write_row(0, 0, clean_headers, f_th)
     clean_ws.write_comment(0, 0, clean_note)
@@ -613,21 +617,35 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     numeric_format = wb.add_format({"num_format": "#,##0.00"})
     date_format = wb.add_format({"num_format": "yyyy-mm-dd"})
     text_format = wb.add_format({"num_format": "@"})
-    for row_index, record in enumerate(export_frame.itertuples(index=False, name=None), start=1):
-        if safe_columns:
-            for col_index, value in enumerate(record):
-                if pd.isna(value):
-                    clean_ws.write_blank(row_index, col_index, None)
-                elif isinstance(value, (pd.Timestamp,)):
-                    stamp = value.tz_localize(None) if value.tzinfo is not None else value
-                    clean_ws.write_datetime(row_index, col_index, stamp.to_pydatetime(), date_format)
-                elif isinstance(value, (bool, np.bool_)):
-                    clean_ws.write_boolean(row_index, col_index, value)
-                elif isinstance(value, (int, float, np.integer, np.floating)) and math.isfinite(float(value)):
-                    clean_ws.write_number(row_index, col_index, value, numeric_format)
-                else:
-                    clean_ws.write_string(row_index, col_index, str(value)[:32767], text_format)
-        clean_ws.write_number(row_index, len(safe_columns), 1)
+    if safe_columns and export_rows > 0:
+        row_matrix: list[list[Any]] = []
+        for col_index, col_name in enumerate(safe_columns):
+            series = export_frame[col_name]
+            if pd.api.types.is_datetime64_any_dtype(series):
+                clean_ws.set_column(col_index, col_index, 20, date_format)
+                stamps = series.dt.tz_localize(None) if getattr(series.dt, "tz", None) is not None else series
+                row_matrix.append([None if v is pd.NaT else v for v in stamps.dt.to_pydatetime().tolist()])
+            elif pd.api.types.is_bool_dtype(series):
+                clean_ws.set_column(col_index, col_index, 14)
+                row_matrix.append([None if v is None or v is pd.NA else bool(v) for v in series.tolist()])
+            elif pd.api.types.is_numeric_dtype(series):
+                clean_ws.set_column(col_index, col_index, 18, numeric_format)
+                vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype="float64", na_value=float("nan"))
+                row_matrix.append([v if (v == v and math.isfinite(v)) else None for v in vals.tolist()])
+            else:
+                clean_ws.set_column(col_index, col_index, 20, text_format)
+                row_matrix.append([
+                    v[:32767] if isinstance(v, str) and v else (None if (v is None or v == "" or v != v) else str(v)[:32767])
+                    for v in series.tolist()
+                ])
+        count_col = [1] * export_rows
+        row_matrix.append(count_col)
+        for row_index, row_vals in enumerate(zip(*row_matrix), start=1):
+            clean_ws.write_row(row_index, 0, row_vals)
+    else:
+        count_col_idx = len(safe_columns)
+        for row_index in range(1, export_rows + 1):
+            clean_ws.write_number(row_index, count_col_idx, 1)
     clean_last_row = max(1, export_rows)
     clean_ws.add_table(0, 0, clean_last_row, len(clean_headers) - 1, {
         "name": "tbl_CleanData",

@@ -1904,6 +1904,7 @@ def derive_revenue_column(
     *,
     table: str | None = None,
     return_metadata: bool = False,
+    precomputed_profile: Any = None,
 ) -> tuple[str | None, str | None] | tuple[str | None, str | None, dict[str, Any]]:
     """Propose revenue only when semantic evidence supports a line-item formula.
 
@@ -1922,8 +1923,11 @@ def derive_revenue_column(
     if not table:
         return result(None, None, {**blocked, "reason": "Semantic profiling requires a source table."})
 
-    sample = con.execute(f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(table)} LIMIT 5000").fetchdf()
-    profile = profile_dataset(sample, source_name=table)
+    if precomputed_profile is not None:
+        profile = precomputed_profile
+    else:
+        sample = con.execute(f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(table)} LIMIT 5000").fetchdf()
+        profile = profile_dataset(sample, source_name=table)
     column_profile_by_name = {column.name: column for column in profile.columns}
     quantity_candidates = [
         name for name in names
@@ -2004,14 +2008,20 @@ def make_clean_table(
 
     # Determine the archetype before applying any retail-only line-code logic.
     # Profiling is bounded and schema-led; it does not depend on a fixed dataset or field name.
+    _raw_profile = None
     try:
         from .semantic_profile import is_order_eligibility_applicable, profile_dataset, resolve_semantic_contract
         profile_sample = con.execute(
-            f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(raw_table)} LIMIT 5000"
+            f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(raw_table)} LIMIT 1500"
         ).fetchdf()
-        domain = profile_dataset(profile_sample, source_name=raw_table).domain
+        _raw_profile = profile_dataset(profile_sample, source_name=raw_table)
+        domain = _raw_profile.domain
     except Exception:
         domain = "unknown"
+
+    _raw_col_map: dict[str, Any] = {}
+    if _raw_profile is not None:
+        _raw_col_map = {str(cp.name): cp for cp in _raw_profile.columns}
 
     # Use original column names directly
     names = [col["name"] for col in columns]
@@ -2025,9 +2035,15 @@ def make_clean_table(
     for column in columns:
         name = column["name"]
         dtype = column["type"].upper()
+        _col_prof = _raw_col_map.get(name)
+        _has_sample_dates = (
+            _col_prof is None
+            or _col_prof.timestamp_parse_rate is not None
+            or bool(set(_col_prof.sample_patterns) & {"iso_date", "slash_date", "dot_date", "text_month_date"})
+        )
         # Always use original column name for source queries (DuckDB preserves original names)
         source_col = '"' + name.replace(chr(34), chr(34)*2) + '"'
-        is_date_varchar = dtype.startswith("VARCHAR") and (is_date_like_column(name) or _date_content_candidate(con, raw_table, name))
+        is_date_varchar = dtype.startswith("VARCHAR") and (is_date_like_column(name) or (_has_sample_dates and _date_content_candidate(con, raw_table, name)))
         if _is_excel_date_name(name) and _numeric_type(dtype):
             parse_expr = _excel_serial_date_sql(source_col)
             nonempty, parsed = con.execute(
@@ -2080,9 +2096,13 @@ def make_clean_table(
                 expressions.append(f"{cleaned_date_text} AS {source_col}")
         elif dtype.startswith("VARCHAR") and not key_like(name) and classify_column_role(name) not in {"identifier", "free_text", "geographic_identifier", "lifecycle_status", "internal_metadata"}:
             name_candidate = _numeric_text_candidate(name)
-            nonempty_cnt, strict_ratio, has_lz_codes = _numeric_text_content_ratio(con, raw_table, name)
-            content_candidate = bool(nonempty_cnt and not has_lz_codes and strict_ratio >= 0.80)
-            should_try_numeric = (name_candidate and not has_lz_codes and _digit_content_ratio(con, raw_table, name) >= 0.20) or content_candidate
+            _sample_num_rate = float(_col_prof.numeric_parse_rate or 0.0) if _col_prof is not None else 1.0
+            if not name_candidate and _col_prof is not None and _sample_num_rate < 0.15:
+                should_try_numeric = False
+            else:
+                nonempty_cnt, strict_ratio, has_lz_codes = _numeric_text_content_ratio(con, raw_table, name)
+                content_candidate = bool(nonempty_cnt and not has_lz_codes and strict_ratio >= 0.80)
+                should_try_numeric = (name_candidate and not has_lz_codes and _digit_content_ratio(con, raw_table, name) >= 0.20) or content_candidate
             if not should_try_numeric:
                 if _is_description_name(name) or _is_stock_code_name(name):
                     expressions.append(f"NULLIF(UPPER(TRIM(CAST({source_col} AS VARCHAR))), '') AS {source_col}")
@@ -2147,7 +2167,7 @@ def make_clean_table(
 
     # Propose line revenue only after semantic numeric and unit checks.
     revenue_expr, revenue_name, metric_definition = derive_revenue_column(
-        con, columns, table=raw_table, return_metadata=True
+        con, columns, table=raw_table, return_metadata=True, precomputed_profile=_raw_profile
     )
     if revenue_expr:
         expressions.append(revenue_expr)
@@ -2191,11 +2211,16 @@ def make_clean_table(
         name = column["name"]
         if name == "__agent_source_row__" or not str(column["type"]).upper().startswith("VARCHAR"):
             continue
+        if key_like(name):
+            continue
         col_ref = '"' + name.replace(chr(34), chr(34)*2) + '"'
-        counts = dict(con.execute(
+        distinct_rows = con.execute(
             f"SELECT {col_ref}, COUNT(*) FROM {qi(normalized)} "
-            f"WHERE {col_ref} IS NOT NULL GROUP BY {col_ref}"
-        ).fetchall())
+            f"WHERE {col_ref} IS NOT NULL GROUP BY {col_ref} LIMIT 251"
+        ).fetchall()
+        if len(distinct_rows) > 250:
+            continue
+        counts = dict(distinct_rows)
         for change in plan_value_standardization(counts, column=name):
             con.execute(
                 f"UPDATE {qi(normalized)} SET {col_ref} = ? WHERE {col_ref} = ?",
@@ -2225,27 +2250,25 @@ def make_clean_table(
 
     dq = chr(34) + chr(34)  # ""
     all_null = " AND ".join(f'"{name.replace(chr(34), dq)}" IS NULL' for name in names)
-
-    # Sparse but non-empty observations can be legitimate sensor events or survey responses.
-    # Measure them for review, but never treat low completeness as proof that a row is junk.
-    sparse_rows_observed = 0
+    keep_predicate = f"NOT ({all_null})"
     if len(names) >= 4:
         filled = " + ".join(f'CASE WHEN "{name.replace(chr(34), dq)}" IS NOT NULL THEN 1 ELSE 0 END' for name in names)
         threshold = max(1, int(0.25 * len(names)))
-        candidates = con.execute(
-            f"SELECT COUNT(*) FILTER (WHERE filled > 0 AND filled <= {threshold}) "
-            f"FROM (SELECT {filled} AS filled FROM {qi(normalized)})"
-        ).fetchone()[0]
-        sparse_rows_observed = int(candidates or 0)
-    keep_predicate = f"NOT ({all_null})"
-    raw_rows = int(
-        con.execute(f"SELECT COUNT(*) FROM {qi(raw_table)}").fetchone()[0]
-    )
-    empty_rows = int(
-        con.execute(
-            f"SELECT COUNT(*) FROM {qi(normalized)} WHERE {all_null}"
-        ).fetchone()[0]
-    )
+        counts_row = con.execute(
+            f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {all_null}), "
+            f"COUNT(*) FILTER (WHERE NOT ({all_null}) AND ({filled}) <= {threshold}) "
+            f"FROM {qi(normalized)}"
+        ).fetchone()
+        raw_rows = int(counts_row[0] or 0)
+        empty_rows = int(counts_row[1] or 0)
+        sparse_rows_observed = int(counts_row[2] or 0)
+    else:
+        counts_row = con.execute(
+            f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {all_null}) FROM {qi(normalized)}"
+        ).fetchone()
+        raw_rows = int(counts_row[0] or 0)
+        empty_rows = int(counts_row[1] or 0)
+        sparse_rows_observed = 0
 
     normalized_cols = columns_for(con, normalized)
     if integerize_identifier_columns(con, normalized, normalized_cols):
@@ -2265,10 +2288,6 @@ def make_clean_table(
     if explicit_key_cols:
         key_cols = ", ".join(qi(name) for name in explicit_key_cols)
         valid_key = " AND ".join(f"{qi(name)} IS NOT NULL" for name in explicit_key_cols)
-        duplicate_rows = int(con.execute(
-            f"SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER (PARTITION BY {key_cols} ORDER BY {row_id}) AS rn "
-            f"FROM {qi(normalized)} WHERE {keep_predicate} AND {valid_key}) d WHERE rn > 1"
-        ).fetchone()[0] or 0)
         if "_source_sheet" in names:
             sheet_counts = con.execute(
                 f"WITH ranked AS (SELECT {qi('_source_sheet')} AS sheet, {row_id} AS source_row, "
@@ -2279,8 +2298,7 @@ def make_clean_table(
                 "COUNT(*) FILTER (WHERE rn > 1 AND sheet = canonical_sheet) FROM ranked"
             ).fetchone()
             cross_sheet_duplicates, within_sheet_duplicates = map(lambda value: int(value or 0), sheet_counts)
-        else:
-            within_sheet_duplicates = duplicate_rows
+            duplicate_rows = cross_sheet_duplicates + within_sheet_duplicates
         con.execute(
             f"CREATE TABLE {qi(clean_table)} AS WITH ranked AS ("
             f"SELECT {row_id} AS source_row, ROW_NUMBER() OVER (PARTITION BY {key_cols} ORDER BY {row_id}) AS rn "
@@ -2319,9 +2337,10 @@ def make_clean_table(
     else:
         # Without a declared row-level key, identical rows can be legitimate
         # repeated POS scans, events, or sensor readings; retain them all.
+        order_clause = "" if raw_rows > 100_000 else f" ORDER BY {row_id}"
         con.execute(
             f"CREATE TABLE {qi(clean_table)} AS SELECT {row_id}, {data_cols} FROM {qi(normalized)} "
-            f"WHERE {keep_predicate} ORDER BY {row_id}"
+            f"WHERE {keep_predicate}{order_clause}"
         )
 
     clean_columns = columns_for(con, clean_table)
@@ -2331,6 +2350,9 @@ def make_clean_table(
     cleaned_rows = int(
         con.execute(f"SELECT COUNT(*) FROM {qi(clean_table)}").fetchone()[0]
     )
+    if explicit_key_cols and "_source_sheet" not in names:
+        duplicate_rows = max(0, (raw_rows - empty_rows) - cleaned_rows)
+        within_sheet_duplicates = duplicate_rows
 
     null_sql = ", ".join(
         f'COUNT(*) FILTER (WHERE "{name.replace(chr(34), chr(34)*2)}" IS NULL)'
@@ -2343,10 +2365,14 @@ def make_clean_table(
         f"SELECT {null_sql} FROM {qi(clean_table)}"
     ).fetchone()
 
-    dropped_samples = con.execute(
-        f"SELECT {row_id} FROM {qi(normalized)} WHERE {all_null} "
-        f"ORDER BY {row_id} LIMIT 100"
-    ).fetchall()
+    dropped_samples = (
+        con.execute(
+            f"SELECT {row_id} FROM {qi(normalized)} WHERE {all_null} "
+            f"ORDER BY {row_id} LIMIT 100"
+        ).fetchall()
+        if empty_rows > 0
+        else []
+    )
 
     metric_reconciliation = None
     if revenue_name:
@@ -2362,10 +2388,18 @@ def make_clean_table(
             "excluded_rows": max(0, raw_rows - cleaned_rows),
             "interpretation": "Difference reflects blank/sparse/duplicate cleaning exclusions; formula scope and totals are retained for audit.",
         }
-    else:
-        metric_sample = con.execute(f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(clean_table)} LIMIT 5000").fetchdf()
-        metric_profile = profile_dataset(metric_sample, source_name=clean_table)
-        explicit_metric = metric_profile.primary_metric
+    elif any(
+        _numeric_type(str(c["type"]))
+        and not key_like(str(c["name"]))
+        and not re.search(r"(?:^|_)(?:lat|lng|lon|latitude|longitude|zip|postal|year|month|day)(?:$|_)", str(c["name"]), re.I)
+        for c in clean_columns
+        if c["name"] != "__agent_source_row__"
+    ):
+        explicit_metric = getattr(_raw_profile, "primary_metric", None) if _raw_profile is not None else None
+        if not (explicit_metric and explicit_metric in names):
+            metric_sample = con.execute(f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(clean_table)} LIMIT 5000").fetchdf()
+            metric_profile = profile_dataset(metric_sample, source_name=clean_table)
+            explicit_metric = metric_profile.primary_metric
         if explicit_metric and explicit_metric in names:
             raw_metric_total = con.execute(f"SELECT SUM(TRY_CAST({qi(explicit_metric)} AS DOUBLE)) FROM {qi(normalized)}").fetchone()[0]
             clean_metric_total = con.execute(f"SELECT SUM(TRY_CAST({qi(explicit_metric)} AS DOUBLE)) FROM {qi(clean_table)}").fetchone()[0]
@@ -3002,6 +3036,7 @@ def detect_joins(
     profiles: dict[str, Any],
     *,
     include_blocked: bool = False,
+    _cache: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     fact_table = clean_tables[fact_name]
     fact_columns = profiles[fact_name]["columns"]
@@ -3143,23 +3178,41 @@ def detect_joins(
                         seen_pair_names.add(pair_key)
                         matched_pairs.append((fact_column, dim_column))
 
+        col_cache = _cache.setdefault("col", {}) if _cache is not None else None
+        overlap_cache = _cache.setdefault("overlap", {}) if _cache is not None else None
         pair_stats: list[dict[str, Any]] = []
         for fact_column, dim_column in matched_pairs:
             predicate = pair_join("f", "d", fact_column, dim_column)
             fact_value = key_expression("f", fact_column, dim_column)
             dim_value = key_expression("d", dim_column, fact_column)
-            fact_total, fact_non_null, fact_distinct = con.execute(
-                f"SELECT COUNT(*), COUNT({fact_value}), COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f"
-            ).fetchone()
-            dim_total, dim_non_null, dim_distinct = con.execute(
-                f"SELECT COUNT(*), COUNT({dim_value}), COUNT(DISTINCT {dim_value}) FROM {qi(dim_table)} d"
-            ).fetchone()
-            denominator = int(con.execute(
-                f"SELECT COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f WHERE {fact_value} IS NOT NULL"
-            ).fetchone()[0] or 0)
-            numerator = int(con.execute(
-                f"SELECT COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f JOIN {qi(dim_table)} d ON {predicate}"
-            ).fetchone()[0] or 0)
+            fact_cache_key = (fact_table, fact_value.replace("f.", "", 1))
+            if col_cache is not None and fact_cache_key in col_cache:
+                fact_total, fact_non_null, fact_distinct = col_cache[fact_cache_key]
+            else:
+                fact_total, fact_non_null, fact_distinct = con.execute(
+                    f"SELECT COUNT(*), COUNT({fact_value}), COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f"
+                ).fetchone()
+                if col_cache is not None:
+                    col_cache[fact_cache_key] = (fact_total, fact_non_null, fact_distinct)
+            dim_cache_key = (dim_table, dim_value.replace("d.", "", 1))
+            if col_cache is not None and dim_cache_key in col_cache:
+                dim_total, dim_non_null, dim_distinct = col_cache[dim_cache_key]
+            else:
+                dim_total, dim_non_null, dim_distinct = con.execute(
+                    f"SELECT COUNT(*), COUNT({dim_value}), COUNT(DISTINCT {dim_value}) FROM {qi(dim_table)} d"
+                ).fetchone()
+                if col_cache is not None:
+                    col_cache[dim_cache_key] = (dim_total, dim_non_null, dim_distinct)
+            denominator = int(fact_distinct or 0)
+            ov_key = frozenset((fact_cache_key, dim_cache_key))
+            if overlap_cache is not None and ov_key in overlap_cache:
+                numerator = overlap_cache[ov_key]
+            else:
+                numerator = int(con.execute(
+                    f"SELECT COUNT(DISTINCT {fact_value}) FROM {qi(fact_table)} f JOIN {qi(dim_table)} d ON {predicate}"
+                ).fetchone()[0] or 0)
+                if overlap_cache is not None:
+                    overlap_cache[ov_key] = numerator
             fact_total, dim_total = int(fact_total or 0), int(dim_total or 0)
             fact_unique = int(fact_non_null or 0) > 1 and int(fact_distinct or 0) == int(fact_non_null or 0)
             dim_unique = dim_total > 0 and int(dim_non_null or 0) == dim_total and int(dim_distinct or 0) == dim_total
@@ -3324,11 +3377,19 @@ def infer_model_relationships(
     clean_tables: dict[str, str],
     profiles: dict[str, Any],
     master_fact: str,
+    *,
+    _join_cache: dict[str, Any] | None = None,
+    _precomputed_joins: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Infer deduplicated, true-cardinality relationships across table pairs."""
+    cache = _join_cache if _join_cache is not None else {"col": {}, "overlap": {}}
+    precomputed = _precomputed_joins or {}
     raw_candidates: list[dict[str, Any]] = []
     for source_name in clean_tables:
-        for candidate in detect_joins(con, source_name, clean_tables, profiles, include_blocked=True):
+        source_joins = precomputed.get(source_name)
+        if source_joins is None:
+            source_joins = detect_joins(con, source_name, clean_tables, profiles, include_blocked=True, _cache=cache)
+        for candidate in source_joins:
             if not candidate.get("join_allowed") and not candidate.get("preaggregation_mode"):
                 continue
             raw_candidates.append(candidate)
@@ -3448,7 +3509,7 @@ def llm_choose(
     )
     try:
         from .config import Settings
-        from .llm_router import route_dataset_chat
+        from .llm_router import complete_prompt_task_sync
 
         try:
             asyncio.get_running_loop()
@@ -3457,14 +3518,19 @@ def llm_choose(
         else:
             return []
 
-        response = asyncio.run(route_dataset_chat(
+        raw_res = complete_prompt_task_sync(
             question,
             json.dumps(graph, ensure_ascii=False, separators=(",", ":")),
             Settings(),
+            task="fast",
+            json_mode=True,
+            max_tokens=300,
+            timeout_seconds=3.5,
+            total_budget_seconds=5.0,
             allow_ollama=False,
-        ))
-        LLM_CALLS += int(bool((response.get("routing_diagnostics") or {}).get("provider")))
-        match = re.search(r"\{.*\}", str(response.get("answer") or ""), flags=re.DOTALL)
+        )
+        LLM_CALLS += int(bool(raw_res.get("provider")))
+        match = re.search(r"\{.*\}", str(raw_res.get("text") or ""), flags=re.DOTALL)
         if match:
             selected = json.loads(match.group(0)).get("joins", [])
             if isinstance(selected, list) and all(isinstance(item, str) and item in allowed for item in selected):
@@ -4100,8 +4166,9 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
     import textwrap
     import matplotlib
     matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
     from matplotlib import font_manager
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
     from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
     tables = [t for t in (schema.get("tables", []) or []) if t.get("name") and t.get("name") != "final_analytics_dataset"]
@@ -4170,16 +4237,24 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
         group_heights[group_index] = max(0.0, y - 1.04)
 
     figure_height = max(5.0, 1.15 + max(group_heights, default=0.0))
-    fig, axis = plt.subplots(figsize=(17.4, figure_height), dpi=130)
+    fig = Figure(figsize=(17.4, figure_height), dpi=120)
+    FigureCanvasAgg(fig)
+    axis = fig.subplots()
+    all_diagram_text = "".join([
+        str(schema.get("modelName") or ""),
+        *names,
+        *(str(col.get("name", "")) for table in tables for col in (table.get("columns", []) or [])),
+    ])
     cjk_font = None
-    for family in ("Yu Gothic", "Microsoft YaHei", "Noto Sans CJK JP", "Noto Sans CJK SC", "SimHei"):
-        try:
-            cjk_font = font_manager.FontProperties(
-                fname=font_manager.findfont(family, fallback_to_default=False)
-            )
-            break
-        except ValueError:
-            continue
+    if not all_diagram_text.isascii():
+        for family in ("Yu Gothic", "Microsoft YaHei", "Noto Sans CJK JP", "Noto Sans CJK SC", "SimHei"):
+            try:
+                cjk_font = font_manager.FontProperties(
+                    fname=font_manager.findfont(family, fallback_to_default=False)
+                )
+                break
+            except ValueError:
+                continue
     background = "#0b1220"
     fig.patch.set_facecolor(background)
     axis.set_facecolor(background)
@@ -4255,8 +4330,7 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
 
     # Schema diagrams are embedded in DOCX/PDF exports and need enough pixels
     # to remain legible when viewed or printed at page width.
-    fig.savefig(path, facecolor=background, bbox_inches="tight", pad_inches=0.22, dpi=260)
-    plt.close(fig)
+    fig.savefig(path, facecolor=background, bbox_inches="tight", pad_inches=0.22, dpi=120)
 def _retention_gate_exemption(name: str, item: dict[str, Any]) -> str | None:
     """Avoid a false retention failure for the Olist geolocation lookup.
 
@@ -4933,11 +5007,12 @@ def run_pipeline(
         },
     })
     # Preserve the original uploads in a read-only baseline before any transformation.
+    raw_checksums: dict[str, str] | None = None
     try:
         from .governance import preserve_raw_baseline
-        preserve_raw_baseline(files, run_dir)
+        raw_checksums = preserve_raw_baseline(files, run_dir)
     except Exception:
-        pass
+        raw_checksums = None
 
     temp_root = Path(tempfile.mkdtemp(prefix="analytics_agent_"))
     db_path = temp_root / "work.duckdb"
@@ -5049,7 +5124,7 @@ def run_pipeline(
                 ],
             }
             semantic_frame = con.execute(
-                f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(clean_table)} LIMIT 5000"
+                f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(clean_table)} LIMIT 1500"
             ).fetchdf()
             semantic_profile = profile_dataset(semantic_frame, source_name=name)
             metric_definition = quality[name].get("metric_definition", {})
@@ -5398,16 +5473,22 @@ def run_pipeline(
                     analysis_table = "_olist_order_analytics"
         else:
             fact_name = select_fact_table(quality, profiles)
-            all_join_candidates = detect_joins(con, fact_name, clean_tables, profiles, include_blocked=True)
+            shared_join_cache: dict[str, Any] = {"col": {}, "overlap": {}}
+            all_join_candidates = detect_joins(con, fact_name, clean_tables, profiles, include_blocked=True, _cache=shared_join_cache)
             candidates = [
                 item for item in all_join_candidates
                 if item.get("join_allowed") or item.get("preaggregation_mode")
             ]
             model_relationships = infer_model_relationships(
-                con, clean_tables, profiles, fact_name
+                con,
+                clean_tables,
+                profiles,
+                fact_name,
+                _join_cache=shared_join_cache,
+                _precomputed_joins={fact_name: all_join_candidates},
             )
 
-            if use_ai:
+            if use_ai and not domain_plugin:
                 planner_context = _join_planner_context(con, clean_tables, profiles, candidates, fact_name)
                 selected_ids = llm_choose(candidates, profiles, planner_context)
             else:
@@ -5605,32 +5686,39 @@ def run_pipeline(
                 )
                 return True
 
-            join_idx = 0
-            for candidate in selected:
-                if _attempt_join(fact_name, "f", candidate, join_idx, hop=1):
-                    join_idx += 1
-
-            # Multi-hop snowflake BFS: traverse dimensions joined onto other dimensions (e.g. orders -> customers -> segments)
-            bfs_queue: list[tuple[str, int]] = [(rel["toTable"], 1) for rel in applied_relationships]
-            while bfs_queue:
-                left_name, current_hop = bfs_queue.pop(0)
-                left_alias = joined_aliases.get(left_name)
-                if not left_alias:
-                    continue
-                hop_candidates = [
-                    item for item in detect_joins(con, left_name, clean_tables, profiles, include_blocked=True)
-                    if item["dimension_table"] not in used_dimensions
-                    and (item.get("join_allowed") or item.get("preaggregation_mode"))
-                    and table_model_role(item["dimension_table"], profiles[item["dimension_table"]]["columns"], fact_name) != "child_line_item"
-                ]
-                for hop_cand in hop_candidates:
-                    if hop_cand["dimension_table"] in used_dimensions:
-                        continue
-                    hop_cand["id"] = f"JH{len(all_join_candidates) + 1:04d}"
-                    if _attempt_join(left_name, left_alias, hop_cand, join_idx, hop=current_hop + 1):
-                        all_join_candidates.append(hop_cand)
-                        bfs_queue.append((str(hop_cand["dimension_table"]), current_hop + 1))
+            if domain_plugin and getattr(domain_plugin, "domain_id", "") == "olist":
+                # Olist builds canonical order-grain SQL & tables directly in domain_plugin.analyze();
+                # retain validated relationships from model_relationships without redundant join scans.
+                applied_relationships = [
+                    rel for rel in model_relationships if rel.get("usedInMasterTable")
+                ] or list(model_relationships)
+            else:
+                join_idx = 0
+                for candidate in selected:
+                    if _attempt_join(fact_name, "f", candidate, join_idx, hop=1):
                         join_idx += 1
+
+                # Multi-hop snowflake BFS: traverse dimensions joined onto other dimensions (e.g. orders -> customers -> segments)
+                bfs_queue: list[tuple[str, int]] = [(rel["toTable"], 1) for rel in applied_relationships]
+                while bfs_queue:
+                    left_name, current_hop = bfs_queue.pop(0)
+                    left_alias = joined_aliases.get(left_name)
+                    if not left_alias:
+                        continue
+                    hop_candidates = [
+                        item for item in detect_joins(con, left_name, clean_tables, profiles, include_blocked=True, _cache=shared_join_cache)
+                        if item["dimension_table"] not in used_dimensions
+                        and (item.get("join_allowed") or item.get("preaggregation_mode"))
+                        and table_model_role(item["dimension_table"], profiles[item["dimension_table"]]["columns"], fact_name) != "child_line_item"
+                    ]
+                    for hop_cand in hop_candidates:
+                        if hop_cand["dimension_table"] in used_dimensions:
+                            continue
+                        hop_cand["id"] = f"JH{len(all_join_candidates) + 1:04d}"
+                        if _attempt_join(left_name, left_alias, hop_cand, join_idx, hop=current_hop + 1):
+                            all_join_candidates.append(hop_cand)
+                            bfs_queue.append((str(hop_cand["dimension_table"]), current_hop + 1))
+                            join_idx += 1
 
             # Reclassify every joined FK/PK column as identifier so numeric FKs (e.g. cust_fk, seg_fk)
             # are excluded from downstream correlations, outlier flagging, and additive KPI candidates.
@@ -5703,6 +5791,40 @@ def run_pipeline(
             metric_verification=quality[fact_name].get("metric_verification"),
             domain=_contract_domain,
         )
+        from .config import Settings, dotenv_disabled, load_settings
+        from .semantic_plan import generate_and_execute_semantic_plan, launch_semantic_plan_llm_future
+        _pipeline_settings = Settings(_env_file=None) if dotenv_disabled() else load_settings()
+        _early_schema = {
+            "factTable": fact_name,
+            "tables": [
+                {
+                    "name": t_name,
+                    "rows": int(quality.get(t_name, {}).get("cleaned_rows") or 0),
+                    "columns": [
+                        c for c in profiles[t_name]["columns"]
+                        if not is_internal_column(str(c["name"]))
+                    ],
+                }
+                for t_name in profiles
+            ],
+            "relationships": model_relationships,
+            "masterTableRelationships": applied_relationships,
+        }
+        _pre_currency = (
+            {"code": "BRL", "symbol": "R$"}
+            if domain_plugin and domain_plugin.domain_id == "olist"
+            else {"code": semantic_contract.get("unit"), "symbol": None}
+        )
+        _sp_llm_future = launch_semantic_plan_llm_future(
+            con,
+            analysis_table=analysis_table,
+            fact_name=fact_name,
+            profiles=profiles,
+            model_schema=_early_schema,
+            currency=_pre_currency,
+            use_ai=bool(use_ai),
+            settings=_pipeline_settings,
+        )
 
         if domain_analysis.get("detected"):
             joined_dataset = domain_analysis.get("joined_dataset", {})
@@ -5768,6 +5890,7 @@ def run_pipeline(
                 run_id=run_name,
                 input_files=files,
                 master_csv="final_analytics_dataset.csv",
+                raw_checksums=raw_checksums,
             )
         except Exception as exc:
             write_json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
@@ -5787,6 +5910,117 @@ def run_pipeline(
             files,
         )
         write_json(run_dir / "relational_analysis.json", relational_analysis)
+
+        # Phase 2: Domain-agnostic LLM-assisted Semantic Plan + Deterministic DuckDB KPIs/Deep Dives
+        from .enrichment_analytics import (
+            audit_temporal_anomalies,
+            compute_geospatial_haversine,
+            mine_free_text_columns,
+            reconcile_monetary_ledgers,
+        )
+        _enrichment_state: dict[str, Any] = {"done": False, "error": None}
+
+        def _run_enrichment_analyzers() -> None:
+            if _enrichment_state["done"]:
+                return
+            try:
+                _other: dict[str, Any] = {}
+
+                def _run_non_text() -> None:
+                    _other["geo"] = compute_geospatial_haversine(con, run_dir, clean_tables, analysis_table)
+                    _other["ledger"] = reconcile_monetary_ledgers(con, run_dir, clean_tables)
+                    _other["temporal"] = audit_temporal_anomalies(run_dir, analysis_table=analysis_table, con=con)
+
+                _txt = mine_free_text_columns(
+                    con,
+                    run_dir,
+                    clean_tables,
+                    analysis_table,
+                    use_ai=bool(use_ai),
+                    settings=_pipeline_settings,
+                    on_llm_pending=_run_non_text,
+                )
+                if "geo" not in _other:
+                    _run_non_text()
+                _enrichment_state["result"] = (_other["geo"], _txt, _other["ledger"], _other["temporal"])
+                _enrichment_state["done"] = True
+            except Exception as exc:
+                _enrichment_state["error"] = exc
+                raise
+
+        semantic_plan = generate_and_execute_semantic_plan(
+            con,
+            run_dir,
+            analysis_table=analysis_table,
+            fact_name=fact_name,
+            profiles=profiles,
+            semantic_profiles=semantic_profiles,
+            model_schema=_early_schema,
+            clean_tables=clean_tables,
+            currency=relational_analysis.get("currency"),
+            use_ai=bool(use_ai),
+            settings=_pipeline_settings,
+            on_llm_pending=_run_enrichment_analyzers,
+            llm_future=_sp_llm_future,
+        )
+        if _enrichment_state["error"] is not None:
+            raise _enrichment_state["error"]
+        if not _enrichment_state["done"]:
+            _run_enrichment_analyzers()
+        for _ckpi in semantic_plan.get("executed_custom_kpis") or []:
+            if isinstance(_ckpi, dict) and _ckpi.get("key") and _ckpi.get("value") is not None:
+                kpis.setdefault(str(_ckpi["key"]), _ckpi["value"])
+        if semantic_plan.get("executed_custom_kpis"):
+            relational_analysis["custom_kpis"] = semantic_plan["executed_custom_kpis"]
+            _fact_mdef = (quality.get(fact_name) or {}).get("metric_definition")
+            if isinstance(_fact_mdef, dict) and _fact_mdef.get("status") == "not_proposed":
+                _first_kpi = semantic_plan["executed_custom_kpis"][0]
+                quality[fact_name]["metric_definition"] = {
+                    **_fact_mdef,
+                    "status": "proposed_via_semantic_plan",
+                    "metric_name": _first_kpi.get("name"),
+                    "exact_expression": _first_kpi.get("sql"),
+                    "result_unit": _first_kpi.get("unit") or "number",
+                    "value": _first_kpi.get("value"),
+                    "source": "semantic_plan.json",
+                }
+        _existing_q_titles = {str(q.get("title") or "").casefold() for q in relational_analysis.get("queries", []) if isinstance(q, dict)}
+        for _dq in semantic_plan.get("executed_deep_dives") or []:
+            if isinstance(_dq, dict) and str(_dq.get("title") or "").casefold() not in _existing_q_titles:
+                relational_analysis.setdefault("queries", []).append({
+                    "title": _dq["title"],
+                    "sql": _dq["sql"],
+                    "columns": _dq.get("columns", []),
+                    "row_count": _dq.get("row_count", 0),
+                    "rows": _dq.get("rows", []),
+                    "source": "semantic_plan",
+                })
+                _existing_q_titles.add(str(_dq["title"]).casefold())
+        relational_analysis["query_count"] = len(relational_analysis.get("queries", []))
+        for _mwarn in semantic_plan.get("mixed_currency_warnings") or []:
+            audit_records.append(
+                f"Mixed currency markers detected in {_mwarn.get('column')}: {', '.join(_mwarn.get('detected_markers') or [])}."
+            )
+        write_json(run_dir / "relational_analysis.json", relational_analysis)
+
+        # Auto-triggered domain-agnostic enrichment analyzers (already overlapped during semantic_plan LLM wait when use_ai=True)
+        geo_enrichment, text_mining, ledger_reconciliation, temporal_audit = _enrichment_state["result"]
+        enrichment_analytics = {
+            "geospatial": geo_enrichment,
+            "text_mining": text_mining,
+            "ledger_reconciliation": ledger_reconciliation,
+            "temporal_audit": temporal_audit,
+        }
+        enrichment_insights: list[str] = [
+            *geo_enrichment.get("insights", []),
+            *text_mining.get("insights", []),
+            *ledger_reconciliation.get("insights", []),
+            *temporal_audit.get("insights", []),
+        ]
+        if geo_enrichment.get("chart_file"):
+            chart_abs = str(run_dir / geo_enrichment["chart_file"])
+            if chart_abs not in domain_analysis.setdefault("charts", []):
+                domain_analysis["charts"].append(chart_abs)
 
         # SQL is documented so projections, grain, key checks, and joins are reviewable.
         # When the domain plugin already wrote canonical order-grain master_join_query.sql, preserve it.
@@ -5875,6 +6109,11 @@ def run_pipeline(
         )
         kpis.update(business_analysis.get("kpis", {}))
         kpis.update(domain_analysis.get("kpis", {}))
+        if enrichment_insights:
+            existing_findings = business_analysis.setdefault("findings", [])
+            for _ei in enrichment_insights:
+                if _ei and _ei not in existing_findings:
+                    existing_findings.append(_ei)
 
         dataset_reconciliation = _dataset_reconciliation(
             con,
@@ -6476,6 +6715,8 @@ def run_pipeline(
                 "warnings": domain_analysis.get("warnings", []),
             },
             "business_analysis": business_analysis,
+            "semantic_plan": semantic_plan,
+            "enrichment_analytics": enrichment_analytics,
             "analysis_warnings": business_analysis.get("warnings", []),
             "top_risks": risk_signals,
             "recommendations": business_recommendations,
@@ -6626,6 +6867,8 @@ def run_pipeline(
             "business_analysis": business_analysis,
             "domain_analysis": domain_analysis,
             "relational_analysis": relational_analysis,
+            "semantic_plan": semantic_plan,
+            "enrichment_analytics": enrichment_analytics,
             "recommendations": business_recommendations,
         }
         write_json(run_dir / "analysis_summary.json", _sanitize_ingestion_paths(analysis_summary))
@@ -6661,7 +6904,7 @@ def run_pipeline(
                 gate_status=analysis_status,
                 quality_status=quality_check_status,
                 use_ai=use_ai,
-                domain="Olist" if domain_analysis.get("detected") else str(semantic_contract.get("domain") or ""),
+                domain="Olist" if domain_analysis.get("detected") else str(semantic_plan.get("domain_context") or semantic_contract.get("domain") or ""),
                 hints={
                     "metric": semantic_contract.get("metric"),
                     "metric_agg": semantic_contract.get("metric_agg"),
@@ -7141,18 +7384,6 @@ def run_pipeline(
             "- Historical values are observed, not predictive forecasts. Cost, margin, returns, campaign spend, and carrier-level event data are unavailable unless present in source.",
             "- Anomalies are flagged for review and retained. Numeric IQR and domain-specific range exceptions are flagged and retained unless an audit rule documents a removal.",
         ]
-        report_chart_images = make_charts_pdf(
-            con,
-            run_dir / "visualizations.pdf",
-            profiles,
-            clean_tables,
-            fact_name,
-            extra_charts=domain_analysis.get("charts", []),
-            business_analysis=business_analysis,
-            correlation_analysis=correlation_analysis,
-            canonical_metric_value=total_reconciliation.get("primary_revenue_value"),
-            analysis_table=analysis_table,
-        )
         if con is not None:
             con.close()
             con = None
@@ -7190,9 +7421,21 @@ def run_pipeline(
             *limitations_lines,
         ]
 
-        report_images = [*domain_analysis.get("charts", []), *report_chart_images][:4]
-        # The complete business report is generated by the analyst-package phase,
-        # after all chart artifacts exist, so every generated PNG is embedded once.
+        _img_candidates = [
+            run_dir / "chart_data_quality.png",
+            run_dir / "chart_distribution.png",
+            *[Path(str(c)) for c in domain_analysis.get("charts", [])],
+            *sorted(run_dir.glob("chart_segment_*.png")),
+            run_dir / "model_schema.png",
+            *sorted(run_dir.glob("*.png")),
+        ]
+        report_images: list[Path] = []
+        for _cand_img in _img_candidates:
+            if _cand_img.is_file() and _cand_img.stat().st_size > 0 and _cand_img not in report_images:
+                report_images.append(_cand_img)
+            if len(report_images) >= 4:
+                break
+        # Executive and quality PDFs are consolidated into executive_insight_report.pdf and quality_report.pdf.
 
         summary_sections = [
             "## 1. Executive Summary & Key Findings",
@@ -7216,33 +7459,13 @@ def run_pipeline(
             *recommendations,
             "## 6. Technical Audit & Governance Reference",
             f"Source coverage: {len(profiles)} table(s); {len(applied_relationships)} joined lookup relation(s); {len(drift)} schema note(s); {len(correlation_analysis.get('pairs', []))} correlation pair(s) evaluated.",
-            "Deterministic cleaning trimmed whitespace, standardized nulls, removed blank rows and only explicit-key/cross-sheet duplicate records, retained unkeyed repeated events, and logged quarantined exceptions in cleaning_audit.pdf.",
+            "Deterministic cleaning trimmed whitespace, standardized nulls, removed blank rows and only explicit-key/cross-sheet duplicate records, retained unkeyed repeated events, and logged quarantined exceptions in quality_report.pdf and cleaning_log.csv.",
             "Complete cleaning methodology, statistical checks, and relationship tests are documented in methodology.md and quality_report.pdf.",
             f"SQL query documentation: master_join_query.sql; semantic DAX definitions ({len(dax_measures)} measures): measures.dax.",
             *limitations_lines,
         ]
-        summary_pdf_sections = list(summary_sections)
-        if total_reconciliation:
-            _steps = total_reconciliation.get("revenue_bridge") or []
-            if _steps:
-                bridge_rows = [(str(step["label"]), step["amount"], str(step.get("note") or "")) for step in _steps]
-            else:
-                bridge_rows = [(str(total_reconciliation.get("primary_revenue_label") or "Primary Metric"),
-                                total_reconciliation.get("primary_revenue_value"),
-                                "Canonical primary metric: sum over eligible rows")]
-            if total_reconciliation.get("shipping_fees_manual_adjustments") is not None and _steps:
-                bridge_rows.append((f"{non_merchandise_label} (separate)", total_reconciliation.get("shipping_fees_manual_adjustments"),
-                                    "Reported as a separate line item, not part of merchandise revenue"))
-            bridge_rows = [(name, value, treatment) for name, value, treatment in bridge_rows if value is not None]
-            if bridge_rows:
-                summary_pdf_sections.extend([
-                    "## Canonical Reconciliation Bridge",
-                    "TABLE_HEADER | Component | Amount | Treatment",
-                    *[f"TABLE | {name} | {_display_number(value, 2)} | {treatment}" for name, value, treatment in bridge_rows],
-                ])
 
         def _write_executive_summary_outputs() -> None:
-            pdf_report(run_dir / "executive_summary.pdf", "Executive Summary", summary_pdf_sections, report_images[:2])
             md_lines = [
                 "# Executive Summary",
                 "",
@@ -7250,7 +7473,7 @@ def run_pipeline(
                 "",
                 *summary_sections,
                 "",
-                "Detailed outputs: business_report.docx, business_report.pdf, visualizations.pdf, data_dictionary.md, methodology.md, master_join_query.sql, and measures.dax.",
+                "Detailed outputs: executive_insight_report.pdf, quality_report.pdf, business_report.docx, data_dictionary.md, methodology.md, master_join_query.sql, and measures.dax.",
             ]
             markdown_lines = []
             for line in md_lines:
@@ -7269,54 +7492,24 @@ def run_pipeline(
             ]
             (run_dir / "executive_summary.md").write_text("\n".join(safe_markdown_lines).strip() + "\n", encoding="utf-8")
 
-        audit_pdf_lines = [
-            "Audit rules applied:",
-            *audit_records,
-            "Missing values were measured and reported; rows were not dropped "
-            "just because an arbitrary business field was null.",
-        ]
-        pdf_report(
-            run_dir / "cleaning_audit.pdf",
-            "Cleaning Audit",
-            audit_pdf_lines,
-            report_images[:2],
-        )
-
-        profile_lines = []
-        for name, info in profiles.items():
-            profile_lines.append(
-                f"{name}: {info['rows']} rows, "
-                f"{len(info['columns'])} columns"
+        if not (run_dir / "quality_report.pdf").is_file() or (run_dir / "quality_report.pdf").stat().st_size == 0:
+            quality_pdf_sections = [
+                "## 1. Data Quality & Cleaning Audit",
+                "Audit rules applied:",
+                *audit_records,
+                "Missing values were measured and reported; rows were not dropped just because an arbitrary business field was null.",
+                "## 2. Dataset Schema & Profile Summary",
+                *[f"{name}: {info['rows']} rows, {len(info['columns'])} columns" for name, info in profiles.items()],
+                "## 3. Exploratory Data Analysis Highlights",
+                *[f"- {line}" for line in eda_json["key_insights"][:12]],
+                f"Schema drift warnings: {len(drift)}.",
+            ]
+            pdf_report(
+                run_dir / "quality_report.pdf",
+                "Data Quality, Profile & Audit Report",
+                quality_pdf_sections,
+                report_images[:2],
             )
-            for column in info["columns"]:
-                column_name = str(column["name"])
-                if is_internal_column(column_name):
-                    continue
-                role = classify_column_role(column_name, dtype=str(column["type"]))
-                base = (
-                    f"{column_name} ({column['type']}; {role}): "
-                    f"nulls={column['null_count']} ({column['null_percent']}%)"
-                )
-                if role == "identifier":
-                    profile_lines.append(base + "; distribution statistics suppressed for identifiers")
-                else:
-                    profile_lines.append(
-                        base + f", min={column['min']}, max={column['max']}, "
-                        f"mean={column['mean']}, median={column['median']}"
-                    )
-        pdf_report(run_dir / "profile.pdf", "Data Profile", profile_lines, report_images[:2])
-
-        eda_lines = [
-            "## 3. Exploratory Data Analysis & Insights",
-            *[f"- {line}" for line in eda_json["key_insights"]],
-            *[
-                f"KPI | {name} | {format_kpi_line(name, value, currency_sym, kpi_labels=_kpi_label_overrides)}"
-                for name, value in kpis.items()
-            ],
-            f"Schema drift warnings: {drift}",
-            *methodology_lines,
-        ]
-        pdf_report(run_dir / "eda.pdf", "Exploratory Data Analysis", eda_lines, report_images[:4])
 
         write_cleaning_script(run_dir / "generated_cleaning_steps.py")
 
@@ -7336,13 +7529,18 @@ def run_pipeline(
                 f"{money_text(float(canonical['value']), relational_analysis.get('currency'), decimals=2)}."
             ] if canonical.get("value") is not None else []
             country = metrics_registry.get("country_shares") or {}
+            _reg_geo_lbl = str(country.get("geo_label") or str(country.get("dimension") or "Geographic Segment").replace("_", " ").title())
+            _reg_share_lbl = str(
+                country.get("share_label")
+                or ("Country Share" if str(country.get("geo_level") or "") == "country" else f"{_reg_geo_lbl} Share")
+            )
             registry_lines.extend(
-                f"Canonical country share: {item.get('label')} = {float(item['share_pct']):.2f}% "
+                f"{_reg_share_lbl}: {item.get('label')} = {float(item['share_pct']):.2f}% "
                 f"of {canonical.get('label') or 'canonical revenue'}."
                 for item in (country.get("values") or [])[:10] if item.get("share_pct") is not None
             )
             registry_lines.extend(
-                f"Country share reconciliation adjustment: {item.get('label')} = "
+                f"{_reg_share_lbl} reconciliation adjustment: {item.get('label')} = "
                 f"{money_text(float(item.get('value') or 0), relational_analysis.get('currency'), decimals=2)}."
                 for item in (country.get("reconciliation_adjustments") or [])
             )
@@ -7384,11 +7582,9 @@ def run_pipeline(
                 for step in bridge
             )
             summary_sections.extend(["## Canonical metrics registry", *registry_lines])
-            summary_pdf_sections.extend(["## Canonical metrics registry", *registry_lines])
             headline_line = next((line for line in registry_lines if line.startswith("Executive headline: ")), None)
             if headline_line:
                 summary_sections.insert(0, headline_line)
-                summary_pdf_sections.insert(0, headline_line)
             _write_executive_summary_outputs()
 
             from .analyst_package.qa_gate import validate_executive_summary_registry
@@ -7573,8 +7769,18 @@ def run_pipeline(
         if reconciled_outliers != int(outlier_summary.get("flagged_rows", 0) or 0):
             outlier_summary["flagged_rows"] = reconciled_outliers
 
+        analysis_summary_path = run_dir / "analysis_summary.json"
+        if analysis_summary_path.is_file():
+            try:
+                existing_summary = json.loads(analysis_summary_path.read_text(encoding="utf-8"))
+                if isinstance(existing_summary, dict):
+                    analysis_summary = {
+                        **(analysis_summary if isinstance(analysis_summary, dict) else {}),
+                        **existing_summary,
+                    }
+            except (OSError, ValueError, TypeError):
+                pass
         if isinstance(analysis_summary, dict):
-            analysis_summary_path = run_dir / "analysis_summary.json"
             analysis_summary["date_validation"] = date_validation
             analysis_summary["outlier_summary"] = outlier_summary
             analysis_summary["audit_records"] = audit_records
@@ -7585,6 +7791,7 @@ def run_pipeline(
             write_json(analysis_summary_path, _sanitize_ingestion_paths(analysis_summary))
 
         quality_lines = [
+            "## 1. Data Quality Gate & Cleaning Audit",
             f"Pipeline completed; data-quality gate status: {analysis_status}",
             f"Data-quality checks: {quality_check_status}",
             *([f"Pre-delivery QA audit: {final_qa_overall}"] if final_qa_overall else []),
@@ -7594,8 +7801,10 @@ def run_pipeline(
             f"Invalid timestamp values flagged: {reconciled_invalid_ts}",
             f"Future date values flagged: {reconciled_future_dates}",
             f"Numeric/range exception values flagged (not removed): {reconciled_outliers}",
-            "Full-dataset reconciliation:",
+            "## 2. Full-Dataset Reconciliation & Audit Trail",
             *dataset_reconciliation_lines,
+            *audit_records[:15],
+            "## 3. Per-Table Profile & Null Completeness",
         ]
         for name, item in quality.items():
             quality_lines.extend(
@@ -7610,9 +7819,14 @@ def run_pipeline(
                     f"{name}: nulls after={{{', '.join(f'{column}: {count}' for column, count in item['after_null_counts'].items() if not is_internal_column(str(column)))}}}",
                 ]
             )
+        if eda_json.get("key_insights"):
+            quality_lines.extend([
+                "## 4. Exploratory Data Analysis Highlights",
+                *[f"- {line}" for line in eda_json["key_insights"][:10]],
+            ])
         pdf_report(
             run_dir / "quality_report.pdf",
-            "Quality Report",
+            "Quality, Profile & Audit Report",
             quality_lines,
             report_images[:2],
         )
@@ -7745,7 +7959,7 @@ def run_pipeline(
         for name in analyst_deliverables:
             if (run_dir / name).is_file() and (run_dir / name).stat().st_size > 0:
                 package_files.add(name)
-        for core_file in ("analysis_summary.json", "executive_summary.pdf", "executive_summary.md", "model_schema.json"):
+        for core_file in ("analysis_summary.json", "executive_insight_report.pdf", "quality_report.pdf", "executive_summary.md", "model_schema.json"):
             if (run_dir / core_file).is_file() and (run_dir / core_file).stat().st_size > 0:
                 package_files.add(core_file)
         analyst_package_status["files"] = sorted(package_files)

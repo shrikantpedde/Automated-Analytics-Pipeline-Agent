@@ -1003,18 +1003,60 @@ class OlistPlugin:
                    "Broad geographic plausibility flag only; coordinates retained for mapping/source review.")
         pd.DataFrame(dq_rows).to_csv(run_dir / "domain_data_quality_log.csv", index=False, encoding="utf-8-sig")
 
-        # Feature importance & statistical tests
+        # Feature importance & statistical tests (including Haversine distance_km when geolocation exists)
         analysis_columns = [
             "sla_breach", "delivery_delay_days", "item_count", "gmv", "freight_value",
             "customer_state", "seller_states", "payment_methods", "product_categories",
             "order_purchase_timestamp",
         ]
-        analysis_projection = ", ".join(qi(column) for column in analysis_columns)
+        analysis_projection = ", ".join(f"m.{qi(column)}" for column in analysis_columns)
+        distance_join_sql = ""
+        distance_col_sql = ""
+        czip_col = field(customers, "customer_zip_code_prefix") if customers else None
+        if geolocation and items and sellers and iseller and sid and czip_col:
+            g_zip = field(geolocation, "geolocation_zip_code_prefix")
+            g_lat = field(geolocation, "geolocation_lat")
+            g_lng = field(geolocation, "geolocation_lng")
+            szip = field(sellers, "seller_zip_code_prefix")
+            if g_zip and g_lat and g_lng and szip:
+                con.execute(
+                    f"CREATE OR REPLACE TEMP TABLE _olist_zip_centroids AS "
+                    f"SELECT TRIM(CAST({qi(g_zip)} AS VARCHAR)) AS zip_key, "
+                    f"AVG(TRY_CAST({qi(g_lat)} AS DOUBLE)) AS lat, "
+                    f"AVG(TRY_CAST({qi(g_lng)} AS DOUBLE)) AS lng "
+                    f"FROM {qi(geolocation[1])} "
+                    f"WHERE TRY_CAST({qi(g_lat)} AS DOUBLE) BETWEEN -90 AND 90 "
+                    f"AND TRY_CAST({qi(g_lng)} AS DOUBLE) BETWEEN -180 AND 180 GROUP BY 1"
+                )
+                con.execute(
+                    f"CREATE OR REPLACE TEMP TABLE _olist_seller_coords AS "
+                    f"SELECT CAST(i.{qi(iorder)} AS VARCHAR) AS order_id, "
+                    f"AVG(sz.lat) AS s_lat, AVG(sz.lng) AS s_lng "
+                    f"FROM {qi(items[1])} i "
+                    f"JOIN {qi(sellers[1])} s ON CAST(i.{qi(iseller)} AS VARCHAR)=CAST(s.{qi(sid)} AS VARCHAR) "
+                    f"JOIN _olist_zip_centroids sz ON TRIM(CAST(s.{qi(szip)} AS VARCHAR))=sz.zip_key "
+                    f"GROUP BY 1"
+                )
+                distance_col_sql = (
+                    ", CASE WHEN cz.lat IS NOT NULL AND cz.lng IS NOT NULL AND sc.s_lat IS NOT NULL AND sc.s_lng IS NOT NULL "
+                    "THEN 2.0 * 6371.0 * ASIN(LEAST(1.0, SQRT("
+                    "POWER(SIN(RADIANS((sc.s_lat - cz.lat) / 2.0)), 2) + "
+                    "COS(RADIANS(cz.lat)) * COS(RADIANS(sc.s_lat)) * "
+                    "POWER(SIN(RADIANS((sc.s_lng - cz.lng) / 2.0)), 2)))) ELSE NULL END AS distance_km"
+                )
+                distance_join_sql = (
+                    f" LEFT JOIN _olist_zip_centroids cz ON TRIM(CAST(m.{qi('customer_zip_code_prefix')} AS VARCHAR))=cz.zip_key"
+                    f" LEFT JOIN _olist_seller_coords sc ON CAST(m.order_id AS VARCHAR)=sc.order_id"
+                )
         analysis_frame = con.execute(
-            f"SELECT {analysis_projection} FROM _olist_order_analytics "
-            "WHERE sla_breach IS NOT NULL ORDER BY hash(order_id) LIMIT 15000"
+            f"SELECT {analysis_projection}{distance_col_sql} FROM _olist_order_analytics m{distance_join_sql} "
+            "WHERE m.sla_breach IS NOT NULL ORDER BY hash(m.order_id) LIMIT 15000"
         ).fetchdf()
-        driver_analysis = analyze_delivery_drivers(analysis_frame)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as _olist_pool:
+            _charts_fut = _olist_pool.submit(self._charts, run_dir, frames, currency_sym)
+            driver_analysis = analyze_delivery_drivers(analysis_frame)
+            charts = _charts_fut.result()
         (run_dir / "delivery_driver_analysis.json").write_text(
             json.dumps(_json_safe(driver_analysis), indent=2, ensure_ascii=False, default=str, allow_nan=False), encoding="utf-8"
         )
@@ -1025,7 +1067,6 @@ class OlistPlugin:
             run_dir / "delivery_feature_importance.csv", index=False, encoding="utf-8-sig"
         )
 
-        charts = self._charts(run_dir, frames, currency_sym)
         charts.extend(self._save_diagnostic_charts(analysis_frame, driver_analysis, run_dir))
 
         dq_total_flagged = sum(int(item.get("flagged_count", 0) or 0) for item in dq_rows)
@@ -1250,28 +1291,29 @@ class OlistPlugin:
         return {"detected": False, "kpis": {}, "insights": [], "charts": [], "warnings": []}
 
     def _charts(self, run_dir: Path, frames: dict[str, Any], currency_sym: str = "") -> list[Path]:
-        """Generate enterprise-styled charts with Seaborn theme."""
+        """Generate enterprise-styled charts safely without global pyplot state."""
         import matplotlib
         matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        import seaborn as sns
+        import numpy as np
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.colors import LinearSegmentedColormap
+        from matplotlib.figure import Figure
+        from matplotlib.ticker import FuncFormatter
 
-        sns.set_theme(style="whitegrid")
+        from types import SimpleNamespace
 
+        def _ts_subplots(figsize=(8, 4.5), **kwargs):
+            fig = Figure(figsize=figsize, dpi=76, facecolor="white")
+            FigureCanvasAgg(fig)
+            return fig, fig.subplots(**kwargs)
+
+        plt = SimpleNamespace(
+            FuncFormatter=FuncFormatter,
+            subplots=_ts_subplots,
+            close=lambda _fig=None: None,
+        )
         NAVY = "#1B365D"
         SLATE = "#B0B0B0"
-
-        plt.rcParams.update({
-            "figure.dpi": 100,
-            "savefig.dpi": 130,
-            "font.size": 10,
-            "axes.titlesize": 12,
-            "axes.labelsize": 10,
-            "xtick.labelsize": 9,
-            "ytick.labelsize": 9,
-            "legend.fontsize": 9,
-            "figure.facecolor": "white",
-        })
 
         result = []
         currency_label = f"{currency_sym} " if currency_sym else ""
@@ -1282,10 +1324,22 @@ class OlistPlugin:
                 axis.spines["right"].set_visible(False)
                 axis.grid(axis="both", alpha=0.16, linewidth=0.45)
                 axis.set_axisbelow(True)
-            fig.tight_layout()
             target = run_dir / name
-            fig.savefig(target, bbox_inches="tight", facecolor="white", dpi=130)
-            plt.close(fig)
+            # Pre-fit margins once without running tight_layout's multi-pass FreeType layout loop.
+            has_long_ylabels = False
+            for axis in fig.axes[:1]:
+                for lbl in axis.get_yticklabels():
+                    txt = str(lbl.get_text() or "").strip()
+                    if len(txt) >= 12 and not txt.replace(".", "", 1).replace("-", "", 1).replace(",", "").isdigit():
+                        has_long_ylabels = True
+                        break
+            fig.subplots_adjust(
+                left=0.25 if has_long_ylabels else 0.11,
+                right=0.95,
+                top=0.87,
+                bottom=0.20,
+            )
+            fig.savefig(target, facecolor="white", dpi=76)
             result.append(target)
             return target
 
@@ -1407,9 +1461,23 @@ class OlistPlugin:
         if f is not None and not f.empty:
             matrix = f.set_index("cohort_month")
             matrix.columns = [str(column).replace("month_", "M") for column in matrix.columns]
+            if len(matrix) > 12:
+                matrix = matrix.iloc[-12:, :12]
             fig, ax = plt.subplots(figsize=(10, max(4.5, 0.34 * len(matrix))))
-            sns.heatmap(matrix, cmap=sns.light_palette(NAVY, as_cmap=True), annot=True, fmt=".0%", linewidths=0.35,
-                        linecolor="white", vmin=0, vmax=1, cbar_kws={"label": "Customers retained"}, ax=ax)
+            arr = matrix.to_numpy(dtype=float)
+            cmap = LinearSegmentedColormap.from_list("navy_light", ["#F4F6F9", NAVY])
+            masked_arr = np.ma.masked_invalid(arr)
+            im = ax.imshow(masked_arr, cmap=cmap, vmin=0.0, vmax=1.0, aspect="auto")
+            ax.set_xticks(range(matrix.shape[1]))
+            ax.set_xticklabels([str(c) for c in matrix.columns], fontsize=8)
+            ax.set_yticks(range(matrix.shape[0]))
+            ax.set_yticklabels([str(i) for i in matrix.index], fontsize=8)
+            for ri in range(arr.shape[0]):
+                for ci in range(arr.shape[1]):
+                    v = arr[ri, ci]
+                    if np.isfinite(v):
+                        ax.text(ci, ri, f"{v:.0%}", ha="center", va="center", fontsize=7.5, color="white" if v >= 0.55 else "#1A202C")
+            fig.colorbar(im, ax=ax, label="Customers retained", fraction=0.04, pad=0.03)
             ax.set(title="Monthly customer cohort retention", xlabel="Months since first order", ylabel="First-purchase cohort")
             save(fig, "cohort_retention.png")
 

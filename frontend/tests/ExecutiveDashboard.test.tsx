@@ -9,7 +9,7 @@ import { loadRunImage, renderInsightHighlights, uploadTimeoutMs } from "../src/A
 import ExecutiveDashboard from "../src/dashboard/ExecutiveDashboard";
 import { normalizeDashboardModel, type DashboardModel } from "../src/dashboard/types";
 
-vi.mock("../src/services/api", () => ({ api: vi.fn(), apiUrl: (p: string) => p }));
+vi.mock("../src/services/api", () => ({ api: vi.fn(), streamChat: vi.fn(), apiUrl: (p: string) => p }));
 
 beforeAll(() => {
   (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };

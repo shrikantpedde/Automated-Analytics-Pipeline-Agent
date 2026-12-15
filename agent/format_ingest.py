@@ -802,7 +802,7 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
             fast_data_rows = 0
             fast_header: list[str] | None = None
             fast_ragged = False
-            fast_limit = 25_000 if source.stat().st_size > 25 * 1024 * 1024 else None
+            fast_limit = 25_000 if source.stat().st_size > 1 * 1024 * 1024 else None
             with source.open("r", encoding=encoding, errors="strict", newline="") as fast_stream:
                 sample_head = fast_stream.read(128_000)
                 if sample_head:

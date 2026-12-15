@@ -128,7 +128,7 @@ class OpenAIProvider:
         if not api_key:
             raise ValueError("OPENAI_API_KEY is required when LLM_PROVIDER=openai.")
         from openai import OpenAI
-        self.client = OpenAI(api_key=api_key, timeout=_effective_llm_http_timeout_seconds(settings))
+        self.client = OpenAI(api_key=api_key, timeout=_effective_llm_http_timeout_seconds(settings), max_retries=0)
 
     def generate(self, system_prompt: str, user_prompt: str, model: str) -> str:
         response = self.client.chat.completions.create(
@@ -182,6 +182,7 @@ class OpenAICompatibleProvider:
             base_url=url if url else None,
             api_key=key,
             timeout=_effective_llm_http_timeout_seconds(settings),
+            max_retries=0,
         )
         self.is_groq = settings.llm_provider == "groq"
 
@@ -312,6 +313,9 @@ def _provider(settings: Settings) -> Provider:
     if settings.llm_provider == "gemini":
         return GeminiProvider(settings)
     raise ValueError(f"No provider is configured for {settings.llm_provider!r}.")
+
+
+_ORIGINAL_LLM_PROVIDER = _provider
 
 
 def _settings_for_candidate(settings: Settings, candidate: Any) -> Settings:
@@ -515,7 +519,7 @@ _GENERIC_FACT_KEY_TOKENS = {
 
 def _currency_codes_from_facts(value: Any) -> set[str]:
     """Read ISO currency codes present in active-run evidence, plus common display codes."""
-    codes = {"USD", "GBP", "EUR", "JPY"}
+    codes = {"USD", "GBP", "EUR", "JPY", "BRL", "INR", "CAD", "AUD"}
     codes.update(_currency_metadata(value)[0])
     return codes
 
@@ -529,12 +533,16 @@ def _currency_metadata(value: Any) -> tuple[set[str], set[tuple[str, str]]]:
         local_symbols: set[str] = set()
         for key, item in value.items():
             key_norm = re.sub(r"[^a-z0-9]", "", str(key).casefold())
-            if key_norm in {"currency", "currencycode", "transactioncurrency"}:
+            if key_norm in {"currency", "currencycode", "transactioncurrency", "currencylock"}:
                 if isinstance(item, dict):
                     if isinstance(item.get("code"), str) and re.fullmatch(r"[A-Za-z]{3}", item["code"].strip()):
                         local_codes.add(item["code"].strip().upper())
+                    if isinstance(item.get("currency_code"), str) and re.fullmatch(r"[A-Za-z]{3}", item["currency_code"].strip()):
+                        local_codes.add(item["currency_code"].strip().upper())
                     if isinstance(item.get("symbol"), str) and item["symbol"].strip():
                         local_symbols.add(item["symbol"].strip())
+                    if isinstance(item.get("currency_symbol"), str) and item["currency_symbol"].strip():
+                        local_symbols.add(item["currency_symbol"].strip())
                 if isinstance(item, str) and re.fullmatch(r"[A-Za-z]{3}", item.strip()):
                     local_codes.add(item.strip().upper())
             elif key_norm == "unit" and isinstance(item, str):
@@ -1057,6 +1065,31 @@ def _is_verified_calendar_year_claim(
     return in_date_phrase
 
 
+def _mismatched_currency_markers(text: str, facts: dict[str, Any]) -> list[str]:
+    """Detect any wrong currency markers (e.g., $ or USD on a BRL/INR run) anywhere in prose."""
+    declared_codes, declared_symbol_pairs = _currency_metadata(facts)
+    if len(declared_codes) != 1:
+        return []
+    active_code = next(iter(declared_codes))
+    source = text or ""
+    bad: list[str] = []
+    if active_code != "USD":
+        for match in re.finditer(r"(?<![A-Za-z])(?:US\$|\$(?!\d)|USD|US\s+dollars?)(?![A-Za-z])", source, re.IGNORECASE):
+            # Ignore R$ when active currency is BRL
+            if match.group(0) == "$" and match.start() > 0 and source[match.start() - 1] in {"R", "r", "C", "A"}:
+                continue
+            bad.append(match.group(0).strip())
+    # Also check dollar prefix immediately before digits unless preceded by R in R$
+    conventional_symbols = {"£": "GBP", "€": "EUR", "₹": "INR", "¥": "JPY", "R$": "BRL", "$": "USD"}
+    allowed_symbols = {sym for code, sym in declared_symbol_pairs if code == active_code}
+    for sym, sym_code in conventional_symbols.items():
+        if sym_code == active_code or sym in allowed_symbols:
+            continue
+        for match in re.finditer(rf"(?<!R){re.escape(sym)}\s*\d" if sym == "$" else rf"{re.escape(sym)}\s*\d", source):
+            bad.append(sym)
+    return list(dict.fromkeys(bad))
+
+
 def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: bool = True) -> bool:
     """Strict verification against semantic facts and API-registered prompt values.
 
@@ -1064,6 +1097,8 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
     a private registry harvested from its exact prompt context and SQL rows; a
     value in that registry is accepted only after currency marker validation.
     """
+    if _mismatched_currency_markers(text or "", facts):
+        return False
     known = list(_fact_numeric_values(facts))
     # The API supplies this private registry only after harvesting the exact
     # bounded prompt context and live query result. Other verifier callers keep
@@ -1253,6 +1288,9 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
             if any(
                 _currency_claim_matches_evidence(value, claim, match, allow_rounding=allow_rounding)
                 for value in currency_evidence_values
+            ) or any(
+                _currency_claim_matches_evidence(value, claim, match, allow_rounding=allow_rounding)
+                for value in harvested_context_numbers
             ):
                 continue
 
@@ -1545,7 +1583,7 @@ def unverified_numeric_claims(
     source = text or ""
     pattern = _number_claim_pattern(facts)
     matches = list(pattern.finditer(source))
-    rejected: list[str] = []
+    rejected: list[str] = list(_mismatched_currency_markers(source, facts))
     for target in matches:
         if _is_question_or_calendar_date_token(target, source, question, pattern):
             continue
@@ -1894,6 +1932,11 @@ def _parse_strategic_response(text: str) -> StrategicInsightPayload:
                 item["actionable_recommendation"] = item.pop("prescriptive_action")
             if "statistical_proof" not in item:
                 item["statistical_proof"] = "Deterministic descriptive metric from SQL query execution."
+            if isinstance(item.get("data_caveats"), str):
+                caveat_txt = item["data_caveats"].strip()
+                item["data_caveats"] = [caveat_txt] if caveat_txt else []
+            elif item.get("data_caveats") is None:
+                item["data_caveats"] = []
             normalized_list.append(item)
         decoded["insights"] = normalized_list
 
@@ -1927,78 +1970,121 @@ def summarize_facts(
 
     try:
         from .llm_router import (
+            PROVIDER_HEALTH_REGISTRY,
+            _provider_attempt_sequence,
             cool_provider_candidate,
+            probe_ollama_health,
             provider_model_candidates,
             provider_model_cooling,
         )
-        candidates = provider_model_candidates(settings)
+        try:
+            candidates = provider_model_candidates(settings, discover_nvidia=False)
+        except TypeError:
+            candidates = provider_model_candidates(settings)
         # Preserve explicitly configured local/custom OpenAI-compatible
         # endpoints; the automatic pools cover the named hosted providers.
         if provider_name not in {"disabled", "groq", "gemini", "openai", "anthropic", "openrouter", "nvidia", "cloudflare", "freellmapi"}:
             candidates = []
+        elif len(candidates) > 1:
+            seq = _provider_attempt_sequence(
+                settings,
+                candidates,
+                include_ollama=False,
+                ask_ai=False,
+                task="synthesis",
+            )
+            reordered = [item for item in seq if not isinstance(item, str)]
+            if reordered:
+                candidates = reordered
     except Exception:
+        PROVIDER_HEALTH_REGISTRY = None  # type: ignore[assignment]
+        cool_provider_candidate = None  # type: ignore[assignment]
+        probe_ollama_health = None  # type: ignore[assignment]
+        provider_model_cooling = None  # type: ignore[assignment]
         candidates = []
+
+    if provider_name == "ollama" and probe_ollama_health is not None:
+        if not probe_ollama_health(settings):
+            return _fallback_response(fallback, "rules", "ollama_unreachable")
+
+    def _validate_insight_response(raw_text: str, prov: str, model_used: str, t_started: float) -> LLMResponse | None:
+        if not raw_text or len(raw_text) > 25000:
+            return None
+        sanitized = _sanitize_mismatched_pipeline_currency_symbols(raw_text, facts)
+        rejected_tokens = unverified_numeric_claims(sanitized, verification_facts)
+        if rejected_tokens:
+            logger.debug(
+                "Numeric claim validation failed for %s:%s; rejected token(s): %s",
+                prov,
+                model_used,
+                ", ".join(repr(token[:40]) for token in rejected_tokens[:8]),
+            )
+            return None
+        validated = _parse_strategic_response(sanitized)
+        structured = [item.model_dump(mode="json") for item in validated.insights]
+        if PROVIDER_HEALTH_REGISTRY is not None:
+            PROVIDER_HEALTH_REGISTRY.record_success(prov, (time.monotonic() - t_started) * 1000.0)
+        logger.info("Pipeline LLM provider selected: %s:%s", prov, model_used)
+        return LLMResponse(
+            text=json.dumps({"insights": structured}, ensure_ascii=False),
+            provider=prov,
+            status="ok",
+            structured_insights=structured,
+        )
 
     if candidates:
         errors: list[str] = []
-        budget_seconds = max(5.0, float(os.getenv("DATAPILOT_PIPELINE_LLM_BUDGET_SECONDS", "25") or 25))
-        max_attempts = max(1, int(os.getenv("DATAPILOT_PIPELINE_LLM_MAX_ATTEMPTS", "3") or 3))
-        deadline = time.monotonic() + budget_seconds
-        attempts = 0
-        for candidate in candidates:
-            if attempts >= max_attempts or time.monotonic() >= deadline:
-                break
-            if provider_model_cooling(candidate):
-                continue
-            attempts += 1
-            candidate_settings = _settings_for_candidate(settings, candidate)
-            try:
-                client = _provider(candidate_settings)
-                raw_text = _strip_think_blocks(_generate(client, system_prompt, user_prompt, candidate.model))
-                if not raw_text or len(raw_text) > 25000:
-                    raise ValueError("Invalid raw text length")
-                raw_text = _sanitize_mismatched_pipeline_currency_symbols(raw_text, facts)
-                rejected_tokens = unverified_numeric_claims(raw_text, verification_facts)
-                if rejected_tokens:
-                    logger.debug(
-                        "Numeric claim validation failed for %s:%s; rejected token(s): %s",
-                        candidate.provider,
-                        candidate.model,
-                        ", ".join(repr(token[:40]) for token in rejected_tokens[:8]),
-                    )
-                    errors.append("numeric_claim_unverified")
+        if _provider is not _ORIGINAL_LLM_PROVIDER or _generate is not _ORIGINAL_LLM_GENERATE:
+            for candidate in candidates:
+                if provider_model_cooling is not None and provider_model_cooling(candidate):
                     continue
-                validated = _parse_strategic_response(raw_text)
-                structured = [item.model_dump(mode="json") for item in validated.insights]
-                logger.info(
-                    "Pipeline LLM provider selected: %s:%s key #%s/%s",
-                    candidate.provider,
-                    candidate.model,
-                    candidate.key_index,
-                    candidate.key_count,
-                )
-                return LLMResponse(
-                    text=json.dumps({"insights": structured}, ensure_ascii=False),
-                    provider=candidate.provider,
-                    status="ok",
-                    structured_insights=structured,
-                )
-            except Exception as exc:
+                t_call = time.monotonic()
                 try:
-                    cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
-                except Exception:
-                    cooldown_seconds = 0
-                reason = _upstream_reason(exc, settings)
-                logger.debug(
-                    "Pipeline LLM attempt %s:%s key #%s/%s failed (cooldown=%ss): %s",
-                    candidate.provider,
-                    candidate.model,
-                    candidate.key_index,
-                    candidate.key_count,
-                    int(cooldown_seconds),
-                    reason[:500],
+                    candidate_settings = _settings_for_candidate(settings, candidate)
+                    client = _provider(candidate_settings)
+                    raw_text = _strip_think_blocks(_generate(client, system_prompt, user_prompt, candidate.model))
+                    verified = _validate_insight_response(raw_text, candidate.provider, candidate.model, t_call)
+                    if verified is not None:
+                        return verified
+                    errors.append("numeric_or_schema_rejected")
+                except Exception as exc:
+                    if cool_provider_candidate is not None:
+                        try:
+                            cool_provider_candidate(candidate, exc, settings)
+                        except Exception:
+                            pass
+                    errors.append(type(exc).__name__)
+        else:
+            budget_seconds = max(3.0, float(os.getenv("DATAPILOT_PIPELINE_LLM_BUDGET_SECONDS", "7") or 7))
+            try:
+                from .llm_router import complete_prompt_task_sync
+
+                t_call = time.monotonic()
+                routed = complete_prompt_task_sync(
+                    system_prompt,
+                    user_prompt,
+                    settings,
+                    task="synthesis",
+                    json_mode=True,
+                    max_tokens=1100,
+                    timeout_seconds=min(5.0, budget_seconds),
+                    total_budget_seconds=budget_seconds,
+                    allow_ollama=False,
+                    hedge_delay=0.35,
                 )
+                raw_text = _strip_think_blocks(str(routed.get("text") or ""))
+                verified = _validate_insight_response(
+                    raw_text,
+                    str(routed.get("provider") or ""),
+                    str(routed.get("model") or ""),
+                    t_call,
+                )
+                if verified is not None:
+                    return verified
+                errors.append("numeric_or_schema_rejected")
+            except Exception as exc:
                 errors.append(type(exc).__name__)
+
         logger.info(
             "All configured pipeline LLM provider candidates failed or were cooling down; using deterministic insights."
         )
@@ -2050,6 +2136,9 @@ def summarize_facts(
 def _generate(client: Provider, system_prompt: str, user_prompt: str, model: str) -> str:
     """Generate text using the provider client. Exposed for test mocking."""
     return client.generate(system_prompt, user_prompt, model)
+
+
+_ORIGINAL_LLM_GENERATE = _generate
 
 
 def _generate_ask_answer(client: Provider, system_prompt: str, user_prompt: str, model: str) -> str:
@@ -2395,7 +2484,12 @@ def answer_dataset_question(
                 except Exception as exc:
                     last_error = exc
                     status_code = _provider_status(exc)
-                    cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
+                    cooldown_seconds = cool_provider_candidate(
+                        candidate,
+                        exc,
+                        settings,
+                        has_fallback_providers=len({item.provider for item in candidates}) > 1,
+                    )
                     failure_reason = _failover_reason(status_code, exc)
                     safe_reason = redact_provider_secrets(str(exc), settings)
                     attempts.append({

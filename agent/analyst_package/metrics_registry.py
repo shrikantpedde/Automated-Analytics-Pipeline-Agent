@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
+import json
 import math
 import re
 from pathlib import Path
@@ -262,19 +263,74 @@ def _country_column(frame: pd.DataFrame, dimensions: list[str]) -> str | None:
     return None
 
 
+def _resolve_geo_metadata(ctx: Any, dimension: str | None) -> dict[str, str]:
+    """Resolve true geographic hierarchy level and human-readable share label."""
+    if not dimension:
+        return {"geo_level": "none", "geo_label": "Geographic Segment", "share_label": "Geographic Share"}
+    try:
+        sp_path = Path(getattr(ctx, "run_dir", "")) / "semantic_plan.json"
+        if sp_path.is_file():
+            sp = json.loads(sp_path.read_text(encoding="utf-8"))
+            geo_raw = sp.get("geographic_columns")
+            geo_items = (
+                list(geo_raw.values())
+                if isinstance(geo_raw, dict)
+                else (geo_raw if isinstance(geo_raw, list) else [])
+            )
+            for item in geo_items:
+                if isinstance(item, dict) and str(item.get("column") or "").casefold() == str(dimension).casefold():
+                    lvl = str(item.get("level") or "region")
+                    lbl = str(item.get("label") or str(dimension).replace("_", " ").title())
+                    sh_lbl = str(item.get("share_label") or f"{lbl} Share")
+                    return {"geo_level": lvl, "geo_label": lbl, "share_label": sh_lbl}
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        from ..semantic_plan import classify_geo_column
+        samples = (
+            ctx.frame[dimension].dropna().astype(str).head(15).tolist()
+            if getattr(ctx, "frame", None) is not None and dimension in ctx.frame.columns
+            else []
+        )
+        classified = classify_geo_column(dimension, samples)
+        if classified:
+            return {
+                "geo_level": classified["level"],
+                "geo_label": classified["label"],
+                "share_label": classified["share_label"],
+            }
+    except Exception:
+        pass
+    human = re.sub(r"[_\-]+", " ", str(dimension)).strip().title() or "Geographic Segment"
+    lvl = "country" if _normalized_name(dimension) in {"country", "countryname", "countrycode"} else "region"
+    return {"geo_level": lvl, "geo_label": human, "share_label": f"{human} Share"}
+
+
 def _country_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
     frame = ctx.frame
     fields = ctx.analysis.fields
     metric = getattr(fields, "metric", None)
     dimension = _country_column(frame, list(getattr(fields, "dims", []) or []))
+    geo_meta = _resolve_geo_metadata(ctx, dimension)
     if not metric or metric not in frame.columns or not dimension:
-        return {"dimension": dimension, "denominator": canonical_value, "values": [], "reconciles": None}
+        return {
+            "dimension": dimension,
+            "geo_level": geo_meta["geo_level"],
+            "geo_label": geo_meta["geo_label"],
+            "share_label": geo_meta["share_label"],
+            "denominator": canonical_value,
+            "values": [],
+            "reconciles": None,
+        }
     aggregation = str(getattr(fields, "metric_agg", "sum") or "sum").casefold()
     if aggregation != "sum":
         # Country contribution shares only reconcile for additive measures. A
         # mean, rate, or score cannot be reconciled to its sum-by-country values.
         return {
             "dimension": dimension,
+            "geo_level": geo_meta["geo_level"],
+            "geo_label": geo_meta["geo_label"],
+            "share_label": geo_meta["share_label"],
             "denominator": canonical_value,
             "grouped_total": None,
             "reconciliation_adjustments": [],
@@ -338,16 +394,20 @@ def _country_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
         and abs((grouped_total or 0.0) - before_credits) <= 0.01
         and abs(adjustment + unmatched) <= 0.01
     )
+    adj_unit_name = geo_meta["geo_label"].lower() if geo_meta["geo_level"] != "none" else "geographic segment"
     adjustments = ([{
-        "label": "Unmatched merchandise credits (not attributed to a country)",
+        "label": f"Unmatched merchandise credits (not attributed to a {adj_unit_name})",
         "value": adjustment,
-        "reason": "The bridge deducts unmatched credits from canonical revenue; the source evidence does not support assigning those credits to a country.",
+        "reason": f"The bridge deducts unmatched credits from canonical revenue; the source evidence does not support assigning those credits to a {adj_unit_name}.",
     }] if adjustment_is_explained and adjustment not in (None, 0) else [])
     reconciled_total = _cents((grouped_total or 0.0) + sum(item["value"] or 0.0 for item in adjustments))
     rounding_tol = max(0.01, len(records) * 0.005) if records else 0.01
     reconciles = (abs(reconciled_total - denominator) <= rounding_tol) if denominator is not None else None
     return {
         "dimension": dimension,
+        "geo_level": geo_meta["geo_level"],
+        "geo_label": geo_meta["geo_label"],
+        "share_label": geo_meta["share_label"],
         "denominator": denominator,
         "grouped_total": grouped_total,
         "reconciliation_adjustments": adjustments,
@@ -826,6 +886,17 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
             "month_1_pct": round(float(m1_rate) * 100, 4),
             "method": "cohort-size-weighted average excluding sparse/cutoff cohorts",
         }
+    try:
+        sp_path = Path(getattr(ctx, "run_dir", "")) / "semantic_plan.json"
+        if sp_path.is_file():
+            sp = json.loads(sp_path.read_text(encoding="utf-8"))
+            if isinstance(sp, dict):
+                if sp.get("domain_context"):
+                    registry["semantic_domain"] = str(sp["domain_context"])
+                if sp.get("executed_custom_kpis"):
+                    registry["custom_kpis"] = list(sp["executed_custom_kpis"])
+    except (OSError, ValueError, TypeError):
+        pass
     return registry
 
 

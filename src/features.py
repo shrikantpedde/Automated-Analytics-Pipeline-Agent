@@ -64,7 +64,7 @@ def _collapse_rare(series, max_categories: int = 15):
     )
 
 
-def analyze_delivery_drivers(frame: Any, max_rows: int = 15000) -> dict[str, Any]:
+def analyze_delivery_drivers(frame: Any, max_rows: int = 5000) -> dict[str, Any]:
     """Run bounded association tests and leakage-aware permutation importance.
 
     Results are observational diagnostics. They do not prove causation.
@@ -140,24 +140,25 @@ def analyze_delivery_drivers(frame: Any, max_rows: int = 15000) -> dict[str, Any
                         "interpretation": "Compares mean delays across groups; association is not causation.",
                     })
 
-        if "freight_value" in sample:
-            no_breach = sample.loc[sample.sla_breach == 0, "freight_value"].dropna().astype(float)
-            breach = sample.loc[sample.sla_breach == 1, "freight_value"].dropna().astype(float)
-            if len(no_breach) >= 2 and len(breach) >= 2:
-                stat, p_value = ttest_ind(breach, no_breach, equal_var=False, nan_policy="omit")
-                result["statistical_tests"].append({
-                    "test": "welch_t_test", "driver": "freight_value",
-                    "target": "sla_breach groups", "statistic": float(stat),
-                    "p_value": float(p_value), "breach_mean": float(breach.mean()),
-                    "no_breach_mean": float(no_breach.mean()),
-                    "rows": int(len(breach) + len(no_breach)),
-                    "interpretation": "Welch test compares mean freight between breach groups; it is not causal evidence.",
-                })
+        for num_col in ("freight_value", "distance_km"):
+            if num_col in sample:
+                no_breach = sample.loc[sample.sla_breach == 0, num_col].dropna().astype(float)
+                breach = sample.loc[sample.sla_breach == 1, num_col].dropna().astype(float)
+                if len(no_breach) >= 2 and len(breach) >= 2:
+                    stat, p_value = ttest_ind(breach, no_breach, equal_var=False, nan_policy="omit")
+                    result["statistical_tests"].append({
+                        "test": "welch_t_test", "driver": num_col,
+                        "target": "sla_breach groups", "statistic": float(stat),
+                        "p_value": float(p_value), "breach_mean": float(breach.mean()),
+                        "no_breach_mean": float(no_breach.mean()),
+                        "rows": int(len(breach) + len(no_breach)),
+                        "interpretation": f"Welch test compares mean {num_col} between breach groups; it is not causal evidence.",
+                    })
 
     # Predict SLA breach using pre-delivery features only; delivery outcome fields,
     # the SLA target, review scores and post-delivery timestamps are excluded.
     candidate_features = [
-        "item_count", "gmv", "freight_value", "customer_state",
+        "distance_km", "item_count", "gmv", "freight_value", "customer_state",
         "seller_states", "payment_methods", "product_categories",
         "order_purchase_timestamp",
     ]
@@ -203,7 +204,7 @@ def analyze_delivery_drivers(frame: Any, max_rows: int = 15000) -> dict[str, Any
         model = Pipeline([
             ("prep", ColumnTransformer(transformers=transformers, remainder="drop")),
             ("classifier", RandomForestClassifier(
-                n_estimators=100, max_depth=10, min_samples_leaf=10,
+                n_estimators=30, max_depth=7, min_samples_leaf=15,
                 class_weight="balanced_subsample", random_state=42, n_jobs=1,
             )),
         ])

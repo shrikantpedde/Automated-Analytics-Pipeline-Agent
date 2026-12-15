@@ -197,20 +197,20 @@ def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
         {"OPENROUTER_MODEL": "router-specific-model", "LLM_MODEL": "global-model-must-not-win"},
     )[0] == "router-specific-model"
 
-    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 120.0
+    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 25.0
     assert router._provider_attempt_timeout_seconds(
         Settings(llm_timeout_seconds=12),
         max_timeout_seconds=router.MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
         ask_ai=True,
-    ) == 45.0
-    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 120.0
-    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 45.0
+    ) == 8.0
+    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 25.0
+    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 8.0
     assert router._provider_attempt_timeout_seconds(
         Settings(_env_file=None, llm_timeout_seconds=90),
         max_timeout_seconds=router.MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
         ask_ai=True,
-    ) == 45.0
-    assert router._provider_http_timeout(Settings(_env_file=None, llm_timeout_seconds=12), ask_ai=True).read == 45.0
+    ) == 8.0
+    assert router._provider_http_timeout(Settings(_env_file=None, llm_timeout_seconds=12), ask_ai=True).read == 8.0
 
 
 def test_openrouter_free_model_precedes_legacy_configured_pool():
@@ -335,8 +335,8 @@ def test_ask_ai_sql_uses_dedicated_provider_order_and_fast_waterfall(monkeypatch
         asyncio.run(generate_readonly_sql("Count rows", "{}", settings, ask_ai=True))
 
     assert attempted == ["openrouter", "groq", "cloudflare", "nvidia", "gemini", "ollama"]
-    assert deadlines == [220.0] * 6
-    assert timeouts == [45.0] * 6
+    assert deadlines == [125.0] * 6
+    assert timeouts == [8.0] * 6
 
 
 @pytest.mark.parametrize("model", ["auto:fastest", "auto:most-reliable", "auto:balanced"])
@@ -635,7 +635,8 @@ def test_groq_rate_limit_rotates_without_retrying_same_model(monkeypatch):
     monkeypatch.setattr(router, "_ollama_candidate_available", lambda _settings: asyncio.sleep(0, result=True))
     result = asyncio.run(route_dataset_chat("Question?", "{}", settings))
 
-    assert groq_attempts == list(configured_models)
+    assert groq_attempts == [configured_models[0]]
+    assert router.PROVIDER_HEALTH_REGISTRY.is_open("groq")
     assert ollama_calls == [True]
     assert result["provider"] == "ollama"
 
@@ -1479,4 +1480,135 @@ def test_route_dataset_chat_raises_instead_of_canned_fallback_when_all_configure
     with pytest.raises(ChatProviderError) as exc_info:
         asyncio.run(route_dataset_chat("What is total?", "{}", settings, allow_ollama=False))
 
-    assert [a["provider"] for a in exc_info.value.attempts] == ["gemini", "gemini", "groq"]
+    assert [a["provider"] for a in exc_info.value.attempts] == ["gemini", "groq"]
+
+
+@pytest.mark.parametrize("status_code", [429, 502, 503, 504])
+def test_circuit_breaker_opens_120s_on_breaker_http_statuses_and_skips_in_0ms(monkeypatch, status_code: int):
+    import agent.llm_router as router
+
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="groq-key",
+        gemini_api_key="gemini-key",
+        ask_ai_provider_order="groq,gemini",
+    )
+    groq_calls = 0
+
+    async def fail_groq(*_args, **_kwargs):
+        nonlocal groq_calls
+        groq_calls += 1
+        raise _http_error(status_code)
+
+    async def ok_gemini(_question, _context, candidate, **_kwargs):
+        return "Verified Gemini total: 42 [E1].", candidate.model
+
+    monkeypatch.setattr(router, "_groq_answer", fail_groq)
+    monkeypatch.setattr(router, "_gemini_answer", ok_gemini)
+
+    first = asyncio.run(route_dataset_chat("Q1?", "{}", settings, allow_ollama=False))
+    assert first["provider"] == "gemini"
+    assert groq_calls == 1
+    assert router.PROVIDER_HEALTH_REGISTRY.is_open("groq") is True
+    snap = router.get_provider_health_snapshot()
+    assert snap["groq"]["status"] == "OPEN"
+    assert snap["groq"]["cooldown_remaining_seconds"] > 100.0
+    assert snap["gemini"]["status"] == "HEALTHY"
+    assert snap["gemini"]["ewma_latency_ms"] is not None
+
+    # Subsequent request skips tripped groq in 0ms without invoking _groq_answer again
+    second = asyncio.run(route_dataset_chat("Q2?", "{}", settings, allow_ollama=False))
+    assert second["provider"] == "gemini"
+    assert groq_calls == 1
+
+
+def test_ollama_300ms_probe_marks_open_and_caches_60s(monkeypatch):
+    import agent.llm_router as router
+
+    probe_calls = 0
+
+    class TimeoutClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            nonlocal probe_calls
+            probe_calls += 1
+            raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(router.httpx, "AsyncClient", TimeoutClient)
+    settings = Settings(_env_file=None)
+
+    assert asyncio.run(router.probe_ollama_health(settings)) is False
+    assert probe_calls == 1
+    assert router.PROVIDER_HEALTH_REGISTRY.status_of("ollama") == "OPEN"
+    # Second probe within 60s returns False from cache in 0ms
+    assert asyncio.run(router.probe_ollama_health(settings)) is False
+    assert probe_calls == 1
+
+
+def test_hedged_parallel_racing_triggers_secondary_and_cancels_slow_primary(monkeypatch):
+    import agent.llm_router as router
+
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="groq-key",
+        gemini_api_key="gemini-key",
+        ask_ai_provider_order="gemini,groq",
+    )
+    cancelled = []
+
+    async def slow_gemini(_question, _context, candidate, **_kwargs):
+        try:
+            await asyncio.sleep(5.0)
+            return "Slow Gemini answer [E1].", candidate.model
+        except asyncio.CancelledError:
+            cancelled.append("gemini")
+            raise
+
+    async def fast_groq(_question, _context, _settings, model=None, **_kwargs):
+        await asyncio.sleep(0.02)
+        return "Fast hedged Groq answer [E1].", model
+
+    monkeypatch.setattr(router, "HEDGED_RACE_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(router, "_gemini_answer", slow_gemini)
+    monkeypatch.setattr(router, "_groq_answer", fast_groq)
+
+    result = asyncio.run(route_dataset_chat("Question?", "{}", settings, allow_ollama=False))
+    assert result["provider"] == "groq"
+    assert "Fast hedged Groq answer" in result["answer"]
+    assert cancelled == ["gemini"]
+
+
+def test_task_tiered_routing_prefers_sql_vs_synthesis_tiers():
+    import agent.llm_router as router
+
+    settings = Settings(_env_file=None, groq_api_key="g", cloudflare_api_key="c", cloudflare_account_id="acc", gemini_api_key="gem", nvidia_api_key="nv")
+    sql_order = router._provider_order(settings, {}, ask_ai=True, task="sql")
+    synth_order = router._provider_order(settings, {}, ask_ai=True, task="synthesis")
+    assert sql_order[:4] == ["groq", "cloudflare", "gemini", "openrouter"]
+    assert synth_order[:4] == ["gemini", "nvidia", "groq", "openrouter"]
+
+
+def test_sql_sanitizer_strips_fences_and_intercepts_describe_show():
+    from agent.llm_router import sanitize_sql_text, _validated_sql_output
+
+    fenced_sql = "```sql\n-- sample comment\nSELECT COUNT(*) FROM orders;\n```"
+    cleaned, is_introspect = sanitize_sql_text(fenced_sql)
+    assert cleaned == "SELECT COUNT(*) FROM orders"
+    assert is_introspect is False
+
+    desc_sql, is_desc = sanitize_sql_text("```sql\nDESCRIBE orders;\n```")
+    assert desc_sql == "DESCRIBE orders"
+    assert is_desc is True
+
+    out = _validated_sql_output({"sql": "SHOW TABLES;"}, "test-model")
+    sql, _model = out
+    assert sql is None
+    assert out.metadata["intercepted_schema_query"] == "SHOW TABLES"

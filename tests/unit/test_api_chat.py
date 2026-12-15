@@ -178,14 +178,14 @@ def test_chat_escalates_sql_and_answer_across_providers_on_errors_and_verificati
     sql_calls: list[tuple[str, str | None]] = []
     answer_calls: list[tuple[str, str]] = []
 
+    async def fake_groq_sql(_question, _context, _settings, *, model, repair_error=None, **_kwargs):
+        sql_calls.append(("groq", repair_error))
+        # Both initial and self-repair return invalid column name to force escalation to Gemini SQL tier.
+        return router._SQLGenerationOutput("SELECT missing_col FROM active_dataset", model, {})
+
     async def fake_gemini_sql(_question, _context_json, candidate, *, repair_error=None, **_kwargs):
         sql_calls.append((candidate.provider, repair_error))
-        # Both initial and self-repair return invalid column name to force escalation to Groq.
-        return router._SQLGenerationOutput("SELECT missing_col FROM active_dataset", candidate.model, {})
-
-    async def fake_groq_sql(_question, _context_json, _settings, *, model, repair_error=None, **_kwargs):
-        sql_calls.append(("groq", repair_error))
-        return router._SQLGenerationOutput("SELECT COUNT(*) AS order_count FROM active_dataset", model, {})
+        return router._SQLGenerationOutput("SELECT COUNT(*) AS order_count FROM active_dataset", candidate.model, {})
 
     async def fake_gemini_answer(_question, _context_json, candidate, **_kwargs):
         answer_calls.append((candidate.provider, candidate.model))
@@ -222,10 +222,10 @@ def test_chat_escalates_sql_and_answer_across_providers_on_errors_and_verificati
 
     assert response.status_code == 200, response.text
     body = response.json()
-    # SQL: Gemini initial -> Gemini 1 self-repair -> escalated to Groq
-    assert sql_calls[0] == ("gemini", None)
-    assert sql_calls[1][0] == "gemini" and sql_calls[1][1] is not None
-    assert sql_calls[2] == ("groq", None)
+    # SQL Tier: Groq initial -> Groq 1 self-repair -> escalated to Gemini
+    assert sql_calls[0] == ("groq", None)
+    assert sql_calls[1][0] == "groq" and sql_calls[1][1] is not None
+    assert sql_calls[2] == ("gemini", None)
     # Answer: Gemini initial -> Gemini 1 self-repair -> Groq 503 -> OpenAI succeeds
     assert answer_calls == [
         ("gemini", "gemini-2.5-flash"),
@@ -458,3 +458,127 @@ def test_statistical_driver_question_does_not_fallback_to_unrelated_rollup():
         "feature_importance_summary", "hypothesis_summary", "correlation_summary", "statistical_unavailable"
     }
     assert not (plan and plan.get("intent") == "top_n" and plan.get("dimension") == "order_status")
+
+
+def test_chat_accepts_short_greeting_hi_without_running_duckdb_and_returns_3_suggestions(
+    chat_run: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import agent.chat_context as chat_ctx
+
+    run_dir = tmp_path / chat_run
+    (run_dir / "insights.csv").write_text(
+        "id,category,title,finding,so_what,evidence,confidence\n"
+        "INS-01,Overview,Revenue totals 70.00,Revenue sums to 70 across 2 orders,Baseline,KPI,High\n"
+        "INS-02,Segment,Card dominates payments,Card share is 63.6%,Focus checkout,Seg,High\n"
+        "INS-03,Trend,Peak month velocity,Strongest month,Plan promo,Trend,High\n",
+        encoding="utf-8",
+    )
+    (run_dir / "metrics_registry.json").write_text(
+        json.dumps({
+            "canonical_revenue": {"label": "Net Revenue", "value": 70.0, "currency_code": "BRL", "currency_symbol": "R$"},
+            "canonical_orders": {"value": 2},
+            "country_shares": {"dimension": "payment_type", "values": []},
+        }),
+        encoding="utf-8",
+    )
+
+    def fail_if_duckdb_called(*_args, **_kwargs):
+        raise AssertionError("DuckDB SQL must not execute on GREETING_OR_HELP ('hi')")
+
+    async def fast_greeting(question, _ctx, _settings, **_kwargs):
+        return {
+            "answer": "Hello! Your BRL dataset covers 2 records [E1]. Pick a question to explore!",
+            "provider": "groq",
+            "model": "llama-3.3-70b-versatile",
+        }
+
+    monkeypatch.setattr(chat_ctx, "execute_read_only_analytical_query", fail_if_duckdb_called)
+    monkeypatch.setattr(api, "route_dataset_chat", fast_greeting)
+    api.CHAT_RESPONSE_CACHE.clear()
+
+    client = TestClient(api.app)
+    resp = client.post("/api/chat", json={"run_id": chat_run, "question": "hi"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["intent"] == "GREETING_OR_HELP"
+    assert len(body["suggested_questions"]) == 3
+    assert "BRL" in body["answer"]
+
+
+def test_chat_sse_streaming_emits_stages_tokens_and_done(
+    chat_run: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def mock_answer(_question, _ctx, _settings, **_kwargs):
+        return {
+            "answer": "Total payment value across 2 rows is 70.00 [E1].",
+            "provider": "gemini",
+            "model": "gemini-2.5-flash",
+        }
+
+    monkeypatch.setattr(api, "route_dataset_chat", mock_answer)
+    api.CHAT_RESPONSE_CACHE.clear()
+    client = TestClient(api.app)
+    with client.stream(
+        "POST",
+        "/api/chat",
+        json={"run_id": chat_run, "question": "Total payment value?", "stream": True},
+        headers={"Accept": "text/event-stream"},
+    ) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        raw = "".join(resp.iter_text())
+    assert "event: stage" in raw
+    assert "event: token" in raw
+    assert "event: done" in raw
+    assert "70.00" in raw
+
+
+def test_currency_lock_rejects_usd_hallucination_on_brl_and_accepts_duckdb_plus_registry():
+    from agent.llm import unverified_numeric_claims, verify_numeric_claims
+
+    facts = {
+        "currency": {"code": "BRL", "symbol": "R$"},
+        "metrics_registry": {
+            "canonical_revenue": {"label": "Net Revenue", "value": 13494400.74, "currency_code": "BRL", "currency_symbol": "R$"},
+        },
+        "query_result": {"rows": [{"state_total": 5163867.22, "customer_state": "SP"}]},
+        "_verified_numeric_values": ["13494400.74", "5163867.22"],
+    }
+    assert verify_numeric_claims("Top state SP generated R$ 5,163,867.22 of R$ 13,494,400.74.", facts) is True
+    assert verify_numeric_claims("Top state SP generated $5,163,867.22 USD.", facts) is False
+    rejected = unverified_numeric_claims("Total was $10,038,614.14.", facts)
+    assert rejected
+
+
+def test_chat_intercepts_describe_show_without_failing_provider(
+    chat_run: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("GROQ_API_KEY", "groq-key")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(_env_file=None, llm_provider="disabled"))
+
+    async def describe_sql(_q, _ctx, _s, *, model, **_kwargs):
+        return router._validated_sql_output({"sql": "```sql\nDESCRIBE active_dataset;\n```"}, model)
+
+    async def synth(_question, context_json, _s, model=None, **_kwargs):
+        ctx = json.loads(context_json)
+        live = next(item for item in ctx["question_evidence"] if item["label"] == "Live DuckDB analytical query result")
+        cols = [row["column_name"] for row in live["facts"]["rows"]]
+        assert "order_id" in cols and "payment_value" in cols
+        return f"The dataset contains columns {', '.join(cols)} [{live['id']}].", model or "llama-3.3-70b-versatile"
+
+    monkeypatch.setattr(router, "_groq_sql", describe_sql)
+    monkeypatch.setattr(router, "_groq_answer", synth)
+    monkeypatch.setattr(router, "_ollama_candidate_available", lambda _s: __import__("asyncio").sleep(0, result=False))
+    api.CHAT_RESPONSE_CACHE.clear()
+
+    client = TestClient(api.app)
+    resp = client.post("/api/chat", json={"run_id": chat_run, "question": "What columns exist by breakdown of active_dataset?"})
+    assert resp.status_code == 200, resp.text
+    assert "payment_value" in resp.json()["answer"]

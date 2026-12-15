@@ -46,7 +46,7 @@ def test_dirty_multitable_run_joins_without_fanout_and_audits_quarantine(tmp_pat
 
     # The analyst-facing PDFs should carry actual chart image objects, not only
     # text describing figures that the reviewer cannot see.
-    for report_name in ("executive_summary.pdf", "cleaning_audit.pdf", "quality_report.pdf", "profile.pdf", "eda.pdf"):
+    for report_name in ("quality_report.pdf", "executive_insight_report.pdf"):
         report_bytes = (run_dir / report_name).read_bytes()
         assert b"/Subtype /Image" in report_bytes, f"{report_name} did not embed any chart images"
 

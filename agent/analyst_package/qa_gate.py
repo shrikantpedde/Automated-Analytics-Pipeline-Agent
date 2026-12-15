@@ -1,4 +1,5 @@
 """Automated pre-delivery quality assurance gate for DataPilot AI."""
+import io
 import json
 import posixpath
 import re
@@ -330,7 +331,7 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
         )
     except Exception as exc:
         issues.append(f"{pptx.name}: required presentation missing or unreadable ({type(exc).__name__}).")
-    for filename in ("executive_insight_report.pdf", "business_report.pdf", "executive_summary.pdf"):
+    for filename in ("executive_insight_report.pdf",):
         path = run_dir / filename
         try:
             try:
@@ -339,8 +340,7 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                 from PyPDF2 import PdfReader
             reader = PdfReader(str(path))
             content = "\n".join(page.extract_text() or "" for page in reader.pages)
-            if filename != "executive_summary.pdf" or "Canonical metrics registry" in content:
-                text_sources[filename] = content
+            text_sources[filename] = content
         except Exception as exc:
             issues.append(f"{filename}: required PDF missing or unreadable ({type(exc).__name__}).")
     html_path = run_dir / "interactive_dashboard.html"
@@ -450,10 +450,15 @@ def _check_text_registry_facts(name: str, content: str, registry: dict[str, Any]
     if countries:
         top = countries[0]
         expected_pct = top.get("share_pct")
+        geo_lbl = str(country.get("geo_label") or str(country.get("dimension") or "Geographic Segment").replace("_", " ").title())
+        share_label = str(
+            country.get("share_label")
+            or ("Country Share" if str(country.get("geo_level") or "") == "country" else f"{geo_lbl} Share")
+        )
         if expected_pct is not None and not _text_has_number_near(
-            content, f"Canonical country share: {top.get('label')}", expected_pct
+            content, f"{share_label}: {top.get('label')}", expected_pct
         ):
-            issues.append(f"{name}: canonical country share for {top.get('label')} is missing or disagrees with metrics_registry.json.")
+            issues.append(f"{name}: {share_label.lower()} for {top.get('label')} is missing or disagrees with metrics_registry.json.")
     latest = (registry.get("periods") or {}).get("latest_period") or {}
     if latest:
         period_label = str(latest.get("label") or latest.get("period") or "")
@@ -474,7 +479,7 @@ def validate_executive_summary_registry(run_dir: Path, registry: dict[str, Any])
     """Validate the pipeline-owned Executive Summary after the canonical section is appended."""
     issues: list[str] = []
     canonical = registry.get("canonical_revenue") or {}
-    for filename in ("executive_summary.md", "executive_summary.pdf"):
+    for filename in ("executive_summary.md",):
         path = Path(run_dir) / filename
         try:
             if filename.endswith(".md"):
@@ -702,39 +707,42 @@ def _check_formula_integrity(run_dir: Path) -> list[str]:
                         sheet_paths.append((sheet.attrib.get("name", member), member))
 
                 for sheet_name, member in sheet_paths:
-                    with workbook_zip.open(member) as stream:
-                        elements = ET.iterparse(stream, events=("start", "end"))
-                        stack: list[ET.Element] = []
-                        for event, element in elements:
-                            if event == "start":
-                                stack.append(element)
-                                continue
-                            if element.tag == f"{spreadsheet_ns}c":
-                                formula = element.find(f"{spreadsheet_ns}f")
-                                cached_value = element.find(f"{spreadsheet_ns}v")
-                                if formula is not None:
-                                    formula_text = formula.text or ""
-                                    # Excel string literals can contain error-looking text without being errors.
-                                    formula_text = re.sub(r'"(?:[^"]|"")*"', '""', formula_text)
-                                    invalid_formula = error_token.search(formula_text)
-                                    cached_error = (
-                                        element.attrib.get("t") == "e"
-                                        and cached_value is not None
-                                        and error_token.search(cached_value.text or "")
+                    raw_xml = workbook_zip.read(member)
+                    # Skip sheets with neither formula tags (<f) nor cached error cells (t="e") — e.g. 10k-row data tabs.
+                    if b"<f" not in raw_xml and b't="e"' not in raw_xml:
+                        continue
+                    elements = ET.iterparse(io.BytesIO(raw_xml), events=("start", "end"))
+                    stack: list[ET.Element] = []
+                    for event, element in elements:
+                        if event == "start":
+                            stack.append(element)
+                            continue
+                        if element.tag == f"{spreadsheet_ns}c":
+                            formula = element.find(f"{spreadsheet_ns}f")
+                            cached_value = element.find(f"{spreadsheet_ns}v")
+                            if formula is not None:
+                                formula_text = formula.text or ""
+                                # Excel string literals can contain error-looking text without being errors.
+                                formula_text = re.sub(r'"(?:[^"]|"")*"', '""', formula_text)
+                                invalid_formula = error_token.search(formula_text)
+                                cached_error = (
+                                    element.attrib.get("t") == "e"
+                                    and cached_value is not None
+                                    and error_token.search(cached_value.text or "")
+                                )
+                                if invalid_formula or cached_error:
+                                    token = (invalid_formula.group(0) if invalid_formula else cached_value.text)
+                                    issues.append(
+                                        f"{excel_file.name}/{sheet_name}/{element.attrib.get('r', '?')}: "
+                                        f"Formula error '{token}'"
                                     )
-                                    if invalid_formula or cached_error:
-                                        token = (invalid_formula.group(0) if invalid_formula else cached_value.text)
-                                        issues.append(
-                                            f"{excel_file.name}/{sheet_name}/{element.attrib.get('r', '?')}: "
-                                            f"Formula error '{token}'"
-                                        )
-                                element.clear()
-                            elif element.tag == f"{spreadsheet_ns}row":
-                                element.clear()
-                            if stack:
-                                if len(stack) > 1 and element.tag == f"{spreadsheet_ns}row":
-                                    stack[-2].remove(element)
-                                stack.pop()
+                            element.clear()
+                        elif element.tag == f"{spreadsheet_ns}row":
+                            element.clear()
+                        if stack:
+                            if len(stack) > 1 and element.tag == f"{spreadsheet_ns}row":
+                                stack[-2].remove(element)
+                            stack.pop()
         except (OSError, KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
             issues.append(f"Error checking {excel_file.name}: {exc}")
 
