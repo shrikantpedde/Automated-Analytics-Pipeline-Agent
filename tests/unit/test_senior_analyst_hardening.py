@@ -887,10 +887,11 @@ def test_api_rejects_unverified_numeric_llm_answer(tmp_path: Path, monkeypatch: 
     response = TestClient(api.app).post(
         "/api/chat", json={"run_id": run_id, "question": "What is revenue?"}
     )
-    assert response.status_code == 200
+    assert response.status_code == 502
     body = response.json()
     assert "999999" not in body["answer"]
-    assert body["provider"] != "test-llm"
+    assert body["answer"] == ""
+    assert body["error"]["code"] == "numeric_verification_failed"
 
 
 def test_numeric_claim_verifier_allows_only_display_precision_rounding():

@@ -35,6 +35,7 @@ def _isolated_provider_cooldowns(monkeypatch):
     for variable in (
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODELS",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
         "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "FREELLMAPI_MODELS", "FREELLMAPI_MODEL",
         "FREELLMAPI_BASE_URL", "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
@@ -196,19 +197,20 @@ def test_ask_ai_uses_configured_provider_models_and_fast_budgets(monkeypatch):
         {"OPENROUTER_MODEL": "router-specific-model", "LLM_MODEL": "global-model-must-not-win"},
     )[0] == "router-specific-model"
 
-    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 60.0
+    assert router.MAX_ASK_AI_ANSWER_ROUTING_SECONDS == 120.0
     assert router._provider_attempt_timeout_seconds(
         Settings(llm_timeout_seconds=12),
         max_timeout_seconds=router.MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
         ask_ai=True,
-    ) == 20.0
-    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 60.0
-    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 25.0
+    ) == 45.0
+    assert router.MAX_ASK_AI_SQL_ROUTING_SECONDS == 120.0
+    assert router.MAX_ASK_AI_SQL_ATTEMPT_TIMEOUT_SECONDS == 45.0
     assert router._provider_attempt_timeout_seconds(
         Settings(_env_file=None, llm_timeout_seconds=90),
         max_timeout_seconds=router.MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
         ask_ai=True,
-    ) == 25.0
+    ) == 45.0
+    assert router._provider_http_timeout(Settings(_env_file=None, llm_timeout_seconds=12), ask_ai=True).read == 45.0
 
 
 def test_openrouter_free_model_precedes_legacy_configured_pool():
@@ -333,8 +335,8 @@ def test_ask_ai_sql_uses_dedicated_provider_order_and_fast_waterfall(monkeypatch
         asyncio.run(generate_readonly_sql("Count rows", "{}", settings, ask_ai=True))
 
     assert attempted == ["openrouter", "groq", "cloudflare", "nvidia", "gemini", "ollama"]
-    assert deadlines == [160.0] * 6
-    assert timeouts == [25.0] * 6
+    assert deadlines == [220.0] * 6
+    assert timeouts == [45.0] * 6
 
 
 @pytest.mark.parametrize("model", ["auto:fastest", "auto:most-reliable", "auto:balanced"])
@@ -542,7 +544,7 @@ def test_ask_ai_default_order_prioritizes_configured_live_providers():
     settings = Settings(_env_file=None, llm_provider="groq")
     order = router._provider_order(settings, {}, ask_ai=True)
 
-    assert order[:5] == ["freellmapi", "gemini", "nvidia", "groq", "openrouter"]
+    assert order[:5] == ["gemini", "groq", "openai", "anthropic", "openrouter"]
 
 
 def test_offline_ollama_candidate_probe_skips_quietly(monkeypatch, caplog):
@@ -658,7 +660,8 @@ def test_provider_cooldown_logs_sanitized_status_and_failure_reason(monkeypatch,
     )
 
     with caplog.at_level("WARNING", logger="agent.llm_router"):
-        asyncio.run(route_dataset_chat("Question?", "{}", settings, allow_ollama=False))
+        with pytest.raises(ChatProviderError):
+            asyncio.run(route_dataset_chat("Question?", "{}", settings, allow_ollama=False))
 
     assert "status_code=429" in caplog.text
     assert "failure_reason=rate_limit_or_quota" in caplog.text
@@ -1398,3 +1401,82 @@ def test_deterministic_local_answer_covers_all_five_olist_questions():
 
     rev_ans = deterministic_local_answer("Compare average review scores for on-time vs late deliveries", evidence_payload)
     assert rev_ans and "4.29" in rev_ans and "2.57" in rev_ans
+
+
+def test_ask_ai_dynamic_priority_queue_starts_with_gemini_and_includes_anthropic(monkeypatch):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anth-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    monkeypatch.setenv("GROQ_API_KEY", "groq-key")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_MODELS", "gemini-2.5-flash")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "   ")
+
+    settings = Settings(_env_file=None, llm_provider="disabled")
+    candidates = router.provider_model_candidates(settings, discover_nvidia=False)
+    sequence = router._provider_attempt_sequence(settings, candidates, include_ollama=False, ask_ai=True)
+
+    assert [(item.provider, item.model) for item in sequence] == [
+        ("gemini", "gemini-2.5-flash"),
+        ("groq", "llama-3.3-70b-versatile"),
+        ("openai", "gpt-4o-mini"),
+        ("anthropic", "claude-3-5-sonnet-latest"),
+    ]
+
+
+def test_route_dataset_chat_escalates_from_gemini_to_anthropic_without_deterministic_fallback(monkeypatch):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_MODELS", "gemini-2.5-flash")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anth-key")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "claude-3-5-sonnet")
+
+    settings = Settings(_env_file=None, llm_provider="disabled")
+    attempted: list[tuple[str, str]] = []
+
+    async def failing_gemini(_question, _context, candidate, **_kwargs):
+        attempted.append((candidate.provider, candidate.model))
+        raise _http_error(429)
+
+    async def ok_anthropic(_question, _context, candidate, **_kwargs):
+        attempted.append((candidate.provider, candidate.model))
+        return "Verified total is 42 [E1].", candidate.model
+
+    monkeypatch.setattr(router, "_gemini_answer", failing_gemini)
+    monkeypatch.setattr(router, "_anthropic_answer", ok_anthropic)
+
+    result = asyncio.run(route_dataset_chat("What is total?", "{}", settings, allow_ollama=False))
+
+    assert attempted == [("gemini", "gemini-2.5-flash"), ("anthropic", "claude-3-5-sonnet")]
+    assert result["provider"] == "anthropic"
+    assert result["model"] == "claude-3-5-sonnet"
+    assert result["active_provider_model"] == "anthropic:claude-3-5-sonnet"
+
+
+def test_route_dataset_chat_raises_instead_of_canned_fallback_when_all_configured_keys_fail(monkeypatch):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setenv("GROQ_API_KEY", "groq-key")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    settings = Settings(_env_file=None, llm_provider="disabled")
+
+    async def fail_gemini(*_args, **_kwargs):
+        raise TimeoutError("Gemini timed out")
+
+    async def fail_groq(*_args, **_kwargs):
+        raise _http_error(503)
+
+    monkeypatch.setattr(router, "_gemini_answer", fail_gemini)
+    monkeypatch.setattr(router, "_groq_answer", fail_groq)
+    monkeypatch.setattr(router, "deterministic_local_answer", lambda *_args: pytest.fail("Must not fall back to canned local text"))
+
+    with pytest.raises(ChatProviderError) as exc_info:
+        asyncio.run(route_dataset_chat("What is total?", "{}", settings, allow_ollama=False))
+
+    assert [a["provider"] for a in exc_info.value.attempts] == ["gemini", "gemini", "groq"]

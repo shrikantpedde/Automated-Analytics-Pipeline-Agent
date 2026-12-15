@@ -34,7 +34,8 @@ def isolate_provider_configuration(monkeypatch: pytest.MonkeyPatch):
         "GROQ_MODELS", "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1",
         "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3", "OPENROUTER_MODELS",
         "OPENAI_API_KEYS", "OPENAI_API_KEY", "OPENAI_API_KEY_1", "OPENAI_API_KEY_2",
-        "OPENAI_API_KEY_3", "OPENAI_MODELS", "NVIDIA_API_KEYS", "NVIDIA_API_KEY",
+        "OPENAI_API_KEY_3", "OPENAI_MODELS", "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY",
+        "ANTHROPIC_MODEL", "ANTHROPIC_MODELS", "NVIDIA_API_KEYS", "NVIDIA_API_KEY",
         "NVIDIA_API_KEY_1", "NVIDIA_API_KEY_2", "NVIDIA_API_KEY_3", "CLOUDFLARE_API_KEYS",
         "CLOUDFLARE_API_KEY", "CLOUDFLARE_API_KEY_1", "CLOUDFLARE_API_KEY_2",
         "CLOUDFLARE_API_KEY_3", "CLOUDFLARE_ACCOUNT_ID", "FREELLMAPI_API_KEYS",
@@ -340,3 +341,49 @@ def test_pipeline_direct_answer_uses_plural_keys_when_provider_is_disabled(monke
 
     assert result["provider"] == "gemini"
     assert result["model"] == "gemini-primary"
+
+
+def test_answer_dataset_question_escalates_across_providers_after_numeric_verification_retry(monkeypatch: pytest.MonkeyPatch):
+    import agent.llm as llm
+
+    settings = Settings(
+        _env_file=None,
+        llm_provider="disabled",
+        gemini_api_key="gemini-key",
+        gemini_models="gemini-2.5-flash",
+        openai_api_key="openai-key",
+        openai_models="gpt-4o-mini",
+    )
+    calls: list[tuple[str, str]] = []
+
+    class StubClient:
+        def __init__(self, candidate_settings):
+            self.name = candidate_settings.llm_provider
+
+    monkeypatch.setattr(llm, "_provider", StubClient)
+
+    def fake_generate(client, _system, user_prompt, model):
+        calls.append((client.name, model))
+        if client.name == "gemini":
+            # Both initial attempt and 1 self-repair retry hallucinate 9999.
+            return json.dumps({"answer": "There are 9999 rows [E1].", "citations": ["E1"]})
+        assert "There are 2 rows" in user_prompt or '"row_count": 2' in user_prompt
+        return json.dumps({"answer": "There are 2 rows [E1].", "citations": ["E1"]})
+
+    monkeypatch.setattr(llm, "_generate_ask_answer", fake_generate)
+
+    result = llm.answer_dataset_question(
+        "How many rows?",
+        {"evidence": [{"id": "E1", "facts": {"row_count": 2}}]},
+        settings,
+    )
+
+    assert calls == [
+        ("gemini", "gemini-2.5-flash"),
+        ("gemini", "gemini-2.5-flash"),
+        ("openai", "gpt-4o-mini"),
+    ]
+    assert result["provider"] == "openai"
+    assert result["model"] == "gpt-4o-mini"
+    assert result["active_provider_model"] == "openai:gpt-4o-mini"
+    assert result["answer"] == "There are 2 rows [E1]."

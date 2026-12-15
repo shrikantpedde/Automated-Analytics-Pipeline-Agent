@@ -26,6 +26,7 @@ def _isolated_provider_cooldowns(monkeypatch):
     for variable in (
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODELS",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
         "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "FREELLMAPI_MODELS", "FREELLMAPI_MODEL",
         "FREELLMAPI_BASE_URL", "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
@@ -242,6 +243,7 @@ def test_ask_api_explains_missing_llm_configuration(tmp_path: Path, monkeypatch)
     for variable in (
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODELS",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
         "CLOUDFLARE_ACCOUNT_ID",
     ):
@@ -1209,9 +1211,10 @@ def test_api_chat_verifies_active_context_and_live_query_currency_evidence(tmp_p
 
     api.CHAT_RESPONSE_CACHE.clear()
     rejected = client.post("/api/chat", json={"run_id": run_id, "question": "Check revenue with an extra value"})
-    assert rejected.status_code == 200
+    assert rejected.status_code == 502
     rejected_payload = rejected.json()
-    assert rejected_payload["provider"] != "groq"
+    assert rejected_payload["error"]["code"] == "numeric_verification_failed"
+    assert rejected_payload["answer"] == ""
     assert "999.99" not in rejected_payload["answer"]
 
     api.CHAT_RESPONSE_CACHE.clear()
@@ -1440,9 +1443,10 @@ def test_api_chat_harvests_all_non_currency_context_and_live_sql_numbers(tmp_pat
         "run_id": run_id,
         "question": "Show customer counts and average senior citizen ratios by contract, with a fabricated answer.",
     })
-    assert fabricated_response.status_code == 200
+    assert fabricated_response.status_code == 502
     fabricated_payload = fabricated_response.json()
-    assert fabricated_payload["provider"] != "groq"
+    assert fabricated_payload["error"]["code"] == "numeric_verification_failed"
+    assert fabricated_payload["answer"] == ""
     assert "9,999" not in fabricated_payload["answer"]
     assert "42.5%" not in fabricated_payload["answer"]
     assert "£" not in fabricated_payload["answer"]

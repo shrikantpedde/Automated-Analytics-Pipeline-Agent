@@ -43,6 +43,7 @@ def chat_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     for variable in (
         "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
         "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODELS",
         "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
         "CLOUDFLARE_ACCOUNT_ID", "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY",
         "FREELLMAPI_MODELS", "FREELLMAPI_MODEL", "FREELLMAPI_BASE_URL",
@@ -128,7 +129,7 @@ def test_chat_response_cache_uses_normalized_question(chat_run: str, monkeypatch
     assert calls == 1
 
 
-def test_chat_uses_verified_local_metrics_when_external_providers_fail(chat_run: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_chat_refuses_silent_fallback_when_configured_providers_fail(chat_run: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     import agent.llm_router as router
 
     run_dir = tmp_path / chat_run
@@ -149,13 +150,93 @@ def test_chat_uses_verified_local_metrics_when_external_providers_fail(chat_run:
         "question": "What is the customer lifetime value?",
     })
 
-    assert response.status_code == 200
+    assert response.status_code == 502
     body = response.json()
-    assert body["provider"] == "local-deterministic"
-    assert body["answer"].startswith("Customer lifetime value is 9.50 [")
-    assert body["citations"]
-    assert body["answer"].rstrip().endswith(f"[{body['citations'][0]}].")
-    assert body["error"] is None
+    assert body["answer"] == ""
+    assert body["error"]["code"] == "llm_provider_error"
+
+
+def test_chat_escalates_sql_and_answer_across_providers_on_errors_and_verification_failures(
+    chat_run: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import agent.llm_router as router
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_MODELS", "gemini-2.5-flash")
+    monkeypatch.setenv("GROQ_API_KEY", "groq-key")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(
+        api,
+        "load_settings",
+        lambda *_args, **_kwargs: Settings(_env_file=None, llm_provider="disabled"),
+    )
+
+    sql_calls: list[tuple[str, str | None]] = []
+    answer_calls: list[tuple[str, str]] = []
+
+    async def fake_gemini_sql(_question, _context_json, candidate, *, repair_error=None, **_kwargs):
+        sql_calls.append((candidate.provider, repair_error))
+        # Both initial and self-repair return invalid column name to force escalation to Groq.
+        return router._SQLGenerationOutput("SELECT missing_col FROM active_dataset", candidate.model, {})
+
+    async def fake_groq_sql(_question, _context_json, _settings, *, model, repair_error=None, **_kwargs):
+        sql_calls.append(("groq", repair_error))
+        return router._SQLGenerationOutput("SELECT COUNT(*) AS order_count FROM active_dataset", model, {})
+
+    async def fake_gemini_answer(_question, _context_json, candidate, **_kwargs):
+        answer_calls.append((candidate.provider, candidate.model))
+        # Fail numeric verification on both initial attempt and 1 self-repair retry.
+        return "There are 999999 orders in the dataset [E1].", candidate.model
+
+    async def fake_groq_answer(_question, _context_json, _settings, model=None, **_kwargs):
+        answer_calls.append(("groq", str(model)))
+        raise RuntimeError("Groq 503 overloaded")
+
+    async def fake_openai_answer(provider, _question, context_json, candidate, **_kwargs):
+        answer_calls.append((provider, candidate.model))
+        ctx = json.loads(context_json)
+        live = next(
+            item for item in ctx["question_evidence"]
+            if item["label"] == "Live DuckDB analytical query result"
+        )
+        assert live["facts"]["rows"] == [{"order_count": 2}]
+        return f"There are 2 orders in the dataset [{live['id']}].", candidate.model
+
+    monkeypatch.setattr(router, "_gemini_sql", fake_gemini_sql)
+    monkeypatch.setattr(router, "_groq_sql", fake_groq_sql)
+    monkeypatch.setattr(router, "_gemini_answer", fake_gemini_answer)
+    monkeypatch.setattr(router, "_groq_answer", fake_groq_answer)
+    monkeypatch.setattr(router, "_openai_compatible_answer", fake_openai_answer)
+    monkeypatch.setattr(router, "_ollama_candidate_available", lambda _settings: __import__("asyncio").sleep(0, result=False))
+
+    api.CHAT_RESPONSE_CACHE.clear()
+    client = TestClient(api.app)
+    response = client.post("/api/chat", json={
+        "run_id": chat_run,
+        "question": "How many orders are recorded in the dataset?",
+    })
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # SQL: Gemini initial -> Gemini 1 self-repair -> escalated to Groq
+    assert sql_calls[0] == ("gemini", None)
+    assert sql_calls[1][0] == "gemini" and sql_calls[1][1] is not None
+    assert sql_calls[2] == ("groq", None)
+    # Answer: Gemini initial -> Gemini 1 self-repair -> Groq 503 -> OpenAI succeeds
+    assert answer_calls == [
+        ("gemini", "gemini-2.5-flash"),
+        ("gemini", "gemini-2.5-flash"),
+        ("groq", "llama-3.3-70b-versatile"),
+        ("openai", "gpt-4o-mini"),
+    ]
+    assert body["provider"] == "openai"
+    assert body["model"] == "gpt-4o-mini"
+    assert body["active_provider_model"] == "openai:gpt-4o-mini"
+    assert "2 orders" in body["answer"]
 
 
 def test_cached_question_evidence_avoids_repeating_duckdb_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

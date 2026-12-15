@@ -1880,10 +1880,8 @@ def _ask_repairable_duckdb_error(exc: Exception) -> bool:
 
 
 def _ask_llm_sql_configured(settings: Settings) -> bool:
-    """Require an enabled provider and a configured credential before Text-to-SQL calls."""
+    """Require an enabled provider or configured API credential before Text-to-SQL calls."""
     provider = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
-    if provider == "disabled":
-        return False
     if provider in {"ollama", "lmstudio"}:
         return True
     if provider == "openai-compatible":
@@ -2848,8 +2846,23 @@ def _ask_live_query(
         except TypeError as exc:
             if "unexpected keyword argument" not in str(exc):
                 raise
-            stripped = {k: v for k, v in filtered_kwargs.items() if k not in {"ask_ai", "routing_deadline"}}
+            stripped = {
+                k: v for k, v in filtered_kwargs.items()
+                if k not in {"ask_ai", "routing_deadline", "preferred_provider", "excluded_providers"}
+            }
             return asyncio.run(generate_readonly_sql(question, query_context or {}, settings, **stripped))
+
+    def _apply_generated_plan_metadata(payload: dict[str, Any], base_plan: dict[str, Any] | None) -> dict[str, Any]:
+        merged = dict(base_plan or {})
+        if payload.get("unit_hints"):
+            merged["unit_hints"] = payload["unit_hints"]
+        if payload.get("source_columns"):
+            merged["source_columns"] = payload["source_columns"]
+        if payload.get("summary"):
+            merged["answer_summary"] = payload["summary"]
+        if payload.get("primary_metric_column"):
+            merged["primary_metric_column"] = payload["primary_metric_column"]
+        return merged
 
     try:
         if not requires_sql:
@@ -2872,102 +2885,123 @@ def _ask_live_query(
         query_context = _ask_query_context(
             run_id, question, compact_context, evidence, canonical_metrics, metrics_registry,
         )
-        from agent.llm_router import MAX_ASK_AI_SQL_ROUTING_SECONDS
+        from agent.llm_router import MAX_ASK_AI_SQL_ROUTING_SECONDS, _ask_ai_routing_budget_seconds
 
         routing_deadline = routing_deadline or (
-            time.monotonic() + float(getattr(settings, "ask_ai_total_budget_seconds", MAX_ASK_AI_SQL_ROUTING_SECONDS))
+            time.monotonic() + _ask_ai_routing_budget_seconds(settings, MAX_ASK_AI_SQL_ROUTING_SECONDS)
         )
-        generated = _call_generate_readonly_sql(
-            ask_ai=True,
-            routing_deadline=routing_deadline,
-        )
-        if not isinstance(generated, dict):
-            generated = {}
-        sql = generated.get("sql")
-        active_plan = dict(planned or {})
-        if generated.get("unit_hints"):
-            active_plan["unit_hints"] = generated["unit_hints"]
-        if generated.get("source_columns"):
-            active_plan["source_columns"] = generated["source_columns"]
-        if generated.get("summary"):
-            active_plan["answer_summary"] = generated["summary"]
-        if generated.get("primary_metric_column"):
-            active_plan["primary_metric_column"] = generated["primary_metric_column"]
+        sql_sig_params = inspect.signature(generate_readonly_sql).parameters
+        supports_sql_escalation = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sql_sig_params.values()
+        ) or "excluded_providers" in sql_sig_params
+        exhausted_sql_providers: set[str] = set()
+
+        while time.monotonic() < routing_deadline:
+            try:
+                generated = _call_generate_readonly_sql(
+                    ask_ai=True,
+                    routing_deadline=routing_deadline,
+                    **(
+                        {"excluded_providers": set(exhausted_sql_providers)}
+                        if supports_sql_escalation and exhausted_sql_providers else {}
+                    ),
+                )
+            except ChatProviderError as exc:
+                rate_limited = rate_limited or ("429" in str(exc) or "rate" in str(exc).casefold())
+                logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, " ".join(str(exc).split())[:500])
+                break
+            if not isinstance(generated, dict):
+                generated = {}
+            sql = generated.get("sql")
+            used_provider = str(generated.get("provider") or "").strip().casefold()
+            diag = generated.get("routing_diagnostics") if isinstance(generated.get("routing_diagnostics"), dict) else {}
+            for tried in diag.get("attempted_providers", []):
+                if tried and str(tried).casefold() != used_provider:
+                    exhausted_sql_providers.add(str(tried).casefold())
+            active_plan = _apply_generated_plan_metadata(generated, planned)
+            if not sql:
+                if (
+                    supports_sql_escalation
+                    and used_provider
+                    and used_provider not in {"unconfigured", "mocked"}
+                    and used_provider not in exhausted_sql_providers
+                    and time.monotonic() < routing_deadline
+                ):
+                    exhausted_sql_providers.add(used_provider)
+                    continue
+                break
+            try:
+                result = _run_validated(sql)
+                _retain_result_primary(result, active_plan)
+                return {
+                    "status": "ok",
+                    "plan": active_plan,
+                    "canonical_metrics": canonical_metrics,
+                    "rate_limited": rate_limited,
+                    **result,
+                }
+            except Exception as first_error:
+                if isinstance(first_error, TimeoutError):
+                    return {"status": "resource_limited", "message": str(first_error), "rate_limited": rate_limited}
+                repairable = _ask_repairable_duckdb_error(first_error) or isinstance(first_error, ValueError)
+                if repairable and time.monotonic() < routing_deadline:
+                    try:
+                        if query_context is None:
+                            canonical_metrics = _ask_full_population_metrics(
+                                dataset_path,
+                                query_schema,
+                                metrics_registry,
+                            )
+                            query_context = _ask_query_context(
+                                run_id, question, compact_context, evidence, canonical_metrics, metrics_registry,
+                            )
+                        repaired = _call_generate_readonly_sql(
+                            repair_error=str(first_error),
+                            previous_sql=str(sql),
+                            ask_ai=True,
+                            routing_deadline=routing_deadline,
+                            **(
+                                {"preferred_provider": used_provider}
+                                if used_provider and used_provider not in {"unconfigured", "mocked"} else {}
+                            ),
+                        )
+                        repaired_sql = repaired.get("sql") if isinstance(repaired, dict) else None
+                        if repaired_sql:
+                            active_plan = _apply_generated_plan_metadata(repaired, active_plan)
+                            result = _run_validated(str(repaired_sql))
+                            _retain_result_primary(result, active_plan)
+                            return {
+                                "status": "ok",
+                                "plan": active_plan,
+                                "canonical_metrics": canonical_metrics,
+                                "rate_limited": rate_limited,
+                                **result,
+                            }
+                    except ChatProviderError as exc:
+                        rate_limited = rate_limited or ("429" in str(exc) or "rate" in str(exc).casefold())
+                    except Exception as repair_error:
+                        logger.warning("DuckDB SQL repair failed for run %s (%s): %s", run_id, used_provider or "provider", " ".join(str(repair_error).split())[:500])
+                else:
+                    logger.warning("DuckDB SQL query failed for run %s (%s): %s", run_id, used_provider or "provider", " ".join(str(first_error).split())[:500])
+
+                if (
+                    supports_sql_escalation
+                    and used_provider
+                    and used_provider not in {"unconfigured", "mocked"}
+                    and used_provider not in exhausted_sql_providers
+                    and time.monotonic() < routing_deadline
+                ):
+                    exhausted_sql_providers.add(used_provider)
+                    logger.warning(
+                        "SQL generation/validation failed on %s for run %s; escalating to next configured LLM provider.",
+                        used_provider,
+                        run_id,
+                    )
+                    continue
+                break
     except ChatProviderError as exc:
         rate_limited = "429" in str(exc) or "rate" in str(exc).casefold()
         logger.warning("Configured LLM SQL generation was unavailable for run %s: %s", run_id, " ".join(str(exc).split())[:500])
-        fallback_res = _fallback_planned_or_artifact()
-        if fallback_res is not None:
-            return fallback_res
-        return {"status": "unavailable", "rate_limited": rate_limited}
-
-    if not sql:
-        fallback_res = _fallback_planned_or_artifact()
-        if fallback_res is not None:
-            return fallback_res
-        return {"status": "unavailable", "rate_limited": rate_limited}
-
-    if sql:
-        try:
-            result = _run_validated(sql)
-            _retain_result_primary(result, active_plan)
-            return {
-                "status": "ok",
-                "plan": active_plan,
-                "canonical_metrics": canonical_metrics,
-                "rate_limited": rate_limited,
-                **result,
-            }
-        except Exception as first_error:
-            if isinstance(first_error, TimeoutError):
-                return {"status": "resource_limited", "message": str(first_error), "rate_limited": rate_limited}
-            repairable = _ask_repairable_duckdb_error(first_error) or isinstance(first_error, ValueError)
-            if isinstance(first_error, ValueError) and not repairable:
-                logger.warning("Rejected unsafe SQL for run %s (%s)", run_id, " ".join(str(first_error).split())[:500])
-            elif llm_sql_configured and not rate_limited and repairable and time.monotonic() < routing_deadline:
-                try:
-                    if query_context is None:
-                        canonical_metrics = _ask_full_population_metrics(
-                            dataset_path,
-                            query_schema,
-                            metrics_registry,
-                        )
-                        query_context = _ask_query_context(
-                            run_id, question, compact_context, evidence, canonical_metrics, metrics_registry,
-                        )
-                    repaired = _call_generate_readonly_sql(
-                        repair_error=str(first_error),
-                        previous_sql=str(sql),
-                        ask_ai=True,
-                        routing_deadline=routing_deadline,
-                    )
-                    repaired_sql = repaired.get("sql")
-                    if repaired_sql:
-                        if active_plan is None:
-                            active_plan = {}
-                        if repaired.get("unit_hints"):
-                            active_plan["unit_hints"] = repaired["unit_hints"]
-                        if repaired.get("source_columns"):
-                            active_plan["source_columns"] = repaired["source_columns"]
-                        if repaired.get("summary"):
-                            active_plan["answer_summary"] = repaired["summary"]
-                        if repaired.get("primary_metric_column"):
-                            active_plan["primary_metric_column"] = repaired["primary_metric_column"]
-                        result = _run_validated(str(repaired_sql))
-                        _retain_result_primary(result, active_plan)
-                        return {
-                            "status": "ok",
-                            "plan": active_plan,
-                            "canonical_metrics": canonical_metrics,
-                            "rate_limited": rate_limited,
-                            **result,
-                        }
-                except ChatProviderError as exc:
-                    rate_limited = rate_limited or ("429" in str(exc) or "rate" in str(exc).casefold())
-                except Exception as repair_error:
-                    logger.warning("DuckDB SQL repair failed for run %s: %s", run_id, " ".join(str(repair_error).split())[:500])
-            else:
-                logger.warning("DuckDB SQL query failed for run %s: %s", run_id, " ".join(str(first_error).split())[:500])
 
     fallback_res = _fallback_planned_or_artifact()
     if fallback_res is not None:
@@ -4927,6 +4961,19 @@ def _ask_chat_timeout_fallback(request: ChatRequest) -> dict[str, Any] | JSONRes
     except Exception:
         logger.exception("Could not prepare the stored Ask AI summary after timeout for run %s", run_dir.name)
 
+    try:
+        from agent.llm_router import configured_provider_credentials
+
+        settings = load_settings(PROJECT_ROOT / ".env")
+        if configured_provider_credentials(settings):
+            return _chat_error(
+                504,
+                "llm_timeout",
+                "Configured LLM providers timed out before producing a verified Ask AI answer.",
+            )
+    except Exception:
+        pass
+
     return _deterministic_chat_fallback(
         run_dir.name,
         filter_internal_agent_columns(evidence),
@@ -4935,7 +4982,7 @@ def _ask_chat_timeout_fallback(request: ChatRequest) -> dict[str, Any] | JSONRes
     )
 
 
-ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 75.0
+ASK_CHAT_BACKEND_TIMEOUT_SECONDS = 135.0
 
 
 def _with_ask_chat_timeout(handler: Any) -> Any:
@@ -5121,8 +5168,11 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 "label": "Observed partial-period coverage",
                 "facts": {"coverage_notes": coverage_notes},
             })
-        routing_deadline = time.monotonic() + float(
-            getattr(settings, "ask_ai_total_budget_seconds", 60.0)
+        from agent.llm_router import MAX_ASK_AI_ANSWER_ROUTING_SECONDS, _ask_ai_routing_budget_seconds
+
+        routing_deadline = time.monotonic() + _ask_ai_routing_budget_seconds(
+            settings,
+            MAX_ASK_AI_ANSWER_ROUTING_SECONDS,
         )
         try:
             live_query = await asyncio.to_thread(
@@ -5266,6 +5316,10 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         return _chat_error(409, "analytics_data_missing", "This run has no generated Parquet analytics table. Start a new analysis before using Ask AI.")
     except Exception:
         logger.exception("Could not prepare Ask AI context for run %s", run_dir.name)
+        from agent.llm_router import configured_provider_credentials
+
+        if configured_provider_credentials(settings):
+            return _chat_error(500, "context_preparation_error", "Could not prepare Ask AI context for this dataset run.")
         try:
             run_context = _cached_ask_run_context(
                 *_ask_cache_scope(run_dir),
@@ -5302,26 +5356,111 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
         CHAT_RESPONSE_CACHE.set(cache_key, fallback)
         return fallback
 
-    try:
-        import inspect as _inspect
-        route_parameters = _inspect.signature(route_dataset_chat).parameters
-        accepts_route_kwargs = any(
-            parameter.kind == _inspect.Parameter.VAR_KEYWORD
-            for parameter in route_parameters.values()
+    from agent.llm_router import configured_provider_credentials
+    import inspect as _inspect
+
+    has_configured_llm = bool(configured_provider_credentials(settings))
+    evidence_ids = {str(item.get("id")) for item in evidence.get("evidence", []) if item.get("id")}
+    no_evidence_phrases = r"\b(?:not enough evidence|cannot determine|does not contain|is not available|not available from this data)\b"
+
+    def _prepare_verified_chat_answer(raw_result: dict[str, Any]) -> tuple[str, list[str], list[str], str | None]:
+        candidate_ans = _unwrap_chat_answer(raw_result.get("answer"))
+        candidate_ans = _format_ask_period_response(candidate_ans, question)
+        candidate_ans = _surface_partial_period_note(candidate_ans, question, _partial_period_notes(run_dir), evidence)
+        candidate_ans = _ensure_mom_drivers_answer(candidate_ans, question, live_query, evidence)
+        candidate_ans = _unwrap_chat_answer(candidate_ans)
+        if candidate_ans.lstrip().startswith("{") or re.search(r'"answer"\s*:', candidate_ans):
+            m_json = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', candidate_ans, re.DOTALL)
+            if m_json:
+                try:
+                    candidate_ans = json.loads(f'"{m_json.group(1)}"').strip()
+                except json.JSONDecodeError:
+                    candidate_ans = m_json.group(1).replace("\\n", "\n").replace('\\"', '"').strip()
+        if not candidate_ans or candidate_ans.lstrip().startswith("{") or re.search(r'"answer"\s*:', candidate_ans):
+            return "", [], [], "malformed_or_empty_response"
+
+        cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", candidate_ans)))
+        if any(citation not in evidence_ids for citation in cites):
+            candidate_ans = re.sub(
+                r"\[E\d+\]",
+                lambda m: m.group(0) if m.group(0)[1:-1] in evidence_ids else "",
+                candidate_ans,
+            ).strip()
+            cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", candidate_ans)))
+        if evidence_ids and not cites and not re.search(no_evidence_phrases, candidate_ans, re.IGNORECASE):
+            first_id = sorted(evidence_ids, key=lambda x: int(x[1:]) if x[1:].isdigit() else 999)[0]
+            candidate_ans = candidate_ans.rstrip() + f" [{first_id}]"
+            cites = [first_id]
+
+        answer_without_cites = re.sub(r"\[E\d+\]", "", candidate_ans)
+        if raw_result.get("provider") in {"local-deterministic-sql", "local-deterministic"}:
+            return candidate_ans, cites, [], None
+        rejected = unverified_numeric_claims(
+            answer_without_cites, evidence, allow_rounding=True, question=question,
         )
-        route_kwargs: dict[str, Any] = {}
-        if (
-            live_query
-            and live_query.get("rate_limited")
-            and (accepts_route_kwargs or "skip_groq" in route_parameters)
-        ):
-            route_kwargs["skip_groq"] = True
-        if accepts_route_kwargs or "routing_deadline" in route_parameters:
-            route_kwargs["routing_deadline"] = routing_deadline
-        synthesis = route_dataset_chat(question, provider_context, settings, **route_kwargs)
-        remaining_budget = max(0.01, routing_deadline - time.monotonic())
-        result = await asyncio.wait_for(synthesis, timeout=remaining_budget)
-        if result.get("provider") == "local-deterministic":
+        return candidate_ans, cites, rejected, None
+
+    route_parameters = _inspect.signature(route_dataset_chat).parameters
+    accepts_route_kwargs = any(
+        parameter.kind == _inspect.Parameter.VAR_KEYWORD
+        for parameter in route_parameters.values()
+    )
+    route_kwargs: dict[str, Any] = {}
+    if (
+        live_query
+        and live_query.get("rate_limited")
+        and (accepts_route_kwargs or "skip_groq" in route_parameters)
+    ):
+        route_kwargs["skip_groq"] = True
+    if accepts_route_kwargs or "routing_deadline" in route_parameters:
+        route_kwargs["routing_deadline"] = routing_deadline
+    supports_provider_escalation = accepts_route_kwargs or "excluded_providers" in route_parameters
+    supports_preferred_provider = accepts_route_kwargs or "preferred_provider" in route_parameters
+
+    exhausted_providers: set[str] = set()
+    if live_query and live_query.get("rate_limited"):
+        exhausted_providers.add("groq")
+
+    result: dict[str, Any] | None = None
+    answer = ""
+    cited_ids: list[str] = []
+    last_failure_exc: Exception | None = None
+    last_rejected_tokens: list[str] = []
+    last_format_error: str | None = None
+
+    while time.monotonic() < routing_deadline:
+        iter_kwargs = dict(route_kwargs)
+        if supports_provider_escalation and exhausted_providers:
+            iter_kwargs["excluded_providers"] = set(exhausted_providers)
+        try:
+            remaining_budget = max(0.01, routing_deadline - time.monotonic())
+            candidate_res = await asyncio.wait_for(
+                route_dataset_chat(question, provider_context, settings, **iter_kwargs),
+                timeout=remaining_budget,
+            )
+        except (asyncio.TimeoutError, ChatProviderError, Exception) as exc:
+            last_failure_exc = exc
+            if isinstance(exc, asyncio.TimeoutError):
+                logger.info("Ask AI answer synthesis reached its deadline for run %s", run_dir.name)
+            elif isinstance(exc, ChatProviderError):
+                logger.warning("Ask AI providers failed during synthesis for run %s: %s", run_dir.name, exc)
+            else:
+                logger.exception("Ask AI provider request failed for run %s", run_dir.name)
+            break
+
+        current_provider = str(candidate_res.get("provider") or "").strip()
+        diag = candidate_res.get("routing_diagnostics") if isinstance(candidate_res.get("routing_diagnostics"), dict) else {}
+        for tried in diag.get("attempted_providers", []):
+            if tried and str(tried).casefold() != current_provider.casefold():
+                exhausted_providers.add(str(tried).casefold())
+
+        if current_provider == "local-deterministic":
+            if has_configured_llm:
+                last_failure_exc = ChatProviderError(
+                    "Configured LLM providers failed without producing a verified AI answer.",
+                    [],
+                )
+                break
             from agent.llm_router import deterministic_local_answer
 
             full_local = deterministic_local_answer(
@@ -5333,134 +5472,144 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
                 ),
             )
             if full_local and (
-                not str(result.get("answer") or "").strip()
-                or len(full_local) >= len(str(result.get("answer") or ""))
+                not str(candidate_res.get("answer") or "").strip()
+                or len(full_local) >= len(str(candidate_res.get("answer") or ""))
             ):
-                result = {**result, "answer": full_local}
-    except asyncio.TimeoutError:
-        logger.info("Ask AI answer synthesis reached its deadline for run %s; using verified evidence", run_dir.name)
-        result = _deterministic_chat_fallback(
-            run_dir.name,
-            filter_internal_agent_columns(evidence),
-            reason="The model did not finish in time, so here is the verified run summary.",
-            question=question,
-        )
-    except ChatProviderError:
-        logger.warning("Ask AI providers failed during synthesis for run %s; using verified evidence", run_dir.name)
-        result = _deterministic_chat_fallback(
-            run_dir.name,
-            filter_internal_agent_columns(evidence),
-            reason="The configured language models were unavailable, so here is the verified run summary.",
-            question=question,
-        )
-    except Exception as exc:
-        logger.exception("Ask AI provider request failed for run %s", run_dir.name)
-        result = _deterministic_chat_fallback(run_dir.name, evidence, question=question)
-
-    answer = _unwrap_chat_answer(result.get("answer"))
-    answer = _format_ask_period_response(answer, question)
-    answer = _surface_partial_period_note(answer, question, _partial_period_notes(run_dir), evidence)
-    answer = _ensure_mom_drivers_answer(answer, question, live_query, evidence)
-    if not answer:
-        result = _deterministic_chat_fallback(run_dir.name, evidence, reason="The configured model returned no answer.", question=question)
-        answer = result["answer"]
-    evidence_ids = {str(item.get("id")) for item in evidence.get("evidence", []) if item.get("id")}
-    cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
-
-    # Remove citations that point to non-existent evidence IDs (hallucinated references).
-    if any(citation not in evidence_ids for citation in cited_ids):
-        # Strip phantom citations rather than rejecting the whole answer.
-        answer = re.sub(
-            r"\[E\d+\]",
-            lambda m: m.group(0) if m.group(0)[1:-1] in evidence_ids else "",
-            answer,
-        ).strip()
-        cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
-
-    no_evidence_phrases = r"\b(?:not enough evidence|cannot determine|does not contain|is not available|not available from this data)\b"
-    answer_without_citations = re.sub(r"\[E\d+\]", "", answer)
-
-    # --- Auto-attach citations when the LLM gave a good answer but forgot brackets ---
-    # Instead of rejecting and showing an error banner, we append the first evidence ID
-    # so the response remains useful. The numeric-claim check below acts as the real guard.
-    if evidence_ids and not cited_ids and not re.search(no_evidence_phrases, answer, re.IGNORECASE):
-        first_id = sorted(evidence_ids, key=lambda x: int(x[1:]) if x[1:].isdigit() else 999)[0]
-        answer = answer.rstrip() + f" [{first_id}]"
-        cited_ids = [first_id]
-
-    # Numeric guard: reject answers with hallucinated numbers not found in evidence.
-    # Use allow_rounding=True to permit human-readable K/M/B formatting and normal rounding.
-    rejected_tokens = unverified_numeric_claims(
-        answer_without_citations, evidence, allow_rounding=True, question=question,
-    )
-    if (
-        result.get("provider") not in {"local-deterministic-sql", "local-deterministic"}
-        and rejected_tokens
-        and provider_context
-        and time.monotonic() < routing_deadline - 2.0
-    ):
-        logger.warning(
-            "Numeric claim in /api/chat answer not verified (%s); retrying once with exact SQL/registry context for run %s",
-            rejected_tokens[:6],
-            run_dir.name,
-        )
-        try:
-            retry_question = (
-                f"{question}\n\n[VERIFICATION CORRECTION REQUIRED: Your previous draft contained unverified numeric "
-                f"tokens ({', '.join(rejected_tokens[:8])}). Rewrite using ONLY exact numbers from the executed DuckDB "
-                f"query result table and verified canonical metrics evidence, citing evidence IDs like [E1].]"
-            )
-            retry_result = await asyncio.wait_for(
-                route_dataset_chat(retry_question, provider_context, settings, **route_kwargs),
-                timeout=max(0.5, routing_deadline - time.monotonic()),
-            )
-            retry_answer = _unwrap_chat_answer(retry_result.get("answer"))
-            retry_answer = _format_ask_period_response(retry_answer, question)
-            retry_answer = _surface_partial_period_note(retry_answer, question, _partial_period_notes(run_dir), evidence)
-            retry_answer = _ensure_mom_drivers_answer(retry_answer, question, live_query, evidence)
-            if retry_answer:
-                if evidence_ids and not re.findall(r"\[(E\d+)\]", retry_answer):
-                    first_id = sorted(evidence_ids, key=lambda x: int(x[1:]) if x[1:].isdigit() else 999)[0]
-                    retry_answer = retry_answer.rstrip() + f" [{first_id}]"
-                retry_rejected = unverified_numeric_claims(
-                    re.sub(r"\[E\d+\]", "", retry_answer), evidence, allow_rounding=True, question=question,
+                candidate_res = {**candidate_res, "answer": full_local}
+        if current_provider in {"local-deterministic", "local-deterministic-sql"}:
+            if has_configured_llm:
+                last_failure_exc = ChatProviderError(
+                    "Configured LLM providers failed without producing a verified AI answer.",
+                    [],
                 )
-                if not retry_rejected:
+                break
+            cand_ans, cand_cites, _cand_rej, _cand_fmt = _prepare_verified_chat_answer(candidate_res)
+            result = candidate_res
+            answer = cand_ans or str(candidate_res.get("answer") or "")
+            cited_ids = cand_cites
+            break
+
+        cand_ans, cand_cites, rejected_tokens, format_error = _prepare_verified_chat_answer(candidate_res)
+        if cand_ans and not format_error and not rejected_tokens:
+            result = candidate_res
+            answer = cand_ans
+            cited_ids = cand_cites
+            break
+
+        # Up to 1 self-repair retry on the SAME provider before escalating.
+        if current_provider and provider_context and time.monotonic() < routing_deadline - 1.0:
+            if rejected_tokens:
+                logger.warning(
+                    "Numeric claim in /api/chat answer not verified (%s) on %s; retrying once with exact SQL/registry context for run %s",
+                    rejected_tokens[:6],
+                    current_provider,
+                    run_dir.name,
+                )
+                correction_detail = (
+                    f"Your previous draft contained unverified numeric tokens ({', '.join(rejected_tokens[:8])}). "
+                    "Rewrite using ONLY exact numbers from the executed DuckDB query result table and verified canonical metrics evidence, citing evidence IDs like [E1]."
+                )
+            else:
+                logger.warning(
+                    "Empty or malformed /api/chat answer on %s; retrying once for run %s",
+                    current_provider,
+                    run_dir.name,
+                )
+                correction_detail = (
+                    "Your previous response was empty or contained malformed JSON syntax. "
+                    'Return JSON only matching {"answer": "..."} using verified evidence and evidence IDs like [E1].'
+                )
+            retry_question = f"{question}\n\n[VERIFICATION CORRECTION REQUIRED: {correction_detail}]"
+            retry_kwargs = dict(iter_kwargs)
+            if supports_preferred_provider:
+                retry_kwargs["preferred_provider"] = current_provider
+            try:
+                retry_result = await asyncio.wait_for(
+                    route_dataset_chat(retry_question, provider_context, settings, **retry_kwargs),
+                    timeout=max(0.5, routing_deadline - time.monotonic()),
+                )
+                retry_ans, retry_cites, retry_rejected, retry_fmt = _prepare_verified_chat_answer(retry_result)
+                if retry_ans and not retry_fmt and not retry_rejected:
                     result = retry_result
-                    answer = retry_answer
-                    cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
-                    rejected_tokens = []
-        except Exception:
-            pass
-    if result.get("provider") != "local-deterministic-sql" and rejected_tokens:
-        logger.warning("Rejected an LLM answer with numeric claims not verified by active-run evidence for run %s", run_dir.name)
-        _log_rejected_numeric_tokens("Ask AI", run_dir.name, rejected_tokens)
+                    answer = retry_ans
+                    cited_ids = retry_cites
+                    break
+                last_rejected_tokens = retry_rejected or rejected_tokens
+                last_format_error = retry_fmt or format_error
+            except Exception as retry_exc:
+                last_failure_exc = retry_exc
+                last_rejected_tokens = rejected_tokens
+                last_format_error = format_error
+        else:
+            last_rejected_tokens = rejected_tokens
+            last_format_error = format_error
+
+        if last_rejected_tokens:
+            _log_rejected_numeric_tokens("Ask AI", run_dir.name, last_rejected_tokens)
+        if (
+            supports_provider_escalation
+            and has_configured_llm
+            and current_provider
+            and current_provider.casefold() not in exhausted_providers
+            and time.monotonic() < routing_deadline - 1.0
+        ):
+            exhausted_providers.add(current_provider.casefold())
+            logger.warning(
+                "Provider %s failed verification/formatting for run %s after self-repair; escalating to next configured LLM provider.",
+                current_provider,
+                run_dir.name,
+            )
+            continue
+        break
+
+    if result is None:
+        if has_configured_llm:
+            if isinstance(last_failure_exc, asyncio.TimeoutError):
+                return _chat_error(
+                    504,
+                    "llm_timeout",
+                    "Configured LLM providers timed out before producing a verified Ask AI answer.",
+                )
+            if last_rejected_tokens:
+                return _chat_error(
+                    502,
+                    "numeric_verification_failed",
+                    f"All configured LLM providers failed numeric claim verification ({', '.join(last_rejected_tokens[:5])}).",
+                )
+            if isinstance(last_failure_exc, ChatProviderError):
+                return _chat_error(
+                    502,
+                    "llm_provider_error",
+                    str(last_failure_exc),
+                    provider_error={"attempts": last_failure_exc.attempts},
+                )
+            if last_format_error:
+                return _chat_error(
+                    502,
+                    "llm_invalid_response",
+                    "Configured LLM providers returned an empty or malformed response.",
+                )
+            return _chat_error(
+                502,
+                "llm_provider_error",
+                "All configured LLM providers failed to produce a verified Ask AI answer.",
+            )
+
+        fallback_reason = "The configured language models were unavailable, so here is the verified run summary."
+        if isinstance(last_failure_exc, asyncio.TimeoutError):
+            fallback_reason = "The model did not finish in time, so here is the verified run summary."
+        elif last_rejected_tokens:
+            fallback_reason = "The configured model returned a numerical claim that could not be verified."
+        elif last_format_error:
+            fallback_reason = "The model response was malformed JSON and could not be formatted cleanly."
         result = _deterministic_chat_fallback(
             run_dir.name,
             filter_internal_agent_columns(evidence),
-            reason="The configured model returned a numerical claim that could not be verified.",
+            reason=fallback_reason,
             question=question,
         )
         answer = str(result.get("answer") or "I cannot verify a numerical answer from the active run's evidence.").strip()
         cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
-
-    answer = _unwrap_chat_answer(answer)
-    if answer.lstrip().startswith("{") or re.search(r'"answer"\s*:', answer):
-        m_json = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', answer, re.DOTALL)
-        if m_json:
-            try:
-                answer = json.loads(f'"{m_json.group(1)}"').strip()
-            except json.JSONDecodeError:
-                answer = m_json.group(1).replace('\\n', '\n').replace('\\"', '"').strip()
-        if not answer or answer.lstrip().startswith("{") or re.search(r'"answer"\s*:', answer):
-            fallback_clean = _deterministic_chat_fallback(
-                run_dir.name,
-                filter_internal_agent_columns(evidence),
-                reason="The model response was malformed JSON and could not be formatted cleanly.",
-                question=question,
-            )
-            answer = str(fallback_clean.get("answer") or "Unable to format a clean response for this question.")
-            cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
 
     payload = {
         "answer": answer,

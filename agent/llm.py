@@ -110,11 +110,14 @@ class Provider(Protocol):
 
 
 def _effective_llm_http_timeout_seconds(settings: Settings) -> float:
-    """Enforce a strict 15s-20s per-call HTTP timeout for production LLM providers."""
-    raw = float(getattr(settings, "llm_timeout_seconds", 18) or 18)
+    """Enforce up to a 45s per-call HTTP timeout for production and Ask AI LLM providers."""
+    fields_set = getattr(settings, "model_fields_set", set())
+    raw = float(getattr(settings, "llm_timeout_seconds", 45) or 45)
     if raw < 10.0:
         return max(1.0, raw)
-    return min(20.0, max(15.0, raw))
+    if "llm_timeout_seconds" in fields_set:
+        return min(45.0, max(15.0, raw))
+    return 45.0
 
 
 class OpenAIProvider:
@@ -325,6 +328,8 @@ def _settings_for_candidate(settings: Settings, candidate: Any) -> Settings:
         updates.update(llm_provider="gemini", gemini_api_key=candidate.api_key)
     elif candidate.provider == "openai":
         updates.update(llm_provider="openai", openai_api_key=candidate.api_key)
+    elif candidate.provider == "anthropic":
+        updates.update(llm_provider="anthropic", anthropic_api_key=candidate.api_key)
     elif candidate.provider == "freellmapi":
         updates.update(
             llm_provider="freellmapi",
@@ -1929,7 +1934,7 @@ def summarize_facts(
         candidates = provider_model_candidates(settings)
         # Preserve explicitly configured local/custom OpenAI-compatible
         # endpoints; the automatic pools cover the named hosted providers.
-        if provider_name not in {"disabled", "groq", "gemini", "openai", "openrouter", "nvidia", "cloudflare", "freellmapi"}:
+        if provider_name not in {"disabled", "groq", "gemini", "openai", "anthropic", "openrouter", "nvidia", "cloudflare", "freellmapi"}:
             candidates = []
     except Exception:
         candidates = []
@@ -2248,6 +2253,7 @@ def answer_dataset_question(
 
     from .llm_router import (
         _failover_reason,
+        _provider_attempt_sequence,
         _provider_status,
         cool_provider_candidate,
         provider_model_candidates,
@@ -2257,8 +2263,20 @@ def answer_dataset_question(
     )
 
     candidates = provider_model_candidates(settings) if provider_name in {
-        "disabled", "openai", "groq", "gemini", "openrouter", "nvidia", "cloudflare", "freellmapi",
+        "disabled", "openai", "anthropic", "groq", "gemini", "openrouter", "nvidia", "cloudflare", "freellmapi",
     } else []
+    if candidates:
+        ordered_candidates = [
+            item for item in _provider_attempt_sequence(
+                settings,
+                candidates,
+                include_ollama=False,
+                ask_ai=True,
+            )
+            if not isinstance(item, str)
+        ]
+        if ordered_candidates:
+            candidates = ordered_candidates
     if provider_name == "disabled":
         if not candidates:
             raise LLMConfigurationError("LLM provider is disabled")
@@ -2281,84 +2299,129 @@ def answer_dataset_question(
         attempts: list[dict[str, Any]] = []
         last_error: Exception | None = None
         last_provider = provider_name
+        non_retryable_providers: set[str] = set()
         for candidate in candidates:
+            if candidate.provider in non_retryable_providers:
+                continue
             if provider_model_cooling(candidate):
                 continue
             last_provider = candidate.provider
-            try:
-                candidate_settings = _settings_for_candidate(settings, candidate)
-                client = _provider(candidate_settings)
-                raw_text = _strip_think_blocks(
-                    _generate_ask_answer(client, system_prompt, user_prompt, candidate.model)
-                )
-                if not raw_text:
-                    raise ValueError("Empty response from LLM")
-                response_data = _parse_chat_json_payload(raw_text)
-                if not isinstance(response_data, dict):
-                    raise ValueError("LLM response must be a JSON object")
-                answer = _finalize_clean_answer(response_data.get("answer"))
-                citations = response_data.get("citations", [])
-                if not isinstance(answer, str) or not answer.strip():
-                    raise ValueError("LLM response did not contain an answer")
-                if not citations:
-                    citations = list(dict.fromkeys(re.findall(r"(E\d+)", answer)))
-                rejected_tokens = unverified_numeric_claims(answer, facts, question=question)
-                if rejected_tokens:
-                    raise NumericClaimVerificationError(rejected_tokens)
-                logger.info(
-                    "Ask AI answer provider selected: %s:%s key #%s/%s (failover_count=%s)",
-                    candidate.provider,
-                    candidate.model,
-                    candidate.key_index,
-                    candidate.key_count,
-                    len(attempts),
-                )
-                return {
-                    "answer": answer,
-                    "citations": citations,
-                    "model": candidate.model,
-                    "provider": candidate.provider,
-                    "active_key_index": candidate.key_index,
-                    "active_key_count": candidate.key_count,
-                    "failover_reason": attempts[-1]["failure_reason"] if attempts else None,
-                    "routing_diagnostics": {
+            candidate_settings = _settings_for_candidate(settings, candidate)
+            current_prompt = user_prompt
+            for repair_attempt in range(2):
+                try:
+                    client = _provider(candidate_settings)
+                    raw_text = _strip_think_blocks(
+                        _generate_ask_answer(client, system_prompt, current_prompt, candidate.model)
+                    )
+                    if not raw_text:
+                        raise ValueError("Empty response from LLM")
+                    response_data = _parse_chat_json_payload(raw_text)
+                    if not isinstance(response_data, dict):
+                        raise ValueError("LLM response must be a JSON object")
+                    answer = _finalize_clean_answer(response_data.get("answer"))
+                    citations = response_data.get("citations", [])
+                    if not isinstance(answer, str) or not answer.strip():
+                        raise ValueError("LLM response did not contain an answer")
+                    if not citations:
+                        citations = list(dict.fromkeys(re.findall(r"(E\d+)", answer)))
+                    rejected_tokens = unverified_numeric_claims(answer, facts, question=question)
+                    if rejected_tokens:
+                        raise NumericClaimVerificationError(rejected_tokens)
+                    logger.info(
+                        "Ask AI answer provider selected: %s:%s key #%s/%s (failover_count=%s)",
+                        candidate.provider,
+                        candidate.model,
+                        candidate.key_index,
+                        candidate.key_count,
+                        len(attempts),
+                    )
+                    return {
+                        "answer": answer,
+                        "citations": citations,
+                        "model": candidate.model,
+                        "provider": candidate.provider,
+                        "active_provider_model": f"{candidate.provider}:{candidate.model}",
+                        "active_key_index": candidate.key_index,
+                        "active_key_count": candidate.key_count,
+                        "failover_reason": attempts[-1]["failure_reason"] if attempts else None,
+                        "routing_diagnostics": {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "key_index": candidate.key_index,
+                            "key_count": candidate.key_count,
+                            "failover_count": len(attempts),
+                            "failover_reason": attempts[-1]["failure_reason"] if attempts else None,
+                        },
+                    }
+                except (NumericClaimVerificationError, ValueError, json.JSONDecodeError) as exc:
+                    last_error = exc
+                    if repair_attempt == 0:
+                        if isinstance(exc, NumericClaimVerificationError):
+                            correction = (
+                                f"Your previous draft contained unverified numeric tokens ({', '.join(exc.tokens[:8])}). "
+                                "Rewrite using ONLY exact numbers from the Evidence."
+                            )
+                        else:
+                            correction = (
+                                f"Your previous response was invalid ({exc}). "
+                                'Return valid JSON only matching {"answer": "...", "citations": ["E1"]}.'
+                            )
+                        current_prompt = f"{user_prompt}\n\n[VERIFICATION CORRECTION REQUIRED: {correction}]"
+                        continue
+                    failure_reason = (
+                        "numeric_verification_failed"
+                        if isinstance(exc, NumericClaimVerificationError)
+                        else "invalid_response"
+                    )
+                    attempts.append({
                         "provider": candidate.provider,
                         "model": candidate.model,
                         "key_index": candidate.key_index,
                         "key_count": candidate.key_count,
-                        "failover_count": len(attempts),
-                        "failover_reason": attempts[-1]["failure_reason"] if attempts else None,
-                    },
-                }
-            except NumericClaimVerificationError:
-                raise
-            except Exception as exc:
-                last_error = exc
-                status_code = _provider_status(exc)
-                cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
-                failure_reason = _failover_reason(status_code, exc)
-                safe_reason = redact_provider_secrets(str(exc), settings)
-                attempts.append({
-                    "provider": candidate.provider,
-                    "model": candidate.model,
-                    "key_index": candidate.key_index,
-                    "key_count": candidate.key_count,
-                    "status_code": status_code,
-                    "failure_reason": failure_reason,
-                    "reason": safe_reason[:500],
-                })
-                logger.debug(
-                    "Ask AI answer provider %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
-                    candidate.provider,
-                    candidate.model,
-                    candidate.key_index,
-                    candidate.key_count,
-                    failure_reason,
-                    int(cooldown_seconds),
-                    safe_reason[:500],
-                )
-                if not should_failover_provider_error(exc):
+                        "status_code": None,
+                        "failure_reason": failure_reason,
+                        "reason": redact_provider_secrets(str(exc), settings)[:500],
+                    })
+                    logger.debug(
+                        "Ask AI answer provider %s:%s key #%s/%s failed verification after self-repair (%s); escalating to next provider.",
+                        candidate.provider,
+                        candidate.model,
+                        candidate.key_index,
+                        candidate.key_count,
+                        failure_reason,
+                    )
                     break
+                except Exception as exc:
+                    last_error = exc
+                    status_code = _provider_status(exc)
+                    cooldown_seconds = cool_provider_candidate(candidate, exc, settings)
+                    failure_reason = _failover_reason(status_code, exc)
+                    safe_reason = redact_provider_secrets(str(exc), settings)
+                    attempts.append({
+                        "provider": candidate.provider,
+                        "model": candidate.model,
+                        "key_index": candidate.key_index,
+                        "key_count": candidate.key_count,
+                        "status_code": status_code,
+                        "failure_reason": failure_reason,
+                        "reason": safe_reason[:500],
+                    })
+                    logger.debug(
+                        "Ask AI answer provider %s:%s key #%s/%s failed (%s, cooldown=%ss): %s",
+                        candidate.provider,
+                        candidate.model,
+                        candidate.key_index,
+                        candidate.key_count,
+                        failure_reason,
+                        int(cooldown_seconds),
+                        safe_reason[:500],
+                    )
+                    if not should_failover_provider_error(exc):
+                        non_retryable_providers.add(candidate.provider)
+                    break
+        if isinstance(last_error, NumericClaimVerificationError):
+            raise last_error
         if last_error is not None:
             raise _classified_upstream_error(last_error, settings, attempts, provider=last_provider)
         raise LLMUpstreamError(
