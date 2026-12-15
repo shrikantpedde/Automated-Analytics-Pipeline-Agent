@@ -74,6 +74,12 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
         unit = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year", "A": "year"}.get(grain.upper(), "month")
         period_expr = f"DATE_TRUNC('{unit}', {date_expr})" if date_expr else "'All'"
 
+        def _dim_value_sql(dimension: str) -> str:
+            dtype_u = str(type_by_name.get(dimension, "") or "").upper()
+            if any(tok in dtype_u for tok in ("DOUBLE", "FLOAT", "REAL", "DECIMAL")):
+                return f"COALESCE(NULLIF(TRIM(CAST(ROUND(TRY_CAST({qi(dimension)} AS DOUBLE), 1) AS VARCHAR)), ''), '(missing)')"
+            return f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
+
         dim_specs: list[tuple[str, list[str]]] = []
         for dimension in dims:
             distinct, non_null = connection.execute(
@@ -81,7 +87,7 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
             ).fetchone()
             if int(distinct or 0) > 500 and non_null and int(distinct) / int(non_null) > 0.5:
                 continue
-            dimension_expr = f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
+            dimension_expr = _dim_value_sql(dimension)
             if country.get("dimension") == dimension and country.get("values"):
                 keep = [str(item.get("label")) for item in country["values"][:TOP_VALUES]]
             else:
@@ -95,7 +101,7 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
 
         def dimension_sql(spec: tuple[str, list[str]]) -> str:
             dimension, keep = spec
-            value = f"COALESCE(NULLIF(TRIM(CAST({qi(dimension)} AS VARCHAR)), ''), '(missing)')"
+            value = _dim_value_sql(dimension)
             clauses = " ".join(f"WHEN {ql(item)} THEN {index}" for index, item in enumerate(keep))
             return f"CASE {value} {clauses} ELSE {len(keep)} END"
 
@@ -1065,6 +1071,35 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     if static.get("issues"):
         parts.append(f"<section><h2>Top data issues</h2><div class='card'>{static['issues']}<div class='muted' style='margin-top:6px'>Full list: data_issues_register.csv</div></div></section>")
     parts.append(f"<section><h2>KPI definitions</h2><div class='card'>{static['kpidefs']}</div></section>")
+    # Embed generated PNG charts directly as base64 data URIs so exported HTML works offline
+    embedded_charts_html: list[str] = []
+    if getattr(ctx, "run_dir", None) and Path(ctx.run_dir).is_dir():
+        import base64
+        seen_names: set[str] = set()
+        png_candidates: list[Path] = []
+        for fname in (getattr(ctx, "chart_files", None) or []):
+            p = Path(ctx.run_dir) / Path(str(fname)).name
+            if p.is_file() and p.suffix.casefold() in {".png", ".jpg", ".jpeg"} and p.name not in seen_names:
+                seen_names.add(p.name)
+                png_candidates.append(p)
+        for p in sorted(Path(ctx.run_dir).glob("*.png")):
+            if p.is_file() and p.name not in seen_names:
+                seen_names.add(p.name)
+                png_candidates.append(p)
+        for chart_path in png_candidates[:28]:
+            try:
+                encoded = base64.b64encode(chart_path.read_bytes()).decode("ascii")
+                mime = "image/png" if chart_path.suffix.casefold() == ".png" else "image/jpeg"
+                title_txt = label(chart_path.stem)
+                embedded_charts_html.append(
+                    f"<div class='card'><div class='card-h'><div><h2>{html.escape(title_txt)}</h2></div></div>"
+                    f"<img src='data:{mime};base64,{encoded}' alt='{html.escape(title_txt)}' "
+                    f"style='width:100%;height:auto;max-height:360px;object-fit:contain;display:block;border-radius:6px;' /></div>"
+                )
+            except OSError:
+                continue
+    if embedded_charts_html:
+        parts.append(f"<section aria-labelledby='offline-charts-title'><h2 id='offline-charts-title'>Generated Analytical Charts</h2><div class='grid cols-2'>{''.join(embedded_charts_html)}</div></section>")
     parts.append("</section>")
     definitions = "".join(f"<li><strong>{html.escape(item['label'])}:</strong> {html.escape(item['definition'])}</li>"
                           for item in structured_payload["metadata"]["kpi_definitions"])

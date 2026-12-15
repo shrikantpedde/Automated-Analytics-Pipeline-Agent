@@ -1395,16 +1395,19 @@ a { color: inherit; text-underline-offset: 3px; }
 
 .table-wrap {
   width: 100%;
+  max-width: 100%;
   max-height: 370px;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: auto;
   border: 1px solid var(--surface-hover);
   border-radius: 7px;
 }
-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 8px; }
+table { width: max-content; min-width: 100%; border-collapse: collapse; text-align: left; font-size: 8px; }
 th {
   position: sticky;
   top: 0;
-  padding: 8px;
+  padding: 8px 10px;
+  min-width: 115px;
   border-bottom: 1px solid #29364a;
   background: var(--bg-elevated);
   color: #8492a7;

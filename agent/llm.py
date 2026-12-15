@@ -1252,11 +1252,23 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
                 continue
 
         # Guard SLA / delivery / review-score numbers strictly against semantically matching
-        # delivery/SLA/review fact keys so coincidental unrelated numbers cannot pass.
+        # delivery/SLA/review fact keys and live SQL rows so coincidental unrelated numbers cannot pass.
         is_sla_or_review_claim = bool(
-            re.search(r"\b(?:late\s+deliver|delivery\s+sla|sla\s+breach|on[- ]?time\s+(?:deliver|review)|late\s+review|review\s+score|delay(?:ed)?\s+rate)\b", context)
+            re.search(r"\b(?:late\s+deliver\w*|delivery\s+sla|sla\s+breach\w*|on[- ]?time\s+(?:deliver\w*|review\w*|order\w*|stars?)|late\s+review\w*|review\s+score\w*|stars?|delay(?:ed)?\s+rate)\b", context)
         )
-        if is_sla_or_review_claim and matching_values:
+        sla_review_candidates = list(matching_values)
+        sla_review_candidates.extend(
+            val for key_path, val in known
+            if (
+                bool(_semantic_tokens(key_path) & {"sla", "late", "delay", "delayed", "review", "reviews", "ontime"})
+                or "on_time" in key_path.casefold()
+            )
+        )
+        for item in (facts.get("evidence", []) if isinstance(facts, dict) and isinstance(facts.get("evidence"), list) else []):
+            if isinstance(item, dict) and item.get("label") == "Live DuckDB analytical query result":
+                for _, lv in _fact_numeric_values(item.get("facts") or {}):
+                    sla_review_candidates.append(lv)
+        if is_sla_or_review_claim and sla_review_candidates:
             sla_review_ok = False
             try:
                 with localcontext() as ctx:
@@ -1270,12 +1282,13 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
                             _safe_quantize_equals(val, claim, displayed_step)
                             or (match.group("percent") and _safe_quantize_equals(val * Decimal(100), claim, displayed_step))
                         ))
-                        for val in matching_values
+                        for val in sla_review_candidates
                     )
             except InvalidOperation:
                 sla_review_ok = False
             if not sla_review_ok:
                 return False
+            continue
 
         # Ask AI's active prompt contains verified aggregates and live SQL cells
         # whose labels can differ from the phrasing in a valid answer. Accept an

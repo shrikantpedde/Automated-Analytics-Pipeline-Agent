@@ -223,30 +223,26 @@ def validate_read_only_analytical_sql(
 ) -> str:
     """Reject non-SELECT SQL and any relation outside the active in-memory view."""
     if not isinstance(sql, str) or not sql.strip():
-        raise ValueError("Groq did not provide an analytical SQL query.")
-    fenced = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", sql, re.IGNORECASE)
+        raise ValueError("LLM did not provide an analytical SQL query.")
+    fenced = re.search(r"```(?:sql|duckdb)?\s*([\s\S]*?)\s*```", sql, re.IGNORECASE)
     if fenced:
         sql = fenced.group(1)
     else:
-        sql = re.sub(r"^\s*```(?:sql)?\s*", "", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"^\s*```(?:sql|duckdb)?\s*", "", sql, flags=re.IGNORECASE)
         sql = re.sub(r"\s*```\s*$", "", sql)
     sql = _SQL_TOKEN.sub(
         lambda match: " " if match.lastgroup in {"line_comment", "block_comment"} else match.group(0),
         sql,
     ).strip()
+    while sql.endswith(";"):
+        sql = sql[:-1].rstrip()
     tokens = [
         match for match in _SQL_TOKEN.finditer(sql)
         if match.lastgroup not in {"line_comment", "block_comment"}
     ]
     semicolons = [match for match in tokens if match.group(0) == ";"]
-    if not tokens or len(semicolons) > 1 or (semicolons and semicolons[0] is not tokens[-1]):
+    if not tokens or semicolons:
         raise ValueError("Only one read-only SQL statement is allowed.")
-    if semicolons:
-        sql = sql[:semicolons[0].start()]
-        tokens = [
-            match for match in _SQL_TOKEN.finditer(sql)
-            if match.lastgroup not in {"line_comment", "block_comment"}
-        ]
 
     words = [
         match.group("word").upper()
@@ -254,7 +250,7 @@ def validate_read_only_analytical_sql(
         if match.lastgroup == "word"
     ]
     if not words or words[0] not in {"SELECT", "WITH"}:
-        raise ValueError("Only SELECT or WITH ... SELECT statements are allowed.")
+        raise ValueError("Only SELECT or WITH ... SELECT statements are allowed. Never use DESCRIBE, SHOW, PRAGMA, EXPLAIN, or DDL/DML.")
     try:
         parsed_statements = duckdb.extract_statements(sql)
     except duckdb.Error as exc:
@@ -2896,17 +2892,17 @@ def plan_deterministic_analytical_sql(
                 f" GREATEST(0, COALESCE(DATEDIFF('day', MAX(TRY_CAST({qt} AS TIMESTAMP)), (SELECT max_ts FROM ts_ref)), 0)) AS rec_days"
                 f" FROM active_dataset WHERE {qe} IS NOT NULL AND TRIM(CAST({qe} AS VARCHAR)) <> '' AND {qm} IS NOT NULL GROUP BY 1"
                 f"), scored AS ("
-                f" SELECT *, NTILE(4) OVER (ORDER BY rec_days DESC) AS r_s,"
-                f" NTILE(4) OVER (ORDER BY freq ASC) AS f_s,"
-                f" NTILE(4) OVER (ORDER BY monetary ASC) AS m_s FROM cust"
+                f" SELECT *, NTILE(5) OVER (ORDER BY rec_days DESC) AS r_s,"
+                f" CASE WHEN freq >= 4 THEN 5 WHEN freq = 3 THEN 4 WHEN freq = 2 THEN 3 ELSE 1 END AS f_s,"
+                f" NTILE(5) OVER (ORDER BY monetary ASC) AS m_s FROM cust"
                 f"), seg AS ("
                 f" SELECT *, CASE"
-                f" WHEN r_s >= 3 AND f_s >= 3 AND m_s >= 3 THEN 'Champions'"
-                f" WHEN f_s >= 3 AND m_s >= 2 THEN 'Loyal High-Frequency'"
-                f" WHEN r_s >= 3 AND f_s <= 2 THEN 'Recent / Promising'"
-                f" WHEN r_s <= 2 AND m_s >= 3 THEN 'At-Risk High Value'"
-                f" WHEN r_s = 1 AND f_s = 1 THEN 'Hibernating / Low-Freq'"
-                f" ELSE 'Mid-Tier Occasional' END AS segment FROM scored"
+                f" WHEN freq > 1 AND r_s >= 4 AND f_s >= 4 AND m_s >= 4 THEN 'Champions'"
+                f" WHEN freq > 1 AND f_s >= 4 AND m_s >= 3 THEN 'Loyal'"
+                f" WHEN freq <= 1 AND r_s >= 4 AND m_s <= 3 THEN 'New Customers'"
+                f" WHEN r_s >= 3 THEN 'Promising'"
+                f" WHEN r_s <= 2 AND (freq > 1 OR m_s >= 4) THEN 'At Risk'"
+                f" ELSE 'Hibernating' END AS segment FROM scored"
                 f"), tot AS (SELECT COUNT(*) AS n_ent, SUM(monetary) AS v_ent FROM seg) "
                 f"SELECT segment AS \"Segment\", COUNT(*) AS \"Entities\", "
                 f"ROUND(100.0 * COUNT(*) / NULLIF((SELECT n_ent FROM tot), 0), 2) AS \"Entity Share (%)\", "
@@ -4401,7 +4397,7 @@ def build_pipeline_audit_evidence(
         if isinstance(registry, dict):
             canonical_facts = {
                 key: registry[key]
-                for key in ("canonical_revenue", "canonical_orders", "canonical_customers")
+                for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "cohort_retention", "revenue_bridge")
                 if isinstance(registry.get(key), dict)
             }
             if canonical_facts:
@@ -4419,6 +4415,7 @@ def build_pipeline_audit_evidence(
                         "observation_start", "observation_end", "latest_period_label",
                         "mom_growth_pct", "mom_comparison_period", "yoy_growth_pct",
                         "yoy_comparison_period", "yoy_definition",
+                        "ytd_lfl_yoy_growth_pct", "ytd_lfl_comparison", "ytd_lfl_definition",
                     )
                     if registry_periods.get(key) is not None
                 },
@@ -4531,18 +4528,30 @@ def build_pipeline_audit_evidence(
         except Exception:
             pass
 
-    if dir_path and (dir_path / "late_delivery_vs_review.csv").exists():
+    review_impact_path = None
+    if dir_path:
+        for candidate_name in ("delivery_review_impact.csv", "late_delivery_vs_review.csv"):
+            candidate_path = dir_path / candidate_name
+            if candidate_path.exists():
+                review_impact_path = candidate_path
+                break
+    if review_impact_path is not None:
         try:
-            with open(dir_path / "late_delivery_vs_review.csv", "r", encoding="utf-8-sig") as f:
+            with open(review_impact_path, "r", encoding="utf-8-sig") as f:
                 dr_rows = []
                 for r in csv.DictReader(f):
                     if r.get("delivery_status"):
-                        dr_rows.append({
+                        dr_entry: dict[str, Any] = {
                             "delivery_status": r.get("delivery_status"),
                             "orders": int(float(r.get("orders") or 0)),
                             "average_review_score": round(float(r.get("average_review_score") or 0), 2),
                             "average_delivery_delay_days": round(float(r.get("average_delivery_delay_days") or 0), 2),
-                        })
+                        }
+                        if r.get("late_rate") not in (None, ""):
+                            dr_entry["late_rate"] = round(float(r["late_rate"]), 4)
+                        if r.get("review_score_delta_vs_on_time") not in (None, ""):
+                            dr_entry["review_score_delta_vs_on_time"] = round(float(r["review_score_delta_vs_on_time"]), 2)
+                        dr_rows.append(dr_entry)
                 if dr_rows:
                     evidence_items.append({
                         "label": "Verified delivery status vs review score comparison",
@@ -4730,6 +4739,40 @@ def build_pipeline_audit_evidence(
             },
         })
 
+    if dir_path:
+        recon_rows: list[dict[str, Any]] = []
+        recon_path = dir_path / "reconciliation_report.csv"
+        if recon_path.is_file():
+            try:
+                with recon_path.open("r", encoding="utf-8-sig", newline="") as rf:
+                    for rr in csv.DictReader(rf):
+                        recon_rows.append({
+                            k: (round(float(v), 2) if k in {"expected", "actual", "difference"} and str(v or "").strip() not in {"", "None"} else v)
+                            for k, v in rr.items()
+                        })
+            except (OSError, csv.Error, ValueError):
+                recon_rows = []
+        qa_audit_facts: dict[str, Any] = {}
+        qa_path = dir_path / "qa_audit_report.json"
+        if qa_path.is_file():
+            try:
+                qa_raw = json.loads(qa_path.read_text(encoding="utf-8"))
+                if isinstance(qa_raw, dict):
+                    qa_audit_facts = {
+                        "overall": qa_raw.get("overall"),
+                        "summary": qa_raw.get("summary"),
+                    }
+            except (OSError, ValueError, TypeError):
+                qa_audit_facts = {}
+        if recon_rows or qa_audit_facts:
+            evidence_items.append({
+                "label": "Canonical reconciliation and QA audit checks",
+                "facts": {
+                    **({"reconciliation_checks": recon_rows[:16]} if recon_rows else {}),
+                    **({"qa_audit": qa_audit_facts} if qa_audit_facts else {}),
+                },
+            })
+
     # Audit item 6: RFM customer segments
     rfm_json: dict[str, Any] = {}
     if dir_path and (dir_path / "cohort_rfm.json").exists():
@@ -4814,6 +4857,7 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
     ]
     verified_summary_labels = {
         "Persisted canonical metrics registry",
+        "Canonical reconciliation and QA audit checks",
         "Stored analysis summary KPIs",
         "Population scope and cleaning vs outlier retention",
         "Pipeline cleaning, deduplication, and row retention audit",

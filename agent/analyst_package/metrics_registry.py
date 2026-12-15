@@ -401,7 +401,8 @@ def _periods(ctx: Any) -> dict[str, Any]:
                 f"SELECT {period_expr} AS period_start, {aggregate} AS value, "
                 f"COUNT(*) FILTER (WHERE {eligible_rows}) AS records, COUNT(*) AS source_records, "
                 f"MIN({date_expr}) AS observed_start, MAX({date_expr}) AS observed_end, "
-                f"MAX(EXTRACT(DAY FROM {date_expr})) AS max_day "
+                f"MAX(EXTRACT(DAY FROM {date_expr})) AS max_day, "
+                f"COUNT(DISTINCT CAST({date_expr} AS DATE)) FILTER (WHERE {eligible_rows}) AS active_days "
                 f"FROM {source} WHERE {date_expr} IS NOT NULL GROUP BY 1 ORDER BY 1"
             ).fetchall()
             undated_row = connection.execute(
@@ -414,7 +415,7 @@ def _periods(ctx: Any) -> dict[str, Any]:
         finally:
             connection.close()
         raw_periods: list[dict[str, Any]] = []
-        for period_start, raw_value, record_count, source_record_count, observed_start, observed_end, max_day in period_rows:
+        for period_start, raw_value, record_count, source_record_count, observed_start, observed_end, max_day, active_days in period_rows:
             period_text = str(pd.Period(pd.Timestamp(period_start), freq=grain))
             raw_periods.append({
                 "period": period_text,
@@ -424,6 +425,7 @@ def _periods(ctx: Any) -> dict[str, Any]:
                 "observed_start": pd.Timestamp(observed_start).isoformat() if observed_start is not None else None,
                 "observed_end": pd.Timestamp(observed_end).isoformat() if observed_end is not None else None,
                 "max_day": int(max_day) if max_day is not None else None,
+                "active_days": int(active_days or 0),
                 "status": "complete",
             })
         sparse_periods: set[str] = set()
@@ -433,11 +435,13 @@ def _periods(ctx: Any) -> dict[str, Any]:
             raw_periods = [indexed.get(str(period), {
                 "period": str(period), "value": 0.0 if aggregation in {"sum", "count"} else None,
                 "records": 0, "source_records": 0, "observed_start": None,
-                "observed_end": None, "max_day": None, "status": "complete",
+                "observed_end": None, "max_day": None, "active_days": 0, "status": "complete",
             }) for period in dense_periods]
             low_volume_flags, _reasons = detect_boundary_cutoffs(
                 [item["period"] for item in raw_periods], [item["records"] for item in raw_periods],
                 threshold=0.15, baseline_periods=6, baseline_median=True, trailing_only=False,
+                active_days=[item["active_days"] for item in raw_periods],
+                detect_interior_sparse=(grain.upper() == "M"),
             )
             calendar_cutoffs: list[bool] = []
             for index, item in enumerate(raw_periods):
@@ -507,6 +511,25 @@ def _periods(ctx: Any) -> dict[str, Any]:
                 if prior is not None and prior.get("value") not in (None, 0) and latest.get("value") is not None:
                     yoy = latest["value"] / prior["value"] - 1
                     yoy_period = prior_period
+        ytd_lfl_yoy = None
+        ytd_lfl_label = None
+        if grain.upper() == "M":
+            complete_ym = {
+                (pd.Period(item["period"], freq="M").year, pd.Period(item["period"], freq="M").month): float(item["value"])
+                for item in rows
+                if item.get("status") == "complete" and item.get("value") is not None
+            }
+            years_available = sorted({y for y, _ in complete_ym})
+            if len(years_available) >= 2 and years_available[-1] - years_available[-2] == 1:
+                ly, py = years_available[-1], years_available[-2]
+                common_m = sorted({m for (y, m) in complete_ym if y == ly} & {m for (y, m) in complete_ym if y == py})
+                if common_m:
+                    ly_tot = sum(complete_ym[(ly, m)] for m in common_m)
+                    py_tot = sum(complete_ym[(py, m)] for m in common_m)
+                    if py_tot:
+                        from agent.yoy import month_span_label
+                        ytd_lfl_yoy = round((ly_tot / py_tot - 1) * 100, 4)
+                        ytd_lfl_label = f"{month_span_label(common_m)} {py} vs {month_span_label(common_m)} {ly}"
         return {
             "grain": str(timeseries.get("grain_name") or timeseries.get("grain") or ""),
             "values": rows,
@@ -520,7 +543,16 @@ def _periods(ctx: Any) -> dict[str, Any]:
             "mom_comparison_period": mom_period,
             "yoy_growth_pct": round(yoy * 100, 4) if yoy is not None else None,
             "yoy_comparison_period": yoy_period,
-            "yoy_definition": f"Latest complete {grain} versus the same {grain} one year earlier" if yoy is not None else None,
+            "yoy_definition": (
+                f"Latest-Complete-Month YoY ({latest['period']} vs {yoy_period})"
+                if yoy is not None and latest else None
+            ),
+            "ytd_lfl_yoy_growth_pct": ytd_lfl_yoy,
+            "ytd_lfl_comparison": ytd_lfl_label,
+            "ytd_lfl_definition": (
+                f"YTD Like-for-Like YoY ({ytd_lfl_label})"
+                if ytd_lfl_label else None
+            ),
             "undated_value": undated_value,
             "undated_records": undated_records,
         }
@@ -781,6 +813,18 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
             "ratio": round(float(freight_ratio_kpi["value"]), 6),
             "pct": round(float(freight_ratio_kpi["value"]) * 100, 4),
             "source_columns": freight_ratio_kpi.get("source_columns"),
+        }
+    domain_kpis = ((ctx.audit or {}).get("domain_analysis") or {}).get("kpis") or {}
+    m1_rate = domain_kpis.get("olist_month_1_cohort_retention")
+    if m1_rate is None:
+        cu = getattr(ctx.analysis, "customers", None) or {}
+        if isinstance(cu, dict):
+            m1_rate = cu.get("month_1_retention")
+    if m1_rate is not None:
+        registry["cohort_retention"] = {
+            "month_1": round(float(m1_rate), 6),
+            "month_1_pct": round(float(m1_rate) * 100, 4),
+            "method": "cohort-size-weighted average excluding sparse/cutoff cohorts",
         }
     return registry
 

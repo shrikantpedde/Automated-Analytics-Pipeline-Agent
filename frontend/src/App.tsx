@@ -593,20 +593,49 @@ export function loadRunImage(src: string, ready = true): Promise<string | null> 
 function RunImage({ src, alt, className, ready = true }: { src: string; alt: string; className?: string; ready?: boolean }) {
   const [cachedSrc, setCachedSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [directFallback, setDirectFallback] = useState(false);
   useEffect(() => {
     let active = true;
     setCachedSrc(null);
     setFailed(false);
+    setDirectFallback(false);
     if (!ready) return () => { active = false; };
     void loadRunImage(src, ready).then(
       (value) => { if (active && value) setCachedSrc(value); },
-      () => { if (active) setFailed(true); },
+      () => { if (active) setDirectFallback(true); },
     );
     return () => { active = false; };
   }, [src, ready]);
   if (!ready) return <div className="run-image-placeholder" role="img" aria-label={alt}>Waiting for completed artifacts</div>;
-  if (cachedSrc) return <img src={cachedSrc} alt={alt} className={className} decoding="async" />;
-  if (failed) return <div className="run-image-placeholder" role="img" aria-label={alt}>Image unavailable</div>;
+  const imgClass = className ? `${className} object-contain` : "object-contain";
+  if (cachedSrc && !failed) {
+    return (
+      <img
+        src={cachedSrc}
+        alt={alt}
+        className={imgClass}
+        style={{ objectFit: "contain" }}
+        decoding="async"
+        onError={() => {
+          setCachedSrc(null);
+          setDirectFallback(true);
+        }}
+      />
+    );
+  }
+  if (directFallback && !failed) {
+    return (
+      <img
+        src={src}
+        alt={alt}
+        className={imgClass}
+        style={{ objectFit: "contain" }}
+        decoding="async"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  if (failed) return <div className="run-image-placeholder" role="img" aria-label={alt}>Chart image unavailable</div>;
   return <div className="run-image-placeholder" role="img" aria-label={alt}>Loading chart…</div>;
 }
 
@@ -1102,10 +1131,10 @@ export default function App() {
     return () => { cancelled = true; };
   }, [run?.run_id, run?.files?.length, run?.exports_status, previewFile, previewPage, previewPageSize, view]);
 
-  // Schema loader
+  // Schema loader (Overview ER diagram + Data Model view)
   useEffect(() => {
     if (!run) return;
-    if (view !== "model" || !exportsAreReady(run.exports_status)) {
+    if ((view !== "model" && view !== "overview") || !exportsAreReady(run.exports_status)) {
       setSchemaBusy(false);
       return;
     }
@@ -1135,7 +1164,7 @@ export default function App() {
   const tableRetentionChartData = useMemo(() => {
     const abbreviateTable = (raw: string) => {
       const cleaned = raw.replace(/_dataset$/i, "").replace(/^olist_/i, "").replaceAll("_", " ").trim() || raw;
-      return cleaned.length > 18 ? `${cleaned.slice(0, 17)}…` : cleaned;
+      return cleaned.length > 28 ? `${cleaned.slice(0, 27)}…` : cleaned;
     };
     return tableRows.map((item) => ({
       table: item.name.replaceAll("_", " "),
@@ -1601,6 +1630,9 @@ export default function App() {
                       <span className="hero-stat-pill">{run.table_count} {run.table_count === 1 ? "table" : "tables"}</span>
                       <span className="hero-stat-pill">{n(run.rows_in)} rows received</span>
                       <span className="hero-stat-pill">{n(run.rows_kept)} kept</span>
+                      {run.population_funnel?.eligible_orders != null && (
+                        <span className="hero-stat-pill">{n(run.population_funnel.eligible_orders)} eligible orders</span>
+                      )}
                       <span className="hero-stat-pill">{run.files.length} deliverables</span>
                     </div>
                   </div>
@@ -1779,7 +1811,7 @@ export default function App() {
                         subtitle={isSingleTable ? "Source rows through deduplication, quarantine, and retention" : "Retention quality across source tables"}
                         icon={<BarChart3 size={16} />}
                       />
-                      <div className="chart" style={{ height: 248 }}>
+                      <div className="chart" style={{ height: isSingleTable ? 248 : Math.max(248, tableRetentionChartData.length * 29) }}>
                         {isSingleTable ? (
                           <ResponsiveContainer width="100%" height="100%">
                             <BarChart data={cleaningWaterfallData} layout="vertical" margin={{ top: 8, right: 24, left: 8, bottom: 6 }}>
@@ -1807,10 +1839,10 @@ export default function App() {
                           </ResponsiveContainer>
                         ) : (
                           <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={tableRetentionChartData} margin={{ top: 12, right: 18, left: 22, bottom: 62 }}>
-                              <CartesianGrid stroke="var(--border-subtle)" vertical={false} />
-                              <XAxis dataKey="shortTable" tick={{ fill: "var(--text-secondary)", fontSize: 10 }} angle={-28} textAnchor="end" height={68} interval={0} axisLine={false} tickLine={false} />
-                              <YAxis width={44} tick={{ fill: "var(--text-secondary)", fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={(v) => `${v}%`} domain={[0, 100]} />
+                            <BarChart data={tableRetentionChartData} layout="vertical" margin={{ top: 8, right: 24, left: 10, bottom: 6 }}>
+                              <CartesianGrid stroke="var(--border-subtle)" horizontal={false} />
+                              <XAxis type="number" domain={[0, 100]} tick={{ fill: "var(--text-secondary)", fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={(v) => `${v}%`} />
+                              <YAxis type="category" dataKey="shortTable" interval={0} tick={{ fill: "var(--text-primary)", fontSize: 10 }} axisLine={false} tickLine={false} width={170} />
                               <Tooltip
                                 contentStyle={{ background: "var(--bg-elevated)", border: "1px solid var(--border-subtle)", borderRadius: 8, color: "var(--text-primary)", fontSize: 11.5 }}
                                 labelFormatter={(_label, items) => String(items?.[0]?.payload?.table || _label || "")}
@@ -1819,7 +1851,7 @@ export default function App() {
                                   "Retention rate",
                                 ]}
                               />
-                              <Bar dataKey="retainedPct" isAnimationActive={false} radius={[4, 4, 0, 0]} maxBarSize={28}>
+                              <Bar dataKey="retainedPct" isAnimationActive={false} radius={[0, 4, 4, 0]} maxBarSize={18}>
                                 {tableRetentionChartData.map((_, index) => (
                                   <Cell key={index} fill={regionColors[index % regionColors.length]} />
                                 ))}
@@ -1929,12 +1961,15 @@ export default function App() {
                         <span>{"Showing " + visibleChartFiles.length + " of " + filteredChartFiles.length}</span>
                       </div>
                       <div className="chart-gallery">
-                        {visibleChartFiles.map((file) => (
-                          <button key={file.name} type="button" className="chart-gallery-button" onClick={() => setLightboxChart(file)} aria-label={"Zoom chart " + prettify(file.name)}>
-                            <RunImage src={imageUrl(run.run_id, file.name)} alt={prettify(file.name)} ready={exportsAreReady(run.exports_status)} />
-                            <span>{prettify(file.name.replace(/\.[^.]+$/, ""))}</span>
-                          </button>
-                        ))}
+                        {visibleChartFiles.map((file) => {
+                          const chartFilename = file.name.split(/[\\/]/).pop() || file.name;
+                          return (
+                            <button key={file.name} type="button" className="chart-gallery-button" onClick={() => setLightboxChart(file)} aria-label={"Zoom chart " + prettify(chartFilename)}>
+                              <RunImage src={imageUrl(run.run_id, chartFilename)} alt={prettify(chartFilename)} ready={exportsAreReady(run.exports_status)} />
+                              <span>{prettify(chartFilename.replace(/\.[^.]+$/, ""))}</span>
+                            </button>
+                          );
+                        })}
                       </div>
                       {filteredChartFiles.length > 6 && (
                         <button type="button" className="chart-gallery-toggle" onClick={() => setShowAllCharts((value) => !value)}>
@@ -3374,10 +3409,9 @@ function DataModelBox({
     }
 
     const factTable = tables.find((t) => t.role === "fact") || tables[0];
-    const relForDim = (dimName: string) => rels.find(
-      (r) => String(r.toTable || r.right || "").toLowerCase() === dimName.toLowerCase()
-        || String(r.fromTable || r.left || "").toLowerCase() === dimName.toLowerCase(),
-    );
+    const relForDim = (dimName: string) =>
+      rels.find((r) => String(r.toTable || r.right || "").toLowerCase() === dimName.toLowerCase())
+      || rels.find((r) => String(r.fromTable || r.left || "").toLowerCase() === dimName.toLowerCase());
     const allDims = tables.filter((t) => t.name !== factTable?.name);
     const dimTables = allDims.filter((t) => Boolean(relForDim(t.name)));
     const unjoinedTables = allDims.filter((t) => !relForDim(t.name));
@@ -3385,10 +3419,10 @@ function DataModelBox({
     return (
       <div style={{ display: "grid", gap: 10 }}>
       <div className="data-model-canvas">
-        {/* Connected Dimension / Child Tables paired horizontally with their join badges */}
+        {/* Connected Dimension / Child Tables (both direct and multi-hop) */}
         {dimTables.length > 0 ? (
           <div className="model-dim-links">
-            {dimTables.slice(0, 4).map((table, idx) => {
+            {dimTables.map((table, idx) => {
               const rel = relForDim(table.name);
               const cov = rel && typeof rel.fkValueCoverage === "number" ? `${(Number(rel.fkValueCoverage) * 100).toFixed(1)}% match` : "Verified";
               const cardLabel = rel ? String(rel.observed_cardinality || rel.cardinality || "") : "";
@@ -3458,7 +3492,7 @@ function DataModelBox({
         )}
 
         <div className="model-meta-col">
-          <span>{rels.length > 0 ? `${rels.length} validated join${rels.length === 1 ? "" : "s"}` : "single-table"}</span>
+          <span>{dimTables.length > 0 ? `${dimTables.length} joined (${rels.length} validated relationship${rels.length === 1 ? "" : "s"})` : "single-table"}</span>
           <span>{rels.length > 0 ? "validated relational model" : "denormalized analytical mart"}</span>
           <button className="text-button" style={{ marginTop: 6 }} onClick={goModel}>
             Schema details <ArrowRight size={12} />
@@ -3540,15 +3574,15 @@ function MasterTablePreview({
           <table>
             <thead>
               <tr>
-                {preview.columns.filter((col) => !isGenericColumnHeader(col) && !isAuditCompanionColumn(col)).slice(0, 7).map((col) => (
-                  <th key={col}>{formatColumnHeader(col)}</th>
+                {preview.columns.filter((col) => !isGenericColumnHeader(col) && !isAuditCompanionColumn(col)).map((col) => (
+                  <th key={col} title={col} style={{ whiteSpace: "nowrap" }}>{formatColumnHeader(col)}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
               {preview.rows.slice(0, 5).map((row, idx) => (
                 <tr key={idx}>
-                  {preview.columns.filter((col) => !isGenericColumnHeader(col) && !isAuditCompanionColumn(col)).slice(0, 7).map((col, cIdx) => {
+                  {preview.columns.filter((col) => !isGenericColumnHeader(col) && !isAuditCompanionColumn(col)).map((col, cIdx) => {
                     const val = row[col];
                     const isId = cIdx === 0 || col.toLowerCase().includes("id");
                     return (
@@ -3652,6 +3686,9 @@ function PreviewPanel({
         {preview && (
           <span className="preview-count">
             {n(preview.total_rows)} rows · {visiblePreviewColumns.length} columns
+            {run.population_funnel?.eligible_orders && run.population_funnel.eligible_orders !== preview.total_rows && selected === "final_analytics_dataset.csv"
+              ? ` (${n(run.population_funnel.eligible_orders)} eligible for KPIs)`
+              : ""}
             {!showAuditCols && auditCompanionCount > 0 ? ` (${auditCompanionCount} audit hidden)` : ""}
           </span>
         )}
@@ -3678,7 +3715,11 @@ function PreviewPanel({
             <table aria-label={preview.filename}>
               <thead>
                 <tr>
-                  {visiblePreviewColumns.map((column) => <th key={column}>{formatColumnHeader(column)}</th>)}
+                  {visiblePreviewColumns.map((column) => (
+                    <th key={column} title={column} style={{ whiteSpace: "nowrap" }}>
+                      {formatColumnHeader(column)}
+                    </th>
+                  ))}
                 </tr>
               </thead>
               <tbody>

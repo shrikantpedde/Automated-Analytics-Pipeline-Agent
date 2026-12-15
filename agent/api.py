@@ -5393,6 +5393,45 @@ async def chat_dataset(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     rejected_tokens = unverified_numeric_claims(
         answer_without_citations, evidence, allow_rounding=True, question=question,
     )
+    if (
+        result.get("provider") not in {"local-deterministic-sql", "local-deterministic"}
+        and rejected_tokens
+        and provider_context
+        and time.monotonic() < routing_deadline - 2.0
+    ):
+        logger.warning(
+            "Numeric claim in /api/chat answer not verified (%s); retrying once with exact SQL/registry context for run %s",
+            rejected_tokens[:6],
+            run_dir.name,
+        )
+        try:
+            retry_question = (
+                f"{question}\n\n[VERIFICATION CORRECTION REQUIRED: Your previous draft contained unverified numeric "
+                f"tokens ({', '.join(rejected_tokens[:8])}). Rewrite using ONLY exact numbers from the executed DuckDB "
+                f"query result table and verified canonical metrics evidence, citing evidence IDs like [E1].]"
+            )
+            retry_result = await asyncio.wait_for(
+                route_dataset_chat(retry_question, provider_context, settings, **route_kwargs),
+                timeout=max(0.5, routing_deadline - time.monotonic()),
+            )
+            retry_answer = _unwrap_chat_answer(retry_result.get("answer"))
+            retry_answer = _format_ask_period_response(retry_answer, question)
+            retry_answer = _surface_partial_period_note(retry_answer, question, _partial_period_notes(run_dir), evidence)
+            retry_answer = _ensure_mom_drivers_answer(retry_answer, question, live_query, evidence)
+            if retry_answer:
+                if evidence_ids and not re.findall(r"\[(E\d+)\]", retry_answer):
+                    first_id = sorted(evidence_ids, key=lambda x: int(x[1:]) if x[1:].isdigit() else 999)[0]
+                    retry_answer = retry_answer.rstrip() + f" [{first_id}]"
+                retry_rejected = unverified_numeric_claims(
+                    re.sub(r"\[E\d+\]", "", retry_answer), evidence, allow_rounding=True, question=question,
+                )
+                if not retry_rejected:
+                    result = retry_result
+                    answer = retry_answer
+                    cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+                    rejected_tokens = []
+        except Exception:
+            pass
     if result.get("provider") != "local-deterministic-sql" and rejected_tokens:
         logger.warning("Rejected an LLM answer with numeric claims not verified by active-run evidence for run %s", run_dir.name)
         _log_rejected_numeric_tokens("Ask AI", run_dir.name, rejected_tokens)
@@ -5738,6 +5777,23 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     "facts": live_facts,
                 })
             provider_context = context_with_question_evidence(compact_context["context"], evidence)
+            try:
+                _prompt_obj = json.loads(provider_context)
+            except (TypeError, json.JSONDecodeError):
+                _prompt_obj = provider_context
+            _ask_verification_payload = {
+                "active_run_context": compact_context.get("context"),
+                "prompt_context": _prompt_obj,
+                "metrics_registry": context.get("metrics_registry"),
+                "query_result": query_result,
+                "evidence": evidence.get("evidence", []),
+                "question": question,
+            }
+            evidence["_verified_prompt_numeric_context"] = _ask_verification_payload
+            evidence["_verified_numeric_values"] = [
+                format(value, "f")
+                for value in sorted(_harvest_all_context_numbers(_ask_verification_payload))
+            ]
             if (
                 query_required
                 and query_result
@@ -5751,19 +5807,15 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
                     "statement": "No verified live result is available; do not make exact data claims.",
                 }
                 provider_context = json.dumps(provider_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            ask_route_kwargs: dict[str, Any] = {}
             if query_result and query_result.get("rate_limited") and "skip_groq" in inspect.signature(route_dataset_chat).parameters:
-                result = asyncio.run(route_dataset_chat(
-                    question,
-                    provider_context,
-                    settings,
-                    skip_groq=True,
-                ))
-            else:
-                result = asyncio.run(route_dataset_chat(
-                    question,
-                    provider_context,
-                    settings,
-                ))
+                ask_route_kwargs["skip_groq"] = True
+            result = asyncio.run(route_dataset_chat(
+                question,
+                provider_context,
+                settings,
+                **ask_route_kwargs,
+            ))
             if result.get("provider") == "local-deterministic":
                 from agent.llm_router import deterministic_local_answer
 
@@ -5821,6 +5873,41 @@ def ask_dataset(request: AskRequest) -> dict[str, Any] | JSONResponse:
             answer = answer.rstrip() + f" [{first_id}]"
             citations = [first_id]
         rejected_tokens = unverified_numeric_claims(answer, evidence, allow_rounding=True, question=question)
+        if (
+            result.get("provider") not in {"local-deterministic-sql", "local-deterministic"}
+            and rejected_tokens
+            and provider_context
+        ):
+            logger.warning("Numeric claim in Ask AI answer not verified (%s); retrying once with exact SQL/registry context for run %s", rejected_tokens[:6], run_dir.name)
+            try:
+                retry_q = (
+                    f"{question}\n\n[VERIFICATION CORRECTION REQUIRED: Your previous draft contained unverified numeric "
+                    f"tokens ({', '.join(rejected_tokens[:8])}). Rewrite using ONLY exact numbers from the executed DuckDB "
+                    f"query result table and verified canonical metrics evidence, citing evidence IDs like [E1].]"
+                )
+                retry_res = asyncio.run(route_dataset_chat(retry_q, provider_context, settings, **ask_route_kwargs))
+                retry_ans = _ensure_mom_drivers_answer(
+                    _surface_partial_period_note(
+                        _format_ask_period_response(_unwrap_chat_answer(retry_res.get("answer")), question),
+                        question,
+                        _partial_period_notes(run_dir),
+                        evidence,
+                    ),
+                    question,
+                    query_result,
+                    evidence,
+                )
+                if retry_ans:
+                    if evidence_ids and not re.findall(r"\[(E\d+)\]", retry_ans):
+                        first_id = sorted(evidence_ids, key=lambda value: int(value[1:]) if value[1:].isdigit() else 999)[0]
+                        retry_ans = retry_ans.rstrip() + f" [{first_id}]"
+                    if not unverified_numeric_claims(retry_ans, evidence, allow_rounding=True, question=question):
+                        result = retry_res
+                        answer = retry_ans
+                        citations = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
+                        rejected_tokens = []
+            except Exception:
+                pass
         if result.get("provider") != "local-deterministic-sql" and rejected_tokens:
             logger.warning("Numeric claim in Ask AI answer not verified for run %s", run_dir.name)
             _log_rejected_numeric_tokens("Ask AI", run_dir.name, rejected_tokens)

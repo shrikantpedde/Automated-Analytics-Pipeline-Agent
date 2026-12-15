@@ -102,6 +102,7 @@ def duckdb_connection_config(
     return {
         "memory_limit": memory_limit,
         "temp_directory": str(spill_directory.resolve()),
+        "TimeZone": "UTC",
     }
 
 

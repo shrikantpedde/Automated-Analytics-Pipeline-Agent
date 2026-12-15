@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from src.analytics_guardrails import classify_column_role, detect_boundary_cutoffs, is_derived_pair, is_internal_column, verified_primary_metric
+from src.analytics_guardrails import classify_column_role, compute_weighted_cohort_retention, detect_boundary_cutoffs, is_derived_pair, is_internal_column, verified_primary_metric
 from ..semantic_profile import is_non_cogs_charge_column, is_order_eligibility_applicable, is_true_cost_column
 from .presentation import is_high_cardinality
 
@@ -539,16 +539,18 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     span_days = max(1, (hi - lo).days)
     grain = "M" if span_days >= 75 else ("W" if span_days >= 21 else "D")
     gname = {"M": "Month", "W": "Week", "D": "Day"}[grain]
-    d = d.assign(_p=d[f.date].dt.to_period(grain))
+    d = d.assign(_p=d[f.date].dt.to_period(grain), _day=d[f.date].dt.floor("D"))
     g = d.groupby("_p")
     ts = pd.DataFrame({"value": g[f.metric].agg("sum" if f.metric_agg == "sum" else "mean")})
     ts["records"] = (g[f.order].nunique() if f.order else g[f.metric].size())
     ts["records"] = ts["records"].fillna(0)
+    ts["active_days"] = g["_day"].nunique().fillna(0).astype(int)
     ts["avg_per_record"] = ts["value"] / ts["records"] if f.metric_agg == "sum" else ts["value"]
     full = pd.period_range(ts.index.min(), ts.index.max(), freq=grain)
     ts = ts.reindex(full)
     if f.metric_agg == "sum":
         ts[["value", "records"]] = ts[["value", "records"]].fillna(0)
+    ts["active_days"] = ts["active_days"].fillna(0).astype(int)
     ts.index.name = "period"
     # partial first / last period: compare observed day coverage with the calendar period
     ts["partial"] = False
@@ -571,6 +573,7 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     volume_flags, volume_reasons = detect_boundary_cutoffs(
         ts.index.astype(str), ts["records"].tolist(), threshold=0.15,
         baseline_periods=6, baseline_median=True, trailing_only=False,
+        active_days=ts["active_days"].tolist(), detect_interior_sparse=(grain == "M"),
     )
     for period, flagged, reason in zip(ts.index, volume_flags, volume_reasons):
         if flagged:
@@ -583,7 +586,7 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     ts.loc[no_observations, "cutoff_reason"] = ts.loc[no_observations, "cutoff_reason"].astype(str).where(
         ts.loc[no_observations, "cutoff_reason"].astype(str).str.len().gt(0), "No source rows were recorded in this period."
     )
-    sparse = ts["cutoff_reason"].astype(str).str.contains(r"Volume |No source rows", regex=True)
+    sparse = ts["cutoff_reason"].astype(str).str.contains(r"Volume |No source rows|active day|zero-volume", regex=True)
     ts["period_status"] = np.where(
         ts["partial"] & sparse & ~ts["calendar_partial"],
         "Sparse / Cutoff Period",
@@ -1375,25 +1378,45 @@ def feature_importance(
             res["validation"]["mae"] = round(float(mean_absolute_error(y_val, y_pred)), 4)
             model_pipe = reg
 
-        perm = permutation_importance(model_pipe, X_val, y_val, n_repeats=n_repeats, random_state=42, n_jobs=1)
-        importances = pd.DataFrame({
-            "feature": X.columns,
-            "importance_mean": perm.importances_mean,
-            "importance_std": perm.importances_std,
-            "importance_ci_lower": perm.importances_mean - 1.96 * perm.importances_std / np.sqrt(n_repeats),
-            "importance_ci_upper": perm.importances_mean + 1.96 * perm.importances_std / np.sqrt(n_repeats),
-        }).sort_values("importance_mean", ascending=False).head(max_features)
+        val_r2 = res["validation"].get("r2")
+        val_auc = res["validation"].get("roc_auc")
+        if (not is_classification and val_r2 is not None and float(val_r2) <= 0.05) or (
+            is_classification and val_auc is not None and float(val_auc) <= 0.55
+        ):
+            res["suppressed"] = True
+            res["available"] = False
+            res["features"] = []
+            res["status"] = "insufficient_signal"
+            if not is_classification and val_r2 is not None:
+                res["reason"] = (
+                    f"No statistically significant predictive relationship found (Holdout R² = {float(val_r2):.3f}); "
+                    "metric variance is driven by unmeasured operational factors."
+                )
+            else:
+                res["reason"] = (
+                    f"No statistically significant predictive relationship found (Holdout ROC-AUC = {float(val_auc):.3f}); "
+                    "metric variance is driven by unmeasured operational factors."
+                )
+        else:
+            perm = permutation_importance(model_pipe, X_val, y_val, n_repeats=n_repeats, random_state=42, n_jobs=1)
+            importances = pd.DataFrame({
+                "feature": X.columns,
+                "importance_mean": perm.importances_mean,
+                "importance_std": perm.importances_std,
+                "importance_ci_lower": perm.importances_mean - 1.96 * perm.importances_std / np.sqrt(n_repeats),
+                "importance_ci_upper": perm.importances_mean + 1.96 * perm.importances_std / np.sqrt(n_repeats),
+            }).sort_values("importance_mean", ascending=False).head(max_features)
 
-        for _, row in importances.iterrows():
-            res["features"].append({
-                "feature": str(row["feature"]),
-                "importance": float(row["importance_mean"]),
-                "importance_std": float(row["importance_std"]),
-                "ci_lower": float(row["importance_ci_lower"]),
-                "ci_upper": float(row["importance_ci_upper"]),
-                "method": "permutation_importance_clf" if is_classification else "permutation_importance_rf",
-            })
-        res["available"] = bool(res["features"])
+            for _, row in importances.iterrows():
+                res["features"].append({
+                    "feature": str(row["feature"]),
+                    "importance": float(row["importance_mean"]),
+                    "importance_std": float(row["importance_std"]),
+                    "ci_lower": float(row["importance_ci_lower"]),
+                    "ci_upper": float(row["importance_ci_upper"]),
+                    "method": "permutation_importance_clf" if is_classification else "permutation_importance_rf",
+                })
+            res["available"] = bool(res["features"])
     except ImportError as exc:
         res["status"] = "skipped"
         res["reason"] = f"scikit-learn unavailable ({exc})"
@@ -1401,8 +1424,8 @@ def feature_importance(
         res["status"] = "failed"
         res["reason"] = f"Driver importance failed ({type(exc).__name__}: {exc})"
 
-    # Mutual Information fallback only if RF produced no features
-    if not res["features"]:
+    # Mutual Information fallback only if RF produced no features and signal wasn't suppressed
+    if not res["features"] and not res.get("suppressed"):
         try:
             from sklearn.feature_selection import mutual_info_classif, mutual_info_regression
             X_enc = X.copy()
@@ -1431,6 +1454,8 @@ def feature_importance(
         except Exception as exc:
             res["mi_error"] = f"{type(exc).__name__}: {exc}"
 
+    if res.get("suppressed"):
+        return res
     return res if res["features"] else {"available": False, "status": res.get("status", "skipped"), "reason": res.get("reason", "no features computed")}
 
 
@@ -1652,25 +1677,30 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
         return pd.qcut(r, 5, labels=[1, 2, 3, 4, 5]).astype(int)
 
     c["R"] = qscore(c["recency_days"], higher_better=False)          # smaller recency -> higher score
-    if (c["frequency"] == 1).mean() > 0.6:                            # most customers bought once: quantiles would invent ranks
-        c["F"] = np.select([c["frequency"] >= 4, c["frequency"] == 3, c["frequency"] == 2], [5, 4, 3], 1)
-        out["frequency_scoring"] = "fixed bins (1, 2, 3, 4+ orders) because >60% of customers purchased once"
-    else:
-        c["F"] = qscore(c["frequency"], higher_better=True)
-        out["frequency_scoring"] = "quintiles"
+    freq = pd.to_numeric(c["frequency"], errors="coerce").fillna(0)
+    c["F"] = np.select([freq >= 4, freq == 3, freq == 2], [5, 4, 3], 1)
+    out["frequency_scoring"] = "explicit domain thresholds (1->1, 2->3, 3->4, 4+->5)"
     c["M"] = qscore(c["monetary"], higher_better=True)
-    R, F = c["R"], c["F"]
+    R, F, M = c["R"], c["F"], c["M"]
+    is_repeat = freq >= 2
     c["segment"] = np.select(
-        [(R >= 4) & (F >= 4), (R >= 3) & (F >= 3), (R >= 4) & (F <= 2), (R <= 2) & (F >= 3), (R <= 2) & (F <= 2)],
-        ["Champions", "Loyal", "New / Promising", "At Risk", "Hibernating / Lost"],
-        default="Needs Attention",
+        [
+            is_repeat & (R >= 4) & (F >= 4),
+            is_repeat & (R >= 3) & (F >= 3),
+            (~is_repeat) & (R >= 4) & (M <= 3),
+            (~is_repeat) & (R >= 3),
+            (R <= 2) & (is_repeat | (M >= 4)),
+            (~is_repeat) & (R <= 2) & (M <= 3),
+        ],
+        ["Champions", "Loyal", "New Customers", "Promising", "At Risk", "Hibernating"],
+        default="Promising",
     )
     seg = c.groupby("segment").agg(customers=("monetary", "size"), revenue=("monetary", "sum"),
                                    avg_recency_days=("recency_days", "mean"), avg_orders=("frequency", "mean"),
                                    avg_value=("monetary", "mean"))
     seg["customer_share"] = seg["customers"] / n
     seg["revenue_share"] = seg["revenue"] / seg["revenue"].sum() if seg["revenue"].sum() else np.nan
-    order = ["Champions", "Loyal", "New / Promising", "Needs Attention", "At Risk", "Hibernating / Lost"]
+    order = ["Champions", "Loyal", "New Customers", "Promising", "At Risk", "Hibernating"]
     out["segments"] = seg.reindex([s for s in order if s in seg.index])
     out["scores"] = c
 
@@ -2458,10 +2488,11 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
                 f"A linear fit over {ts['n_complete']} complete {gname}s is not statistically significant (p={tr['p_value']:.2g}, R²={tr['r2']:.2f}).",
                 "Treat period-to-period moves as volatility unless a specific cause is identified.", "Trend", 60, "Medium")
         if ts.get("mom") is not None:
+            digits = 2 if ts["mom"] is not None and 0 < abs(ts["mom"]) < 0.01 else 1
             add("Trend", f"Latest complete {gname} ({ts['latest_period']}): {fmt_pct(ts['mom'], signed=True)} vs prior",
-                f"{ml} in {ts['latest_period']} was {fmt_num(ts['latest_value'])}, {fmt_pct(ts['mom'], signed=True)} versus the previous {gname}"
-                + (f" and {fmt_pct(ts['yoy'], signed=True)} versus the same month last year." if ts.get("yoy") is not None else "."),
-                "Most recent momentum; check whether the move is seasonal before acting.", "Trend", 85)
+                f"{ml} in {ts['latest_period']} was {fmt_num(ts['latest_value'])}, {fmt_pct(ts['mom'], signed=True)} MoM versus the previous {gname}"
+                + (f" and {fmt_pct(ts['yoy'], signed=True)} Latest-Complete-Month YoY ({ts['latest_period']} vs {ts.get('yoy_comparison_period') or 'same month prior year'})." if ts.get("yoy") is not None else "."),
+                "Most recent momentum; distinguish Latest-Complete-Month YoY from multi-month YTD Like-for-Like YoY.", "Trend", 85)
         if ts.get("t12m_growth") is not None:
             add("Trend", f"Trailing-12-month {mlp} {fmt_pct(ts['t12m_growth'], signed=True)}",
                 f"The last 12 complete months total {fmt_num(ts['t12m'])}, {fmt_pct(ts['t12m_growth'], signed=True)} against the 12 months before.",
@@ -2634,10 +2665,25 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
                 f"{int(seg.loc['At Risk', 'customers']):,} previously active {ent_plur} have had no recent activity (avg {seg.loc['At Risk', 'avg_recency_days']:.0f} days).",
                 f"Priority segment to retain or re-engage before {mlp} drops further.", entity_category, 75)
         ret = cu.get("cohort_retention")
+        cohort_sizes = cu.get("cohort_sizes")
+        sparse_periods = []
+        ts_series = (a.timeseries or {}).get("series") if isinstance(a.timeseries, dict) else None
+        if isinstance(ts_series, pd.DataFrame) and "excluded_from_growth" in ts_series.columns:
+            sparse_periods = [str(idx) for idx in ts_series.index[ts_series["excluded_from_growth"]]]
         if ret is not None and 1 in ret.columns and ret[1].notna().sum():
-            m1 = float(ret[1].mean())
-            add(entity_category, f"Month-1 cohort retention averages {fmt_pct(m1)}",
-                f"Across {int(ret[1].notna().sum())} cohorts, {fmt_pct(m1)} of {ent_plur} remain active in the month after their first observed {entity_label(f.order, False).lower() if f.order else 'record'}.",
+            m1_weighted, m1_meta = compute_weighted_cohort_retention(
+                retention_matrix=ret,
+                cohort_sizes=cohort_sizes,
+                month_index=1,
+                min_cohort_size=30,
+                sparse_periods=sparse_periods,
+            )
+            m1 = m1_weighted if m1_weighted is not None else float(ret[1].mean())
+            cu["month_1_retention"] = m1
+            digits = 2 if 0 < abs(m1) < 0.01 else 1
+            elig_n = int(m1_meta.get("eligible_cohorts") or int(ret[1].notna().sum()))
+            add(entity_category, f"Month-1 cohort retention averages {fmt_pct(m1, digits)}",
+                f"Weighted across {elig_n} complete non-sparse cohorts, {fmt_pct(m1, digits)} of {ent_plur} remain active in the month after their first observed {entity_label(f.order, False).lower() if f.order else 'record'}.",
                 "Benchmark retention actions against this baseline.", entity_category, 58)
 
     miss = a.missing
@@ -2669,9 +2715,19 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
             "Hypothesis_Tests", 66, "High")
 
     for drv_block, prefix in ((a.target_drivers, "Outcome driver"), (a.feature_importance, "Metric driver")):
+        if isinstance(drv_block, dict) and drv_block.get("suppressed") and drv_block.get("reason"):
+            add("Predictive drivers", f"{prefix}: no statistically significant predictors detected",
+                str(drv_block["reason"]),
+                "Focus operational diagnostics and cohort/SLA segmentation rather than weak proxy features.",
+                "Feature_Importance", 55, "Medium")
+            break
         if isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
             top_f = drv_block["features"][0]
             val_meta = drv_block.get("validation") or {}
+            if (val_meta.get("r2") is not None and float(val_meta["r2"]) <= 0.05) or (
+                val_meta.get("roc_auc") is not None and float(val_meta["roc_auc"]) <= 0.55
+            ):
+                continue
             qual = (
                 f"ROC-AUC={val_meta['roc_auc']:.3f}" if val_meta.get("roc_auc") is not None
                 else f"holdout R²={val_meta['r2']:.3f}" if val_meta.get("r2") is not None
@@ -2744,9 +2800,9 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
             details.append(f"trailing-12-month growth was {fmt_pct(ts['t12m_growth'], signed=True)}")
         return "; ".join(details)
 
-    def add(title: str, action: str, why: str, impact: str, effort: str, owner: str, kpi: str, ref: str) -> None:
+    def add(title: str, action: str, why: str, impact: str, effort: str, owner: str, kpi: str, ref: str, *, impact_score: float = 0.0) -> None:
         recs.append({"title": title, "action": action, "rationale": why, "impact": impact, "effort": effort,
-                     "owner": owner, "kpi_to_track": kpi, "evidence": ref})
+                     "owner": owner, "kpi_to_track": kpi, "evidence": ref, "impact_score": float(impact_score or 0.0)})
 
     if ts.get("available"):
         tr, mom, yoy, t12 = ts.get("trend"), ts.get("mom"), ts.get("yoy"), ts.get("t12m_growth")
@@ -2809,30 +2865,99 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
             add(f"Plan around the {MONTHS[se['peak_month'] - 1]} peak", f"Align stock, staffing and campaigns to the seasonal shape (peak {MONTHS[se['peak_month'] - 1]} {se['peak_index']:.2f}x, trough {MONTHS[se['trough_month'] - 1]} {se['trough_index']:.2f}x).",
                 rationale, "Medium", "Low", "Operations / Planning", "Forecast accuracy (MAPE)", "Trend")
 
+    df_rec = getattr(a, "analyzed_frame", None)
+    if isinstance(df_rec, pd.DataFrame) and not df_rec.empty:
+        col_map = {compact(c): c for c in df_rec.columns}
+        metric_col = f.metric if f.metric and f.metric in df_rec.columns else None
+        sla_col = next((col_map[k] for k in col_map if k in {"slabreach", "islate", "lateflag"}), None)
+        delay_col = next((col_map[k] for k in col_map if k in {"deliverydelaydays", "delaydays"}), None)
+        review_col = next((col_map[k] for k in col_map if k in {"averagereviewscore", "reviewscore"}), None)
+        freight_col = next((col_map[k] for k in col_map if k in {"freightvalue", "shippingcost", "freight"}), None)
+
+        late_mask = None
+        if sla_col is not None:
+            late_vals = pd.to_numeric(df_rec[sla_col], errors="coerce")
+            valid_sla = late_vals.notna()
+            if valid_sla.any():
+                late_mask = late_vals.eq(1)
+        elif delay_col is not None:
+            delay_vals = pd.to_numeric(df_rec[delay_col], errors="coerce")
+            valid_sla = delay_vals.notna()
+            if valid_sla.any():
+                late_mask = delay_vals > 0
+
+        if late_mask is not None and valid_sla.sum() >= 20:
+            breach_rate = float(late_mask.loc[valid_sla].mean())
+            if breach_rate >= 0.02:
+                late_rev = float(pd.to_numeric(df_rec.loc[late_mask, metric_col], errors="coerce").fillna(0).sum()) if metric_col else float(late_mask.sum())
+                pop_scale = max(1.0, float(a.totals.get("metric_total") or 0.0) / max(1.0, float(pd.to_numeric(df_rec[metric_col], errors="coerce").fillna(0).sum())) if metric_col else 1.0)
+                full_late_rev = late_rev * pop_scale
+                review_note = ""
+                impact_mult = 1.0
+                if review_col is not None:
+                    rev_scores = pd.to_numeric(df_rec[review_col], errors="coerce")
+                    late_avg = rev_scores.loc[valid_sla & late_mask].mean()
+                    ontime_avg = rev_scores.loc[valid_sla & ~late_mask].mean()
+                    if pd.notna(late_avg) and pd.notna(ontime_avg):
+                        delta = float(ontime_avg - late_avg)
+                        review_note = f" Average review score drops from {ontime_avg:.2f} (on-time) to {late_avg:.2f} (late, -{delta:.2f} stars)."
+                        impact_mult = 1.0 + max(0.0, delta)
+                add(
+                    "Reduce late delivery SLA breaches on high-delay fulfillment routes",
+                    f"Target the {int(round(int(late_mask.loc[valid_sla].sum()) * pop_scale)):,} late deliveries ({breach_rate:.1%} SLA breach rate) with carrier/dispatch SLA alerts and fulfillment buffer tuning.",
+                    f"{breach_rate:.1%} of delivered orders missed estimated delivery dates, exposing {fmt_num(full_late_rev)} in downstream retention/reputation risk.{review_note}",
+                    "High", "Medium", "Fulfillment & Logistics", f"Delivery SLA breach rate; {review_col or 'delivery delay'}", "Operational_SLA",
+                    impact_score=max(full_late_rev, breach_rate * 1_000_000.0) * impact_mult,
+                )
+
+        if freight_col is not None and metric_col is not None:
+            freight_vals = pd.to_numeric(df_rec[freight_col], errors="coerce")
+            price_vals = pd.to_numeric(df_rec[metric_col], errors="coerce")
+            valid_fr = freight_vals.notna() & price_vals.notna() & price_vals.gt(0) & freight_vals.ge(0)
+            if valid_fr.sum() >= 20:
+                high_fr_mask = valid_fr & freight_vals.gt(0.30 * price_vals)
+                high_fr_share = float(high_fr_mask.loc[valid_fr].mean())
+                if high_fr_share >= 0.05:
+                    pop_scale_fr = max(1.0, float(a.totals.get("metric_total") or 0.0) / max(1.0, float(price_vals.fillna(0).sum())))
+                    exposed_freight = float(freight_vals.loc[high_fr_mask].sum()) * pop_scale_fr
+                    add(
+                        "Address high shipping/freight cost drag (>30% of item price)",
+                        f"Audit fulfillment zones, carrier rate tiers, and free-shipping/bundle thresholds on the {high_fr_share:.1%} of records where freight exceeds 30% of price.",
+                        f"{high_fr_share:.1%} of valid records incur shipping/freight above 30% of price ({fmt_num(exposed_freight)} in high-ratio freight cost), squeezing conversion and unit economics.",
+                        "High", "Medium", "Supply Chain & Pricing", "Freight-to-price ratio; cart conversion", "Freight_Economics",
+                        impact_score=max(exposed_freight, high_fr_share * 500_000.0),
+                    )
+
     for s in a.segments[:2]:
         dim = label(s["dim"])
         if s.get("top1_share") is None:
             continue
-        if (s["n_segments"] >= 4 and s["top3_share"] >= 0.7) or s["top1_share"] >= 0.5:
+        is_payment_or_tender = any(tok in compact(str(s["dim"])) for tok in ("payment", "tender", "currency"))
+        if not is_payment_or_tender and ((s["n_segments"] >= 4 and s["top3_share"] >= 0.7) or s["top1_share"] >= 0.5):
+            exposed_val = float(s["table"].iloc[0]["value"]) if "value" in s["table"].columns and len(s["table"]) else 0.0
             add(f"Protect and de-risk the top {dim} segments",
                 f"Put account/coverage plans around {', '.join(map(str, s['table'].index[:3]))}, and set a target to grow the smaller segments so dependency falls.",
-                f"{s['table'].index[0]} alone is {fmt_pct(s['top1_share'], 0)} of {mlp} (top 3 = {fmt_pct(s['top3_share'], 0)}).", "High", "High", "Commercial leadership", f"Top-3 {dim} share", "Segments")
+                f"{s['table'].index[0]} alone is {fmt_pct(s['top1_share'], 0)} of {mlp} (top 3 = {fmt_pct(s['top3_share'], 0)}).", "Medium" if s["top1_share"] < 0.8 else "High", "High", "Commercial leadership", f"Top-3 {dim} share", "Segments",
+                impact_score=exposed_val * 0.1)
         full = s["full"]
         big = full[(full["record_share"] >= 0.02) & (full["index_vs_avg"] < 0.8)].sort_values("record_share", ascending=False).head(2)
         if len(big) and f.metric_agg == "sum":
             names = ", ".join(map(str, big.index))
             gap = float(((s["overall_avg"] - big["avg_per_record"]) * big["records"]).sum())
             add(f"Lift value per record in {names}", f"Review pricing, mix and fulfilment in {names}; these segments have volume but earn well below the average {mlp} per record.",
-                f"Closing the gap to average would add about {fmt_num(gap)} of {mlp}.", _bucket(gap / a.totals["metric_total"] if a.totals.get("metric_total") else None), "Low", "Segment owners", f"{ml} per record by {dim}", "Segments")
+                f"Closing the gap to average would add about {fmt_num(gap)} of {mlp}.", _bucket(gap / a.totals["metric_total"] if a.totals.get("metric_total") else None), "Low", "Segment owners", f"{ml} per record by {dim}", "Segments",
+                impact_score=max(0.0, gap))
         tail = full[full["share"] < 0.01]
         if len(tail) >= 10 and tail["share"].sum() < 0.10 and f.metric_agg == "sum":
             add(f"Review the long tail of {dim}", f"{len(tail)} {dim} values each contribute under 1% (together {fmt_pct(tail['share'].sum(), 1)}). Review support costs, service levels and consolidation options before changing coverage.",
-                "Low revenue share alone does not establish negative margin or poor service outcomes.", "Medium", "Medium", "Category / portfolio management", "Number of active segments", "Segments")
+                "Low revenue share alone does not establish negative margin or poor service outcomes.", "Medium", "Medium", "Category / portfolio management", "Number of active segments", "Segments",
+                impact_score=float(tail["value"].sum()) if "value" in tail.columns else 0.0)
 
     d = a.dist
     if d and d.get("top1pct_share_of_total") is not None and d["top1pct_share_of_total"] >= 0.2:
         add("Manage the high-value tail separately", f"The top 1% of rows hold {fmt_pct(d['top1pct_share_of_total'], 0)} of {mlp}. Verify these records and give them dedicated handling (key-account treatment, fraud/error checks).",
-            "A few records move the totals.", "High", "Medium", "Finance / Risk", "Top-1% share", "Distribution")
+            "A few records move the totals.", "High", "Medium", "Finance / Risk", "Top-1% share", "Distribution",
+            impact_score=float(a.totals.get("metric_total") or 0) * float(d["top1pct_share_of_total"]) * 0.2)
 
     cu = a.customers
     if cu.get("available"):
@@ -2840,16 +2965,21 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
         ent_sing = entity_label(f.entity, False).lower() if f.entity else "customer"
         is_commerce = any(tok in (f.metric or "").lower() + (f.order or "").lower() for tok in ("order", "invoice", "revenue", "sales", "gmv", "purchase"))
         if cu["repeat_rate"] < 0.2:
+            churn_opp = float(a.totals.get("metric_total") or 0) * (1.0 - float(cu["repeat_rate"])) * 0.05
             if is_commerce:
                 add("Build a repeat-purchase programme", f"Only {fmt_pct(cu['repeat_rate'])} of {ent_plur} transact twice. Test post-purchase journeys, loyalty incentives and replenishment reminders aimed at the second order.",
-                    "Low repeat rate.", "High", "Medium", "CRM / Marketing", f"Repeat {ent_sing} rate; month-1 retention", "Customers")
+                    "Low repeat rate.", "High", "Medium", "CRM / Marketing", f"Repeat {ent_sing} rate; month-1 retention", "Customers",
+                    impact_score=churn_opp)
             else:
                 add(f"Improve repeat {ent_sing} retention", f"Only {fmt_pct(cu['repeat_rate'])} of {ent_plur} appear more than once. Audit cohort follow-up workflows and test targeted retention interventions.",
-                    "Low repeat rate.", "High", "Medium", "Operations / Retention", f"Repeat {ent_sing} rate; month-1 retention", "Customers")
+                    "Low repeat rate.", "High", "Medium", "Operations / Retention", f"Repeat {ent_sing} rate; month-1 retention", "Customers",
+                    impact_score=churn_opp)
         seg = cu["segments"]
         if "At Risk" in seg.index and seg.loc["At Risk", "revenue_share"] >= 0.05:
+            at_risk_rev = float(seg.loc["At Risk", "revenue"]) if "revenue" in seg.columns else 0.0
             add(f"Run a win-back programme for at-risk {ent_plur}", f"Target the {int(seg.loc['At Risk', 'customers']):,} at-risk {ent_plur} ({fmt_pct(seg.loc['At Risk', 'revenue_share'], 0)} of {ent_sing} value) with a tailored intervention; hold out a control group to measure uplift.",
-                f"High-value {ent_plur} are becoming inactive.", "High", "Low", "CRM / Operations", "Reactivation rate", "Customers")
+                f"High-value {ent_plur} are becoming inactive.", "High", "Low", "CRM / Operations", "Reactivation rate", "Customers",
+                impact_score=at_risk_rev)
 
     _common_levers = (
         "category", "product", "region", "state", "province", "country", "city", "payment",
@@ -2881,7 +3011,7 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
     # Keep action suggestions tied to operating levers with a measured field behind them.
     recs = [r for r in recs if any(token in compact(" ".join(str(r.get(k, "")) for k in ("title", "action", "kpi_to_track", "evidence"))) for token in _common_levers)]
     rank = {"High": 3, "Medium": 2, "Low": 1}
-    recs.sort(key=lambda r: (-(rank[r["impact"]] * 2 - rank[r["effort"]]), r["title"]))
+    recs.sort(key=lambda r: (-(rank[r["impact"]] * 2 - rank[r["effort"]]), -float(r.get("impact_score", 0.0)), r["title"]))
     for i, r in enumerate(recs, 1):
         r["id"] = f"REC-{i:02d}"
         r["priority"] = i

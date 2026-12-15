@@ -7,6 +7,7 @@ from typing import Any
 def score_rfm_quantiles(frame: Any) -> Any:
     """Add reproducible 1-5 R/F/M scores and business-readable segments."""
     import numpy as np
+    import pandas as pd
     result = frame.copy()
     required = {"recency_days", "frequency", "historical_clv_proxy"}
     if not required.issubset(result.columns):
@@ -21,20 +22,36 @@ def score_rfm_quantiles(frame: Any) -> Any:
         return np.ceil(ranks * 5).clip(1, 5).astype("int64")
 
     result["recency_score"] = 6 - quintile(result["recency_days"], ascending=True)
-    result["frequency_score"] = 6 - quintile(result["frequency"], ascending=False)
+    freq = pd.to_numeric(result["frequency"], errors="coerce").fillna(0)
+    result["frequency_score"] = np.select(
+        [freq >= 4, freq == 3, freq == 2],
+        [5, 4, 3],
+        default=1,
+    ).astype("int64")
     result["monetary_score"] = 6 - quintile(result["historical_clv_proxy"], ascending=False)
 
     r, f, m = result["recency_score"], result["frequency_score"], result["monetary_score"]
+    is_repeat = freq >= 2
     result["segment"] = np.select(
         [
-            (r >= 4) & (f >= 4) & (m >= 4),
-            f >= 4,
-            m >= 4,
-            (r <= 2) & (f >= 3),
-            r <= 2,
+            is_repeat & (r >= 4) & (f >= 4) & (m >= 4),
+            is_repeat & (f >= 4),
+            (~is_repeat) & (r >= 4) & (m <= 3),
+            (~is_repeat) & (r >= 3),
+            (r <= 2) & (is_repeat | (m >= 4)),
+            (~is_repeat) & (r <= 2) & (m <= 3),
+            is_repeat & (r >= 3),
         ],
-        ["Champions", "Loyal", "Big Spenders", "At Risk", "Needs Attention"],
-        default="Regular",
+        [
+            "Champions",
+            "Loyal",
+            "New Customers",
+            "Promising",
+            "At Risk",
+            "Hibernating",
+            "Promising",
+        ],
+        default="Promising",
     )
     return result.sort_values("historical_clv_proxy", ascending=False, kind="mergesort").reset_index(drop=True)
 
@@ -196,18 +213,27 @@ def analyze_delivery_drivers(frame: Any, max_rows: int = 15000) -> dict[str, Any
         model.fit(x_train, y_train)
         probabilities = model.predict_proba(x_valid)[:, 1]
         auc = float(roc_auc_score(y_valid, probabilities))
-        perm = permutation_importance(
-            model, x_valid, y_valid, scoring="roc_auc", n_repeats=2,
-            random_state=42, n_jobs=1,
-        )
-        result["feature_importance"] = [
-            {"feature": str(features[index]), "mean_roc_auc_drop": float(perm.importances_mean[index]),
-             "std_roc_auc_drop": float(perm.importances_std[index]), "model_validation_auc": auc}
-            for index in perm.importances_mean.argsort()[::-1]
-        ]
-        result["importance_method"] = "permutation importance on held-out rows; ROC AUC"
         result["validation_auc"] = auc
-        result["warnings"].append("Feature importance is predictive association, not causal attribution; delivery outcome fields were excluded to reduce leakage.")
+        if auc <= 0.55:
+            result["model_suppressed"] = True
+            result["feature_importance"] = []
+            result["importance_method"] = "suppressed (insufficient holdout predictive signal)"
+            result["warnings"].append(
+                f"No statistically significant predictive relationship found (Holdout ROC-AUC = {auc:.3f}); "
+                "metric variance is driven by unmeasured operational factors."
+            )
+        else:
+            perm = permutation_importance(
+                model, x_valid, y_valid, scoring="roc_auc", n_repeats=2,
+                random_state=42, n_jobs=1,
+            )
+            result["feature_importance"] = [
+                {"feature": str(features[index]), "mean_roc_auc_drop": float(perm.importances_mean[index]),
+                 "std_roc_auc_drop": float(perm.importances_std[index]), "model_validation_auc": auc}
+                for index in perm.importances_mean.argsort()[::-1]
+            ]
+            result["importance_method"] = "permutation importance on held-out rows; ROC AUC"
+            result["warnings"].append("Feature importance is predictive association, not causal attribution; delivery outcome fields were excluded to reduce leakage.")
     except ImportError:
         result["warnings"].append("scikit-learn missing; install requirements.txt to enable permutation feature importance.")
     except Exception as exc:

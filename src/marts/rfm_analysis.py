@@ -239,9 +239,14 @@ class RFMMart:
             monetary=(amount_column, "sum"),
         ).reset_index()
 
-        # Stable percentile ranks preserve tied observations and the 1-5 score range.
+        # Stable percentile ranks for R and M; explicit domain-aware thresholds for skewed F.
         rfm["r_score"] = self._quantile_score(rfm["recency"], higher_is_better=False)
-        rfm["f_score"] = self._quantile_score(rfm["frequency"], higher_is_better=True)
+        freq_vals = pd.to_numeric(rfm["frequency"], errors="coerce").fillna(0)
+        rfm["f_score"] = np.select(
+            [freq_vals >= 4, freq_vals == 3, freq_vals == 2],
+            [5, 4, 3],
+            default=1,
+        ).astype("int64")
         rfm["m_score"] = self._quantile_score(rfm["monetary"], higher_is_better=True)
 
         # Calculate RFM segment
@@ -258,33 +263,26 @@ class RFMMart:
         return rfm
 
     def _assign_segment(self, row: pd.Series) -> str:
-        """Assign customer segment based on RFM scores."""
+        """Assign customer segment based on RFM scores; 1-time buyers cannot be Champions or Loyal."""
         r, f, m = row["r_score"], row["f_score"], row["m_score"]
+        freq = float(row.get("frequency", 0) or 0)
 
-        if r >= 4 and f >= 4 and m >= 4:
+        if freq > 1 and r >= 4 and f >= 4 and m >= 4:
             return "Champions"
-        elif r >= 4 and f >= 3 and m >= 3:
+        elif freq > 1 and r >= 4 and f >= 3 and m >= 3:
             return "Loyal Customers"
-        elif r >= 3 and f >= 3 and m >= 2:
+        elif freq > 1 and r >= 3 and f >= 3 and m >= 2:
             return "Potential Loyalists"
-        elif r >= 4 and f < 3 and m >= 3:
-            return "Recent Customers"
-        elif r >= 4 and f >= 3 and m < 3:
-            return "Almost There"
-        elif r >= 3 and f < 3 and m >= 3:
-            return "Progressing"
-        elif r >= 3 and f >= 3 and m < 2:
-            return "Needs Attention"
-        elif r < 3 and f >= 3 and m >= 3:
+        elif r >= 4 and m >= 3:
+            return "Promising" if freq <= 1 else "Recent Customers"
+        elif r >= 4:
+            return "New Customers"
+        elif r >= 3:
+            return "Promising"
+        elif r < 3 and (freq > 1 or m >= 3):
             return "At Risk"
-        elif r < 3 and f < 3 and m >= 3:
-            return "Cannot Lose Them"
-        elif r < 3 and f >= 3 and m < 3:
-            return "Hibernating"
-        elif r < 3 and f < 3 and m < 3:
-            return "Lost"
         else:
-            return "Other"
+            return "Hibernating"
 
     def get_top_customers(self, rfm_df: pd.DataFrame, top_n: int = 100) -> list[RFMScore]:
         """Get top N customers by RFM score."""
@@ -644,11 +642,12 @@ class RFMMart:
                 return result
 
             r, f, m = rfm["r_score"], rfm["f_score"], rfm["m_score"]
+            freq = rfm["frequency"]
             conditions = [
-                (r >= 4) & (f >= 4) & (m >= 4),
-                (r >= 3) & (f >= 4) & (m >= 3),
-                (r <= 2) & ((rfm["frequency"] > 1) | (m >= 4)),
-                (r <= 2) & (rfm["frequency"] <= 1) & (m <= 3),
+                (freq > 1) & (r >= 4) & (f >= 4) & (m >= 4),
+                (freq > 1) & (r >= 3) & (f >= 4) & (m >= 3),
+                (r <= 2) & ((freq > 1) | (m >= 4)),
+                (r <= 2) & (freq <= 1) & (m <= 3),
                 (r >= 4) & (f >= 2) & (m >= 2),
             ]
             segments = ["Champions", "Loyal", "At Risk", "Hibernating", "New/Promising"]

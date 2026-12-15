@@ -567,6 +567,7 @@ def analysis_sql(ctx: PackageContext, csv_name: str = "final_analytics_dataset.c
         monthly_ctes = f"""WITH raw_monthly AS (
     SELECT date_trunc('month', TRY_CAST({d} AS TIMESTAMP)) AS period,
            {agg}({m}) AS value, {rec} AS records,
+           COUNT(DISTINCT CAST(TRY_CAST({d} AS TIMESTAMP) AS DATE)) AS active_days,
            MIN(TRY_CAST({d} AS TIMESTAMP)) AS first_observed,
            MAX(TRY_CAST({d} AS TIMESTAMP)) AS last_observed
     FROM analysis WHERE TRY_CAST({d} AS TIMESTAMP) IS NOT NULL
@@ -576,12 +577,16 @@ def analysis_sql(ctx: PackageContext, csv_name: str = "final_analytics_dataset.c
                                   (SELECT MAX(period) FROM raw_monthly), INTERVAL '1 month')) AS period
 ), dense_monthly AS (
     SELECT c.period, COALESCE(m.value, 0) AS value, COALESCE(m.records, 0) AS records,
+           COALESCE(m.active_days, 0) AS active_days,
            m.first_observed, m.last_observed
     FROM calendar c LEFT JOIN raw_monthly m USING (period)
 ), windowed AS (
     SELECT *, MIN(period) OVER () AS first_period, MAX(period) OVER () AS last_period,
            AVG(records) OVER (ORDER BY period ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) AS next3_avg,
-           AVG(records) OVER (ORDER BY period ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS prior3_avg
+           AVG(records) OVER (ORDER BY period ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS prior3_avg,
+           LEAD(records) OVER (ORDER BY period) AS next_records,
+           PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY records) FILTER (WHERE records > 0) OVER () AS median_vol,
+           PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY active_days) FILTER (WHERE records > 0) OVER () AS median_active_days
     FROM dense_monthly
 ), marked AS (
     SELECT *, CASE
@@ -593,6 +598,10 @@ def analysis_sql(ctx: PackageContext, csv_name: str = "final_analytics_dataset.c
              last_observed < date_trunc('month', period) + INTERVAL '1 month' - INTERVAL '3 days'
              OR (prior3_avg > 0 AND records < 0.20 * prior3_avg))
             THEN 'Incomplete / Cutoff Period'
+        WHEN (median_active_days >= 20 AND active_days < 20)
+             OR (median_vol > 0 AND records < 0.10 * median_vol)
+             OR (records > 0 AND next_records = 0)
+            THEN 'Sparse / Cutoff Period'
         ELSE 'Complete' END AS period_status
     FROM windowed
 )"""

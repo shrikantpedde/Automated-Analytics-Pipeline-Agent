@@ -827,10 +827,11 @@ def _quality_recommendations(ctx: PackageContext) -> None:
                          "action": f"Work through data_issues_register.csv with the data owners, {start}; add validation at capture so the same defects do not recur.",
                          "rationale": f"{len(iss)} issues recorded ({len(high)} high); cleaning mitigates them in this copy but not in the source system.",
                          "impact": "High" if len(high) else "Medium", "effort": "Medium", "owner": "Data engineering / data owners",
-                         "kpi_to_track": "Data-quality score; open high-severity issues", "evidence": "Issues_Register"})
+                         "kpi_to_track": "Data-quality score; open high-severity issues", "evidence": "Issues_Register", "impact_score": 1.0})
     rank = {"High": 3, "Medium": 2, "Low": 1}
-    recs.sort(key=lambda r: (-(rank[r["impact"]] * 2 - rank[r["effort"]]), r["title"]))
+    recs.sort(key=lambda r: (-(rank[r["impact"]] * 2 - rank[r["effort"]]), -float(r.get("impact_score", 0.0)), r["title"]))
     for i, r in enumerate(recs, 1):
+        r.pop("impact_score", None)
         r["id"], r["priority"], r["quadrant"] = f"REC-{i:02d}", i, f"{r['impact']} Impact / {r['effort']} Effort"
     o = ctx.overall_dq
     if o.get("after") is not None:

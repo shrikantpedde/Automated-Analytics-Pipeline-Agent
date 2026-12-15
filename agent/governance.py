@@ -377,6 +377,20 @@ def _detect_iso_datetime_columns(frame: pd.DataFrame, pii_columns: list[str]) ->
     return iso_cols
 
 
+def _is_preserved_string_code(column_name: Any) -> bool:
+    """Return True for identifier/zip/postal/phone/hash columns whose leading zeros must never be stripped."""
+    name = str(column_name)
+    norm_name = re.sub(r"[^a-z0-9]", "", name.casefold())
+    if norm_name.endswith(("itemid", "sequential", "seq")):
+        return False
+    tokens = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).casefold()))
+    if tokens & {"zip", "postal", "postcode", "pincode", "phone", "mobile", "tel", "fax", "ssn", "ein", "iban", "upc", "sku", "hash", "uuid", "guid", "account"}:
+        return True
+    if any(tok in norm_name for tok in ("zip", "postal", "postcode", "pincode", "phone", "hash", "uuid", "guid")):
+        return True
+    return bool(norm_name.endswith("id") and len(norm_name) > 2)
+
+
 def _prepare_parquet_frame(
     frame: pd.DataFrame,
     iso_datetime_cols: set[str],
@@ -391,6 +405,8 @@ def _prepare_parquet_frame(
         if col_str in iso_datetime_cols or "TIMESTAMP" in target_dtype or target_dtype == "DATE":
             parsed = pd.to_datetime(pq_frame[col], errors="coerce", format="ISO8601", utc=True)
             pq_frame[col] = parsed.dt.tz_convert(None)
+        elif _is_preserved_string_code(col_str):
+            pq_frame[col] = pq_frame[col].map(lambda v: None if pd.isna(v) else str(v)).astype("string")
         elif pd.api.types.is_numeric_dtype(pq_frame[col]) or pd.api.types.is_bool_dtype(pq_frame[col]) or pd.api.types.is_datetime64_any_dtype(pq_frame[col]):
             if pd.api.types.is_integer_dtype(pq_frame[col]) and duckdb_types and "DOUBLE" in target_dtype:
                 pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce").astype("float64")
@@ -441,8 +457,18 @@ def apply_governance_outputs(
         except Exception:
             duckdb_types = {}
 
+    master_string_dtypes: dict[str, str] = {}
+    if csv_path.exists():
+        try:
+            import csv as _csv_master
+            with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as _m_hdr:
+                master_cols = next(_csv_master.reader(_m_hdr), [])
+            master_string_dtypes = {col: "string" for col in master_cols if _is_preserved_string_code(col)}
+        except Exception:
+            master_string_dtypes = {}
+
     if streaming_master:
-        sample_raw = pd.read_csv(csv_path, encoding="utf-8", nrows=5000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES)
+        sample_raw = pd.read_csv(csv_path, encoding="utf-8", nrows=5000, dtype=master_string_dtypes or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES)
         sample_norm = enforce_iso_formats(normalize_headers(sample_raw))
         sample_norm = sample_norm.loc[:, [c for c in sample_norm.columns if not is_internal_column(str(c))]]
         pii_report = pii_column_report(sample_norm)
@@ -481,7 +507,7 @@ def apply_governance_outputs(
         pq_writer: pq.ParquetWriter | None = None
         try:
             pq_writer = pq.ParquetWriter(str(parquet_tmp_path), locked_schema, compression="snappy")
-            for chunk in pd.read_csv(csv_path, encoding="utf-8", chunksize=100_000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES):
+            for chunk in pd.read_csv(csv_path, encoding="utf-8", chunksize=100_000, dtype=master_string_dtypes or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES):
                 chunk = enforce_iso_formats(normalize_headers(chunk))
                 chunk = chunk.loc[:, [c for c in chunk.columns if not is_internal_column(str(c))]]
                 chunk = _mask_governance_frame(chunk, pii_columns, pii_kind_by_col, scrub_cols, salt)
@@ -509,7 +535,7 @@ def apply_governance_outputs(
             log.exception("Could not stream privacy-masked master_analytics exports")
             raise RuntimeError("Could not write privacy-masked master_analytics exports") from exc
     else:
-        frame = pd.read_csv(csv_path, encoding="utf-8", low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES) if csv_path.exists() else pd.DataFrame()
+        frame = pd.read_csv(csv_path, encoding="utf-8", dtype=master_string_dtypes or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES) if csv_path.exists() else pd.DataFrame()
         frame = normalize_headers(frame)
         frame = enforce_iso_formats(frame)
         frame = frame.loc[:, [column for column in frame.columns if not is_internal_column(str(column))]]
@@ -548,14 +574,20 @@ def apply_governance_outputs(
 
     # Apply the same protection to canonical table exports (cleaned_* and final_analytics_dataset) that may contain PII.
     export_candidates = list(run_dir.glob("cleaned_*.csv"))
-    final_analytics_csv = run_dir / "final_analytics_dataset.csv"
-    if final_analytics_csv.is_file():
-        export_candidates.append(final_analytics_csv)
+    for extra_csv in ("final_analytics_dataset.csv", "eligible_analytics_dataset.csv"):
+        candidate_csv = run_dir / extra_csv
+        if candidate_csv.is_file():
+            export_candidates.append(candidate_csv)
     known_pii_map = {col: pii_kind_by_col.get(col, "pii") for col in pii_columns}
+
     for export_path in export_candidates:
         try:
+            with export_path.open("r", encoding="utf-8", errors="replace", newline="") as _hdr_fh:
+                import csv as _csv_hdr
+                header_cols = next(_csv_hdr.reader(_hdr_fh), [])
+            string_dtype_map = {col: "string" for col in header_cols if _is_preserved_string_code(col)}
             if export_path.stat().st_size > large_threshold_bytes:
-                sample_exp = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", nrows=2000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
+                sample_exp = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", nrows=2000, dtype=string_dtype_map or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
                 export_report = pii_column_report(sample_exp)
                 export_cols = [item["column"] for item in export_report]
                 export_kind = {item["column"]: item.get("kind") for item in export_report}
@@ -570,19 +602,19 @@ def apply_governance_outputs(
                 if export_cols:
                     tmp_exp = export_path.with_suffix(".csv.tmp")
                     wrote_exp = False
-                    for exp_chunk in pd.read_csv(export_path, encoding="utf-8", chunksize=100_000, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES):
+                    for exp_chunk in pd.read_csv(export_path, encoding="utf-8", chunksize=100_000, dtype=string_dtype_map or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES):
                         exp_chunk = _mask_governance_frame(enforce_iso_formats(exp_chunk), export_cols, export_kind, export_scrub, salt)
                         exp_chunk.to_csv(tmp_exp, mode="w" if not wrote_exp else "a", header=not wrote_exp, index=False, encoding="utf-8")
                         wrote_exp = True
                     if wrote_exp:
                         os.replace(tmp_exp, export_path)
                 continue
-            export = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
+            export = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", dtype=string_dtype_map or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
         except Exception:
             continue
         protected = export
         for column in protected.columns:
-            if column not in pii_columns and pd.api.types.is_object_dtype(protected[column]):
+            if column not in pii_columns and not _is_preserved_string_code(column) and pd.api.types.is_object_dtype(protected[column]):
                 parsed = pd.to_numeric(protected[column], errors="coerce")
                 non_null = protected[column].notna().sum()
                 if non_null and parsed.notna().sum() / non_null >= 0.95:

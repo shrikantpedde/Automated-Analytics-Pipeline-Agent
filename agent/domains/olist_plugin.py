@@ -21,7 +21,7 @@ from .protocol import DomainPlugin
 from . import register_plugin
 from agent.sql_utils import qi, ql, extract_currency_symbol
 from src.features import analyze_delivery_drivers, score_rfm_quantiles
-from src.analytics_guardrails import detect_boundary_cutoffs
+from src.analytics_guardrails import compute_weighted_cohort_retention, detect_boundary_cutoffs
 
 
 def _json_safe(value):
@@ -151,7 +151,7 @@ def _domain_kpi_cards(kpis: dict[str, Any], currency_sym: str = "") -> list[dict
         if key in currency_keys:
             display = f"{currency_sym} {number:,.2f}" if currency_sym else f"{number:,.2f}"
         elif key in percentage_keys:
-            display = f"{number:.1%}"
+            display = f"{number:.2%}" if 0 < abs(number) < 0.01 else f"{number:.1%}"
         elif key.endswith("_days"):
             display = f"{number:,.1f} days"
         elif "review_score_gap" in key:
@@ -318,7 +318,8 @@ class OlistPlugin:
             stat_filter = "LOWER(COALESCE(ob.order_status,'')) NOT IN ('canceled','cancelled','unavailable')"
             ctes.append("items_by_order AS (SELECT ob.order_id, COUNT(*) AS item_count, "
                         f"SUM({item_price_expr}) AS gmv, SUM({item_freight_expr}) AS freight_value, "
-                        f"string_agg(DISTINCT {category}, ', ') AS product_categories, string_agg(DISTINCT {seller}, ', ') AS seller_states "
+                        f"string_agg(DISTINCT CAST({category} AS VARCHAR), ', ' ORDER BY CAST({category} AS VARCHAR)) AS product_categories, "
+                        f"string_agg(DISTINCT CAST({seller} AS VARCHAR), ', ' ORDER BY CAST({seller} AS VARCHAR)) AS seller_states "
                         f"FROM {qi(items[1])} i {' '.join(joins)} WHERE {stat_filter} GROUP BY ob.order_id)")
         else:
             ctes.append("items_by_order AS (SELECT NULL::VARCHAR order_id,NULL::BIGINT item_count,NULL::DOUBLE gmv,NULL::DOUBLE freight_value,NULL::VARCHAR product_categories,NULL::VARCHAR seller_states WHERE FALSE)")
@@ -327,7 +328,7 @@ class OlistPlugin:
             po = field(payments, "order_id")
             pv = field(payments, "payment_value")
             pt = field(payments, "payment_type")
-            methods = f"string_agg(DISTINCT CAST({qi(pt)} AS VARCHAR), ', ')" if pt else "NULL::VARCHAR"
+            methods = f"string_agg(DISTINCT CAST({qi(pt)} AS VARCHAR), ', ' ORDER BY CAST({qi(pt)} AS VARCHAR))" if pt else "NULL::VARCHAR"
             ctes.append(f"payments_by_order AS (SELECT CAST({qi(po)} AS VARCHAR) order_id,SUM(TRY_CAST({qi(pv)} AS DOUBLE)) payment_value,{methods} payment_methods FROM {qi(payments[1])} GROUP BY CAST({qi(po)} AS VARCHAR))")
         else:
             ctes.append("payments_by_order AS (SELECT NULL::VARCHAR order_id,NULL::DOUBLE payment_value,NULL::VARCHAR payment_methods WHERE FALSE)")
@@ -335,7 +336,7 @@ class OlistPlugin:
         if reviews:
             ro = field(reviews, "order_id")
             rs = field(reviews, "review_score")
-            ctes.append(f"reviews_by_order AS (SELECT CAST({qi(ro)} AS VARCHAR) order_id,AVG(TRY_CAST({qi(rs)} AS DOUBLE)) average_review_score,COUNT(*) review_count FROM {qi(reviews[1])} GROUP BY CAST({qi(ro)} AS VARCHAR))")
+            ctes.append(f"reviews_by_order AS (SELECT CAST({qi(ro)} AS VARCHAR) order_id,ROUND(AVG(TRY_CAST({qi(rs)} AS DOUBLE)), 1) average_review_score,COUNT(*) review_count FROM {qi(reviews[1])} GROUP BY CAST({qi(ro)} AS VARCHAR))")
         else:
             ctes.append("reviews_by_order AS (SELECT NULL::VARCHAR order_id,NULL::DOUBLE average_review_score,NULL::BIGINT review_count WHERE FALSE)")
 
@@ -355,7 +356,8 @@ class OlistPlugin:
         select = ["o.order_id", "o.customer_id", "c.customer_unique_id", "o.order_status", "o.order_purchase_timestamp", "o.order_approved_at", "o.order_delivered_carrier_date", "o.order_delivered_customer_date", "o.order_estimated_delivery_date", "c.customer_city", "c.customer_state", "c.customer_zip_code_prefix", "i.item_count", "i.gmv", "i.freight_value", "i.product_categories", "i.seller_states", "p.payment_value", "p.payment_methods", "r.average_review_score", "r.review_count",
                   "date_diff('day',CAST(o.order_purchase_timestamp AS DATE),CAST(o.order_delivered_customer_date AS DATE)) delivery_days",
                   "date_diff('day',CAST(o.order_estimated_delivery_date AS DATE),CAST(o.order_delivered_customer_date AS DATE)) delivery_delay_days",
-                  "CASE WHEN o.order_delivered_customer_date IS NOT NULL AND o.order_estimated_delivery_date IS NOT NULL THEN CAST(o.order_delivered_customer_date>o.order_estimated_delivery_date AS INTEGER) ELSE NULL END sla_breach"]
+                  "CASE WHEN o.order_delivered_customer_date IS NOT NULL AND o.order_estimated_delivery_date IS NOT NULL THEN CAST(o.order_delivered_customer_date>o.order_estimated_delivery_date AS INTEGER) ELSE NULL END sla_breach",
+                  "LOWER(COALESCE(o.order_status,'')) NOT IN ('canceled','cancelled','unavailable') AS is_eligible"]
 
         analytics_columns = [
             "order_id", "customer_id", "customer_unique_id", "order_status",
@@ -363,7 +365,7 @@ class OlistPlugin:
             "order_delivered_customer_date", "order_estimated_delivery_date", "customer_city",
             "customer_state", "customer_zip_code_prefix", "item_count", "gmv", "freight_value",
             "product_categories", "seller_states", "payment_value", "payment_methods",
-            "average_review_score", "review_count", "delivery_days", "delivery_delay_days", "sla_breach",
+            "average_review_score", "review_count", "delivery_days", "delivery_delay_days", "sla_breach", "is_eligible",
         ]
 
         ctes.append("order_analytics AS (SELECT " + ", ".join(select) + " FROM orders_base o LEFT JOIN customers_dim c ON o.customer_id=c.customer_id LEFT JOIN items_by_order i ON o.order_id=i.order_id LEFT JOIN payments_by_order p ON o.order_id=p.order_id LEFT JOIN reviews_by_order r ON o.order_id=r.order_id)")
@@ -380,10 +382,13 @@ class OlistPlugin:
             encoding="utf-8",
         )
 
-        # Export final analytics CSV
+        # Export final analytics CSVs (full population with is_eligible flag + eligible subset)
         master = run_dir / "final_analytics_dataset.csv"
         master_path = "'" + str(master).replace("'", "''") + "'"
         con.execute(f"COPY (SELECT {projection} FROM _olist_order_analytics ORDER BY order_id) TO {master_path} (HEADER, DELIMITER ',')")
+        eligible_csv = run_dir / "eligible_analytics_dataset.csv"
+        eligible_path = "'" + str(eligible_csv).replace("'", "''") + "'"
+        con.execute(f"COPY (SELECT {projection} FROM _olist_order_analytics WHERE is_eligible ORDER BY order_id) TO {eligible_path} (HEADER, DELIMITER ',')")
 
         # Core KPIs
         row = con.execute("SELECT COUNT(*),COUNT(*) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(gmv),COUNT(*) FILTER(WHERE gmv>0),AVG(delivery_days) FILTER(WHERE delivery_days IS NOT NULL AND LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),COUNT(*) FILTER(WHERE sla_breach IS NOT NULL AND LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(sla_breach) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')) FROM _olist_order_analytics").fetchone()
@@ -472,16 +477,18 @@ class OlistPlugin:
                 retention.columns = [f"month_{int(column)}" for column in retention.columns]
                 frames["cohort"] = retention.reset_index()
                 frames["cohort"].to_csv(run_dir / "cohort_retention.csv", index=False, encoding="utf-8-sig")
-                m1 = cohort_long.loc[cohort_long.month_index.eq(1), "retention_rate"]
-                kpis["olist_month_1_cohort_retention"] = float(m1.mean()) if not m1.empty else None
+                kpis["olist_month_1_cohort_retention"] = None
         else:
             warnings.append("Customer ID missing: repeat-customer rate and RFM were skipped.")
 
-        # Monthly revenue with boundary detection
+        # Monthly revenue with boundary and interior sparse/cutoff detection
+        sparse_period_set: set[str] = set()
+        last_complete_period = None
         if items:
             frames["monthly"] = con.execute("""WITH month_totals AS (
                 SELECT strftime(date_trunc('month',order_purchase_timestamp),'%Y-%m') AS revenue_month,
-                       SUM(gmv) AS gmv, COUNT(DISTINCT order_id) AS orders
+                       SUM(gmv) AS gmv, COUNT(DISTINCT order_id) AS orders,
+                       COUNT(DISTINCT CAST(order_purchase_timestamp AS DATE)) AS active_days
                 FROM _olist_order_analytics
                 WHERE gmv IS NOT NULL AND LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')
                 GROUP BY 1
@@ -493,7 +500,7 @@ class OlistPlugin:
                 monthly = monthly.set_index("_period").reindex(full_periods)
                 monthly.index.name = "_period"
                 monthly["revenue_month"] = monthly.index.astype(str)
-                monthly[["gmv", "orders"]] = monthly[["gmv", "orders"]].fillna(0)
+                monthly[["gmv", "orders", "active_days"]] = monthly[["gmv", "orders", "active_days"]].fillna(0)
                 first_date, last_date = con.execute(
                     "SELECT MIN(order_purchase_timestamp), MAX(order_purchase_timestamp) FROM _olist_order_analytics"
                 ).fetchone()
@@ -503,6 +510,7 @@ class OlistPlugin:
                 flags, cutoff_reasons = detect_boundary_cutoffs(
                     monthly["revenue_month"], monthly["orders"], threshold=0.15,
                     baseline_periods=6, baseline_median=True, trailing_only=False,
+                    active_days=monthly["active_days"].tolist(), detect_interior_sparse=True,
                 )
                 for position, (flagged, reason) in enumerate(zip(flags, cutoff_reasons)):
                     if flagged:
@@ -516,8 +524,6 @@ class OlistPlugin:
                     partial.iloc[-1] = True
                     calendar_partial.iloc[-1] = True
                     reasons.iloc[-1] = (str(reasons.iloc[-1]) + "; " if reasons.iloc[-1] else "") + "Last calendar month is partial."
-                    # Low-volume periods immediately preceding a partial final
-                    # month are also cutoff periods, not completed sparse months.
                     position = len(monthly) - 2
                     while position >= 0 and flags[position]:
                         partial.iloc[position] = True
@@ -527,7 +533,7 @@ class OlistPlugin:
                         ) + "Low-volume tail precedes the partial final calendar month."
                         position -= 1
                 monthly["partial"] = partial
-                sparse = reasons.str.contains(r"Volume |No eligible orders", regex=True)
+                sparse = reasons.str.contains(r"Volume |No eligible orders|active day|zero-volume", regex=True)
                 monthly["period_status"] = "Complete"
                 monthly.loc[partial, "period_status"] = "Incomplete / Cutoff Period"
                 monthly.loc[partial & sparse & ~calendar_partial, "period_status"] = "Sparse / Cutoff Period"
@@ -547,8 +553,41 @@ class OlistPlugin:
                 monthly["yoy_growth_pct"] = (monthly["gmv"].pct_change(periods=12, fill_method=None) * 100).where(
                     eligible & eligible.shift(12, fill_value=False)
                 )
-                frames["monthly"] = monthly.reset_index(drop=True)
+                sparse_period_set = {str(p) for p in monthly.loc[~eligible, "revenue_month"].tolist()}
+                complete_periods = monthly.loc[eligible].index
+                if len(complete_periods):
+                    last_complete_period = complete_periods[-1]
+                frames["monthly"] = monthly.drop(columns=["active_days"], errors="ignore").reset_index(drop=True)
             frames["monthly"].to_csv(run_dir / "monthly_revenue.csv", index=False, encoding="utf-8-sig")
+
+        # Mask right-censored follow-up cells and compute size-weighted Month-1 retention
+        if frames.get("cohort_long") is not None and not frames["cohort_long"].empty:
+            cohort_long = frames["cohort_long"]
+            if last_complete_period is not None and frames.get("cohort") is not None:
+                ret_piv = frames["cohort"].set_index("cohort_month")
+                for cm in list(ret_piv.index):
+                    try:
+                        cm_p = pd.Period(str(cm), freq="M")
+                    except Exception:
+                        continue
+                    for col in list(ret_piv.columns):
+                        if str(col).startswith("month_"):
+                            try:
+                                idx_m = int(str(col).split("_", 1)[1])
+                            except ValueError:
+                                continue
+                            if cm_p + idx_m > last_complete_period:
+                                ret_piv.loc[cm, col] = float("nan")
+                frames["cohort"] = ret_piv.reset_index()
+                frames["cohort"].to_csv(run_dir / "cohort_retention.csv", index=False, encoding="utf-8-sig")
+            weighted_m1, _cohort_meta = compute_weighted_cohort_retention(
+                cohort_long,
+                month_index=1,
+                min_cohort_size=30,
+                sparse_periods=sparse_period_set,
+                last_complete_period=last_complete_period,
+            )
+            kpis["olist_month_1_cohort_retention"] = weighted_m1
 
         # Distribution summaries
         metric_columns = ["gmv", "freight_value", "payment_value", "average_review_score",
@@ -1012,7 +1051,9 @@ class OlistPlugin:
             currency_display = f"{currency_sym} " if currency_sym else ""
             insights.append(f"Unit economics split: product revenue is {currency_display}{kpis['olist_product_revenue']:,.2f}; shipping revenue is {currency_display}{kpis['olist_shipping_revenue']:,.2f}; freight-to-price is {kpis['olist_freight_to_price_ratio']:.1%}." if kpis.get("olist_freight_to_price_ratio") is not None else f"Product revenue is {currency_display}{kpis['olist_product_revenue']:,.2f}; freight remains reported separately.")
         if kpis.get("olist_month_1_cohort_retention") is not None:
-            insights.append(f"Average month-1 cohort retention across cohorts with a month-1 observation is {kpis['olist_month_1_cohort_retention']:.1%}.")
+            insights.append(
+                f"Cohort-size-weighted month-1 cohort retention across complete non-sparse cohorts is {kpis['olist_month_1_cohort_retention']:.2%}."
+            )
         if kpis.get("olist_reviewed_delivery_late_rate") is not None and kpis.get("olist_late_delivery_review_average") is not None and kpis.get("olist_on_time_delivery_review_average") is not None:
             canonical_sla_note = (
                 f"Overall SLA breach rate across all delivered eligible timestamped orders is {kpis['olist_delivery_sla_breach_rate']:.2%}; "
@@ -1041,11 +1082,20 @@ class OlistPlugin:
                     f"{test['test']} for {test['driver']} vs {test['target']}: "
                     f"p={test['p_value']:.4g}; {test['interpretation']}"
                 )
-        for item in driver_analysis.get("feature_importance", [])[:5]:
+        if driver_analysis.get("model_suppressed"):
+            val_auc = driver_analysis.get("validation_auc")
             insights.append(
-                f"Permutation importance, {item['feature']}: mean held-out ROC AUC drop "
-                f"{item['mean_roc_auc_drop']:.4f}."
+                f"No statistically significant predictive relationship found (Holdout ROC-AUC = {float(val_auc):.3f}); "
+                "metric variance is driven by unmeasured operational factors."
+                if val_auc is not None
+                else "No statistically significant predictive relationship found; metric variance is driven by unmeasured operational factors."
             )
+        else:
+            for item in driver_analysis.get("feature_importance", [])[:5]:
+                insights.append(
+                    f"Permutation importance, {item['feature']}: mean held-out ROC AUC drop "
+                    f"{item['mean_roc_auc_drop']:.4f}."
+                )
 
         # Root-cause analysis
         if frames.get("geo") is not None and not frames["geo"].empty:

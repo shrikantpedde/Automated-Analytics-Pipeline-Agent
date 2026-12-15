@@ -573,14 +573,21 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     ht_items = (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []
     drv_block = getattr(a, "target_drivers", None) if isinstance(getattr(a, "target_drivers", None), dict) and (getattr(a, "target_drivers", None) or {}).get("available") else getattr(a, "feature_importance", None)
     fc_block = getattr(a, "forecast", None) or {}
-    if ht_items or (isinstance(drv_block, dict) and drv_block.get("available")) or fc_block.get("available"):
+    if ht_items or (isinstance(drv_block, dict) and (drv_block.get("available") or drv_block.get("suppressed"))) or fc_block.get("available"):
         s = slide("Statistical tests, drivers & forecast", "Deterministic scipy / scikit-learn / statsmodels validation summaries")
         stat_bullets: list[str] = []
         for ht in ht_items[:3]:
             stat_bullets.append(f"• {ht.get('test')} ({ht.get('dimension')}): adj p={fmt_p(ht.get('p_value_adjusted', ht.get('p_value')))}, {ht.get('effect_size_name', 'effect')}={float(ht['effect_size']):.3f}" if isinstance(ht.get("effect_size"), (int, float)) else f"• {ht.get('test')} ({ht.get('dimension')}): p={fmt_p(ht.get('p_value'))}")
-        if isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
-            top_feats = ", ".join(f"{x['feature']} ({float(x['importance']):.3f})" for x in drv_block["features"][:4])
-            stat_bullets.append(f"• Top predictors of {drv_block.get('metric')}: {top_feats}")
+        if isinstance(drv_block, dict) and drv_block.get("suppressed") and drv_block.get("reason"):
+            stat_bullets.append(f"• {drv_block['reason']}")
+        elif isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
+            val_m = drv_block.get("validation") or {}
+            low_sig = (val_m.get("r2") is not None and float(val_m["r2"]) <= 0.05) or (
+                val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) <= 0.55
+            )
+            if not low_sig:
+                top_feats = ", ".join(f"{x['feature']} ({float(x['importance']):.3f})" for x in drv_block["features"][:4])
+                stat_bullets.append(f"• Top predictors of {drv_block.get('metric')}: {top_feats}")
         if fc_block.get("available") and fc_block.get("forecast"):
             last_fc = fc_block["forecast"][-1]
             stat_bullets.append(f"• Forecast ({fc_block.get('method')}): {last_fc['period']} = {fmt_num(last_fc['value'])} (95% CI {fmt_num(last_fc['ci_lower'])}–{fmt_num(last_fc['ci_upper'])})")

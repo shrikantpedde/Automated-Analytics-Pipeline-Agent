@@ -264,12 +264,12 @@ def detect_boundary_cutoffs(
     baseline_periods: int = 3,
     baseline_median: bool = False,
     trailing_only: bool = False,
+    active_days: Iterable[Any] | None = None,
+    detect_interior_sparse: bool = False,
+    median_volume_threshold: float = 0.10,
+    min_active_days: int = 20,
 ) -> tuple[list[bool], list[str]]:
-    """Mark low-volume leading/trailing periods against adjacent three-period baselines.
-
-    If a cutoff starts several periods before the final partial period, walk inward from
-    the edge until the count recovers. Interior seasonality is not used to label periods.
-    """
+    """Mark partial/sparse periods at boundaries and (when enabled) interior gaps/ramp-ups."""
     labels, counts = list(periods), []
     for value in volumes:
         try:
@@ -323,5 +323,157 @@ def detect_boundary_cutoffs(
             continue_through_one_recovery=True,
         )
     walk(range(n - 1, -1, -1), lambda i: range(i - baseline_periods, i))
+
+    if detect_interior_sparse and n > 0:
+        day_counts: list[int] | None = None
+        if active_days is not None:
+            parsed_days = []
+            for value in list(active_days)[:n]:
+                try:
+                    parsed_days.append(max(0, int(value or 0)))
+                except (TypeError, ValueError):
+                    parsed_days.append(0)
+            if len(parsed_days) == n:
+                day_counts = parsed_days
+        has_daily_cadence = False
+        if day_counts is not None:
+            nonzero_days = [day_counts[i] for i in range(n) if counts[i] > 0]
+            if nonzero_days and statistics.median(nonzero_days) >= min_active_days:
+                has_daily_cadence = True
+
+        positive_counts = [c for c in counts if c > 0]
+        dataset_median = float(statistics.median(positive_counts)) if positive_counts else 0.0
+
+        for index in range(n):
+            extras: list[str] = []
+            if has_daily_cadence and day_counts is not None and day_counts[index] < min_active_days:
+                extras.append(f"Only {day_counts[index]} active day(s) (< {min_active_days} days)")
+            if dataset_median > 0 and counts[index] < median_volume_threshold * dataset_median:
+                extras.append(
+                    f"Volume {counts[index]:.0f} is below {median_volume_threshold:.0%} of dataset median monthly volume ({dataset_median:.1f})."
+                )
+            if index + 1 < n and counts[index] > 0 and counts[index + 1] <= 0:
+                extras.append("Followed by a zero-volume gap period.")
+            if extras:
+                flags[index] = True
+                if not reasons[index]:
+                    reasons[index] = "; ".join(extras)
+                else:
+                    reasons[index] = f"{reasons[index]}; {'; '.join(extras)}"
     return flags, reasons
+
+
+def compute_weighted_cohort_retention(
+    cohort_long: Any = None,
+    *,
+    cohort_sizes: Any = None,
+    retention_matrix: Any = None,
+    month_index: int = 1,
+    min_cohort_size: int = 30,
+    sparse_periods: Iterable[str] | None = None,
+    last_complete_period: Any = None,
+) -> tuple[float | None, dict[str, Any]]:
+    """Compute cohort-size-weighted Month-N retention excluding sparse/incomplete cohorts.
+
+    Returns ``(weighted_rate, metadata)`` where ``weighted_rate`` equals
+    ``sum(retained_users) / sum(cohort_size)`` across complete, non-sparse cohorts.
+    """
+    import pandas as pd
+
+    sparse_set = {str(item) for item in (sparse_periods or ()) if item is not None}
+    last_period: pd.Period | None = None
+    if last_complete_period is not None:
+        try:
+            last_period = (
+                last_complete_period
+                if isinstance(last_complete_period, pd.Period)
+                else pd.Period(str(last_complete_period), freq="M")
+            )
+        except Exception:
+            last_period = None
+
+    sizes_map: dict[str, int] = {}
+    retained_map: dict[str, float] = {}
+
+    if cohort_long is not None and isinstance(cohort_long, pd.DataFrame) and not cohort_long.empty:
+        req = {"cohort_month", "month_index", "cohort_size"}
+        if req.issubset(cohort_long.columns):
+            m0 = cohort_long.loc[pd.to_numeric(cohort_long["month_index"], errors="coerce") == 0]
+            base_rows = m0 if not m0.empty else cohort_long.drop_duplicates("cohort_month")
+            for _, row in base_rows.iterrows():
+                cm = str(row["cohort_month"])
+                sizes_map[cm] = int(pd.to_numeric(row["cohort_size"], errors="coerce") or 0)
+            target_rows = cohort_long.loc[pd.to_numeric(cohort_long["month_index"], errors="coerce") == int(month_index)]
+            for _, row in target_rows.iterrows():
+                cm = str(row["cohort_month"])
+                if "active_customers" in row and pd.notna(row["active_customers"]):
+                    retained_map[cm] = float(row["active_customers"])
+                elif "retention_rate" in row and pd.notna(row["retention_rate"]) and cm in sizes_map:
+                    retained_map[cm] = float(row["retention_rate"]) * sizes_map[cm]
+    elif retention_matrix is not None and isinstance(retention_matrix, pd.DataFrame) and not retention_matrix.empty:
+        col_key: Any = month_index if month_index in retention_matrix.columns else (
+            f"month_{month_index}" if f"month_{month_index}" in retention_matrix.columns else None
+        )
+        if cohort_sizes is not None and hasattr(cohort_sizes, "items"):
+            for cm, sz in cohort_sizes.items():
+                sizes_map[str(cm)] = int(sz or 0)
+        if col_key is not None:
+            for cm, val in retention_matrix[col_key].items():
+                cm_str = str(cm)
+                if pd.notna(val) and cm_str in sizes_map:
+                    retained_map[cm_str] = float(val) * sizes_map[cm_str]
+
+    if not sizes_map:
+        return None, {"eligible_cohorts": 0, "total_cohort_size": 0, "total_retained": 0}
+
+    max_size = max(sizes_map.values()) if sizes_map else 0
+    size_floor = min_cohort_size if max_size >= min_cohort_size else 1
+
+    # Infer last complete month from all cohort months if caller didn't supply one
+    if last_period is None:
+        parsed_periods = []
+        for cm in sizes_map:
+            try:
+                parsed_periods.append(pd.Period(cm, freq="M"))
+            except Exception:
+                pass
+        if parsed_periods:
+            # Exclude cohorts whose target period isn't observed in retention data
+            max_cohort = max(parsed_periods)
+            # If retention_matrix was supplied, non-NaN tells us observed follow-up
+            last_period = max_cohort
+
+    total_size = 0
+    total_retained = 0.0
+    eligible_cohorts = 0
+    for cm, size in sorted(sizes_map.items()):
+        if size <= 0 or size < size_floor or cm in sparse_set:
+            continue
+        if last_period is not None:
+            try:
+                if pd.Period(cm, freq="M") + int(month_index) > last_period:
+                    continue
+            except Exception:
+                pass
+        elif cm not in retained_map:
+            continue
+        # If matrix was passed and the cell is explicitly NaN (right-censored), skip
+        if retention_matrix is not None and isinstance(retention_matrix, pd.DataFrame) and not retention_matrix.empty:
+            col_key = month_index if month_index in retention_matrix.columns else (
+                f"month_{month_index}" if f"month_{month_index}" in retention_matrix.columns else None
+            )
+            if col_key is not None and cm in retention_matrix.index and pd.isna(retention_matrix.loc[cm, col_key]):
+                continue
+        total_size += size
+        total_retained += float(retained_map.get(cm, 0.0))
+        eligible_cohorts += 1
+
+    if total_size <= 0 or eligible_cohorts == 0:
+        return None, {"eligible_cohorts": 0, "total_cohort_size": 0, "total_retained": 0}
+    return float(total_retained / total_size), {
+        "eligible_cohorts": eligible_cohorts,
+        "total_cohort_size": int(total_size),
+        "total_retained": int(round(total_retained)),
+        "min_cohort_size_applied": size_floor,
+    }
 

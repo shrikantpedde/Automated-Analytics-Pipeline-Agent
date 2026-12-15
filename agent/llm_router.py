@@ -693,9 +693,9 @@ SQL_SYSTEM_PROMPT = (
     "`unit_hints` maps output aliases to exactly one of currency, percent, count, number, or text; "
     "`source_columns` maps output aliases to source columns when known. "
     "`primary_metric_column` names the result alias used for the requested ranking, or null when no ranking is requested. "
-    "Return {\"sql\":null,\"summary\":\"\",\"unit_hints\":{},\"source_columns\":{},\"primary_metric_column\":null} only when no live query is needed "
-    "or the requested result cannot be computed from the catalog. Never include comments, semicolons, markdown, "
-    "write statements, external file functions, or any relation other than a listed table."
+    "Output ONLY a single valid DuckDB SELECT or WITH ... SELECT query inside the `sql` JSON field. "
+    "Never use DESCRIBE, SHOW, PRAGMA, EXPLAIN, comments, semicolons, markdown fences, "
+    "write/DDL/DML statements, external file functions, or any relation other than a listed table."
 )
 
 
@@ -1055,7 +1055,7 @@ async def _openai_compatible_sql(
         user_payload["repair"] = {
             "previous_sql": previous_sql,
             "exact_duckdb_error": repair_error,
-            "instruction": "Correct the SQL once using the exact schema and error. Return a corrected SQL JSON object.",
+            "instruction": "Correct the SQL once using the exact schema and error. Output ONLY a single valid DuckDB SELECT or WITH ... SELECT query inside JSON {\"sql\": \"...\"}. Never use DESCRIBE, SHOW, PRAGMA, EXPLAIN, markdown fences, or DDL/DML statements.",
         }
     payload = {
         "model": candidate.model,
@@ -1106,7 +1106,7 @@ async def _gemini_sql(
         user_payload["repair"] = {
             "previous_sql": previous_sql,
             "exact_duckdb_error": repair_error,
-            "instruction": "Correct the SQL once using the exact schema and error. Return a corrected SQL JSON object.",
+            "instruction": "Correct the SQL once using the exact schema and error. Output ONLY a single valid DuckDB SELECT or WITH ... SELECT query inside JSON {\"sql\": \"...\"}. Never use DESCRIBE, SHOW, PRAGMA, EXPLAIN, markdown fences, or DDL/DML statements.",
         }
     payload = {
         "systemInstruction": {"parts": [{"text": SQL_SYSTEM_PROMPT}]},
@@ -1148,7 +1148,11 @@ async def _ollama_sql(
         query_context = {}
     user_payload: dict[str, Any] = {"question": question, "query_context": query_context}
     if repair_error is not None:
-        user_payload["repair"] = {"previous_sql": previous_sql, "exact_duckdb_error": repair_error}
+        user_payload["repair"] = {
+            "previous_sql": previous_sql,
+            "exact_duckdb_error": repair_error,
+            "instruction": "Output ONLY a single valid DuckDB SELECT or WITH ... SELECT query inside JSON {\"sql\": \"...\"}. Never use DESCRIBE, SHOW, PRAGMA, EXPLAIN, or DDL/DML statements.",
+        }
     model = settings.ollama_chat_model.strip() or "qwen2.5:3b"
     base_url = settings.ollama_chat_base_url.rstrip("/")
     await _require_ollama_model(base_url, model)

@@ -283,7 +283,14 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
             raise RuntimeError("Large-file mode requires DuckDB. Install the project requirements, then retry.") from exc
         temp_dir = Path(settings.duckdb_temp_directory).resolve()
         temp_dir.mkdir(parents=True, exist_ok=True)
-        conn = duckdb.connect(database=":memory:", config={"memory_limit": settings.duckdb_memory_limit, "temp_directory": str(temp_dir)})
+        conn = duckdb.connect(
+            database=":memory:",
+            config={
+                "memory_limit": settings.duckdb_memory_limit,
+                "temp_directory": str(temp_dir),
+                "TimeZone": "UTC",
+            },
+        )
         # Configure PRAGMA settings for memory management
         _configure_duckdb_pragmas(conn, temp_dir, settings.duckdb_memory_limit)
         reader = {".parquet": "read_parquet", ".json": "read_json_auto"}.get(ext, "read_csv_auto")

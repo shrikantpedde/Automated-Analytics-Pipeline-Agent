@@ -167,15 +167,21 @@ def csv_identifier_type_overrides(
             headers = next(csv.reader(io.StringIO(tail, newline=""), delimiter=delimiter, quotechar='"'), [])
 
     overrides: dict[str, str] = {}
-    preserved_tokens = {"zip", "postal", "postcode", "code", "account", "phone", "sku", "invoice"}
+    preserved_tokens = {"zip", "postal", "postcode", "pincode", "code", "account", "phone", "mobile", "sku", "invoice", "hash", "uuid", "guid"}
+    sequential_tokens = {"sequential", "seq", "installments"}
     compact_identifiers = {
         "zipcode", "postalcode", "pincode", "ssn", "ein", "iban", "upc",
     }
-    entity_id_prefixes = ("customer", "order", "product", "user", "employee", "vendor", "record", "transaction", "invoice")
+    entity_id_prefixes = ("customer", "order", "product", "user", "employee", "vendor", "record", "transaction", "invoice", "seller", "review")
     for header in headers:
         name = str(header).strip()
         words = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).casefold()))
         normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+        is_sequential_id = bool(words.intersection(sequential_tokens)) or normalized.endswith(("itemid", "sequential", "seq")) or (
+            normalized == "count" or normalized.endswith("_count")
+        )
+        if is_sequential_id and not words.intersection(preserved_tokens):
+            continue
         has_id = bool(words.intersection({"id", "identifier", "uuid", "guid"})) or normalized in {"id", "uuid", "guid"}
         has_compact_entity_id = any(normalized == f"{prefix}id" for prefix in entity_id_prefixes)
         if words.intersection(preserved_tokens) or has_id or has_compact_entity_id or normalized in compact_identifiers:

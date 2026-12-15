@@ -365,7 +365,19 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
 
     for drv_title, drv in (("Outcome Drivers (Feature Importance)", getattr(a, "target_drivers", None)),
                            ("Primary Metric Drivers (Feature Importance)", getattr(a, "feature_importance", None))):
-        if isinstance(drv, dict) and drv.get("available") and drv.get("features"):
+        if not isinstance(drv, dict):
+            continue
+        val_m = drv.get("validation") or {}
+        low_signal = bool(drv.get("suppressed")) or (
+            val_m.get("r2") is not None and float(val_m["r2"]) <= 0.05
+        ) or (
+            val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) <= 0.55
+        )
+        if low_signal and drv.get("reason"):
+            story.append(Paragraph(f"{esc(drv_title)}: {esc(label(str(drv.get('metric') or '')))}", H2))
+            story.append(Paragraph(esc(str(drv["reason"])), B))
+            story.append(Spacer(1, 6))
+        elif not low_signal and drv.get("available") and drv.get("features"):
             story.append(Paragraph(f"{esc(drv_title)}: {esc(label(str(drv.get('metric') or '')))}", H2))
             drows = [["Feature", "Importance", "Method"]] + [
                 [str(feat.get("feature") or ""), f"{float(feat.get('importance') or 0):.4f}", str(feat.get("method") or "")]
@@ -531,8 +543,19 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
 
     for heading, drv in (("Outcome Drivers (ML Permutation Importance)", getattr(a, "target_drivers", None)),
                          ("Primary Metric Drivers (ML Permutation Importance)", getattr(a, "feature_importance", None))):
-        if isinstance(drv, dict) and drv.get("available") and drv.get("features"):
-            val_m = drv.get("validation") or {}
+        if not isinstance(drv, dict):
+            continue
+        val_m = drv.get("validation") or {}
+        low_signal = bool(drv.get("suppressed")) or (
+            val_m.get("r2") is not None and float(val_m["r2"]) <= 0.05
+        ) or (
+            val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) <= 0.55
+        )
+        if low_signal and drv.get("reason"):
+            lines.append(f"### {heading}: {label(str(drv.get('metric') or ''))}")
+            lines.append(str(drv["reason"]))
+            lines.append("")
+        elif not low_signal and drv.get("available") and drv.get("features"):
             metrics_str = ", ".join(f"{k}={v}" for k, v in val_m.items() if v is not None)
             lines.append(f"### {heading}: {label(str(drv.get('metric') or ''))}")
             if metrics_str:

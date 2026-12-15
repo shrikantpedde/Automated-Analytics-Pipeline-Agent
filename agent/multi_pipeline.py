@@ -33,6 +33,7 @@ from .excel_cache import (
     workbook_cache_directory,
     write_workbook_cache_manifest,
 )
+from .config import duckdb_connection_config
 from .ingest import _configure_duckdb_pragmas
 from .semantic_profile import is_order_eligibility_applicable, profile_dataset, resolve_semantic_contract
 from .verification import ExclusionImpact, MetricEvidence, verify_metric
@@ -148,7 +149,7 @@ def _materialize_master_analytics_csv(run_dir: Path) -> Path:
     if source.suffix.casefold() == ".csv":
         shutil.copy2(source, target)
     else:
-        connection = duckdb.connect(database=":memory:")
+        connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
         try:
             connection.execute(
                 f"COPY (SELECT * FROM read_parquet({ql(str(source))})) "
@@ -337,7 +338,8 @@ def format_kpi_line(
         name.endswith(("_rate", "_pct", "_share", "_ratio", "_retention"))
         or name in {"profit_margin_pct", "yoy_growth_pct"}
     ):
-        rendered = f"{float(value):.1%}"
+        num = float(value)
+        rendered = f"{num:.2%}" if 0 < abs(num) < 0.01 else f"{num:.1%}"
     elif name in {
         "olist_gross_merchandise_value",
         "olist_average_order_value",
@@ -697,10 +699,23 @@ def analyze_joined_business_metrics(
             if any(token in date_type for token in ("DATE", "TIME", "TIMESTAMP"))
             else f"TRY_CAST({date_col} AS TIMESTAMP)"
         )
+        status_col = next(
+            (str(col["name"]) for col in columns if normalized.get(str(col["name"])) in {"orderstatus", "orderstate", "status"}),
+            None,
+        )
+        ts_table_ref = qi(table)
+        if status_col and is_order_eligibility_applicable([str(c["name"]) for c in columns], domain):
+            ts_view = "_eligible_timeseries_source"
+            st_q = qi(status_col)
+            con.execute(
+                f"CREATE OR REPLACE TEMP VIEW {qi(ts_view)} AS SELECT * FROM {qi(table)} "
+                f"WHERE COALESCE(NULLIF(UPPER(TRIM(CAST({st_q} AS VARCHAR))), ''), 'UNKNOWN') NOT IN ('CANCELED', 'CANCELLED', 'UNAVAILABLE')"
+            )
+            ts_table_ref = qi(ts_view)
         try:
             years = con.execute(
                 f"SELECT EXTRACT(YEAR FROM {date_expr})::INTEGER AS year, "
-                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {ts_table_ref} "
                 f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1 DESC LIMIT 2"
             ).fetchall()
@@ -714,7 +729,7 @@ def analyze_joined_business_metrics(
                 lfl = None
                 if latest_year - prior_year == 1:
                     # Like-for-like: never compare a full year with a partial one (Jan-Nov vs Jan-Nov instead).
-                    lfl = like_for_like_from_duckdb(con, qi(table), date_expr, f"CAST({revenue_col} AS DOUBLE)")
+                    lfl = like_for_like_from_duckdb(con, ts_table_ref, date_expr, f"CAST({revenue_col} AS DOUBLE)")
                     growth = lfl["growth"] if lfl and lfl.get("status") == "ok" else latest_total / prior_total - 1
                 else:
                     growth = None
@@ -731,10 +746,10 @@ def analyze_joined_business_metrics(
                     if lfl and lfl.get("status") == "ok" and lfl["basis"] == "like_for_like":
                         kpis["yoy_basis"], kpis["yoy_months"] = "like_for_like", lfl["months_label"]
                         why = f"{latest_year} data ends {lfl['latest_data_ends']}" + (f"; the partial month {lfl['dropped_partial_month']} is excluded" if lfl.get("dropped_partial_month") else "")
-                        findings.append(f"{label} changed {growth:+.1%} like-for-like, {lfl['months_label']} {prior_year} vs {lfl['months_label']} {latest_year} ({why}).")
+                        findings.append(f"YTD Like-for-Like YoY: {label} changed {growth:+.1%}, {lfl['months_label']} {prior_year} vs {lfl['months_label']} {latest_year} ({why}).")
                     else:
                         kpis["yoy_basis"] = "full_year"
-                        findings.append(f"{label} changed {growth:+.1%} from {prior_year} to {latest_year} (two complete calendar years).")
+                        findings.append(f"Full-Year YoY: {label} changed {growth:+.1%} from {prior_year} to {latest_year} (two complete calendar years).")
                     if growth < 0:
                         recommendations.append(f"Investigate the {abs(growth):.1%} decline between {prior_year} and {latest_year}" + (" (like-for-like months)" if kpis.get("yoy_basis") == "like_for_like" else "") + "; compare the same product and region mix before changing targets.")
 
@@ -742,7 +757,7 @@ def analyze_joined_business_metrics(
             values = con.execute(
                 f"SELECT EXTRACT(MONTH FROM {date_expr})::INTEGER AS month, "
                 f"COUNT(DISTINCT EXTRACT(YEAR FROM {date_expr}))::INTEGER AS year_count, "
-                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {ts_table_ref} "
                 f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1"
             ).fetchall()
@@ -1619,27 +1634,66 @@ _ID_SUFFIXES = ("id", "key", "number", "num", "no", "code")
 
 
 def integerize_identifier_columns(con: duckdb.DuckDBPyConnection, table: str, columns: list[dict[str, Any]]) -> list[str]:
-    """Store whole-number identifier columns as BIGINT, never DOUBLE.
+    """Store whole-number identifier and sequential columns as BIGINT cleanly.
 
-    Spreadsheet readers type an integer ID column as float as soon as it contains one blank, so ``Customer ID`` would
-    be exported as ``13085.0`` in the CSV, the preview, Ask AI answers and every join. A column is converted only when
-    its name says it is an identifier AND every non-null value is a whole number within BIGINT range.
+    Preserves postal/zip/phone/hash/account codes as VARCHAR so leading zeros are never stripped,
+    while casting sequential/count IDs (e.g., ``order_item_id``, ``payment_sequential``) and
+    whole-number float IDs to ``BIGINT``.
     """
     changed: list[str] = []
+    preserved_code_tokens = {
+        "zip", "postal", "postcode", "pincode", "phone", "mobile", "tel", "fax",
+        "ssn", "ein", "iban", "upc", "sku", "hash", "uuid", "guid", "account", "invoice",
+    }
     for column in columns:
         name, dtype = str(column["name"]), str(column["type"]).upper()
-        if not (dtype in {"DOUBLE", "FLOAT", "REAL"} or dtype.startswith("DECIMAL")):
+        if name.startswith("__agent_"):
             continue
         normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
-        if not normalized.endswith(_ID_SUFFIXES) or name.startswith("__agent_"):
+        words = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).casefold()))
+        if words & preserved_code_tokens or any(tok in normalized for tok in ("zip", "postal", "postcode", "pincode", "phone", "hash", "uuid", "guid")):
             continue
+
+        is_float_id = (
+            (dtype in {"DOUBLE", "FLOAT", "REAL"} or dtype.startswith("DECIMAL"))
+            and normalized.endswith(_ID_SUFFIXES)
+        )
+        is_varchar_seq = (
+            dtype.startswith("VARCHAR")
+            and (
+                normalized.endswith(("itemid", "sequential", "seq"))
+                or bool(words & {"sequential", "seq", "installments"})
+                or normalized == "count"
+                or normalized.endswith("count")
+            )
+            and not any(tok in normalized for tok in ("customer", "order", "product", "seller", "review"))
+            or (dtype.startswith("VARCHAR") and normalized.endswith("itemid"))
+        )
+        if not (is_float_id or is_varchar_seq):
+            continue
+
         ref = qi(name)
-        non_null, fractional = con.execute(
-            f"SELECT COUNT({ref}), COUNT(*) FILTER (WHERE {ref} IS NOT NULL AND (NOT isfinite({ref}::DOUBLE) "
-            f"OR {ref}::DOUBLE <> floor({ref}::DOUBLE) OR abs({ref}::DOUBLE) > 9e15)) FROM {qi(table)}").fetchone()
-        if non_null and not fractional:
-            con.execute(f"ALTER TABLE {qi(table)} ALTER COLUMN {ref} SET DATA TYPE BIGINT")
-            changed.append(name)
+        if is_float_id:
+            non_null, fractional = con.execute(
+                f"SELECT COUNT({ref}), COUNT(*) FILTER (WHERE {ref} IS NOT NULL AND (NOT isfinite({ref}::DOUBLE) "
+                f"OR {ref}::DOUBLE <> floor({ref}::DOUBLE) OR abs({ref}::DOUBLE) > 9e15)) FROM {qi(table)}"
+            ).fetchone()
+            if non_null and not fractional:
+                con.execute(f"ALTER TABLE {qi(table)} ALTER COLUMN {ref} SET DATA TYPE BIGINT")
+                changed.append(name)
+        elif is_varchar_seq:
+            non_null, invalid_or_lz = con.execute(
+                f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({ref} AS VARCHAR)), '') IS NOT NULL), "
+                f"COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({ref} AS VARCHAR)), '') IS NOT NULL AND ("
+                f"TRY_CAST(TRIM(CAST({ref} AS VARCHAR)) AS BIGINT) IS NULL "
+                f"OR (LEFT(TRIM(CAST({ref} AS VARCHAR)), 1) = '0' AND LENGTH(TRIM(CAST({ref} AS VARCHAR))) > 1 AND TRIM(CAST({ref} AS VARCHAR)) <> '0')"
+                f")) FROM {qi(table)}"
+            ).fetchone()
+            if non_null and not invalid_or_lz:
+                con.execute(
+                    f"ALTER TABLE {qi(table)} ALTER COLUMN {ref} SET DATA TYPE BIGINT USING TRY_CAST(NULLIF(TRIM(CAST({ref} AS VARCHAR)), '') AS BIGINT)"
+                )
+                changed.append(name)
     return changed
 
 
@@ -2570,11 +2624,14 @@ def _retention_payload_from_duckdb(con: Any, base: str) -> tuple[dict[str, Any],
         })
 
     opening_cohort = ordered_cohorts[0]
+    max_cohort_size = max(cohort_sizes.values()) if cohort_sizes else 0
+    min_cohort_threshold = 30 if max_cohort_size >= 30 else 1
 
     def benchmark(month_index: int, *, exclude_opening: bool = False) -> dict[str, Any]:
         eligible = [
             cohort for cohort in ordered_cohorts
             if cohort.year * 12 + cohort.month + month_index <= latest_ordinal
+            and cohort_sizes.get(cohort, 0) >= min_cohort_threshold
             and not (exclude_opening and cohort == opening_cohort)
         ]
         denominator = sum(cohort_sizes[cohort] for cohort in eligible)
@@ -2584,7 +2641,7 @@ def _retention_payload_from_duckdb(con: Any, base: str) -> tuple[dict[str, Any],
             "active_customers": int(numerator),
             "eligible_customers": int(denominator),
             "eligible_cohort_count": int(len(eligible)),
-            "reason": None if denominator else f"No cohort has complete {month_index}-month follow-up.",
+            "reason": None if denominator else f"No complete non-sparse cohort has {month_index}-month follow-up.",
         }
 
     adjusted_month_one = benchmark(1, exclude_opening=True)
@@ -2765,17 +2822,17 @@ def _cohort_rfm_from_duckdb(
         ), scored AS (
             SELECT *,
                    CASE WHEN min_recency = max_recency THEN 3 ELSE 6 - CAST(LEAST(5, GREATEST(1, CEIL(((r_rank + (r_ties - 1) / 2.0) / population) * 5))) AS INTEGER) END AS r_score,
-                   CASE WHEN min_frequency = max_frequency THEN 3 ELSE CAST(LEAST(5, GREATEST(1, CEIL(((f_rank + (f_ties - 1) / 2.0) / population) * 5))) AS INTEGER) END AS f_score,
+                   CASE WHEN frequency >= 4 THEN 5 WHEN frequency = 3 THEN 4 WHEN frequency = 2 THEN 3 ELSE 1 END AS f_score,
                    CASE WHEN min_monetary = max_monetary THEN 3 ELSE CAST(LEAST(5, GREATEST(1, CEIL(((m_rank + (m_ties - 1) / 2.0) / population) * 5))) AS INTEGER) END AS m_score
             FROM ranked_values
         ), segmented AS (
             SELECT *, CASE
-                WHEN r_score >= 4 AND f_score >= 4 AND m_score >= 4 THEN 'Champions'
-                WHEN r_score >= 3 AND f_score >= 4 AND m_score >= 3 THEN 'Loyal'
+                WHEN frequency > 1 AND r_score >= 4 AND f_score >= 4 AND m_score >= 4 THEN 'Champions'
+                WHEN frequency > 1 AND ((r_score >= 3 AND f_score >= 4 AND m_score >= 3) OR f_score >= 4) THEN 'Loyal'
+                WHEN frequency <= 1 AND r_score >= 4 AND m_score <= 3 THEN 'New Customers'
+                WHEN r_score >= 3 THEN 'Promising'
                 WHEN r_score <= 2 AND (frequency > 1 OR m_score >= 4) THEN 'At Risk'
-                WHEN r_score <= 2 AND frequency <= 1 AND m_score <= 3 THEN 'Hibernating'
-                WHEN r_score >= 4 AND f_score >= 2 AND m_score >= 2 THEN 'New/Promising'
-                ELSE 'New/Promising' END AS segment
+                ELSE 'Hibernating' END AS segment
             FROM scored
         )
     """
@@ -2822,7 +2879,7 @@ def _cohort_rfm_from_duckdb(
     for score_type, score, count in score_rows:
         score_distribution[str(score_type)][str(int(score))] = int(count)
     segment_rows = []
-    for segment in ("Champions", "Loyal", "At Risk", "Hibernating", "New/Promising"):
+    for segment in ("Champions", "Loyal", "New Customers", "Promising", "At Risk", "Hibernating"):
         aggregate = next((row for row in aggregate_rows if row[0] == segment), None)
         if aggregate is None:
             count, orders, monetary = 0, 0, 0.0
@@ -3949,7 +4006,11 @@ def make_charts_pdf(
             bars = axis.bar(labels, values, color=colors, edgecolor="none")
             axis.bar_label(bars, labels=[f"{value:,.2f}" for value in values], padding=2, fontsize=8)
             peak = max(range(len(values)), key=values.__getitem__)
-            axis.set_title(f"Month {labels[peak]} leads seasonal totals ({values[peak]:,.2f})")
+            axis.set_title(
+                f"Month {labels[peak]} leads seasonal avg/year ({values[peak]:,.2f})"
+                if any(int(item.get("years_observed") or 1) > 1 for item in seasonality)
+                else f"Month {labels[peak]} leads seasonal totals ({values[peak]:,.2f})"
+            )
             axis.set_xlabel("Month number")
             axis.set_ylabel("Sum")
             axis.grid(axis="y", alpha=0.15, linewidth=0.5)
@@ -4883,6 +4944,7 @@ def run_pipeline(
     con = duckdb.connect(str(db_path))
     # Configure PRAGMA settings for memory management
     _configure_duckdb_pragmas(con, temp_root, memory_limit)
+    con.execute("SET TimeZone = 'UTC'")
 
     try:
         registry, source_metadata, sheet_classifications = register_sources(
@@ -6972,7 +7034,15 @@ def run_pipeline(
         (run_dir / "methodology.md").write_text("\n".join(methodology_md).strip() + "\n", encoding="utf-8")
 
         currency_sym = extract_currency_symbol(semantic_profiles)
-        _kpi_label_overrides = {"shipping_fees_manual_adjustments": non_merchandise_label}
+        yoy_prefix = (
+            "YTD Like-for-Like YoY Growth"
+            if kpis.get("yoy_basis") == "like_for_like" and kpis.get("yoy_months")
+            else "Full-Year YoY Growth"
+        )
+        _kpi_label_overrides = {
+            "shipping_fees_manual_adjustments": non_merchandise_label,
+            "yoy_growth_pct": f"{yoy_prefix} ({kpis.get('yoy_months') or ''} {kpis.get('yoy_prior_year', '')} vs {kpis.get('yoy_latest_year', '')})".replace("  ", " ").strip(),
+        }
         kpi_lines = [
             f"KPI | {name} | {format_kpi_line(name, value, currency_sym, kpi_labels=_kpi_label_overrides)}"
             for name, value in kpis.items()
@@ -7276,11 +7346,24 @@ def run_pipeline(
                 f"{money_text(float(item.get('value') or 0), relational_analysis.get('currency'), decimals=2)}."
                 for item in (country.get("reconciliation_adjustments") or [])
             )
-            latest = (metrics_registry.get("periods") or {}).get("latest_period") or {}
+            periods_meta = metrics_registry.get("periods") or {}
+            latest = periods_meta.get("latest_period") or {}
             if latest:
                 registry_lines.append(
                     f"Latest complete period: {latest.get('label')} = "
-                    f"{money_text(float(latest.get('value') or 0), relational_analysis.get('currency'), decimals=2)}."
+                    f"{money_text(float(latest.get('value') or 0), relational_analysis.get('currency'), decimals=2)}"
+                    + (f" (MoM: {float(periods_meta['mom_growth_pct']):+.2f}%)" if periods_meta.get("mom_growth_pct") is not None else "")
+                    + (f" (Latest-Complete-Month YoY vs {periods_meta.get('yoy_comparison_period')}: {float(periods_meta['yoy_growth_pct']):+.1f}%)" if periods_meta.get("yoy_growth_pct") is not None else "")
+                    + "."
+                )
+            if periods_meta.get("ytd_lfl_yoy_growth_pct") is not None:
+                registry_lines.append(
+                    f"YTD Like-for-Like YoY ({periods_meta.get('ytd_lfl_comparison')}): {float(periods_meta['ytd_lfl_yoy_growth_pct']):+.1f}%."
+                )
+            cohort_reg = metrics_registry.get("cohort_retention") or {}
+            if cohort_reg.get("month_1") is not None:
+                registry_lines.append(
+                    f"Month-1 cohort retention (size-weighted, complete non-sparse cohorts): {float(cohort_reg['month_1']):.2%}."
                 )
             canonical_orders = metrics_registry.get("canonical_orders") or {}
             canonical_customers = metrics_registry.get("canonical_customers") or {}
@@ -7454,6 +7537,49 @@ def run_pipeline(
                         analysis_summary = existing_summary
                 except (OSError, ValueError, TypeError):
                     pass
+        def _csv_data_rows(csv_path: Path) -> int:
+            if not csv_path.is_file():
+                return 0
+            try:
+                import csv as _csv_cnt
+                with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as _fh:
+                    reader = _csv_cnt.reader(_fh)
+                    next(reader, None)
+                    return sum(1 for _ in reader)
+            except OSError:
+                return 0
+
+        reconciled_invalid_ts = max(
+            int(date_validation.get("invalid_timestamp_values", 0) or 0),
+            _csv_data_rows(run_dir / str(date_validation.get("invalid_file") or "invalid_timestamp_flags.csv")),
+        )
+        reconciled_future_dates = max(
+            int(date_validation.get("future_date_values", 0) or 0),
+            _csv_data_rows(run_dir / str(date_validation.get("future_file") or "future_date_flags.csv")),
+        )
+        reconciled_outliers = max(
+            int(outlier_summary.get("flagged_rows", 0) or 0),
+            _csv_data_rows(run_dir / str(outlier_summary.get("file") or "outlier_flags.csv")),
+        )
+        if reconciled_invalid_ts != int(date_validation.get("invalid_timestamp_values", 0) or 0):
+            date_validation["invalid_timestamp_values"] = reconciled_invalid_ts
+            audit_records = [
+                f"Invalid timestamp values flagged: {reconciled_invalid_ts} (see {date_validation.get('invalid_file', 'invalid_timestamp_flags.csv')}); no source rows deleted."
+                if str(entry).startswith("Invalid timestamp values flagged:") else entry
+                for entry in audit_records
+            ]
+        if reconciled_future_dates != int(date_validation.get("future_date_values", 0) or 0):
+            date_validation["future_date_values"] = reconciled_future_dates
+        if reconciled_outliers != int(outlier_summary.get("flagged_rows", 0) or 0):
+            outlier_summary["flagged_rows"] = reconciled_outliers
+
+        if isinstance(analysis_summary, dict):
+            analysis_summary_path = run_dir / "analysis_summary.json"
+            analysis_summary["date_validation"] = date_validation
+            analysis_summary["outlier_summary"] = outlier_summary
+            analysis_summary["audit_records"] = audit_records
+            if "total_rows" not in analysis_summary and row_reconciliation:
+                analysis_summary["total_rows"] = int(row_reconciliation.get("eligible_rows") or 0)
             analysis_summary["gate_status"] = analysis_status
             analysis_summary["quality_check_status"] = quality_check_status
             write_json(analysis_summary_path, _sanitize_ingestion_paths(analysis_summary))
@@ -7465,9 +7591,9 @@ def run_pipeline(
             *[f"Review warning: {warning}" for warning in quality_warnings],
             f"Retention review threshold: {min_retention:.1%}",
             f"Pydantic schema contract: {'PASS' if schema_validation['valid'] else 'WARN'}; details={schema_validation['errors']}",
-            f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']}",
-            f"Future date values flagged: {date_validation['future_date_values']}",
-            f"Numeric/range exception values flagged (not removed): {outlier_summary['flagged_rows']}",
+            f"Invalid timestamp values flagged: {reconciled_invalid_ts}",
+            f"Future date values flagged: {reconciled_future_dates}",
+            f"Numeric/range exception values flagged (not removed): {reconciled_outliers}",
             "Full-dataset reconciliation:",
             *dataset_reconciliation_lines,
         ]
@@ -7514,9 +7640,9 @@ def run_pipeline(
             f"Data-quality warnings: {len(quality_warnings)}\n"
             f"Business-rule quarantine rows: {quarantine_count}\n"
             f"Schema validation: {'PASS' if schema_validation['valid'] else 'WARN'}\n"
-            f"Outlier values flagged (not removed): {outlier_summary['flagged_rows']}\n"
-            f"Invalid timestamps flagged: {date_validation['invalid_timestamp_values']}\n"
-            f"Future dates flagged: {date_validation['future_date_values']}\n"
+            f"Outlier values flagged (not removed): {reconciled_outliers}\n"
+            f"Invalid timestamps flagged: {reconciled_invalid_ts}\n"
+            f"Future dates flagged: {reconciled_future_dates}\n"
             f"Analyst package: {analyst_package_status.get('status', 'unknown')}\n"
             f"Analyst package warnings: {len(analyst_package_status.get('warnings', []))}\n"
         )
