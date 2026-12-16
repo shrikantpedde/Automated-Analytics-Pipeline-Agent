@@ -10,6 +10,7 @@ from typing import Any
 
 from .chat_context import validate_read_only_analytical_sql
 from .config import Settings
+from .governance import _value_pii_kind, is_pii_column_name, scrub_pii_text
 from .llm_router import complete_prompt_task_sync, sanitize_sql_text
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,64 @@ logger = logging.getLogger(__name__)
 
 def _qi(identifier: str) -> str:
     return '"' + str(identifier).replace('"', '""') + '"'
+
+
+def _pii_column_sets(
+    profiles: dict[str, Any] | None = None,
+    extra_pii: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return (raw_names, casefolded_names) for columns flagged as PII or sensitive."""
+    raw: set[str] = set()
+    for info in (profiles or {}).values():
+        if not isinstance(info, dict):
+            continue
+        for col in info.get("columns") or []:
+            if isinstance(col, dict) and col.get("pii_redacted") and col.get("name"):
+                raw.add(str(col["name"]))
+    for name in (extra_pii or ()):
+        if name:
+            raw.add(str(name))
+    return raw, {n.casefold() for n in raw}
+
+
+def _is_blocked_pii_column(cname: str, pii_lower: set[str] | None = None) -> bool:
+    """True when column name is explicitly flagged as PII or carries a sensitive/PII name."""
+    from .analyst_package.engine import is_sensitive
+
+    s = str(cname or "").strip()
+    if not s:
+        return False
+    if pii_lower and s.casefold() in pii_lower:
+        return True
+    return bool(is_pii_column_name(s) or is_sensitive(s))
+
+
+def _sql_references_blocked_pii(sql: str, blocked_names: set[str]) -> bool:
+    """Check if a SQL statement references any blocked PII/sensitive column identifier."""
+    if not sql or not blocked_names:
+        return False
+    sql_cf = sql.casefold()
+    quoted_idents = {m.replace('""', '"').casefold() for m in re.findall(r'"((?:[^"]|"")*)"', sql)}
+    bare_tokens = {tok.casefold() for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", sql)}
+    for col in blocked_names:
+        ccf = col.casefold()
+        if ccf in quoted_idents or ccf in bare_tokens:
+            return True
+        if not ccf.isascii() or " " in ccf:
+            if re.search(rf'(?<![A-Za-z0-9_]){re.escape(ccf)}(?![A-Za-z0-9_])', sql_cf):
+                return True
+    return False
+
+
+def _scrub_pii_obj(value: Any) -> Any:
+    """Recursively scrub any PII patterns (emails, phones, SSNs) in strings before JSON export."""
+    if isinstance(value, str):
+        return scrub_pii_text(value)
+    if isinstance(value, list):
+        return [_scrub_pii_obj(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub_pii_obj(v) for k, v in value.items()}
+    return value
 
 
 def classify_geo_column(column_name: str, samples: list[Any] | None = None) -> dict[str, str] | None:
@@ -80,8 +139,10 @@ def _deterministic_heuristic_plan(
     semantic_profiles: dict[str, Any],
     model_schema: dict[str, Any],
     currency: dict[str, Any] | None = None,
+    pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Build a reliable domain-agnostic semantic plan deterministically when offline or as seed."""
+    pii_raw, pii_lower = _pii_column_sets(profiles, pii_columns)
     fact_profile = semantic_profiles.get(fact_name) or {}
     domain_raw = str(fact_profile.get("domain") or "general_tabular").strip()
     domain_map = {
@@ -105,15 +166,18 @@ def _deterministic_heuristic_plan(
     col_names = [c["name"] for c in cols_desc]
     col_lower_map = {c["name"].casefold(): c["name"] for c in cols_desc}
 
-    # Grain & entity detection
-    entity_col = next(
-        (c["name"] for c in cols_desc if re.search(r"(?:order_id|loan_id|invoice_id|transaction_id|encounter_id|subscription_id|ticket_id|account_id|customer_id|id)$", c["name"], re.I)),
-        col_names[0] if col_names else None,
-    )
+    # Grain & entity detection (never treat name/phone/email/address PII as grain)
+    entity_candidates = [
+        c["name"] for c in cols_desc
+        if re.search(r"(?:order_id|loan_id|invoice_id|transaction_id|encounter_id|subscription_id|ticket_id|account_id|customer_id|id)$", c["name"], re.I)
+        and (not _is_blocked_pii_column(c["name"], pii_lower) or (c["name"].casefold().endswith("id") and "email" not in c["name"].casefold()))
+    ]
+    non_pii_cols = [c["name"] for c in cols_desc if not _is_blocked_pii_column(c["name"], pii_lower)]
+    entity_col = entity_candidates[0] if entity_candidates else (non_pii_cols[0] if non_pii_cols else None)
 
     # Lifecycle exclusions detection
     status_col = next(
-        (c["name"] for c in cols_desc if re.search(r"(?:status|state_flag|lifecycle|outcome|stage)$", c["name"], re.I) and "state" not in c["name"].casefold()),
+        (c["name"] for c in cols_desc if not _is_blocked_pii_column(c["name"], pii_lower) and re.search(r"(?:status|state_flag|lifecycle|outcome|stage)$", c["name"], re.I) and "state" not in c["name"].casefold()),
         None,
     )
     excluded_statuses: list[str] = []
@@ -124,9 +188,11 @@ def _deterministic_heuristic_plan(
         except Exception:
             excluded_statuses = []
 
-    # Geo columns
+    # Geo columns (skip PII-redacted quasi-identifier columns such as standalone City)
     geo_columns: dict[str, dict[str, str]] = {}
     for col in cols_desc:
+        if _is_blocked_pii_column(col["name"], pii_lower):
+            continue
         info = classify_geo_column(col["name"])
         if info:
             try:
@@ -135,12 +201,20 @@ def _deterministic_heuristic_plan(
                 samples = []
             geo_columns[col["name"]] = classify_geo_column(col["name"], samples) or info
 
-    # Numeric measures, flags, dates, categorical dimensions
-    numeric_cols = [c["name"] for c in cols_desc if any(t in c["type"] for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "BIGINT", "NUMERIC", "REAL"))]
+    # Numeric measures, flags, dates, categorical dimensions (strictly excluding PII columns)
+    numeric_cols = [
+        c["name"] for c in cols_desc
+        if not _is_blocked_pii_column(c["name"], pii_lower)
+        and any(t in c["type"] for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "BIGINT", "NUMERIC", "REAL"))
+    ]
     metric_candidates = [c for c in numeric_cols if not re.search(r"(?:_id$|prefix|zip|lat$|lng$|lon$|year$|month$|day$)", c, re.I)]
-    dim_cols = [c["name"] for c in cols_desc if "CHAR" in c["type"] or "STRING" in c["type"]]
+    dim_cols = [
+        c["name"] for c in cols_desc
+        if not _is_blocked_pii_column(c["name"], pii_lower)
+        and ("CHAR" in c["type"] or "STRING" in c["type"])
+    ]
     dim_candidates = [c for c in dim_cols if not re.search(r"(?:_id$|comment|note|description|message|url|email)", c, re.I)]
-    date_col = next((c["name"] for c in cols_desc if any(t in c["type"] for t in ("DATE", "TIMESTAMP")) or re.search(r"(?:date|timestamp|created_at|purchase_timestamp)", c["name"], re.I)), None)
+    date_col = next((c["name"] for c in cols_desc if not _is_blocked_pii_column(c["name"], pii_lower) and (any(t in c["type"] for t in ("DATE", "TIMESTAMP")) or re.search(r"(?:date|timestamp|created_at|purchase_timestamp)", c["name"], re.I))), None)
 
     primary_metric = next(
         (col_lower_map[k] for k in ("gmv", "net_revenue", "revenue", "mrr", "arr", "total_amount", "loan_amount", "sales", "amount", "payment_value", "price") if k in col_lower_map),
@@ -234,12 +308,14 @@ def _compact_schema_prompt_payload(
     profiles: dict[str, Any],
     model_schema: dict[str, Any],
     currency: dict[str, Any] | None,
+    pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Build compact JSON describing final_analytics_dataset, source tables, stats, samples, and FKs."""
+    _pii_raw, pii_lower = _pii_column_sets(profiles, pii_columns)
     cols = []
     for row in con.execute(f"DESCRIBE {_qi(analysis_table)}").fetchall():
         cname, ctype = str(row[0]), str(row[1]).upper()
-        if cname.startswith("_") or any(tok in cname.casefold() for tok in ("password", "token", "secret", "email", "phone", "ssn")):
+        if cname.startswith("_") or _is_blocked_pii_column(cname, pii_lower):
             continue
         samples: list[Any] = []
         try:
@@ -251,7 +327,10 @@ def _compact_schema_prompt_payload(
             ]
         except Exception:
             samples = []
-        cols.append({"name": cname, "type": ctype, "samples": [str(s)[:28] for s in samples[:3]]})
+        str_samples = [str(s) for s in samples if s is not None]
+        if str_samples and _value_pii_kind(str_samples) is not None:
+            continue
+        cols.append({"name": cname, "type": ctype, "samples": [str(scrub_pii_text(str(s)))[:28] for s in samples[:3]]})
 
     table_summaries = [
         {
@@ -294,6 +373,8 @@ def _execute_plan_queries(
     plan: dict[str, Any],
     allowed_tables: set[str],
     seed_plan: dict[str, Any],
+    *,
+    pii_columns: set[str] | None = None,
 ) -> dict[str, Any]:
     """Validate and execute every LLM-proposed SQL KPI and deep-dive query in DuckDB."""
     # Ensure `final_analytics_dataset` view points to active analysis_table inside DuckDB session
@@ -301,6 +382,16 @@ def _execute_plan_queries(
         con.execute(f"CREATE OR REPLACE TEMP VIEW final_analytics_dataset AS SELECT * FROM {_qi(analysis_table)}")
 
     allowed = {t.casefold() for t in allowed_tables} | {"final_analytics_dataset"}
+    try:
+        all_cols = [str(r[0]) for r in con.execute("DESCRIBE final_analytics_dataset").fetchall()]
+    except Exception:
+        all_cols = []
+    pii_lower = {c.casefold() for c in (pii_columns or set())}
+    blocked_pii_cols = {c for c in all_cols if _is_blocked_pii_column(c, pii_lower)} | set(pii_columns or set())
+    non_id_blocked_cols = {
+        c for c in blocked_pii_cols
+        if not (c.casefold().endswith("id") and "email" not in c.casefold())
+    }
     executed_kpis: list[dict[str, Any]] = []
     seen_kpi_keys: set[str] = set()
 
@@ -310,6 +401,8 @@ def _execute_plan_queries(
             return None
         cleaned, is_introspect = sanitize_sql_text(raw_sql)
         if is_introspect or not cleaned:
+            return None
+        if _sql_references_blocked_pii(cleaned, non_id_blocked_cols):
             return None
         if not re.match(r"^(?:SELECT|WITH)\b", cleaned, re.I):
             cleaned = f"SELECT ({cleaned}) AS value FROM final_analytics_dataset"
@@ -354,6 +447,8 @@ def _execute_plan_queries(
         cleaned, is_introspect = sanitize_sql_text(raw_sql)
         if is_introspect or not cleaned:
             continue
+        if _sql_references_blocked_pii(cleaned, blocked_pii_cols):
+            continue
         title = str(item.get("title") or "Deep Dive Query").strip()
         if title.casefold() in seen_titles:
             continue
@@ -366,10 +461,14 @@ def _execute_plan_queries(
             for rec in df.head(15).to_dict(orient="records"):
                 clean_row = {}
                 for k, v in rec.items():
-                    if isinstance(v, float) and not math.isfinite(v):
+                    if _is_blocked_pii_column(str(k), pii_lower):
+                        clean_row[str(k)] = "[redacted: PII]"
+                    elif isinstance(v, float) and not math.isfinite(v):
                         clean_row[str(k)] = None
                     elif hasattr(v, "isoformat"):
                         clean_row[str(k)] = v.isoformat()
+                    elif isinstance(v, str):
+                        clean_row[str(k)] = scrub_pii_text(v)
                     else:
                         clean_row[str(k)] = v
                 rows.append(clean_row)
@@ -404,6 +503,7 @@ def launch_semantic_plan_llm_future(
     currency: dict[str, Any] | None = None,
     use_ai: bool = True,
     settings: Settings | None = None,
+    pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> tuple[Any, Any] | None:
     """Snapshot schema context synchronously and run the semantic-plan LLM call in parallel."""
     if not use_ai:
@@ -411,7 +511,9 @@ def launch_semantic_plan_llm_future(
     from concurrent.futures import ThreadPoolExecutor
 
     active_settings = settings or Settings()
-    schema_prompt = _compact_schema_prompt_payload(con, analysis_table, fact_name, profiles, model_schema, currency)
+    schema_prompt = _compact_schema_prompt_payload(
+        con, analysis_table, fact_name, profiles, model_schema, currency, pii_columns=pii_columns
+    )
     pool = ThreadPoolExecutor(max_workers=1)
     fut = pool.submit(
         complete_prompt_task_sync,
@@ -444,10 +546,13 @@ def generate_and_execute_semantic_plan(
     settings: Settings | None = None,
     on_llm_pending: Any = None,
     llm_future: tuple[Any, Any] | None = None,
+    pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Generate structured semantic_plan.json once per run and execute SQL deterministically in DuckDB."""
+    pii_raw, _pii_lower = _pii_column_sets(profiles, pii_columns)
     seed_plan = _deterministic_heuristic_plan(
-        con, analysis_table, fact_name, profiles, semantic_profiles, model_schema, currency=currency,
+        con, analysis_table, fact_name, profiles, semantic_profiles, model_schema,
+        currency=currency, pii_columns=pii_raw,
     )
     plan = dict(seed_plan)
     if use_ai:
@@ -459,7 +564,9 @@ def generate_and_execute_semantic_plan(
             else:
                 from concurrent.futures import ThreadPoolExecutor
 
-                schema_prompt = _compact_schema_prompt_payload(con, analysis_table, fact_name, profiles, model_schema, currency)
+                schema_prompt = _compact_schema_prompt_payload(
+                    con, analysis_table, fact_name, profiles, model_schema, currency, pii_columns=pii_raw
+                )
                 _owned_pool = ThreadPoolExecutor(max_workers=1)
                 _llm_fut = _owned_pool.submit(
                     complete_prompt_task_sync,
@@ -543,7 +650,8 @@ def generate_and_execute_semantic_plan(
                 except Exception:
                     pass
 
-    plan = _execute_plan_queries(con, analysis_table, plan, allowed_tables, seed_plan)
+    plan = _execute_plan_queries(con, analysis_table, plan, allowed_tables, seed_plan, pii_columns=pii_raw)
+    plan = _scrub_pii_obj(plan)
     try:
         (run_dir / "semantic_plan.json").write_text(
             json.dumps(plan, indent=2, ensure_ascii=False, default=str),

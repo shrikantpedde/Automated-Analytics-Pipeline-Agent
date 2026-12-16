@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Settings
+from .governance import is_pii_column_name, scrub_pii_text
 from .llm_router import complete_prompt_task_sync
 
 logger = logging.getLogger(__name__)
@@ -339,14 +340,18 @@ def mine_free_text_columns(
     use_ai: bool = True,
     settings: Settings | None = None,
     on_llm_pending: Any = None,
+    pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Run TF-IDF n-gram + segmented root-cause mining on free-text columns (>25 chars, >=50 rows)."""
+    from .analyst_package.engine import is_sensitive
+
     result: dict[str, Any] = {"available": False, "analyzed_columns": [], "topics": [], "insights": []}
     try:
         from sklearn.feature_extraction.text import TfidfVectorizer
     except ImportError:
         return result
 
+    pii_lower = {str(c).casefold() for c in (pii_columns or ()) if c}
     candidates: list[tuple[str, str, float, int]] = []  # (table_name, col_name, avg_len, nn_count)
     tables_to_scan = [("final_analytics_dataset", analysis_table), *list(clean_tables.items())]
     seen_col_keys: set[str] = set()
@@ -355,7 +360,12 @@ def mine_free_text_columns(
             cname = col["name"]
             if "CHAR" not in col["type"] and "STRING" not in col["type"] and "TEXT" not in col["type"]:
                 continue
-            if re.search(r"(?:_id$|url|email|phone|token|hash|key$|zip|postal|state$|city$|country$|status$)", cname, re.I):
+            if (
+                cname.casefold() in pii_lower
+                or is_pii_column_name(cname)
+                or is_sensitive(cname)
+                or re.search(r"(?:_id$|url|email|phone|token|hash|key$|zip|postal|state$|city$|country$|status$)", cname, re.I)
+            ):
                 continue
             if cname.casefold() in seen_col_keys:
                 continue
@@ -404,7 +414,8 @@ def mine_free_text_columns(
         df = con.execute(fetch_sql).fetchdf()
         if df is None or len(df) < 50:
             continue
-        texts = df["txt"].astype(str).tolist()
+        texts = [str(scrub_pii_text(t)) for t in df["txt"].astype(str)]
+        df["txt"] = texts
         outcomes = pd.to_numeric(df["outcome"], errors="coerce") if outcome_col else pd.Series(np.nan, index=df.index)
 
         low_mask = pd.Series(False, index=df.index)
@@ -433,8 +444,10 @@ def mine_free_text_columns(
             stop_words=sorted(_MULTILINGUAL_STOPWORDS),
             token_pattern=r"(?u)\b[A-Za-zÀ-ÿ]{3,}\b",
         )
+        # Scrub synthetic hash/redaction tokens before counting TF-IDF terms
+        tfidf_texts = [re.sub(r"\bsha256:[0-9a-f]+\b|\*\*\*\d+", " ", t) for t in texts]
         try:
-            mat = vec.fit_transform(texts)
+            mat = vec.fit_transform(tfidf_texts)
             terms = np.array(vec.get_feature_names_out())
         except Exception:
             continue
@@ -554,12 +567,16 @@ def reconcile_monetary_ledgers(
     result: dict[str, Any] = {"available": False, "comparisons": [], "insights": []}
     table_money: dict[str, dict[str, Any]] = {}
     for lname, phys in clean_tables.items():
+        from .analyst_package.engine import is_sensitive
+
         cols = _table_columns(con, phys)
         id_col = next((c["name"] for c in cols if re.search(r"^(?:order_id|invoice_id|loan_id|transaction_id|account_id)$", c["name"], re.I)), None)
         money_cols = [
             c["name"]
             for c in cols
-            if any(t in c["type"] for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "BIGINT", "REAL", "NUMERIC"))
+            if not is_pii_column_name(c["name"])
+            and not is_sensitive(c["name"])
+            and any(t in c["type"] for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "BIGINT", "REAL", "NUMERIC"))
             and re.search(r"(?:price|freight|payment_value|amount|revenue|total|fee|principal|paid)", c["name"], re.I)
             and not re.search(r"(?:_id$|qty|quantity|count|installments|sequential)", c["name"], re.I)
         ]

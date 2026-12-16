@@ -1052,11 +1052,10 @@ class OlistPlugin:
             f"SELECT {analysis_projection}{distance_col_sql} FROM _olist_order_analytics m{distance_join_sql} "
             "WHERE m.sla_breach IS NOT NULL ORDER BY hash(m.order_id) LIMIT 15000"
         ).fetchdf()
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=2) as _olist_pool:
-            _charts_fut = _olist_pool.submit(self._charts, run_dir, frames, currency_sym)
-            driver_analysis = analyze_delivery_drivers(analysis_frame)
-            charts = _charts_fut.result()
+        # Run delivery driver modeling and chart generation sequentially to avoid CPython GIL contention
+        # between Matplotlib rendering and scikit-learn / SciPy computations.
+        driver_analysis = analyze_delivery_drivers(analysis_frame)
+        charts = self._charts(run_dir, frames, currency_sym)
         (run_dir / "delivery_driver_analysis.json").write_text(
             json.dumps(_json_safe(driver_analysis), indent=2, ensure_ascii=False, default=str, allow_nan=False), encoding="utf-8"
         )

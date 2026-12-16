@@ -1012,8 +1012,8 @@ def correlations(df: pd.DataFrame, f: Fields, max_cols: int = 10) -> dict[str, A
     source_rows = len(df)
     sub = df[cols].astype(float)
     sampled = len(sub) > 200_000
-    if len(sub) > 25_000:
-        sub = sub.sample(25_000, random_state=7)
+    if sampled:
+        sub = sub.sample(200_000, random_state=7)
     sub = sub.loc[:, sub.std(skipna=True) > 0]
     cols = list(sub.columns)
     if len(cols) < 2:
@@ -1957,7 +1957,7 @@ def classification_modules(
         str(column.get("name")): str(column.get("role") or "").casefold()
         for column in (semantic_profile or {}).get("columns", []) if isinstance(column, dict)
     }
-    target_terms = {"target", "outcome", "event", "label", "class", "churn", "fraud", "default"}
+    target_terms = {"target", "outcome", "event", "label", "class", "churn", "fraud", "default", "attrition"}
     target_column = None
     positive_value: Any = None
     for column in df.columns:
@@ -3044,6 +3044,14 @@ def impact_effort_lines(recs: list[dict[str, Any]]) -> list[str]:
 
 def as_jsonable(obj: Any) -> Any:
     """Convert numpy/pandas containers to plain JSON types (used for analysis_summary.json)."""
+    if obj is None or type(obj) is str or type(obj) is bool or type(obj) is int:
+        return obj
+    if type(obj) is float:
+        return None if not math.isfinite(obj) else obj
+    if isinstance(obj, dict):
+        return {str(k): as_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [as_jsonable(v) for v in obj]
     if obj is pd.NA or obj is pd.NaT:
         return None
     if isinstance(obj, Decimal):
@@ -3067,10 +3075,6 @@ def as_jsonable(obj: Any) -> Any:
         return json_frame(obj)
     if isinstance(obj, pd.Series):
         return {str(k): as_jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, dict):
-        return {str(k): as_jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [as_jsonable(v) for v in obj]
     return obj
 
 

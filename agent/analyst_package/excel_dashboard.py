@@ -164,16 +164,17 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     heads = ["PeriodNo", "Period", "Dim1", "Dim2", ml, ent, "NonNull", "Dim3", "Dim4"]
     for c, h in enumerate(heads):
         wd.write_string(0, c, h, f_th)
-    for i, r in enumerate(rows.itertuples(index=False), start=1):
-        wd.write_number(i, 0, int(r.p))
-        wd.write_string(i, 1, periods[int(r.p) - 1] if 1 <= int(r.p) <= n_p else "(no date)")
-        wd.write_string(i, 2, str(r.d1))
-        wd.write_string(i, 3, str(r.d2))
-        wd.write_number(i, 4, float(r.val))
-        wd.write_number(i, 5, int(r.n))
-        wd.write_number(i, 6, int(r.nn))
-        wd.write_string(i, 7, str(r.d3))
-        wd.write_string(i, 8, str(r.d4))
+    if n_rows:
+        p_vals = [int(x) for x in rows["p"].tolist()]
+        wd.write_column(1, 0, p_vals)
+        wd.write_column(1, 1, [periods[pv - 1] if 1 <= pv <= n_p else "(no date)" for pv in p_vals])
+        wd.write_column(1, 2, [str(x) for x in rows["d1"].tolist()])
+        wd.write_column(1, 3, [str(x) for x in rows["d2"].tolist()])
+        wd.write_column(1, 4, [float(x) for x in rows["val"].tolist()])
+        wd.write_column(1, 5, [int(x) for x in rows["n"].tolist()])
+        wd.write_column(1, 6, [int(x) for x in rows["nn"].tolist()])
+        wd.write_column(1, 7, [str(x) for x in rows["d3"].tolist()])
+        wd.write_column(1, 8, [str(x) for x in rows["d4"].tolist()])
     last = max(n_rows, 1) + 1
     wd.set_column(0, 0, 10)
     wd.set_column(1, 3, 22)
@@ -618,30 +619,26 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     date_format = wb.add_format({"num_format": "yyyy-mm-dd"})
     text_format = wb.add_format({"num_format": "@"})
     if safe_columns and export_rows > 0:
-        row_matrix: list[list[Any]] = []
         for col_index, col_name in enumerate(safe_columns):
             series = export_frame[col_name]
             if pd.api.types.is_datetime64_any_dtype(series):
                 clean_ws.set_column(col_index, col_index, 20, date_format)
                 stamps = series.dt.tz_localize(None) if getattr(series.dt, "tz", None) is not None else series
-                row_matrix.append([None if v is pd.NaT else v for v in stamps.dt.to_pydatetime().tolist()])
+                clean_ws.write_column(1, col_index, [None if v is pd.NaT else v for v in stamps.dt.to_pydatetime().tolist()])
             elif pd.api.types.is_bool_dtype(series):
                 clean_ws.set_column(col_index, col_index, 14)
-                row_matrix.append([None if v is None or v is pd.NA else bool(v) for v in series.tolist()])
+                clean_ws.write_column(1, col_index, [None if v is None or v is pd.NA else bool(v) for v in series.tolist()])
             elif pd.api.types.is_numeric_dtype(series):
                 clean_ws.set_column(col_index, col_index, 18, numeric_format)
                 vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype="float64", na_value=float("nan"))
-                row_matrix.append([v if (v == v and math.isfinite(v)) else None for v in vals.tolist()])
+                clean_ws.write_column(1, col_index, [v if (v == v and math.isfinite(v)) else None for v in vals.tolist()])
             else:
                 clean_ws.set_column(col_index, col_index, 20, text_format)
-                row_matrix.append([
+                clean_ws.write_column(1, col_index, [
                     v[:32767] if isinstance(v, str) and v else (None if (v is None or v == "" or v != v) else str(v)[:32767])
                     for v in series.tolist()
                 ])
-        count_col = [1] * export_rows
-        row_matrix.append(count_col)
-        for row_index, row_vals in enumerate(zip(*row_matrix), start=1):
-            clean_ws.write_row(row_index, 0, row_vals)
+        clean_ws.write_column(1, len(safe_columns), [1] * export_rows)
     else:
         count_col_idx = len(safe_columns)
         for row_index in range(1, export_rows + 1):

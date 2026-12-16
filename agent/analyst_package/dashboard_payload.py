@@ -562,8 +562,11 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         "rollup": full_rollup,
     }
 
-    errors = sorted(Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(payload),
-                    key=lambda error: list(map(str, error.absolute_path)))
+    validator = globals().get("_COMPILED_PAYLOAD_VALIDATOR")
+    if validator is None:
+        validator = Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER)
+        globals()["_COMPILED_PAYLOAD_VALIDATOR"] = validator
+    errors = sorted(validator.iter_errors(payload), key=lambda error: list(map(str, error.absolute_path)))
     if errors:
         details = "; ".join(f"{'/'.join(map(str, error.absolute_path)) or '<root>'}: {error.message}" for error in errors[:10])
         raise ValueError(f"dashboard_payload.json failed schema validation: {details}")

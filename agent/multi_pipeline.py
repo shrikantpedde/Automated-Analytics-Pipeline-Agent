@@ -746,7 +746,7 @@ def analyze_joined_business_metrics(
                     if lfl and lfl.get("status") == "ok" and lfl["basis"] == "like_for_like":
                         kpis["yoy_basis"], kpis["yoy_months"] = "like_for_like", lfl["months_label"]
                         why = f"{latest_year} data ends {lfl['latest_data_ends']}" + (f"; the partial month {lfl['dropped_partial_month']} is excluded" if lfl.get("dropped_partial_month") else "")
-                        findings.append(f"YTD Like-for-Like YoY: {label} changed {growth:+.1%}, {lfl['months_label']} {prior_year} vs {lfl['months_label']} {latest_year} ({why}).")
+                        findings.append(f"YTD like-for-like YoY: {label} changed {growth:+.1%}, {lfl['months_label']} {prior_year} vs {lfl['months_label']} {latest_year} ({why}).")
                     else:
                         kpis["yoy_basis"] = "full_year"
                         findings.append(f"Full-Year YoY: {label} changed {growth:+.1%} from {prior_year} to {latest_year} (two complete calendar years).")
@@ -2862,7 +2862,7 @@ def _cohort_rfm_from_duckdb(
         ), segmented AS (
             SELECT *, CASE
                 WHEN frequency > 1 AND r_score >= 4 AND f_score >= 4 AND m_score >= 4 THEN 'Champions'
-                WHEN frequency > 1 AND ((r_score >= 3 AND f_score >= 4 AND m_score >= 3) OR f_score >= 4) THEN 'Loyal'
+                WHEN frequency > 1 AND r_score >= 3 AND ((f_score >= 4 AND m_score >= 3) OR f_score >= 4) THEN 'Loyal'
                 WHEN frequency <= 1 AND r_score >= 4 AND m_score <= 3 THEN 'New Customers'
                 WHEN r_score >= 3 THEN 'Promising'
                 WHEN r_score <= 2 AND (frequency > 1 OR m_score >= 4) THEN 'At Risk'
@@ -4973,6 +4973,29 @@ def run_pipeline(
         from dotenv import load_dotenv
         load_dotenv()
 
+    # Overlap pure-Python delivery library cold imports with early DuckDB C++ ingest/cleaning.
+    import sys as _sys
+    import threading as _threading
+    _preload_thread: _threading.Thread | None = None
+    if any(m not in _sys.modules for m in ("xlsxwriter", "openpyxl", "docx", "pptx")):
+        def _preload_heavy_delivery_libs() -> None:
+            for _mod in (
+                "openpyxl",
+                "xlsxwriter",
+                "docx",
+                "pptx",
+                "reportlab.platypus",
+                "sklearn.ensemble",
+                "scipy.stats",
+                "statsmodels.tsa.holtwinters",
+            ):
+                try:
+                    __import__(_mod)
+                except Exception:
+                    pass
+        _preload_thread = _threading.Thread(target=_preload_heavy_delivery_libs, daemon=True)
+        _preload_thread.start()
+
     input_dir = Path(input_dir).resolve()
     output_dir = Path(output_dir).resolve()
     files = discover_inputs(input_dir)
@@ -5369,11 +5392,17 @@ def run_pipeline(
                 else:
                     select_expressions.append('"' + c.replace('"', '""') + '"')
             select_sql = ", ".join(select_expressions)
-            order_clause = (
-                f" ORDER BY {qi('__agent_source_row__')}"
-                if any(column["name"] == "__agent_source_row__" for column in columns_for(con, table))
-                else ""
-            )
+            has_row_id = any(column["name"] == "__agent_source_row__" for column in columns_for(con, table))
+            order_clause = ""
+            if has_row_id:
+                row_cnt_hint = next(
+                    (int(v.get("cleaned_rows") or 0) for k, v in quality.items() if clean_tables.get(k) == table or table == k),
+                    0,
+                )
+                if row_cnt_hint == 0:
+                    row_cnt_hint = int(con.execute(f"SELECT COUNT(*) FROM {qi(table)}").fetchone()[0] or 0)
+                if row_cnt_hint <= 100_000:
+                    order_clause = f" ORDER BY {qi('__agent_source_row__')}"
 
             # CSV export (default format for cleaned tables to avoid partitioning conflict)
             if format in ("csv", "both"):
@@ -5815,6 +5844,12 @@ def run_pipeline(
             if domain_plugin and domain_plugin.domain_id == "olist"
             else {"code": semantic_contract.get("unit"), "symbol": None}
         )
+        _early_pii_cols = {
+            str(col.get("name") or "")
+            for tbl in profiles.values()
+            for col in (tbl.get("columns") or [])
+            if isinstance(col, dict) and col.get("pii_redacted") and col.get("name")
+        }
         _sp_llm_future = launch_semantic_plan_llm_future(
             con,
             analysis_table=analysis_table,
@@ -5824,6 +5859,7 @@ def run_pipeline(
             currency=_pre_currency,
             use_ai=bool(use_ai),
             settings=_pipeline_settings,
+            pii_columns=_early_pii_cols,
         )
 
         if domain_analysis.get("detected"):
@@ -5884,18 +5920,27 @@ def run_pipeline(
                 legacy_master_csv.unlink()
             except OSError:
                 pass
+        _governance_res: dict[str, Any] = {}
         try:
-            apply_governance_outputs(
+            _governance_res = apply_governance_outputs(
                 run_dir,
                 run_id=run_name,
                 input_files=files,
                 master_csv="final_analytics_dataset.csv",
                 raw_checksums=raw_checksums,
-            )
+            ) or {}
         except Exception as exc:
             write_json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
             # Fail closed: a PII-masking failure must not ship unmasked exports.
             raise RuntimeError(f"Governance/PII masking failed; refusing to publish unmasked exports: {exc}") from exc
+        _semantic_pii_cols = set(_early_pii_cols) | {str(c) for c in (_governance_res.get("pii_columns") or []) if c}
+        _free_text_col_keys = {
+            str(col.get("name") or "").casefold()
+            for tbl in profiles.values()
+            for col in (tbl.get("columns") or [])
+            if isinstance(col, dict) and str(col.get("semantic_role") or "").casefold() == "free_text"
+        }
+        _text_mining_blocked_pii = {c for c in _semantic_pii_cols if c.casefold() not in _free_text_col_keys}
         relational_analysis = run_hive_analytics(
             master_path.with_suffix(".parquet"),
             run_dir,
@@ -5939,6 +5984,7 @@ def run_pipeline(
                     use_ai=bool(use_ai),
                     settings=_pipeline_settings,
                     on_llm_pending=_run_non_text,
+                    pii_columns=_text_mining_blocked_pii,
                 )
                 if "geo" not in _other:
                     _run_non_text()
@@ -5962,6 +6008,7 @@ def run_pipeline(
             settings=_pipeline_settings,
             on_llm_pending=_run_enrichment_analyzers,
             llm_future=_sp_llm_future,
+            pii_columns=_semantic_pii_cols,
         )
         if _enrichment_state["error"] is not None:
             raise _enrichment_state["error"]

@@ -1343,7 +1343,7 @@ def build_analyst_package(
             df, hints, sampled=sampled, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
             raw_status_counts=raw_status_counts,
-            skip_customer_rfm=full_rfm_available,
+            skip_customer_rfm=bool(full_rfm_available and len(df) > 25_000),
         )
         frame = analysis.analyzed_frame if analysis.analyzed_frame is not None else detect_fields(
             df, hints, semantic_profile=semantic_for_engine,
