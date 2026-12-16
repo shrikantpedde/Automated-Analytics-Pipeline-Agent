@@ -13,6 +13,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.analytics_guardrails import infer_geo_bounding_box
+
 from .config import Settings
 from .governance import is_pii_column_name, scrub_pii_text
 from .llm_router import complete_prompt_task_sync
@@ -69,6 +71,16 @@ def compute_geospatial_haversine(
         origin_sql = ""
         dest_sql = ""
         source_desc = ""
+        geo_box: dict[str, Any] = {
+            "country": "Global",
+            "lat_min": -90.0,
+            "lat_max": 90.0,
+            "lng_min": -180.0,
+            "lng_max": 180.0,
+            "max_distance_km": 20004.0,
+            "detection_method": "global_default",
+        }
+        oob_coords_filtered = 0
 
         # Case A: direct lat/lng pairs in analysis_table
         lat_cols = [c for c in master_names if re.search(r"(?:^|_)(?:lat|latitude)(?:$|_)", c, re.I)]
@@ -76,10 +88,33 @@ def compute_geospatial_haversine(
         if len(lat_cols) >= 2 and len(lng_cols) >= 2:
             lat1, lat2 = lat_cols[0], lat_cols[1]
             lng1, lng2 = lng_cols[0], lng_cols[1]
+            geo_box = infer_geo_bounding_box(con, _qi(analysis_table), _qi(lat1), _qi(lng1))
+            lat_lo, lat_hi = float(geo_box["lat_min"]), float(geo_box["lat_max"])
+            lng_lo, lng_hi = float(geo_box["lng_min"]), float(geo_box["lng_max"])
+            oob_row = con.execute(
+                f"SELECT COUNT(*) FROM {_qi(analysis_table)} "
+                f"WHERE (TRY_CAST({_qi(lat1)} AS DOUBLE) IS NOT NULL AND TRY_CAST({_qi(lng1)} AS DOUBLE) IS NOT NULL "
+                f"       AND (TRY_CAST({_qi(lat1)} AS DOUBLE) NOT BETWEEN {lat_lo} AND {lat_hi} "
+                f"            OR TRY_CAST({_qi(lng1)} AS DOUBLE) NOT BETWEEN {lng_lo} AND {lng_hi})) "
+                f"   OR (TRY_CAST({_qi(lat2)} AS DOUBLE) IS NOT NULL AND TRY_CAST({_qi(lng2)} AS DOUBLE) IS NOT NULL "
+                f"       AND (TRY_CAST({_qi(lat2)} AS DOUBLE) NOT BETWEEN {lat_lo} AND {lat_hi} "
+                f"            OR TRY_CAST({_qi(lng2)} AS DOUBLE) NOT BETWEEN {lng_lo} AND {lng_hi}))"
+            ).fetchone()
+            oob_coords_filtered = int((oob_row[0] if oob_row else 0) or 0)
             con.execute(
                 f"CREATE OR REPLACE TEMP VIEW _geo_dist_base AS SELECT *, "
-                f"TRY_CAST({_qi(lat1)} AS DOUBLE) AS _lat1, TRY_CAST({_qi(lng1)} AS DOUBLE) AS _lng1, "
-                f"TRY_CAST({_qi(lat2)} AS DOUBLE) AS _lat2, TRY_CAST({_qi(lng2)} AS DOUBLE) AS _lng2 "
+                f"CASE WHEN TRY_CAST({_qi(lat1)} AS DOUBLE) BETWEEN {lat_lo} AND {lat_hi} "
+                f"      AND TRY_CAST({_qi(lng1)} AS DOUBLE) BETWEEN {lng_lo} AND {lng_hi} "
+                f"     THEN TRY_CAST({_qi(lat1)} AS DOUBLE) ELSE NULL END AS _lat1, "
+                f"CASE WHEN TRY_CAST({_qi(lat1)} AS DOUBLE) BETWEEN {lat_lo} AND {lat_hi} "
+                f"      AND TRY_CAST({_qi(lng1)} AS DOUBLE) BETWEEN {lng_lo} AND {lng_hi} "
+                f"     THEN TRY_CAST({_qi(lng1)} AS DOUBLE) ELSE NULL END AS _lng1, "
+                f"CASE WHEN TRY_CAST({_qi(lat2)} AS DOUBLE) BETWEEN {lat_lo} AND {lat_hi} "
+                f"      AND TRY_CAST({_qi(lng2)} AS DOUBLE) BETWEEN {lng_lo} AND {lng_hi} "
+                f"     THEN TRY_CAST({_qi(lat2)} AS DOUBLE) ELSE NULL END AS _lat2, "
+                f"CASE WHEN TRY_CAST({_qi(lat2)} AS DOUBLE) BETWEEN {lat_lo} AND {lat_hi} "
+                f"      AND TRY_CAST({_qi(lng2)} AS DOUBLE) BETWEEN {lng_lo} AND {lng_hi} "
+                f"     THEN TRY_CAST({_qi(lng2)} AS DOUBLE) ELSE NULL END AS _lng2 "
                 f"FROM {_qi(analysis_table)}"
             )
             source_desc = f"direct coordinate pairs ({lat1}/{lng1} vs {lat2}/{lng2})"
@@ -118,14 +153,24 @@ def compute_geospatial_haversine(
                 i_ord = next((n for n in i_cols if n.casefold() == join_key.casefold()), None)
                 i_sid = next((n for n in i_cols if s_id and n.casefold() == s_id.casefold()), None)
                 if s_id and s_zip and i_ord and i_sid:
+                    geo_box = infer_geo_bounding_box(con, _qi(geo_tbl), _qi(geo_lat), _qi(geo_lng))
+                    lat_lo, lat_hi = float(geo_box["lat_min"]), float(geo_box["lat_max"])
+                    lng_lo, lng_hi = float(geo_box["lng_min"]), float(geo_box["lng_max"])
+                    oob_row = con.execute(
+                        f"SELECT COUNT(*) FROM {_qi(geo_tbl)} "
+                        f"WHERE TRY_CAST({_qi(geo_lat)} AS DOUBLE) IS NOT NULL AND TRY_CAST({_qi(geo_lng)} AS DOUBLE) IS NOT NULL "
+                        f"AND (TRY_CAST({_qi(geo_lat)} AS DOUBLE) NOT BETWEEN {lat_lo} AND {lat_hi} "
+                        f"     OR TRY_CAST({_qi(geo_lng)} AS DOUBLE) NOT BETWEEN {lng_lo} AND {lng_hi})"
+                    ).fetchone()
+                    oob_coords_filtered = int((oob_row[0] if oob_row else 0) or 0)
                     con.execute(
                         f"CREATE OR REPLACE TEMP TABLE _zip_centroids AS "
                         f"SELECT TRIM(CAST({_qi(geo_zip)} AS VARCHAR)) AS zip_key, "
-                        f"AVG(TRY_CAST({_qi(geo_lat)} AS DOUBLE)) AS lat, "
-                        f"AVG(TRY_CAST({_qi(geo_lng)} AS DOUBLE)) AS lng "
+                        f"MEDIAN(TRY_CAST({_qi(geo_lat)} AS DOUBLE)) AS lat, "
+                        f"MEDIAN(TRY_CAST({_qi(geo_lng)} AS DOUBLE)) AS lng "
                         f"FROM {_qi(geo_tbl)} "
-                        f"WHERE TRY_CAST({_qi(geo_lat)} AS DOUBLE) BETWEEN -90 AND 90 "
-                        f"AND TRY_CAST({_qi(geo_lng)} AS DOUBLE) BETWEEN -180 AND 180 "
+                        f"WHERE TRY_CAST({_qi(geo_lat)} AS DOUBLE) BETWEEN {lat_lo} AND {lat_hi} "
+                        f"AND TRY_CAST({_qi(geo_lng)} AS DOUBLE) BETWEEN {lng_lo} AND {lng_hi} "
                         f"GROUP BY 1"
                     )
                     con.execute(
@@ -148,27 +193,39 @@ def compute_geospatial_haversine(
             if not source_desc:
                 return result
 
-        # Compute Haversine km deterministically in DuckDB
+        max_dist_km = float(geo_box.get("max_distance_km") or 20004.0)
+        # Compute Haversine km deterministically in DuckDB and quarantine implausible intra-country outliers
         con.execute(
-            """
+            f"""
             CREATE OR REPLACE TEMP TABLE _geo_distance_enriched AS
             SELECT *,
                 CASE
-                    WHEN _lat1 IS NOT NULL AND _lng1 IS NOT NULL AND _lat2 IS NOT NULL AND _lng2 IS NOT NULL
-                    THEN 2.0 * 6371.0 * ASIN(LEAST(1.0, SQRT(
-                        POWER(SIN(RADIANS((_lat2 - _lat1) / 2.0)), 2) +
-                        COS(RADIANS(_lat1)) * COS(RADIANS(_lat2)) *
-                        POWER(SIN(RADIANS((_lng2 - _lng1) / 2.0)), 2)
-                    )))
+                    WHEN _raw_distance_km IS NOT NULL AND _raw_distance_km <= {max_dist_km}
+                    THEN _raw_distance_km
                     ELSE NULL
                 END AS distance_km
-            FROM _geo_dist_base
+            FROM (
+                SELECT *,
+                    CASE
+                        WHEN _lat1 IS NOT NULL AND _lng1 IS NOT NULL AND _lat2 IS NOT NULL AND _lng2 IS NOT NULL
+                        THEN 2.0 * 6371.0 * ASIN(LEAST(1.0, SQRT(
+                            POWER(SIN(RADIANS((_lat2 - _lat1) / 2.0)), 2) +
+                            COS(RADIANS(_lat1)) * COS(RADIANS(_lat2)) *
+                            POWER(SIN(RADIANS((_lng2 - _lng1) / 2.0)), 2)
+                        )))
+                        ELSE NULL
+                    END AS _raw_distance_km
+                FROM _geo_dist_base
+            ) _geo_raw
             """
         )
         stats = con.execute(
-            "SELECT COUNT(*), COUNT(distance_km), AVG(distance_km), MEDIAN(distance_km), MAX(distance_km) FROM _geo_distance_enriched"
+            f"SELECT COUNT(*), COUNT(distance_km), AVG(distance_km), MEDIAN(distance_km), MAX(distance_km), "
+            f"COUNT(*) FILTER (WHERE _raw_distance_km IS NOT NULL AND _raw_distance_km > {max_dist_km}) "
+            f"FROM _geo_distance_enriched"
         ).fetchone()
         valid_count = int(stats[1] or 0)
+        quarantined_distances = int((stats[5] if stats and len(stats) > 5 else 0) or 0)
         if valid_count < 20:
             return result
 
@@ -178,6 +235,17 @@ def compute_geospatial_haversine(
         result["median_distance_km"] = round(float(stats[3]), 2) if stats[3] is not None else None
         result["max_distance_km"] = round(float(stats[4]), 2) if stats[4] is not None else None
         result["source"] = source_desc
+        result["geo_bounds"] = {
+            "country": geo_box.get("country"),
+            "lat_min": float(geo_box["lat_min"]),
+            "lat_max": float(geo_box["lat_max"]),
+            "lng_min": float(geo_box["lng_min"]),
+            "lng_max": float(geo_box["lng_max"]),
+            "max_distance_km": max_dist_km,
+            "detection_method": geo_box.get("detection_method"),
+        }
+        result["out_of_bounds_coords_filtered"] = int(oob_coords_filtered)
+        result["quarantined_distances"] = int(quarantined_distances)
 
         cost_col = next((n for n in master_names if re.search(r"(?:freight|shipping_cost|delivery_cost|cost)", n, re.I)), None)
         transit_col = next((n for n in master_names if re.search(r"(?:delivery_days|transit_days|duration_days|shipping_days)", n, re.I)), None)
@@ -364,9 +432,15 @@ def compute_geospatial_haversine(
             f" Permutation importance vs {dist_fi['target']} ({dist_fi['importance_metric']}): {dist_fi['importance']:+.4f}."
             if dist_fi is not None else ""
         )
+        filter_parts = []
+        if oob_coords_filtered > 0:
+            filter_parts.append(f"{oob_coords_filtered:,} out-of-bounds coords filtered ({geo_box.get('country')})")
+        if quarantined_distances > 0:
+            filter_parts.append(f"{quarantined_distances:,} implausible >{max_dist_km:,.0f} km distances quarantined")
+        filter_txt = f" [{'; '.join(filter_parts)}]" if filter_parts else ""
         result["insights"].append(
             f"Geospatial Haversine audit ({valid_count:,} matched routes): median distance is {result['median_distance_km']:,.1f} km "
-            f"(mean {result['mean_distance_km']:,.1f} km, max {result['max_distance_km']:,.1f} km).{corr_txt}{fi_txt}"
+            f"(mean {result['mean_distance_km']:,.1f} km, max {result['max_distance_km']:,.1f} km).{filter_txt}{corr_txt}{fi_txt}"
         )
     except Exception as exc:
         logger.debug("Geospatial enrichment skipped: %s", exc)

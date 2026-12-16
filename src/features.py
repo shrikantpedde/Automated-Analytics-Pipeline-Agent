@@ -92,9 +92,11 @@ def analyze_delivery_drivers(frame: Any, max_rows: int = 5000) -> dict[str, Any]
         return result
 
     try:
-        from scipy.stats import chi2_contingency, f_oneway, ttest_ind
+        import numpy as np
+        from scipy.stats import chi2_contingency, f_oneway, mannwhitneyu, ttest_ind
     except ImportError:
-        chi2_contingency = f_oneway = ttest_ind = None
+        np = None
+        chi2_contingency = f_oneway = mannwhitneyu = ttest_ind = None
         result["warnings"].append("SciPy missing; install requirements.txt to enable hypothesis tests.")
 
     category_fields = [
@@ -132,28 +134,58 @@ def analyze_delivery_drivers(frame: Any, max_rows: int = 5000) -> dict[str, Any]
                           for _, g in data.groupby(name, observed=True) if len(g) >= 2]
                 if len(groups) >= 2:
                     stat, p_value = f_oneway(*groups)
+                    eta_sq = None
+                    if np is not None:
+                        all_vals = np.concatenate(groups)
+                        grand_mean = float(np.mean(all_vals))
+                        ss_total = float(np.sum((all_vals - grand_mean) ** 2))
+                        ss_between = float(sum(len(g) * ((float(np.mean(g)) - grand_mean) ** 2) for g in groups))
+                        eta_sq = float(ss_between / ss_total) if ss_total > 0 else 0.0
                     result["statistical_tests"].append({
                         "test": "one_way_anova", "driver": name,
                         "target": "delivery_delay_days", "statistic": float(stat),
                         "p_value": float(p_value), "group_count": len(groups),
+                        "eta_squared": eta_sq,
                         "rows": int(sum(map(len, groups))),
                         "interpretation": "Compares mean delays across groups; association is not causation.",
                     })
 
-        for num_col in ("freight_value", "distance_km"):
+        # Note: average_review_score is evaluated ONLY as an outcome impacted by sla_breach in statistical_tests;
+        # it is intentionally excluded from pre-delivery candidate_features below to prevent target leakage.
+        for num_col in ("freight_value", "distance_km", "average_review_score"):
             if num_col in sample:
                 no_breach = sample.loc[sample.sla_breach == 0, num_col].dropna().astype(float)
                 breach = sample.loc[sample.sla_breach == 1, num_col].dropna().astype(float)
-                if len(no_breach) >= 2 and len(breach) >= 2:
+                if len(no_breach) >= 2 and len(breach) >= 2 and ttest_ind is not None:
                     stat, p_value = ttest_ind(breach, no_breach, equal_var=False, nan_policy="omit")
+                    cohens_d = None
+                    if np is not None and len(breach) > 1 and len(no_breach) > 1:
+                        s1 = float(breach.std(ddof=1))
+                        s0 = float(no_breach.std(ddof=1))
+                        pooled = float(np.sqrt((((len(breach) - 1) * (s1 ** 2)) + ((len(no_breach) - 1) * (s0 ** 2))) / (len(breach) + len(no_breach) - 2)))
+                        if pooled > 0:
+                            cohens_d = float((breach.mean() - no_breach.mean()) / pooled)
                     result["statistical_tests"].append({
                         "test": "welch_t_test", "driver": num_col,
                         "target": "sla_breach groups", "statistic": float(stat),
                         "p_value": float(p_value), "breach_mean": float(breach.mean()),
                         "no_breach_mean": float(no_breach.mean()),
+                        "cohens_d": cohens_d,
                         "rows": int(len(breach) + len(no_breach)),
-                        "interpretation": f"Welch test compares mean {num_col} between breach groups; it is not causal evidence.",
+                        "interpretation": f"Welch test compares mean {num_col} between SLA breach vs on-time orders; association is not causal evidence.",
                     })
+                    if mannwhitneyu is not None and len(breach) >= 10 and len(no_breach) >= 10:
+                        u_stat, u_p = mannwhitneyu(breach, no_breach, alternative="two-sided")
+                        rb_corr = 1.0 - (2.0 * float(u_stat)) / float(len(breach) * len(no_breach))
+                        result["statistical_tests"].append({
+                            "test": "mann_whitney_u", "driver": num_col,
+                            "target": "sla_breach groups", "statistic": float(u_stat),
+                            "p_value": float(u_p), "breach_mean": float(breach.mean()),
+                            "no_breach_mean": float(no_breach.mean()),
+                            "rank_biserial": float(rb_corr),
+                            "rows": int(len(breach) + len(no_breach)),
+                            "interpretation": f"Non-parametric Mann-Whitney U test comparing {num_col} distributions between SLA breach vs on-time orders.",
+                        })
 
     # Predict SLA breach using pre-delivery features only; delivery outcome fields,
     # the SLA target, review scores and post-delivery timestamps are excluded.

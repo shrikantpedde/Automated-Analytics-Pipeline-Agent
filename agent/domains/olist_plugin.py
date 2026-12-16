@@ -21,7 +21,7 @@ from .protocol import DomainPlugin
 from . import register_plugin
 from agent.sql_utils import qi, ql, extract_currency_symbol
 from src.features import analyze_delivery_drivers, score_rfm_quantiles
-from src.analytics_guardrails import compute_weighted_cohort_retention, detect_boundary_cutoffs
+from src.analytics_guardrails import compute_weighted_cohort_retention, detect_boundary_cutoffs, infer_geo_bounding_box
 
 
 def _json_safe(value):
@@ -415,10 +415,33 @@ class OlistPlugin:
             "AVG(delivery_days) FILTER (WHERE delivery_days IS NOT NULL AND is_eligible), "
             "COUNT(*) FILTER (WHERE sla_breach IS NOT NULL AND is_eligible), "
             "SUM(sla_breach) FILTER (WHERE sla_breach IS NOT NULL AND is_eligible), "
-            "COUNT(*) FILTER (WHERE delivery_delay_days = 0 AND sla_breach IS NOT NULL AND is_eligible) "
+            "COUNT(*) FILTER (WHERE delivery_delay_days = 0 AND sla_breach IS NOT NULL AND is_eligible), "
+            "SUM(gmv) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) = 'delivered'), "
+            "COUNT(*) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) = 'delivered'), "
+            "SUM(gmv) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) <> 'delivered'), "
+            "COUNT(*) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) <> 'delivered'), "
+            "SUM(payment_value) FILTER (WHERE is_eligible), "
+            "SUM(payment_value) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) = 'delivered') "
             "FROM _olist_order_analytics"
         ).fetchone()
         total_gmv = float(row[2]) if row[2] is not None else None
+        recognized_delivered_revenue = float(row[8] or 0.0) if total_gmv is not None else None
+        recognized_delivered_orders = int(row[9] or 0)
+        in_flight_pending_gmv = float(row[10] or 0.0) if total_gmv is not None else None
+        in_flight_pending_orders = int(row[11] or 0)
+        eligible_payment_total = float(row[12]) if row[12] is not None else None
+        recognized_delivered_payment_total = float(row[13]) if row[13] is not None else None
+        in_flight_rows = con.execute(
+            "SELECT LOWER(COALESCE(order_status, 'unknown')) AS status, "
+            "COUNT(*)::BIGINT AS orders, COALESCE(SUM(gmv), 0.0) AS gmv "
+            "FROM _olist_eligible_analytics "
+            "WHERE LOWER(COALESCE(order_status, '')) <> 'delivered' "
+            "GROUP BY 1 ORDER BY gmv DESC"
+        ).fetchall()
+        in_flight_status_breakdown = [
+            {"status": str(r[0]), "orders": int(r[1] or 0), "gmv": round(float(r[2] or 0.0), 2)}
+            for r in in_flight_rows
+        ]
         cancelled_orders = max(0, int(row[0] or 0) - int(row[1] or 0))
         cancelled_gmv = 0.0
         if items and orders and price and status and not price_block_reason and cancelled_orders > 0:
@@ -436,6 +459,13 @@ class OlistPlugin:
             "cancelled_order_count": cancelled_orders,
             "positive_revenue_orders": int(row[3] or 0),
             "net_merchandise_revenue": total_gmv,
+            "recognized_delivered_revenue": recognized_delivered_revenue,
+            "recognized_delivered_orders": recognized_delivered_orders,
+            "in_flight_pending_gmv": in_flight_pending_gmv,
+            "in_flight_pending_orders": in_flight_pending_orders,
+            "in_flight_status_breakdown": in_flight_status_breakdown,
+            "eligible_payment_total": eligible_payment_total,
+            "recognized_delivered_payment_total": recognized_delivered_payment_total,
             "average_order_value": total_gmv / int(row[3]) if total_gmv is not None and int(row[3] or 0) else None,
             "average_delivery_days": float(row[4]) if row[4] is not None else None,
             "delivery_sla_breach_rate": sla_breach_rate,
@@ -820,9 +850,14 @@ class OlistPlugin:
             frames["freight_state"].to_csv(run_dir / "freight_economics_by_state.csv", index=False, encoding="utf-8-sig")
             totals = con.execute("SELECT SUM(gmv),SUM(freight_value) FROM _olist_eligible_analytics WHERE gmv IS NOT NULL").fetchone()
             product_total, freight_total = float(totals[0] or 0), float(totals[1] or 0)
+            product_plus_freight = product_total + freight_total
             kpis["product_revenue"] = product_total
             kpis["shipping_revenue"] = freight_total
             kpis["freight_to_price_ratio"] = freight_total / product_total if product_total else None
+            kpis["product_plus_freight_revenue"] = round(product_plus_freight, 2)
+            eligible_pay_total = kpis.get("eligible_payment_total")
+            if eligible_pay_total is not None:
+                kpis["price_plus_freight_vs_payment_diff"] = round(float(eligible_pay_total) - product_plus_freight, 2)
         else:
             warnings.append("Customer state, item price, or freight fields missing: state-level freight economics was skipped.")
 
@@ -1031,39 +1066,49 @@ class OlistPlugin:
             add_dq("nonpositive_item_price", items[0], price, invalid_price, item_total,
                    "Flagged for refund/price reconciliation; retained.")
         geolocation = find_table(clean_tables, profiles, {"geolocation_lat", "geolocation_lng"}, ("geolocation", "geo"))
+        geo_box: dict[str, Any] | None = None
         if geolocation:
             lat, lon = field(geolocation, "geolocation_lat"), field(geolocation, "geolocation_lng")
-            outside = f"(TRY_CAST({qi(lat)} AS DOUBLE) NOT BETWEEN -34 AND -5 OR TRY_CAST({qi(lon)} AS DOUBLE) NOT BETWEEN -74 AND -34)"
+            geo_box = infer_geo_bounding_box(con, qi(geolocation[1]), qi(lat), qi(lon))
+            lat_lo, lat_hi = float(geo_box["lat_min"]), float(geo_box["lat_max"])
+            lng_lo, lng_hi = float(geo_box["lng_min"]), float(geo_box["lng_max"])
+            outside = f"(TRY_CAST({qi(lat)} AS DOUBLE) NOT BETWEEN {lat_lo} AND {lat_hi} OR TRY_CAST({qi(lon)} AS DOUBLE) NOT BETWEEN {lng_lo} AND {lng_hi})"
             geo_total = int(con.execute(f"SELECT COUNT(*) FROM {qi(geolocation[1])} WHERE {qi(lat)} IS NOT NULL AND {qi(lon)} IS NOT NULL").fetchone()[0] or 0)
             geo_bad = int(con.execute(f"SELECT COUNT(*) FROM {qi(geolocation[1])} WHERE {qi(lat)} IS NOT NULL AND {qi(lon)} IS NOT NULL AND {outside}").fetchone()[0] or 0)
-            add_dq("coordinates_outside_broad_brazil_bounds", geolocation[0], f"{lat}/{lon}", geo_bad, geo_total,
-                   "Broad geographic plausibility flag only; coordinates retained for mapping/source review.")
+            kpis["geo_bounds_country"] = geo_box.get("country")
+            kpis["geo_out_of_bounds_coords_filtered"] = geo_bad
+            kpis["geo_max_distance_km_cap"] = float(geo_box.get("max_distance_km") or 20004.0)
+            add_dq("coordinates_outside_country_bounds", geolocation[0], f"{lat}/{lon}", geo_bad, geo_total,
+                   f"Filtered out-of-box GPS coords outside {geo_box.get('country')} [{lat_lo}..{lat_hi}, {lng_lo}..{lng_hi}] before centroid aggregation.")
         pd.DataFrame(dq_rows).to_csv(run_dir / "domain_data_quality_log.csv", index=False, encoding="utf-8-sig")
 
         # Feature importance & statistical tests (including Haversine distance_km when geolocation exists)
         analysis_columns = [
             "sla_breach", "delivery_delay_days", "item_count", "gmv", "freight_value",
-            "customer_state", "seller_states", "payment_methods", "product_categories",
+            "average_review_score", "customer_state", "seller_states", "payment_methods", "product_categories",
             "order_purchase_timestamp",
         ]
         analysis_projection = ", ".join(f"m.{qi(column)}" for column in analysis_columns)
         distance_join_sql = ""
         distance_col_sql = ""
         czip_col = field(customers, "customer_zip_code_prefix") if customers else None
-        if geolocation and items and sellers and iseller and sid and czip_col:
+        if geolocation and geo_box and items and sellers and iseller and sid and czip_col:
             g_zip = field(geolocation, "geolocation_zip_code_prefix")
             g_lat = field(geolocation, "geolocation_lat")
             g_lng = field(geolocation, "geolocation_lng")
             szip = field(sellers, "seller_zip_code_prefix")
             if g_zip and g_lat and g_lng and szip:
+                lat_lo, lat_hi = float(geo_box["lat_min"]), float(geo_box["lat_max"])
+                lng_lo, lng_hi = float(geo_box["lng_min"]), float(geo_box["lng_max"])
+                max_dist_km = float(geo_box.get("max_distance_km") or 20004.0)
                 con.execute(
                     f"CREATE OR REPLACE TEMP TABLE _olist_zip_centroids AS "
                     f"SELECT TRIM(CAST({qi(g_zip)} AS VARCHAR)) AS zip_key, "
-                    f"AVG(TRY_CAST({qi(g_lat)} AS DOUBLE)) AS lat, "
-                    f"AVG(TRY_CAST({qi(g_lng)} AS DOUBLE)) AS lng "
+                    f"MEDIAN(TRY_CAST({qi(g_lat)} AS DOUBLE)) AS lat, "
+                    f"MEDIAN(TRY_CAST({qi(g_lng)} AS DOUBLE)) AS lng "
                     f"FROM {qi(geolocation[1])} "
-                    f"WHERE TRY_CAST({qi(g_lat)} AS DOUBLE) BETWEEN -90 AND 90 "
-                    f"AND TRY_CAST({qi(g_lng)} AS DOUBLE) BETWEEN -180 AND 180 GROUP BY 1"
+                    f"WHERE TRY_CAST({qi(g_lat)} AS DOUBLE) BETWEEN {lat_lo} AND {lat_hi} "
+                    f"AND TRY_CAST({qi(g_lng)} AS DOUBLE) BETWEEN {lng_lo} AND {lng_hi} GROUP BY 1"
                 )
                 con.execute(
                     f"CREATE OR REPLACE TEMP TABLE _olist_seller_coords AS "
@@ -1074,12 +1119,16 @@ class OlistPlugin:
                     f"JOIN _olist_zip_centroids sz ON TRIM(CAST(s.{qi(szip)} AS VARCHAR))=sz.zip_key "
                     f"GROUP BY 1"
                 )
-                distance_col_sql = (
-                    ", CASE WHEN cz.lat IS NOT NULL AND cz.lng IS NOT NULL AND sc.s_lat IS NOT NULL AND sc.s_lng IS NOT NULL "
-                    "THEN 2.0 * 6371.0 * ASIN(LEAST(1.0, SQRT("
+                raw_haversine = (
+                    "2.0 * 6371.0 * ASIN(LEAST(1.0, SQRT("
                     "POWER(SIN(RADIANS((sc.s_lat - cz.lat) / 2.0)), 2) + "
                     "COS(RADIANS(cz.lat)) * COS(RADIANS(sc.s_lat)) * "
-                    "POWER(SIN(RADIANS((sc.s_lng - cz.lng) / 2.0)), 2)))) ELSE NULL END AS distance_km"
+                    "POWER(SIN(RADIANS((sc.s_lng - cz.lng) / 2.0)), 2))))"
+                )
+                distance_col_sql = (
+                    f", CASE WHEN cz.lat IS NOT NULL AND cz.lng IS NOT NULL AND sc.s_lat IS NOT NULL AND sc.s_lng IS NOT NULL "
+                    f"AND ({raw_haversine}) <= {max_dist_km} "
+                    f"THEN ({raw_haversine}) ELSE NULL END AS distance_km"
                 )
                 distance_join_sql = (
                     f" LEFT JOIN _olist_zip_centroids cz ON TRIM(CAST(m.{qi('customer_zip_code_prefix')} AS VARCHAR))=cz.zip_key"
@@ -1648,6 +1697,14 @@ class OlistPlugin:
 
         if total_gmv is not None:
             lines.append(f"EXEC_KPI | Net Merchandise Revenue | {currency_display}{total_gmv:,.2f} | Eligible item merchandise value (freight separate)")
+        rec_rev = kpis.get("recognized_delivered_revenue")
+        rec_orders = kpis.get("recognized_delivered_orders")
+        inflight_rev = kpis.get("in_flight_pending_gmv")
+        inflight_orders = kpis.get("in_flight_pending_orders")
+        if rec_rev is not None:
+            lines.append(f"EXEC_KPI | Recognized (Delivered) Revenue | {currency_display}{rec_rev:,.2f} | Delivered order merchandise ({rec_orders:,} orders)")
+        if inflight_rev is not None and inflight_orders:
+            lines.append(f"EXEC_KPI | In-Flight / Pending GMV | {currency_display}{inflight_rev:,.2f} | Shipped/invoiced/processing eligible orders ({inflight_orders:,} orders)")
         if breakeven_orders:
             lines.append(f"EXEC_KPI | Eligible Orders | {breakeven_orders:,} | Orders in eligible_analytics_dataset")
         if breakeven_gmv is not None:
@@ -1692,7 +1749,26 @@ class OlistPlugin:
         hf_order = _val("high_freight_order_share", "olist_high_freight_order_share")
         gap = _val("late_delivery_review_score_gap", "olist_late_delivery_review_score_gap")
         if rev is not None:
-            takeaways.append(f"Net Merchandise Revenue is {currency_display}{rev:,.0f} across {elig:,} eligible orders; freight is reported separately.")
+            rec_rev = kpis.get("recognized_delivered_revenue")
+            rec_ord = kpis.get("recognized_delivered_orders", 0)
+            inf_rev = kpis.get("in_flight_pending_gmv")
+            inf_ord = kpis.get("in_flight_pending_orders", 0)
+            if rec_rev is not None and inf_rev is not None:
+                takeaways.append(
+                    f"Net Merchandise Revenue is {currency_display}{rev:,.2f} across {elig:,} eligible orders: "
+                    f"Recognized (Delivered) Revenue is {currency_display}{rec_rev:,.2f} ({rec_ord:,} orders) and "
+                    f"In-Flight/Pending GMV is {currency_display}{inf_rev:,.2f} ({inf_ord:,} shipped/invoiced/processing/approved/created orders)."
+                )
+            else:
+                takeaways.append(f"Net Merchandise Revenue is {currency_display}{rev:,.0f} across {elig:,} eligible orders; freight is reported separately.")
+            ppf = kpis.get("product_plus_freight_revenue")
+            pay_tot = kpis.get("eligible_payment_total")
+            pay_diff = kpis.get("price_plus_freight_vs_payment_diff")
+            if ppf is not None and pay_tot is not None and pay_diff is not None:
+                takeaways.append(
+                    f"Payment reconciliation across eligible orders: Price + Freight totals {currency_display}{ppf:,.2f} "
+                    f"vs SUM(payment_value) of {currency_display}{pay_tot:,.2f} (delta {currency_display}{pay_diff:+,.2f} from installment/voucher rounding)."
+                )
         if sla is not None:
             takeaways.append(f"{sla:.2%} of delivered eligible orders arrived after their estimated calendar date.")
         if rep is not None:

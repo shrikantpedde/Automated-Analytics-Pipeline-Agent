@@ -514,3 +514,93 @@ def sql_deadline_breach_expr(
     return f"{delivered_expr} > {estimated_expr}"
 
 
+_COUNTRY_GEO_BOXES: tuple[dict[str, Any], ...] = (
+    {"country": "Brazil", "codes": {"br", "bra", "brazil", "brasil"}, "lat_min": -34.0, "lat_max": 5.5, "lng_min": -74.0, "lng_max": -34.0, "max_distance_km": 4500.0},
+    {"country": "United States", "codes": {"us", "usa", "united states"}, "lat_min": 18.5, "lat_max": 71.5, "lng_min": -179.0, "lng_max": -66.5, "max_distance_km": 8500.0},
+    {"country": "United Kingdom", "codes": {"uk", "gb", "gbr", "united kingdom"}, "lat_min": 49.8, "lat_max": 60.9, "lng_min": -8.7, "lng_max": 1.8, "max_distance_km": 1200.0},
+    {"country": "India", "codes": {"in", "ind", "india"}, "lat_min": 6.5, "lat_max": 37.5, "lng_min": 68.0, "lng_max": 97.5, "max_distance_km": 3500.0},
+    {"country": "Canada", "codes": {"ca", "can", "canada"}, "lat_min": 41.5, "lat_max": 83.2, "lng_min": -141.0, "lng_max": -52.5, "max_distance_km": 6000.0},
+    {"country": "Australia", "codes": {"au", "aus", "australia"}, "lat_min": -44.0, "lat_max": -10.0, "lng_min": 112.5, "lng_max": 154.0, "max_distance_km": 4200.0},
+    {"country": "Germany", "codes": {"de", "deu", "germany"}, "lat_min": 47.2, "lat_max": 55.1, "lng_min": 5.8, "lng_max": 15.1, "max_distance_km": 1000.0},
+    {"country": "France", "codes": {"fr", "fra", "france"}, "lat_min": 41.3, "lat_max": 51.2, "lng_min": -5.2, "lng_max": 9.7, "max_distance_km": 1200.0},
+    {"country": "Mexico", "codes": {"mx", "mex", "mexico"}, "lat_min": 14.5, "lat_max": 32.8, "lng_min": -118.5, "lng_max": -86.5, "max_distance_km": 3400.0},
+    {"country": "Japan", "codes": {"jp", "jpn", "japan"}, "lat_min": 24.0, "lat_max": 45.6, "lng_min": 122.9, "lng_max": 146.0, "max_distance_km": 3000.0},
+)
+
+
+def infer_geo_bounding_box(
+    con: Any,
+    table_sql: str,
+    lat_sql: str,
+    lng_sql: str,
+    *,
+    country_hint: str | None = None,
+) -> dict[str, Any]:
+    """Infer domestic geographic bounds and physically plausible max intra-country distance."""
+    hint_norm = str(country_hint or "").strip().casefold()
+    if hint_norm:
+        for box in _COUNTRY_GEO_BOXES:
+            if hint_norm in box["codes"]:
+                return {**box, "detection_method": "country_hint"}
+
+    default_box = {
+        "country": "Global",
+        "lat_min": -90.0,
+        "lat_max": 90.0,
+        "lng_min": -180.0,
+        "lng_max": 180.0,
+        "max_distance_km": 20004.0,
+        "detection_method": "global_default",
+    }
+    try:
+        row = con.execute(
+            f"SELECT COUNT(*), "
+            f"MEDIAN(TRY_CAST({lat_sql} AS DOUBLE)), "
+            f"MEDIAN(TRY_CAST({lng_sql} AS DOUBLE)), "
+            f"QUANTILE_CONT(TRY_CAST({lat_sql} AS DOUBLE), 0.02), "
+            f"QUANTILE_CONT(TRY_CAST({lat_sql} AS DOUBLE), 0.98), "
+            f"QUANTILE_CONT(TRY_CAST({lng_sql} AS DOUBLE), 0.02), "
+            f"QUANTILE_CONT(TRY_CAST({lng_sql} AS DOUBLE), 0.98) "
+            f"FROM {table_sql} "
+            f"WHERE TRY_CAST({lat_sql} AS DOUBLE) BETWEEN -90 AND 90 "
+            f"AND TRY_CAST({lng_sql} AS DOUBLE) BETWEEN -180 AND 180"
+        ).fetchone()
+    except Exception:
+        return default_box
+
+    total = int((row[0] if row else 0) or 0)
+    if total == 0 or row[1] is None or row[2] is None:
+        return default_box
+    med_lat, med_lng = float(row[1]), float(row[2])
+    lat_q02, lat_q98 = float(row[3]), float(row[4])
+    lng_q02, lng_q98 = float(row[5]), float(row[6])
+
+    for box in _COUNTRY_GEO_BOXES:
+        if (
+            box["lat_min"] <= med_lat <= box["lat_max"]
+            and box["lng_min"] <= med_lng <= box["lng_max"]
+        ):
+            in_box = con.execute(
+                f"SELECT COUNT(*) FROM {table_sql} "
+                f"WHERE TRY_CAST({lat_sql} AS DOUBLE) BETWEEN {box['lat_min']} AND {box['lat_max']} "
+                f"AND TRY_CAST({lng_sql} AS DOUBLE) BETWEEN {box['lng_min']} AND {box['lng_max']}"
+            ).fetchone()[0]
+            if int(in_box or 0) / max(1, total) >= 0.85:
+                return {**box, "detection_method": "centroid_majority"}
+
+    # Fallback when not matching a listed country box: if 96% of coordinates lie within a
+    # single regional cluster (<= 45 deg span), exclude gross GPS sign-flip/hemisphere corruption.
+    if (lat_q98 - lat_q02) <= 45.0 and (lng_q98 - lng_q02) <= 45.0:
+        return {
+            "country": "Detected Region",
+            "lat_min": max(-90.0, round(lat_q02 - 3.0, 4)),
+            "lat_max": min(90.0, round(lat_q98 + 3.0, 4)),
+            "lng_min": max(-180.0, round(lng_q02 - 3.0, 4)),
+            "lng_max": min(180.0, round(lng_q98 + 3.0, 4)),
+            "max_distance_km": 6000.0,
+            "detection_method": "robust_quantile_fence",
+        }
+    return default_box
+
+
+
