@@ -425,21 +425,25 @@ def test_privacy_classifies_customer_identifiers_but_keeps_join_keys_and_geograp
     frame = pd.DataFrame({
         "order_id": ["order-a"],
         "seller_id": ["seller-a"],
+        "product_id": ["prod-a"],
         "customer_id": ["customer-a"],
         "customer_unique_id": ["customer-b"],
+        "customer_email": ["alice@example.com"],
         "customer_city": ["Recife"],
         "geolocation_city": ["Recife"],
     })
 
     found = {item["column"] for item in pii_column_report(frame)}
 
-    assert is_pii_column_name("customer_id")
-    assert is_pii_column_name("customer_unique_id")
+    assert not is_pii_column_name("customer_id")
+    assert not is_pii_column_name("customer_unique_id")
     assert not is_pii_column_name("order_id")
     assert not is_pii_column_name("seller_id")
+    assert not is_pii_column_name("product_id")
+    assert is_pii_column_name("customer_email")
     assert not is_pii_column_name("customer_city")
     assert not is_pii_column_name("geolocation_city")
-    assert found == {"customer_id", "customer_unique_id"}
+    assert found == {"customer_email"}
 
 
 def test_sparse_ramp_up_flags_low_months_after_a_single_recovery_month() -> None:

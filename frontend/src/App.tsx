@@ -650,18 +650,74 @@ const sidebarNavItems: Array<{ id: View; icon: typeof LayoutGrid; label: string 
 ];
 
 const regionColors = ["#7964ef", "#38bdf8", "#34d399", "#f59e0b", "#ec4899", "#818cf8"];
-type ChartGroup = "All" | "Revenue & Trends" | "Distributions" | "Correlations";
-const chartGroups: ChartGroup[] = ["All", "Revenue & Trends", "Distributions", "Correlations"];
+export type ChartGroup =
+  | "Executive Overview"
+  | "Revenue & Growth"
+  | "Customers & Retention"
+  | "Operations & Logistics"
+  | "Data Quality & Governance";
+export const chartGroups: ChartGroup[] = [
+  "Executive Overview",
+  "Revenue & Growth",
+  "Customers & Retention",
+  "Operations & Logistics",
+  "Data Quality & Governance",
+];
 const primaryChartOrder = [
   "chart_trend.png", "monthly_revenue.png", "category_revenue.png",
-  "category_pareto.png", "chart_distribution.png", "chart_correlation.png",
+  "product_pareto.png", "category_pareto.png", "cohort_retention.png",
+  "delivery_review_impact.png", "chart_distribution.png", "chart_correlation.png", "chart_data_quality.png",
 ];
+const executiveOverviewCharts = new Set([
+  "chart_trend.png",
+  "monthly_revenue.png",
+  "category_revenue.png",
+  "product_pareto.png",
+  "category_pareto.png",
+  "cohort_retention.png",
+  "delivery_review_impact.png",
+  "freight_to_price_by_state.png",
+  "chart_data_quality.png",
+  "chart_distribution.png",
+  "chart_correlation.png",
+]);
 
-function chartGroupForFile(name: string): Exclude<ChartGroup, "All"> {
+export function chartGroupForFile(name: string): Exclude<ChartGroup, "Executive Overview"> {
   const normalized = name.toLowerCase();
-  if (/correlation|outlier|anomal|feature_importance|review_impact|delivery_delay/.test(normalized)) return "Correlations";
-  if (/trend|revenue|gmv|pareto|retention|cohort/.test(normalized)) return "Revenue & Trends";
-  return "Distributions";
+  if (/quality|dq|missing|outlier|anomal|schema|correlation|audit|governance/.test(normalized)) {
+    return "Data Quality & Governance";
+  }
+  if (/delivery|sla|delay|freight|shipping|geospatial|distance|logistics|feature_importance|review/.test(normalized)) {
+    return "Operations & Logistics";
+  }
+  if (/cohort|retention|rfm|repeat/.test(normalized) || (/customer/.test(normalized) && !/customer_state/.test(normalized))) {
+    return "Customers & Retention";
+  }
+  return "Revenue & Growth";
+}
+
+export function dedupeChartFiles<T extends { name: string }>(files: T[]): T[] {
+  const names = new Set(files.map((f) => f.name.toLowerCase()));
+  const hasDeliverySla = [...names].some((n) => /delivery_sla|delivery_delay/.test(n));
+  const hasDeliveryReviewImpact = names.has("delivery_review_impact.png");
+  const hasFreightToPrice = [...names].some((n) => /freight_to_price/.test(n));
+  const hasChartCorrelation = names.has("chart_correlation.png");
+  return files.filter((file) => {
+    const low = file.name.toLowerCase();
+    if (hasDeliverySla && /delivery_sla/.test(low) && names.has("delivery_delay_analysis.png")) return false;
+    if (hasDeliveryReviewImpact && low === "review_score_vs_delivery_delay.png") return false;
+    if (hasFreightToPrice && /freight_economics/.test(low)) return false;
+    if (hasChartCorrelation && low === "correlation_heatmap.png") return false;
+    return true;
+  });
+}
+
+export function sanitizePromptChip(prompt: string): string {
+  return String(prompt || "")
+    .replace(/\[E\d+\]/g, "")
+    .replace(/(\d+(?:\.\d+)?%)\d+\b/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 export default function App() {
@@ -700,7 +756,7 @@ export default function App() {
   const [dashboardPayload, setDashboardPayload] = useState<DashboardPayload | null>(null);
   const [dashboardPayloadError, setDashboardPayloadError] = useState("");
   const [askOpen, setAskOpen] = useState(false);
-  const [chartGroup, setChartGroup] = useState<ChartGroup>("All");
+  const [chartGroup, setChartGroup] = useState<ChartGroup>("Executive Overview");
   const [showAllCharts, setShowAllCharts] = useState(false);
   const [showAllInsights, setShowAllInsights] = useState(false);
   const [lightboxChart, setLightboxChart] = useState<OutputFile | null>(null);
@@ -811,7 +867,7 @@ export default function App() {
   }, [run?.run_id, run?.files?.length, run?.exports_status, view]);
 
   useEffect(() => {
-    setChartGroup("All");
+    setChartGroup("Executive Overview");
     setShowAllCharts(false);
     setShowAllInsights(false);
     setLightboxChart(null);
@@ -1225,16 +1281,21 @@ export default function App() {
 
   // Deliverables category breakdown for search & download center
   const csvFiles = run?.files.filter((file) => file.extension === ".csv") || [];
-  const chartFiles = run?.files.filter((file) => [".png", ".jpg", ".jpeg"].includes(file.extension) && !file.name.toLowerCase().includes("model_schema")) || [];
+  const rawChartFiles = run?.files.filter((file) => [".png", ".jpg", ".jpeg"].includes(file.extension) && !file.name.toLowerCase().includes("model_schema")) || [];
+  const chartFiles = dedupeChartFiles(rawChartFiles);
   const prioritizedChartFiles = [...chartFiles].sort((left, right) => {
     const leftPriority = primaryChartOrder.indexOf(left.name.toLowerCase());
     const rightPriority = primaryChartOrder.indexOf(right.name.toLowerCase());
     return (leftPriority < 0 ? 100 : leftPriority) - (rightPriority < 0 ? 100 : rightPriority)
       || left.name.localeCompare(right.name);
   });
-  const filteredChartFiles = chartGroup === "All"
-    ? prioritizedChartFiles
-    : prioritizedChartFiles.filter((file) => chartGroupForFile(file.name) === chartGroup);
+  const chartMatchesGroup = (fileName: string, group: ChartGroup): boolean => {
+    if (group === "Executive Overview") {
+      return executiveOverviewCharts.has(fileName.toLowerCase()) || prioritizedChartFiles.slice(0, 6).some((f) => f.name === fileName);
+    }
+    return chartGroupForFile(fileName) === group;
+  };
+  const filteredChartFiles = prioritizedChartFiles.filter((file) => chartMatchesGroup(file.name, chartGroup));
   const visibleChartFiles = showAllCharts ? filteredChartFiles : filteredChartFiles.slice(0, 6);
 
   // KPI cards come from the dataset itself: the backend profiles the final table and proposes
@@ -1949,30 +2010,38 @@ export default function App() {
                         icon={<BarChart3 size={16} />}
                       />
                       <div className="chart-gallery-controls">
-                        <div className="chart-filter-pills" role="group" aria-label="Filter generated charts">
-                          {chartGroups.map((group) => (
-                            <button
-                              key={group}
-                              type="button"
-                              className={"chart-filter-pill" + (chartGroup === group ? " selected" : "")}
-                              aria-pressed={chartGroup === group}
-                              onClick={() => { setChartGroup(group); setShowAllCharts(false); }}
-                            >{group}</button>
-                          ))}
+                        <div className="chart-filter-pills" role="tablist" aria-label="Chart navigation tabs">
+                          {chartGroups.map((group) => {
+                            const groupCount = prioritizedChartFiles.filter((file) => chartMatchesGroup(file.name, group)).length;
+                            return (
+                              <button
+                                key={group}
+                                type="button"
+                                role="tab"
+                                className={"chart-filter-pill" + (chartGroup === group ? " selected" : "")}
+                                aria-selected={chartGroup === group}
+                                onClick={() => { setChartGroup(group); setShowAllCharts(false); }}
+                              >{group} ({groupCount})</button>
+                            );
+                          })}
                         </div>
                         <span>{"Showing " + visibleChartFiles.length + " of " + filteredChartFiles.length}</span>
                       </div>
-                      <div className="chart-gallery">
-                        {visibleChartFiles.map((file) => {
-                          const chartFilename = file.name.split(/[\\/]/).pop() || file.name;
-                          return (
-                            <button key={file.name} type="button" className="chart-gallery-button" onClick={() => setLightboxChart(file)} aria-label={"Zoom chart " + prettify(chartFilename)}>
-                              <RunImage src={imageUrl(run.run_id, chartFilename)} alt={prettify(chartFilename)} ready={exportsAreReady(run.exports_status)} />
-                              <span>{prettify(chartFilename.replace(/\.[^.]+$/, ""))}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                      {visibleChartFiles.length > 0 ? (
+                        <div className="chart-gallery">
+                          {visibleChartFiles.map((file) => {
+                            const chartFilename = file.name.split(/[\\/]/).pop() || file.name;
+                            return (
+                              <button key={file.name} type="button" className="chart-gallery-button" onClick={() => setLightboxChart(file)} aria-label={"Zoom chart " + prettify(chartFilename)}>
+                                <RunImage src={imageUrl(run.run_id, chartFilename)} alt={prettify(chartFilename)} ready={exportsAreReady(run.exports_status)} />
+                                <span>{prettify(chartFilename.replace(/\.[^.]+$/, ""))}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="dashboard-chart-empty" style={{ minHeight: 72 }}>No charts are available under {chartGroup} for this dataset.</p>
+                      )}
                       {filteredChartFiles.length > 6 && (
                         <button type="button" className="chart-gallery-toggle" onClick={() => setShowAllCharts((value) => !value)}>
                           {showAllCharts ? "Show fewer charts" : "Show all charts (" + filteredChartFiles.length + ")"}
@@ -2208,7 +2277,7 @@ export function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: 
       && !/(?:id|key)$/.test(normalized);
   }), [columns]);
   const starters = useMemo(() => {
-    const serverPrompts = (schema?.suggested_questions || []).map((prompt) => prompt.trim()).filter(Boolean);
+    const serverPrompts = (schema?.suggested_questions || []).map((prompt) => sanitizePromptChip(prompt)).filter(Boolean);
     if (serverPrompts.length) return [...new Set(serverPrompts)].slice(0, 3);
     const measures = safeAskColumns
       .filter((column) => /int|float|double|decimal|numeric|real|number/i.test(column.type))
@@ -2422,7 +2491,7 @@ export function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: 
                   {response.suggested_questions && response.suggested_questions.length > 0 && (
                     <div className="ask-ai-starters" style={{ marginTop: 12 }}>
                       <h3>Suggested next questions</h3>
-                      {response.suggested_questions.map((sq) => (
+                      {[...new Set(response.suggested_questions.map((sq) => sanitizePromptChip(sq)).filter(Boolean))].map((sq) => (
                         <button key={sq} type="button" onClick={() => selectStarter(sq)}>{sq}<ArrowRight size={13} /></button>
                       ))}
                     </div>

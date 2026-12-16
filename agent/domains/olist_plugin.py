@@ -110,48 +110,52 @@ def _category_gmv_share_for(pareto: Any, flag_column: str) -> float | None:
 
 
 def _domain_kpi_cards(kpis: dict[str, Any], currency_sym: str = "") -> list[dict[str, str]]:
-    """Build display-ready business KPIs from whichever Olist measures were computed."""
+    """Build display-ready business KPIs with domain-neutral canonical keys and labels."""
     specs = [
-        ("olist_eligible_orders", "Eligible orders", "Distinct non-cancelled, non-unavailable orders in the final dataset."),
-        ("olist_gross_merchandise_value", "Gross merchandise value", "Eligible item price; freight is reported separately."),
-        ("olist_average_order_value", "Average order value", "GMV divided by orders with positive GMV."),
-        ("olist_average_delivery_days", "Average delivery time", "Average purchase-to-customer delivery time."),
-        ("olist_delivery_sla_breach_rate", "Delivery SLA breach rate", "Share of orders delivered after the estimate."),
-        ("olist_unique_customers", "Unique customers", "Distinct eligible customer identities."),
-        ("olist_repeat_customer_rate", "Repeat customer rate", "Share of eligible customers with two or more orders."),
-        ("olist_product_revenue", "Product revenue", "Item price; freight excluded."),
-        ("olist_shipping_revenue", "Shipping revenue", "Freight value, shown separately from item price."),
-        ("olist_freight_to_price_ratio", "Freight-to-price ratio", "Shipping revenue divided by product revenue."),
-        ("olist_month_1_cohort_retention", "Month 1 cohort retention", "Average observed month-one retention."),
-        ("olist_top_20pct_category_gmv_share", "Top 20% category GMV share", "GMV contribution of the highest ranked 20% of categories."),
-        ("olist_top_3_category_gmv_share", "Top 3 category GMV share", "Exact share of eligible item revenue from the three highest revenue categories."),
-        ("olist_top_10pct_category_gmv_share", "Top 10% category GMV share", "Exact share of eligible item revenue from the highest revenue decile of categories."),
-        ("olist_high_freight_item_share", "High freight item-line rate", "Valid item lines where freight exceeds 30% of item price."),
-        ("olist_reviewed_delivery_late_rate", "Late rate in reviewed orders", "Share of reviewed orders with both delivery dates that arrived late."),
-        ("olist_late_delivery_review_score_gap", "Delivery review score gap", "On-time/early average review score minus late-delivery average review score."),
-        ("olist_review_score_delivery_delay_correlation", "Review / delivery-delay correlation", "Pearson association; descriptive, not causal."),
+        ("eligible_orders", "olist_eligible_orders", "Eligible Orders", "Distinct non-cancelled, non-unavailable orders in eligible_analytics_dataset."),
+        ("cancelled_order_count", "olist_cancelled_orders", "Cancelled Order Count", "Orders excluded for canceled or unavailable status."),
+        ("net_merchandise_revenue", "olist_gross_merchandise_value", "Net Merchandise Revenue", "Eligible item price revenue; freight is reported separately."),
+        ("average_order_value", "olist_average_order_value", "Average Order Value", "Net Merchandise Revenue divided by orders with positive item value."),
+        ("average_delivery_days", "olist_average_delivery_days", "Average Delivery Days", "Average purchase-to-customer delivery duration."),
+        ("delivery_sla_breach_rate", "olist_delivery_sla_breach_rate", "Delivery SLA Breach Rate", "Share of delivered eligible orders arriving after the estimated calendar date."),
+        ("unique_customers", "olist_unique_customers", "Unique Customers", "Distinct eligible customer identities."),
+        ("repeat_customer_rate", "olist_repeat_customer_rate", "Repeat Customer Rate", "Share of eligible customers with two or more orders."),
+        ("product_revenue", "olist_product_revenue", "Product Revenue", "Item price total; freight excluded."),
+        ("shipping_revenue", "olist_shipping_revenue", "Shipping / Freight Revenue", "Freight value total, shown separately from item price."),
+        ("freight_to_price_ratio", "olist_freight_to_price_ratio", "Freight-to-Price Ratio", "Shipping revenue divided by product revenue."),
+        ("month_1_cohort_retention", "olist_month_1_cohort_retention", "Month 1 Cohort Retention", "Average observed month-one retention."),
+        ("top_20pct_category_revenue_share", "olist_top_20pct_category_gmv_share", "Top 20% Category Revenue Share", "Revenue contribution of the highest ranked 20% of categories."),
+        ("top_3_category_revenue_share", "olist_top_3_category_gmv_share", "Top 3 Category Revenue Share", "Exact share of eligible item revenue from the three highest revenue categories."),
+        ("top_10pct_category_revenue_share", "olist_top_10pct_category_gmv_share", "Top 10% Category Revenue Share", "Exact share of eligible item revenue from the highest revenue decile of categories."),
+        ("high_freight_item_share", "olist_high_freight_item_share", "High Freight Item Share", "Item-level share: valid eligible item lines where freight exceeds 30% of item price."),
+        ("high_freight_order_share", "olist_high_freight_order_share", "High Freight Order Share", "Order-level share: eligible orders where total order freight exceeds 30% of order merchandise value."),
+        ("reviewed_delivery_late_rate", "olist_reviewed_delivery_late_rate", "Late Rate in Reviewed Orders", "Share of reviewed eligible orders with delivery dates that arrived late."),
+        ("late_delivery_review_score_gap", "olist_late_delivery_review_score_gap", "Delivery Review Score Gap", "On-time/early average review score minus late-delivery average review score."),
+        ("review_score_delivery_delay_correlation", "olist_review_score_delivery_delay_correlation", "Review / Delivery-Delay Correlation", "Pearson association; descriptive, not causal."),
     ]
     currency_keys = {
-        "olist_gross_merchandise_value", "olist_average_order_value",
-        "olist_historical_clv_proxy_mean", "olist_product_revenue", "olist_shipping_revenue",
+        "net_merchandise_revenue", "average_order_value",
+        "historical_clv_proxy_mean", "product_revenue", "shipping_revenue",
     }
     percentage_keys = {
-        "olist_delivery_sla_breach_rate", "olist_repeat_customer_rate",
-        "olist_freight_to_price_ratio", "olist_month_1_cohort_retention",
-        "olist_top_20pct_category_gmv_share",
-        "olist_top_3_category_gmv_share", "olist_top_10pct_category_gmv_share",
-        "olist_high_freight_item_share", "olist_reviewed_delivery_late_rate",
+        "delivery_sla_breach_rate", "repeat_customer_rate",
+        "freight_to_price_ratio", "month_1_cohort_retention",
+        "top_20pct_category_revenue_share",
+        "top_3_category_revenue_share", "top_10pct_category_revenue_share",
+        "high_freight_item_share", "high_freight_order_share", "reviewed_delivery_late_rate",
     }
     cards: list[dict[str, str]] = []
-    for key, label, note in specs:
+    for key, legacy_key, label, note in specs:
         value = kpis.get(key)
+        if value is None:
+            value = kpis.get(legacy_key)
         if value is None:
             continue
         number = float(value)
         if key in currency_keys:
             display = f"{currency_sym} {number:,.2f}" if currency_sym else f"{number:,.2f}"
         elif key in percentage_keys:
-            display = f"{number:.2%}" if 0 < abs(number) < 0.01 else f"{number:.1%}"
+            display = f"{number:.2%}" if key in {"delivery_sla_breach_rate", "repeat_customer_rate", "month_1_cohort_retention"} or (0 < abs(number) < 0.01) else f"{number:.1%}"
         elif key.endswith("_days"):
             display = f"{number:,.1f} days"
         elif "review_score_gap" in key:
@@ -353,10 +357,20 @@ class OlistPlugin:
         else:
             ctes.append("customers_dim AS (SELECT NULL::VARCHAR customer_id,NULL::VARCHAR customer_unique_id,NULL::VARCHAR customer_city,NULL::VARCHAR customer_state,NULL::VARCHAR customer_zip_code_prefix WHERE FALSE)")
 
+        from src.analytics_guardrails import is_midnight_truncated_timestamp, sql_deadline_breach_expr
+
+        est_midnight_truncated = bool(
+            estimated and is_midnight_truncated_timestamp(con, qi(orders[1]), qi(estimated))
+        )
+        sla_cmp_expr = sql_deadline_breach_expr(
+            "o.order_delivered_customer_date",
+            "o.order_estimated_delivery_date",
+            midnight_truncated=est_midnight_truncated,
+        )
         select = ["o.order_id", "o.customer_id", "c.customer_unique_id", "o.order_status", "o.order_purchase_timestamp", "o.order_approved_at", "o.order_delivered_carrier_date", "o.order_delivered_customer_date", "o.order_estimated_delivery_date", "c.customer_city", "c.customer_state", "c.customer_zip_code_prefix", "i.item_count", "i.gmv", "i.freight_value", "i.product_categories", "i.seller_states", "p.payment_value", "p.payment_methods", "r.average_review_score", "r.review_count",
                   "date_diff('day',CAST(o.order_purchase_timestamp AS DATE),CAST(o.order_delivered_customer_date AS DATE)) delivery_days",
                   "date_diff('day',CAST(o.order_estimated_delivery_date AS DATE),CAST(o.order_delivered_customer_date AS DATE)) delivery_delay_days",
-                  "CASE WHEN o.order_delivered_customer_date IS NOT NULL AND o.order_estimated_delivery_date IS NOT NULL THEN CAST(o.order_delivered_customer_date>o.order_estimated_delivery_date AS INTEGER) ELSE NULL END sla_breach",
+                  f"CASE WHEN o.order_delivered_customer_date IS NOT NULL AND o.order_estimated_delivery_date IS NOT NULL THEN CAST({sla_cmp_expr} AS INTEGER) ELSE NULL END sla_breach",
                   "LOWER(COALESCE(o.order_status,'')) NOT IN ('canceled','cancelled','unavailable') AS is_eligible"]
 
         analytics_columns = [
@@ -371,27 +385,39 @@ class OlistPlugin:
         ctes.append("order_analytics AS (SELECT " + ", ".join(select) + " FROM orders_base o LEFT JOIN customers_dim c ON o.customer_id=c.customer_id LEFT JOIN items_by_order i ON o.order_id=i.order_id LEFT JOIN payments_by_order p ON o.order_id=p.order_id LEFT JOIN reviews_by_order r ON o.order_id=r.order_id)")
         projection = ", ".join(qi(column) for column in analytics_columns)
         con.execute("CREATE OR REPLACE TEMP TABLE _olist_order_analytics AS WITH " + ", ".join(ctes) + f" SELECT {projection} FROM order_analytics")
+        con.execute(f"CREATE OR REPLACE TEMP TABLE _olist_eligible_analytics AS SELECT {projection} FROM _olist_order_analytics WHERE is_eligible")
 
-        # Write single canonical reproducible SQL
+        # Write single canonical reproducible SQL exposing both full audit view and default eligible mart
         (run_dir / "master_join_query.sql").write_text(
             "-- Canonical reproducible order-grain mart. Run after registering the cleaned source tables\n"
             "-- named below in the same DuckDB session. Child tables are aggregated to one row per\n"
             "-- order before joining, preventing item/payment/review fan-out.\n"
             "CREATE OR REPLACE VIEW final_analytics_dataset AS WITH " + ",\n".join(ctes)
-            + f"\nSELECT {projection} FROM order_analytics;\n",
+            + f"\nSELECT {projection} FROM order_analytics;\n"
+            + f"CREATE OR REPLACE VIEW eligible_analytics_dataset AS SELECT {projection} FROM final_analytics_dataset WHERE is_eligible;\n",
             encoding="utf-8",
         )
 
-        # Export final analytics CSVs (full population with is_eligible flag + eligible subset)
+        # Export final analytics CSVs (full audit table + default eligible analytical dataset)
         master = run_dir / "final_analytics_dataset.csv"
         master_path = "'" + str(master).replace("'", "''") + "'"
         con.execute(f"COPY (SELECT {projection} FROM _olist_order_analytics ORDER BY order_id) TO {master_path} (HEADER, DELIMITER ',')")
         eligible_csv = run_dir / "eligible_analytics_dataset.csv"
         eligible_path = "'" + str(eligible_csv).replace("'", "''") + "'"
-        con.execute(f"COPY (SELECT {projection} FROM _olist_order_analytics WHERE is_eligible ORDER BY order_id) TO {eligible_path} (HEADER, DELIMITER ',')")
+        con.execute(f"COPY (SELECT {projection} FROM _olist_eligible_analytics ORDER BY order_id) TO {eligible_path} (HEADER, DELIMITER ',')")
 
-        # Core KPIs
-        row = con.execute("SELECT COUNT(*),COUNT(*) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(gmv),COUNT(*) FILTER(WHERE gmv>0),AVG(delivery_days) FILTER(WHERE delivery_days IS NOT NULL AND LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),COUNT(*) FILTER(WHERE sla_breach IS NOT NULL AND LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')),SUM(sla_breach) FILTER(WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable')) FROM _olist_order_analytics").fetchone()
+        # Core KPIs (domain-neutral canonical keys computed on eligible_analytics_dataset)
+        row = con.execute(
+            "SELECT COUNT(*), "
+            "COUNT(*) FILTER (WHERE is_eligible), "
+            "SUM(gmv) FILTER (WHERE is_eligible), "
+            "COUNT(*) FILTER (WHERE is_eligible AND gmv > 0), "
+            "AVG(delivery_days) FILTER (WHERE delivery_days IS NOT NULL AND is_eligible), "
+            "COUNT(*) FILTER (WHERE sla_breach IS NOT NULL AND is_eligible), "
+            "SUM(sla_breach) FILTER (WHERE sla_breach IS NOT NULL AND is_eligible), "
+            "COUNT(*) FILTER (WHERE delivery_delay_days = 0 AND sla_breach IS NOT NULL AND is_eligible) "
+            "FROM _olist_order_analytics"
+        ).fetchone()
         total_gmv = float(row[2]) if row[2] is not None else None
         cancelled_orders = max(0, int(row[0] or 0) - int(row[1] or 0))
         cancelled_gmv = 0.0
@@ -403,17 +429,20 @@ class OlistPlugin:
             ).fetchone()
             if cancelled_gmv_row and cancelled_gmv_row[0] is not None and math.isfinite(float(cancelled_gmv_row[0])):
                 cancelled_gmv = float(cancelled_gmv_row[0])
+        sla_breach_rate = float(row[6] or 0) / int(row[5]) if int(row[5] or 0) else None
         kpis = {
-            "olist_total_orders": int(row[0] or 0),
-            "olist_eligible_orders": int(row[1] or 0),
-            "olist_cancelled_orders": cancelled_orders,
-            "olist_positive_gmv_orders": int(row[3] or 0),
-            "olist_gross_merchandise_value": total_gmv,
-            "olist_average_order_value": total_gmv / int(row[3]) if total_gmv is not None and int(row[3] or 0) else None,
-            "olist_average_delivery_days": float(row[4]) if row[4] is not None else None,
-            "olist_delivery_sla_breach_rate": float(row[6] or 0) / int(row[5]) if int(row[5] or 0) else None,
-            "olist_sla_eligible_delivered_orders": int(row[5] or 0),
-            "olist_late_delivery_count": int(row[6] or 0),
+            "total_orders": int(row[0] or 0),
+            "eligible_orders": int(row[1] or 0),
+            "cancelled_order_count": cancelled_orders,
+            "positive_revenue_orders": int(row[3] or 0),
+            "net_merchandise_revenue": total_gmv,
+            "average_order_value": total_gmv / int(row[3]) if total_gmv is not None and int(row[3] or 0) else None,
+            "average_delivery_days": float(row[4]) if row[4] is not None else None,
+            "delivery_sla_breach_rate": sla_breach_rate,
+            "sla_eligible_delivered_orders": int(row[5] or 0),
+            "late_delivery_count": int(row[6] or 0),
+            "on_estimated_date_orders": int(row[7] or 0),
+            "sla_comparison_granularity": "calendar_date" if est_midnight_truncated else "timestamp",
         }
 
         import pandas as pd
@@ -442,13 +471,13 @@ class OlistPlugin:
                 frames["rfm"] = score_rfm_quantiles(rfm_base)
                 frames["rfm"].to_csv(run_dir / "customer_rfm.csv", index=False, encoding="utf-8-sig")
                 if not frames["rfm"].empty:
-                    kpis["olist_historical_clv_proxy_mean"] = float(frames["rfm"].historical_clv_proxy.fillna(0).mean())
+                    kpis["historical_clv_proxy_mean"] = float(frames["rfm"].historical_clv_proxy.fillna(0).mean())
             else:
                 warnings.append(f"Customer monetary/RFM analysis was suppressed: {price_block_reason}")
-            customer_counts = con.execute(f"WITH c AS (SELECT {cx} customer_key,COUNT(DISTINCT order_id) n FROM _olist_order_analytics WHERE LOWER(COALESCE(order_status,'')) NOT IN ('canceled','cancelled','unavailable') AND {cx} IS NOT NULL GROUP BY 1) SELECT COUNT(*),COUNT(*) FILTER(WHERE n>=2) FROM c").fetchone()
-            kpis["olist_unique_customers"] = int(customer_counts[0] or 0)
-            kpis["olist_repeat_customers"] = int(customer_counts[1] or 0)
-            kpis["olist_repeat_customer_rate"] = int(customer_counts[1]) / int(customer_counts[0]) if int(customer_counts[0] or 0) else None
+            customer_counts = con.execute(f"WITH c AS (SELECT {cx} customer_key,COUNT(DISTINCT order_id) n FROM _olist_eligible_analytics WHERE {cx} IS NOT NULL GROUP BY 1) SELECT COUNT(*),COUNT(*) FILTER(WHERE n>=2) FROM c").fetchone()
+            kpis["unique_customers"] = int(customer_counts[0] or 0)
+            kpis["repeat_customers"] = int(customer_counts[1] or 0)
+            kpis["repeat_customer_rate"] = int(customer_counts[1]) / int(customer_counts[0]) if int(customer_counts[0] or 0) else None
             cohort_long = con.execute(f"""WITH activity AS (
                 SELECT {cx} customer_key,date_trunc('month',order_purchase_timestamp)::DATE activity_month
                 FROM _olist_order_analytics
@@ -477,7 +506,7 @@ class OlistPlugin:
                 retention.columns = [f"month_{int(column)}" for column in retention.columns]
                 frames["cohort"] = retention.reset_index()
                 frames["cohort"].to_csv(run_dir / "cohort_retention.csv", index=False, encoding="utf-8-sig")
-                kpis["olist_month_1_cohort_retention"] = None
+                kpis["month_1_cohort_retention"] = None
         else:
             warnings.append("Customer ID missing: repeat-customer rate and RFM were skipped.")
 
@@ -587,7 +616,7 @@ class OlistPlugin:
                 sparse_periods=sparse_period_set,
                 last_complete_period=last_complete_period,
             )
-            kpis["olist_month_1_cohort_retention"] = weighted_m1
+            kpis["month_1_cohort_retention"] = weighted_m1
 
         # Distribution summaries
         metric_columns = ["gmv", "freight_value", "payment_value", "average_review_score",
@@ -600,7 +629,7 @@ class OlistPlugin:
                 f"QUANTILE_CONT(TRY_CAST({qi(metric)} AS DOUBLE), 0.25), "
                 f"QUANTILE_CONT(TRY_CAST({qi(metric)} AS DOUBLE), 0.75), "
                 f"MIN(TRY_CAST({qi(metric)} AS DOUBLE)), MAX(TRY_CAST({qi(metric)} AS DOUBLE)) "
-                f"FROM _olist_order_analytics WHERE {qi(metric)} IS NOT NULL"
+                f"FROM _olist_eligible_analytics WHERE {qi(metric)} IS NOT NULL"
             ).fetchone()
             if stats[0]:
                 advanced_rows.append({"metric": metric, "n": int(stats[0]), "mean": stats[1],
@@ -610,7 +639,7 @@ class OlistPlugin:
         frames["advanced_metrics"] = pd.DataFrame(advanced_rows)
         frames["advanced_metrics"].to_csv(run_dir / "advanced_metrics.csv", index=False, encoding="utf-8-sig")
 
-        frames["sla"] = con.execute("SELECT CASE WHEN delivery_delay_days < -7 THEN 'More than 7 days early' WHEN delivery_delay_days<0 THEN '1-7 days early' WHEN delivery_delay_days=0 THEN 'On estimated date' WHEN delivery_delay_days<=7 THEN '1-7 days late' ELSE 'More than 7 days late' END delivery_bucket,COUNT(*) orders,ROUND(AVG(delivery_delay_days),2) average_delay_days FROM _olist_order_analytics WHERE delivery_delay_days IS NOT NULL GROUP BY 1 ORDER BY 1").fetchdf()
+        frames["sla"] = con.execute("SELECT CASE WHEN delivery_delay_days < -7 THEN 'More than 7 days early' WHEN delivery_delay_days<0 THEN '1-7 days early' WHEN delivery_delay_days=0 THEN 'On estimated date' WHEN delivery_delay_days<=7 THEN '1-7 days late' ELSE 'More than 7 days late' END delivery_bucket,COUNT(*) orders,ROUND(AVG(delivery_delay_days),2) average_delay_days FROM _olist_eligible_analytics WHERE delivery_delay_days IS NOT NULL GROUP BY 1 ORDER BY 1").fetchdf()
         frames["sla"].to_csv(run_dir / "delivery_sla_analysis.csv", index=False, encoding="utf-8-sig")
 
         # Category analysis
@@ -745,8 +774,8 @@ class OlistPlugin:
                     product_revenue.to_csv(run_dir / "product_revenue.csv", index=False, encoding="utf-8-sig")
         frames["pareto"] = pd.concat(pareto_parts, ignore_index=True) if pareto_parts else pd.DataFrame()
         frames["pareto"].to_csv(run_dir / "pareto_analysis.csv", index=False, encoding="utf-8-sig")
-        kpis["olist_top_3_category_gmv_share"] = _category_gmv_share_for(frames["pareto"], "top_3_flag")
-        kpis["olist_top_10pct_category_gmv_share"] = _category_gmv_share_for(frames["pareto"], "top_10_percent_flag")
+        kpis["top_3_category_revenue_share"] = _category_gmv_share_for(frames["pareto"], "top_3_flag")
+        kpis["top_10pct_category_revenue_share"] = _category_gmv_share_for(frames["pareto"], "top_10_percent_flag")
 
         # Payment analysis
         if payments and field(payments, "payment_type"):
@@ -789,11 +818,11 @@ class OlistPlugin:
                 f"WHERE {status_where} AND c.{qi(cstate)} IS NOT NULL GROUP BY 1 ORDER BY freight_to_price_ratio DESC"
             ).fetchdf()
             frames["freight_state"].to_csv(run_dir / "freight_economics_by_state.csv", index=False, encoding="utf-8-sig")
-            totals = con.execute("SELECT SUM(gmv),SUM(freight_value) FROM _olist_order_analytics WHERE gmv IS NOT NULL").fetchone()
+            totals = con.execute("SELECT SUM(gmv),SUM(freight_value) FROM _olist_eligible_analytics WHERE gmv IS NOT NULL").fetchone()
             product_total, freight_total = float(totals[0] or 0), float(totals[1] or 0)
-            kpis["olist_product_revenue"] = product_total
-            kpis["olist_shipping_revenue"] = freight_total
-            kpis["olist_freight_to_price_ratio"] = freight_total / product_total if product_total else None
+            kpis["product_revenue"] = product_total
+            kpis["shipping_revenue"] = freight_total
+            kpis["freight_to_price_ratio"] = freight_total / product_total if product_total else None
         else:
             warnings.append("Customer state, item price, or freight fields missing: state-level freight economics was skipped.")
 
@@ -810,10 +839,19 @@ class OlistPlugin:
                 "FROM item_economics WHERE item_price > 0 AND item_freight >= 0"
             ).fetchone()
             flagged_lines, valid_lines, affected_products = (int(value or 0) for value in freight_stats)
-            kpis["olist_high_freight_item_count"] = flagged_lines
-            kpis["olist_high_freight_valid_item_count"] = valid_lines
-            kpis["olist_high_freight_affected_product_count"] = affected_products
-            kpis["olist_high_freight_item_share"] = flagged_lines / valid_lines if valid_lines else None
+            kpis["high_freight_item_count"] = flagged_lines
+            kpis["high_freight_valid_item_count"] = valid_lines
+            kpis["high_freight_affected_product_count"] = affected_products
+            kpis["high_freight_item_share"] = flagged_lines / valid_lines if valid_lines else None
+            order_freight_stats = con.execute(
+                "SELECT COUNT(*) FILTER (WHERE freight_value > 0.30 * gmv)::BIGINT flagged_orders, "
+                "COUNT(*)::BIGINT valid_orders "
+                "FROM _olist_eligible_analytics WHERE gmv > 0 AND freight_value >= 0"
+            ).fetchone()
+            flagged_orders, valid_freight_orders = (int(value or 0) for value in order_freight_stats)
+            kpis["high_freight_order_count"] = flagged_orders
+            kpis["high_freight_valid_order_count"] = valid_freight_orders
+            kpis["high_freight_order_share"] = flagged_orders / valid_freight_orders if valid_freight_orders else None
             if iproduct:
                 frames["freight_anomalies"] = con.execute(
                     f"WITH item_economics AS (SELECT {product_projection} product_id, "
@@ -828,19 +866,18 @@ class OlistPlugin:
                 ).fetchdf()
                 frames["freight_anomalies"].to_csv(run_dir / "freight_price_anomalies.csv", index=False, encoding="utf-8-sig")
 
-        # Review analysis
+        # Review analysis (unified eligible reviewed-order grain across every CSV, correlation, and summary)
         if reviews:
             ro = field(reviews, "order_id")
             rs = field(reviews, "review_score")
-            frames["review"] = con.execute(f"WITH r AS (SELECT CAST({qi(ro)} AS VARCHAR) order_id,AVG(TRY_CAST({qi(rs)} AS DOUBLE)) review_score FROM {qi(reviews[1])} GROUP BY 1) SELECT r.review_score,COUNT(*) orders,AVG(a.delivery_delay_days) avg_delivery_delay_days,AVG(a.sla_breach) late_rate,AVG(a.delivery_days) average_delivery_days FROM r JOIN _olist_order_analytics a USING(order_id) WHERE a.delivery_delay_days IS NOT NULL AND r.review_score IS NOT NULL GROUP BY 1 ORDER BY 1").fetchdf()
+            frames["review"] = con.execute(f"WITH r AS (SELECT CAST({qi(ro)} AS VARCHAR) order_id,AVG(TRY_CAST({qi(rs)} AS DOUBLE)) review_score FROM {qi(reviews[1])} GROUP BY 1) SELECT r.review_score,COUNT(*) orders,AVG(a.delivery_delay_days) avg_delivery_delay_days,AVG(a.sla_breach) late_rate,AVG(a.delivery_days) average_delivery_days FROM r JOIN _olist_eligible_analytics a USING(order_id) WHERE a.delivery_delay_days IS NOT NULL AND a.sla_breach IS NOT NULL AND r.review_score IS NOT NULL GROUP BY 1 ORDER BY 1").fetchdf()
             frames["review"].to_csv(run_dir / "review_delay_analysis.csv", index=False, encoding="utf-8-sig")
             frames["delivery_review"] = con.execute(
                 f"WITH r AS (SELECT CAST({qi(ro)} AS VARCHAR) order_id,AVG(TRY_CAST({qi(rs)} AS DOUBLE)) review_score "
                 f"FROM {qi(reviews[1])} GROUP BY 1) SELECT CASE WHEN a.sla_breach=1 THEN 'Late Delivery' "
                 f"ELSE 'On Time' END delivery_status,COUNT(*) orders,AVG(r.review_score) average_review_score,"
                 f"AVG(a.delivery_delay_days) average_delivery_delay_days,AVG(a.sla_breach) late_rate "
-                f"FROM r JOIN _olist_order_analytics a USING(order_id) WHERE a.sla_breach IS NOT NULL "
-                f"AND LOWER(COALESCE(a.order_status,'')) NOT IN ('canceled','cancelled','unavailable') "
+                f"FROM r JOIN _olist_eligible_analytics a USING(order_id) WHERE a.sla_breach IS NOT NULL "
                 f"AND r.review_score IS NOT NULL GROUP BY 1 ORDER BY delivery_status"
             ).fetchdf()
             if not frames["delivery_review"].empty:
@@ -854,23 +891,23 @@ class OlistPlugin:
                 on_time_mask = delivery_reviews["delivery_status"].eq("On Time")
                 late_count = int(delivery_reviews.loc[late_mask, "orders"].sum())
                 reviewed_delivery_count = int(delivery_reviews["orders"].sum())
-                kpis["olist_reviewed_delivery_late_count"] = late_count
-                kpis["olist_reviewed_delivery_order_count"] = reviewed_delivery_count
-                kpis["olist_reviewed_delivery_late_rate"] = late_count / reviewed_delivery_count if reviewed_delivery_count else None
+                kpis["reviewed_delivery_late_count"] = late_count
+                kpis["reviewed_delivery_order_count"] = reviewed_delivery_count
+                kpis["reviewed_delivery_late_rate"] = late_count / reviewed_delivery_count if reviewed_delivery_count else None
                 if late_mask.any():
-                    kpis["olist_late_delivery_review_average"] = float(delivery_reviews.loc[late_mask, "average_review_score"].iloc[0])
+                    kpis["late_delivery_review_average"] = float(delivery_reviews.loc[late_mask, "average_review_score"].iloc[0])
                 if on_time_mask.any():
-                    kpis["olist_on_time_delivery_review_average"] = float(delivery_reviews.loc[on_time_mask, "average_review_score"].iloc[0])
+                    kpis["on_time_delivery_review_average"] = float(delivery_reviews.loc[on_time_mask, "average_review_score"].iloc[0])
                 if late_mask.any() and on_time_mask.any():
-                    kpis["olist_late_delivery_review_score_gap"] = (
-                        kpis["olist_on_time_delivery_review_average"] - kpis["olist_late_delivery_review_average"]
+                    kpis["late_delivery_review_score_gap"] = (
+                        kpis["on_time_delivery_review_average"] - kpis["late_delivery_review_average"]
                     )
             frames["delivery_review"].to_csv(run_dir / "delivery_review_impact.csv", index=False, encoding="utf-8-sig")
-            corr, paired_rows = con.execute(f"WITH r AS (SELECT CAST({qi(ro)} AS VARCHAR) order_id,AVG(TRY_CAST({qi(rs)} AS DOUBLE)) review_score FROM {qi(reviews[1])} GROUP BY 1) SELECT CORR(r.review_score,a.delivery_delay_days),COUNT(*) FROM r JOIN _olist_order_analytics a USING(order_id) WHERE r.review_score IS NOT NULL AND a.delivery_delay_days IS NOT NULL").fetchone()
-            kpis["olist_review_score_delivery_delay_correlation"] = float(corr) if corr is not None else None
+            corr, paired_rows = con.execute(f"WITH r AS (SELECT CAST({qi(ro)} AS VARCHAR) order_id,AVG(TRY_CAST({qi(rs)} AS DOUBLE)) review_score FROM {qi(reviews[1])} GROUP BY 1) SELECT CORR(r.review_score,a.delivery_delay_days),COUNT(*) FROM r JOIN _olist_eligible_analytics a USING(order_id) WHERE r.review_score IS NOT NULL AND a.delivery_delay_days IS NOT NULL AND a.sla_breach IS NOT NULL").fetchone()
+            kpis["review_score_delivery_delay_correlation"] = float(corr) if corr is not None else None
             if corr is not None:
-                correlations.append({"x": "review_score", "y": "delivery_delay_days", "pearson_r": float(corr), "paired_rows": int(paired_rows or 0), "source": "Olist order-level review/delivery join"})
-                analysis_notes.append(f"Review score / delivery-delay Pearson correlation: {float(corr):.3f} (descriptive association, not causation).")
+                correlations.append({"x": "review_score", "y": "delivery_delay_days", "pearson_r": float(corr), "paired_rows": int(paired_rows or 0), "source": "Order-level eligible reviewed delivery join"})
+                analysis_notes.append(f"Review score / delivery-delay Pearson correlation across {int(paired_rows or 0):,} reviewed eligible orders: {float(corr):.3f} (descriptive association, not causation).")
         else:
             warnings.append("Review score missing: review/delivery analysis was skipped.")
 
@@ -947,7 +984,7 @@ class OlistPlugin:
                 for order_id, earlier_value, later_value in violations
             )
             add_dq(f"lifecycle_order_{earlier}_before_{later}", "_olist_order_analytics", f"{earlier}/{later}",
-                   len(violations), int(kpis.get("olist_total_orders") or 0), "Flagged for lifecycle timestamp chronology review; retained.")
+                   len(violations), int(kpis.get("total_orders") or 0), "Flagged for lifecycle timestamp chronology review; retained.")
         if lifecycle_flags:
             flags_path = Path(run_dir) / "invalid_timestamp_flags.csv"
             from agent.governance import finalize_sidecar, protected_output_path
@@ -1049,7 +1086,7 @@ class OlistPlugin:
                     f" LEFT JOIN _olist_seller_coords sc ON CAST(m.order_id AS VARCHAR)=sc.order_id"
                 )
         analysis_frame = con.execute(
-            f"SELECT {analysis_projection}{distance_col_sql} FROM _olist_order_analytics m{distance_join_sql} "
+            f"SELECT {analysis_projection}{distance_col_sql} FROM _olist_eligible_analytics m{distance_join_sql} "
             "WHERE m.sla_breach IS NOT NULL ORDER BY hash(m.order_id) LIMIT 15000"
         ).fetchdf()
         # Run delivery driver modeling and chart generation sequentially to avoid CPython GIL contention
@@ -1076,47 +1113,56 @@ class OlistPlugin:
 
         chart_insights = self.get_chart_insights([str(p) for p in charts], frames)
 
-        # Build insights
-        insights = [f"Olist order-grain master dataset contains {int(row[0] or 0):,} orders.",
-                    "GMV is item price excluding canceled/unavailable orders; freight is reported separately."]
-        insights.append(f"Domain quality log: {dq_removed:,} fully blank/exact-duplicate source rows removed during cleaning; {dq_retained:,} business-rule or IQR findings flagged and retained for review.")
-        if kpis["olist_delivery_sla_breach_rate"] is not None:
+        # Build insights (domain-neutral labels, exact calendar-date SLA, item- vs order-level grain, n >= 30 guard)
+        insights = [f"Canonical order-grain dataset contains {int(row[1] or 0):,} eligible orders ({int(row[0] or 0):,} total source orders; {cancelled_orders:,} canceled/unavailable excluded).",
+                    "Net Merchandise Revenue sums eligible item prices; freight is reported separately."]
+        insights.append(f"Domain quality log: {dq_removed:,} fully blank/exact-duplicate source rows removed during cleaning; {dq_retained:,} business-rule or outlier findings flagged and retained for review.")
+        if kpis["delivery_sla_breach_rate"] is not None:
+            granularity_note = "calendar-date comparison" if kpis.get("sla_comparison_granularity") == "calendar_date" else "timestamp comparison"
             insights.append(
-                f"Canonical delivery SLA breach rate is {kpis['olist_delivery_sla_breach_rate']:.2%} "
-                f"({int(row[6] or 0):,} late out of {int(row[5] or 0):,} delivered eligible orders with valid delivery and estimated timestamps)."
+                f"Canonical delivery SLA breach rate is {kpis['delivery_sla_breach_rate']:.2%} "
+                f"({int(row[6] or 0):,} late out of {int(row[5] or 0):,} delivered eligible orders via {granularity_note})."
             )
-        if kpis.get("olist_repeat_customer_rate") is not None:
-            insights.append(f"Repeat-customer rate is {kpis['olist_repeat_customer_rate']:.1%}; RFM recency is relative to the latest purchase in this dataset.")
-        if kpis.get("olist_product_revenue") is not None:
+        if kpis.get("repeat_customer_rate") is not None:
+            insights.append(f"Repeat customer rate is {kpis['repeat_customer_rate']:.2%}; RFM recency is relative to the latest purchase in this dataset.")
+        if kpis.get("product_revenue") is not None:
             currency_display = f"{currency_sym} " if currency_sym else ""
-            insights.append(f"Unit economics split: product revenue is {currency_display}{kpis['olist_product_revenue']:,.2f}; shipping revenue is {currency_display}{kpis['olist_shipping_revenue']:,.2f}; freight-to-price is {kpis['olist_freight_to_price_ratio']:.1%}." if kpis.get("olist_freight_to_price_ratio") is not None else f"Product revenue is {currency_display}{kpis['olist_product_revenue']:,.2f}; freight remains reported separately.")
-        if kpis.get("olist_month_1_cohort_retention") is not None:
+            insights.append(f"Unit economics split: product revenue is {currency_display}{kpis['product_revenue']:,.2f}; shipping revenue is {currency_display}{kpis['shipping_revenue']:,.2f}; freight-to-price is {kpis['freight_to_price_ratio']:.1%}." if kpis.get("freight_to_price_ratio") is not None else f"Product revenue is {currency_display}{kpis['product_revenue']:,.2f}; freight remains reported separately.")
+        if kpis.get("month_1_cohort_retention") is not None:
             insights.append(
-                f"Cohort-size-weighted month-1 cohort retention across complete non-sparse cohorts is {kpis['olist_month_1_cohort_retention']:.2%}."
+                f"Cohort-size-weighted month-1 cohort retention across complete non-sparse cohorts is {kpis['month_1_cohort_retention']:.2%}."
             )
-        if kpis.get("olist_reviewed_delivery_late_rate") is not None and kpis.get("olist_late_delivery_review_average") is not None and kpis.get("olist_on_time_delivery_review_average") is not None:
+        if kpis.get("reviewed_delivery_late_rate") is not None and kpis.get("late_delivery_review_average") is not None and kpis.get("on_time_delivery_review_average") is not None:
             canonical_sla_note = (
-                f"Overall SLA breach rate across all delivered eligible timestamped orders is {kpis['olist_delivery_sla_breach_rate']:.2%}; "
-                if kpis.get("olist_delivery_sla_breach_rate") is not None else ""
+                f"Overall SLA breach rate across all delivered eligible timestamped orders is {kpis['delivery_sla_breach_rate']:.2%}; "
+                if kpis.get("delivery_sla_breach_rate") is not None else ""
             )
             insights.append(
-                f"{canonical_sla_note}among the {kpis['olist_reviewed_delivery_order_count']:,} reviewed orders with both delivery dates, late deliveries account for "
-                f"{kpis['olist_reviewed_delivery_late_rate']:.2%}; average review scores were "
-                f"{kpis['olist_late_delivery_review_average']:.2f} for late versus "
-                f"{kpis['olist_on_time_delivery_review_average']:.2f} for on-time/early orders "
-                f"(observed difference {kpis.get('olist_late_delivery_review_score_gap', 0):+.2f} stars; descriptive association)."
+                f"{canonical_sla_note}among the {kpis['reviewed_delivery_order_count']:,} reviewed eligible orders with both delivery dates, late deliveries account for "
+                f"{kpis['reviewed_delivery_late_rate']:.2%}; average review scores were "
+                f"{kpis['late_delivery_review_average']:.2f} for late versus "
+                f"{kpis['on_time_delivery_review_average']:.2f} for on-time/early orders "
+                f"(observed difference {kpis.get('late_delivery_review_score_gap', 0):+.2f} stars; descriptive association)."
             )
-        if kpis.get("olist_high_freight_item_share") is not None:
+        if kpis.get("high_freight_item_share") is not None:
+            order_grain_note = (
+                f" At order-level grain, freight exceeded 30% of order merchandise value on "
+                f"{kpis['high_freight_order_count']:,} of {kpis['high_freight_valid_order_count']:,} eligible orders ({kpis['high_freight_order_share']:.1%})."
+                if kpis.get("high_freight_order_share") is not None else ""
+            )
             insights.append(
-                f"Freight exceeded 30% of item price on {kpis['olist_high_freight_item_count']:,} of "
-                f"{kpis['olist_high_freight_valid_item_count']:,} eligible item lines ({kpis['olist_high_freight_item_share']:.1%}), "
-                f"across {kpis['olist_high_freight_affected_product_count']:,} products."
+                f"At item-level grain, freight exceeded 30% of item price on {kpis['high_freight_item_count']:,} of "
+                f"{kpis['high_freight_valid_item_count']:,} eligible item lines ({kpis['high_freight_item_share']:.1%}), "
+                f"across {kpis['high_freight_affected_product_count']:,} products.{order_grain_note}"
             )
         insights += ["Historical customer value is observed spend, not a predictive CLV forecast.",
                      "Category profitability is not reported because cost/margin is unavailable.",
                      *analysis_notes, *warnings]
         if driver_analysis.get("statistical_tests"):
-            insights.append(f"Ran {len(driver_analysis['statistical_tests'])} association/hypothesis tests on a deterministic sample of {driver_analysis['sample_rows']:,} orders.")
+            insights.append(
+                f"Domain association component (part of package hypothesis total): "
+                f"{len(driver_analysis['statistical_tests'])} SLA association checks on {driver_analysis['sample_rows']:,} eligible orders."
+            )
             for test in driver_analysis["statistical_tests"]:
                 insights.append(
                     f"{test['test']} for {test['driver']} vs {test['target']}: "
@@ -1125,10 +1171,10 @@ class OlistPlugin:
         if driver_analysis.get("model_suppressed"):
             val_auc = driver_analysis.get("validation_auc")
             insights.append(
-                f"No statistically significant predictive relationship found (Holdout ROC-AUC = {float(val_auc):.3f}); "
-                "metric variance is driven by unmeasured operational factors."
+                f"Low explanatory power (Holdout ROC-AUC = {float(val_auc):.3f} < 0.60): "
+                "delivery SLA driver model suppressed from top predictive insights."
                 if val_auc is not None
-                else "No statistically significant predictive relationship found; metric variance is driven by unmeasured operational factors."
+                else "Low explanatory power: delivery SLA driver model suppressed from top predictive insights."
             )
         else:
             for item in driver_analysis.get("feature_importance", [])[:5]:
@@ -1137,12 +1183,20 @@ class OlistPlugin:
                     f"{item['mean_roc_auc_drop']:.4f}."
                 )
 
-        # Root-cause analysis
+        # Root-cause analysis (enforce n >= 30 minimum sample guard before promoting state drivers)
         if frames.get("geo") is not None and not frames["geo"].empty:
-            geo_df = frames["geo"]
-            high_delay_destinations = geo_df.nlargest(5, "average_delivery_delay_days")[["customer_state", "average_delivery_delay_days", "orders"]].to_dict("records")
-            high_delay_sellers = geo_df.nlargest(5, "freight_value")[["seller_state", "freight_value", "orders"]].to_dict("records")
-            insights.append("Root-cause analysis: Delivery delays vary by state. Highest delay destination states: " + "; ".join([f"{d['customer_state']} ({d['average_delivery_delay_days']:.1f} days, {int(d['orders']):,} orders)" for d in high_delay_destinations if d['average_delivery_delay_days'] > 0]) + ".")
+            geo_df = frames["geo"].copy()
+            geo_df["orders_num"] = pd.to_numeric(geo_df["orders"], errors="coerce").fillna(0)
+            geo_eligible = geo_df[geo_df["orders_num"] >= 30]
+            if not geo_eligible.empty:
+                high_delay_destinations = geo_eligible.nlargest(5, "average_delivery_delay_days")[["customer_state", "average_delivery_delay_days", "orders"]].to_dict("records")
+                delay_items = [
+                    f"{d['customer_state']} ({d['average_delivery_delay_days']:.1f} days, {int(d['orders']):,} orders)"
+                    for d in high_delay_destinations
+                    if pd.notna(d.get("average_delivery_delay_days")) and d["average_delivery_delay_days"] > 0
+                ]
+                if delay_items:
+                    insights.append("Root-cause analysis (routes with n >= 30 orders): Highest delay destination states: " + "; ".join(delay_items) + ".")
 
         # Revenue concentration
         if frames.get("category") is not None and not frames["category"].empty:
@@ -1152,7 +1206,7 @@ class OlistPlugin:
             if category_total_gmv > 0:
                 top5_share = float(pd.to_numeric(cat_df.head(5)["gmv"], errors="coerce").sum()) / category_total_gmv
                 currency_display = f"{currency_sym} " if currency_sym else ""
-                insights.append(f"Revenue concentration: Top 5 categories account for {top5_share:.1%} of category GMV. Primary revenue drivers: " + "; ".join([f"{c['category']} ({currency_display}{c['gmv']:,.0f})" for c in top_categories]) + ".")
+                insights.append(f"Revenue concentration: Top 5 categories account for {top5_share:.1%} of category revenue. Primary revenue drivers: " + "; ".join([f"{c['category']} ({currency_display}{c['gmv']:,.0f})" for c in top_categories]) + ".")
             category_pareto = frames.get("pareto")
             category_pareto_count = (
                 int(category_pareto["dimension"].astype(str).str.casefold().eq("category").sum())
@@ -1160,14 +1214,14 @@ class OlistPlugin:
             )
             top20_category_share = _top20_category_gmv_share(category_pareto)
             if top20_category_share is not None:
-                kpis["olist_top_20pct_category_gmv_share"] = top20_category_share
-                insights.append(f"Pareto: the top 20% of {category_pareto_count} categories account for {top20_category_share:.1%} of category GMV.")
-            if kpis.get("olist_top_3_category_gmv_share") is not None:
-                insights.append(f"The three highest-revenue categories contribute {kpis['olist_top_3_category_gmv_share']:.1%} of eligible category GMV across {category_pareto_count} categories.")
-            if kpis.get("olist_top_10pct_category_gmv_share") is not None:
+                kpis["top_20pct_category_revenue_share"] = top20_category_share
+                insights.append(f"Pareto: the top 20% of {category_pareto_count} categories account for {top20_category_share:.1%} of category revenue.")
+            if kpis.get("top_3_category_revenue_share") is not None:
+                insights.append(f"The three highest-revenue categories contribute {kpis['top_3_category_revenue_share']:.1%} of eligible category revenue across {category_pareto_count} categories.")
+            if kpis.get("top_10pct_category_revenue_share") is not None:
                 top_decile_count = max(1, math.ceil(category_pareto_count * 0.1))
                 top_decile_pct = top_decile_count / category_pareto_count if category_pareto_count else 0
-                insights.append(f"The top {top_decile_count} categories ({top_decile_pct:.1%} of category count) contribute {kpis['olist_top_10pct_category_gmv_share']:.1%} of eligible category GMV.")
+                insights.append(f"The top {top_decile_count} categories ({top_decile_pct:.1%} of category count) contribute {kpis['top_10pct_category_revenue_share']:.1%} of eligible category revenue.")
 
         # Review score vs delivery delay
         if frames.get("review") is not None and not frames["review"].empty:
@@ -1279,10 +1333,10 @@ class OlistPlugin:
             "feature_importance": driver_analysis.get("feature_importance", []),
             "analysis_warnings": driver_analysis.get("warnings", []),
             "joined_dataset": {
-                "file": str(master.name),
-                "row_count": int(kpis.get("olist_eligible_orders") or 0),
-                "grain": "One row per order",
-                "kpi_cards": _domain_kpi_cards(kpis, currency_sym) + ([{"key": "metric_block", "label": "GMV blocked", "display": "Not reported", "note": price_block_reason}] if price_block_reason else []),
+                "file": str(eligible_csv.name),
+                "row_count": int(kpis.get("eligible_orders") or 0),
+                "grain": "One row per eligible order",
+                "kpi_cards": _domain_kpi_cards(kpis, currency_sym) + ([{"key": "metric_block", "label": "Revenue blocked", "display": "Not reported", "note": price_block_reason}] if price_block_reason else []),
             },
         }
 
@@ -1579,58 +1633,79 @@ class OlistPlugin:
 
     def get_executive_kpis(self, kpis: dict[str, Any], currency_sym: str = "") -> list[str]:
         """Return executive KPI callout lines for reports (EXEC_KPI format)."""
+        def _val(primary: str, legacy: str, default: Any = None) -> Any:
+            v = kpis.get(primary)
+            return kpis.get(legacy, default) if v is None else v
+
         lines = []
-        total_gmv = kpis.get("olist_gross_merchandise_value")
-        breakeven_orders = kpis.get("olist_eligible_orders", 0)
-        breakeven_gmv = kpis.get("olist_average_order_value")
-        sla_breach = kpis.get("olist_delivery_sla_breach_rate")
-        repeat_rate = kpis.get("olist_repeat_customer_rate")
-        review_corr = kpis.get("olist_review_score_delivery_delay_correlation")
+        total_gmv = _val("net_merchandise_revenue", "olist_gross_merchandise_value")
+        breakeven_orders = _val("eligible_orders", "olist_eligible_orders", 0)
+        breakeven_gmv = _val("average_order_value", "olist_average_order_value")
+        sla_breach = _val("delivery_sla_breach_rate", "olist_delivery_sla_breach_rate")
+        repeat_rate = _val("repeat_customer_rate", "olist_repeat_customer_rate")
+        review_corr = _val("review_score_delivery_delay_correlation", "olist_review_score_delivery_delay_correlation")
         currency_display = f"{currency_sym} " if currency_sym else ""
 
         if total_gmv is not None:
-            lines.append(f"EXEC_KPI | Total Revenue | {currency_display}{total_gmv:,.2f} | Gross Merchandise Value from Olist orders")
+            lines.append(f"EXEC_KPI | Net Merchandise Revenue | {currency_display}{total_gmv:,.2f} | Eligible item merchandise value (freight separate)")
         if breakeven_orders:
-            lines.append(f"EXEC_KPI | Eligible Orders | {breakeven_orders:,} | Orders counted for GMV calculation")
+            lines.append(f"EXEC_KPI | Eligible Orders | {breakeven_orders:,} | Orders in eligible_analytics_dataset")
         if breakeven_gmv is not None:
             lines.append(f"EXEC_KPI | Avg Order Value | {currency_display}{breakeven_gmv:,.2f} | Revenue per eligible order")
         if sla_breach is not None:
-            lines.append(f"EXEC_KPI | Delivery SLA Breach | {sla_breach:.1%} | Orders delivered late vs estimated")
+            lines.append(f"EXEC_KPI | Delivery SLA Breach | {sla_breach:.2%} | Delivered eligible orders late vs estimated calendar date")
         if repeat_rate is not None:
-            lines.append(f"EXEC_KPI | Repeat Customer Rate | {repeat_rate:.1%} | Customers with 2+ orders")
+            lines.append(f"EXEC_KPI | Repeat Customer Rate | {repeat_rate:.2%} | Eligible customers with 2+ orders")
         if review_corr is not None:
-            lines.append(f"EXEC_KPI | Delay/Satisfaction Correlation | r={review_corr:.3f} | Delivery delay vs review score")
-        for key, label in (
-            ("olist_top_3_category_gmv_share", "Top 3 Category Revenue Share"),
-            ("olist_top_10pct_category_gmv_share", "Top Decile Category Revenue Share"),
-            ("olist_high_freight_item_share", "Item Lines Above 30% Freight Ratio"),
-            ("olist_reviewed_delivery_late_rate", "Late Share of Reviewed Deliveries"),
+            lines.append(f"EXEC_KPI | Delay/Satisfaction Correlation | r={review_corr:.3f} | Delivery delay vs review score (eligible reviewed orders)")
+        for primary, legacy, label, denom in (
+            ("top_3_category_revenue_share", "olist_top_3_category_gmv_share", "Top 3 Category Revenue Share", "eligible category population"),
+            ("top_10pct_category_revenue_share", "olist_top_10pct_category_gmv_share", "Top Decile Category Revenue Share", "eligible category population"),
+            ("high_freight_item_share", "olist_high_freight_item_share", "High Freight Item Share (>30% Freight Ratio)", "eligible item lines (item-level grain)"),
+            ("high_freight_order_share", "olist_high_freight_order_share", "High Freight Order Share (>30% Freight Ratio)", "eligible orders (order-level grain)"),
+            ("reviewed_delivery_late_rate", "olist_reviewed_delivery_late_rate", "Late Share of Reviewed Deliveries", "reviewed eligible orders"),
         ):
-            if kpis.get(key) is not None:
-                denominator = "eligible item lines" if key == "olist_high_freight_item_share" else "eligible category/order population"
-                lines.append(f"EXEC_KPI | {label} | {kpis[key]:.1%} | Computed over {denominator}")
-        if kpis.get("olist_late_delivery_review_score_gap") is not None:
-            lines.append(f"EXEC_KPI | On-time vs late review gap | {kpis['olist_late_delivery_review_score_gap']:+.2f} stars | Descriptive order-level comparison")
+            val = _val(primary, legacy)
+            if val is not None:
+                fmt = f"{val:.2%}" if primary == "reviewed_delivery_late_rate" else f"{val:.1%}"
+                lines.append(f"EXEC_KPI | {label} | {fmt} | Computed over {denom}")
+        gap_val = _val("late_delivery_review_score_gap", "olist_late_delivery_review_score_gap")
+        if gap_val is not None:
+            lines.append(f"EXEC_KPI | On-time vs late review gap | {gap_val:+.2f} stars | Descriptive eligible order-level comparison")
         return lines
 
     def get_executive_takeaways(self, kpis: dict[str, Any], currency_sym: str = "") -> list[str]:
         """Return executive summary takeaway lines."""
+        def _val(primary: str, legacy: str, default: Any = None) -> Any:
+            v = kpis.get(primary)
+            return kpis.get(legacy, default) if v is None else v
+
         takeaways = []
         currency_display = f"{currency_sym} " if currency_sym else ""
-        if kpis.get("olist_gross_merchandise_value") is not None:
-            takeaways.append(f"GMV is {currency_display}{kpis['olist_gross_merchandise_value']:,.0f} across {kpis.get('olist_eligible_orders', 0):,} eligible orders; freight is excluded from GMV.")
-        if kpis.get("olist_delivery_sla_breach_rate") is not None:
-            takeaways.append(f"{kpis['olist_delivery_sla_breach_rate']:.1%} of orders with delivery estimates arrived late.")
-        if kpis.get("olist_repeat_customer_rate") is not None:
-            takeaways.append(f"Repeat purchase rate is {kpis['olist_repeat_customer_rate']:.1%} using customer_unique_id where available.")
-        if kpis.get("olist_top_20pct_category_gmv_share") is not None:
-            takeaways.append(f"The top 20% of categories contribute {kpis['olist_top_20pct_category_gmv_share']:.1%} of category GMV.")
-        if kpis.get("olist_top_3_category_gmv_share") is not None:
-            takeaways.append(f"The three leading categories contribute {kpis['olist_top_3_category_gmv_share']:.1%} of eligible category GMV.")
-        if kpis.get("olist_high_freight_item_share") is not None:
-            takeaways.append(f"{kpis['olist_high_freight_item_share']:.1%} of eligible item lines have freight above 30% of item price.")
-        if kpis.get("olist_late_delivery_review_score_gap") is not None:
-            takeaways.append(f"On-time/early orders average {kpis['olist_late_delivery_review_score_gap']:+.2f} review stars versus late deliveries, among the reviewed orders with both delivery dates.")
+        rev = _val("net_merchandise_revenue", "olist_gross_merchandise_value")
+        elig = _val("eligible_orders", "olist_eligible_orders", 0)
+        sla = _val("delivery_sla_breach_rate", "olist_delivery_sla_breach_rate")
+        rep = _val("repeat_customer_rate", "olist_repeat_customer_rate")
+        top20 = _val("top_20pct_category_revenue_share", "olist_top_20pct_category_gmv_share")
+        top3 = _val("top_3_category_revenue_share", "olist_top_3_category_gmv_share")
+        hf_item = _val("high_freight_item_share", "olist_high_freight_item_share")
+        hf_order = _val("high_freight_order_share", "olist_high_freight_order_share")
+        gap = _val("late_delivery_review_score_gap", "olist_late_delivery_review_score_gap")
+        if rev is not None:
+            takeaways.append(f"Net Merchandise Revenue is {currency_display}{rev:,.0f} across {elig:,} eligible orders; freight is reported separately.")
+        if sla is not None:
+            takeaways.append(f"{sla:.2%} of delivered eligible orders arrived after their estimated calendar date.")
+        if rep is not None:
+            takeaways.append(f"Repeat purchase rate is {rep:.2%} using customer_unique_id where available.")
+        if top20 is not None:
+            takeaways.append(f"The top 20% of categories contribute {top20:.1%} of category revenue.")
+        if top3 is not None:
+            takeaways.append(f"The three leading categories contribute {top3:.1%} of eligible category revenue.")
+        if hf_item is not None:
+            order_clause = f" ({hf_order:.1%} at order-level grain)" if hf_order is not None else ""
+            takeaways.append(f"{hf_item:.1%} of eligible item lines (item-level grain) have freight above 30% of item price{order_clause}.")
+        if gap is not None:
+            takeaways.append(f"On-time/early orders average {gap:+.2f} review stars versus late deliveries, among reviewed eligible orders with both delivery dates.")
         return takeaways
 
     def get_methodology_notes(self) -> list[str]:

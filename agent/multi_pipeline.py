@@ -302,16 +302,38 @@ def write_data_dictionary(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-_OLIST_KPI_LABELS = {
+_DOMAIN_KPI_LABELS = {
+    "total_orders": "Orders (all statuses)",
+    "eligible_orders": "Eligible orders (excluding canceled/unavailable)",
+    "cancelled_order_count": "Cancelled order count",
+    "net_merchandise_revenue": "Net Merchandise Revenue",
+    "average_order_value": "Average order value",
+    "average_delivery_days": "Average purchase-to-delivery days",
+    "delivery_sla_breach_rate": "Delivery SLA breach rate",
+    "unique_customers": "Eligible unique customers",
+    "repeat_customers": "Repeat customers",
+    "repeat_customer_rate": "Repeat customer rate",
+    "high_freight_item_share": "High freight item share (>30% of price, item-level grain)",
+    "high_freight_order_share": "High freight order share (>30% of value, order-level grain)",
+    "top_20pct_category_gmv_share": "Top 20% category GMV share",
+    "historical_clv_proxy_mean": "Mean historical customer value (CLV proxy)",
+    "review_score_delivery_delay_correlation": "Review score / delivery-delay Pearson correlation",
+    "month_1_cohort_retention": "Month 1 cohort retention",
+    "freight_to_price_ratio": "Freight-to-price ratio",
+    "product_revenue": "Product revenue",
+    "shipping_revenue": "Shipping / Freight Revenue",
+    "shipping_fees_manual_adjustments": "Shipping / Freight Revenue",
+    "freight_to_revenue_pct": "Freight-to-Revenue Ratio",
+    # Legacy alias fallback labels (domain-neutral text)
     "olist_total_orders": "Orders (all statuses)",
     "olist_eligible_orders": "Eligible orders (excluding canceled/unavailable)",
-    "olist_gross_merchandise_value": "GMV (item price, freight separate)",
+    "olist_gross_merchandise_value": "Net Merchandise Revenue",
     "olist_average_order_value": "Average order value",
     "olist_average_delivery_days": "Average purchase-to-delivery days",
     "olist_delivery_sla_breach_rate": "Delivery SLA breach rate",
     "olist_unique_customers": "Eligible unique customers",
     "olist_repeat_customers": "Repeat customers",
-    "olist_repeat_customer_rate": "Repeat-customer rate",
+    "olist_repeat_customer_rate": "Repeat customer rate",
     "olist_top_20pct_category_gmv_share": "Top 20% category GMV share",
     "olist_historical_clv_proxy_mean": "Mean historical customer value (CLV proxy)",
     "olist_review_score_delivery_delay_correlation": "Review score / delivery-delay Pearson correlation",
@@ -319,9 +341,8 @@ _OLIST_KPI_LABELS = {
     "olist_freight_to_price_ratio": "Freight-to-price ratio",
     "olist_product_revenue": "Product revenue",
     "olist_shipping_revenue": "Shipping / Freight Revenue",
-    "shipping_fees_manual_adjustments": "Shipping / Freight Revenue",
-    "freight_to_revenue_pct": "Freight-to-Revenue Ratio",
 }
+_OLIST_KPI_LABELS = _DOMAIN_KPI_LABELS
 
 
 def format_kpi_line(
@@ -331,7 +352,7 @@ def format_kpi_line(
     *,
     kpi_labels: dict[str, str] | None = None,
 ) -> str:
-    label = (kpi_labels or {}).get(name) or _OLIST_KPI_LABELS.get(name, name.replace("_", " ").title())
+    label = (kpi_labels or {}).get(name) or _DOMAIN_KPI_LABELS.get(name, name.replace("_", " ").title())
     if value is None:
         rendered = "not available"
     elif (
@@ -339,16 +360,20 @@ def format_kpi_line(
         or name in {"profit_margin_pct", "yoy_growth_pct"}
     ):
         num = float(value)
-        rendered = f"{num:.2%}" if 0 < abs(num) < 0.01 else f"{num:.1%}"
+        rendered = f"{num:.2%}" if 0 < abs(num) < 0.1 else f"{num:.1%}"
     elif name in {
+        "net_merchandise_revenue",
         "olist_gross_merchandise_value",
+        "average_order_value",
         "olist_average_order_value",
+        "historical_clv_proxy_mean",
         "olist_historical_clv_proxy_mean",
+        "product_revenue",
         "olist_product_revenue",
+        "shipping_revenue",
         "olist_shipping_revenue",
         "shipping_fees_manual_adjustments",
         "all_eligible_revenue",
-        "net_merchandise_revenue",
     }:
         rendered = f"{currency_sym} {float(value):,.2f}" if currency_sym else f"{float(value):,.2f}"
     elif "correlation" in name:
@@ -1014,38 +1039,39 @@ def analyze_joined_business_metrics(
 
 
 def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
-    """Use the domain plugin's joined_dataset output, with fallback for backward compat."""
+    """Use the domain plugin's joined_dataset output, with domain-neutral fallback."""
     if "joined_dataset" in domain_analysis:
         return domain_analysis["joined_dataset"]
-    # Fallback for legacy olist_analysis format
     kpis = domain_analysis.get("kpis", {})
     specs = [
-        ("olist_eligible_orders", "Eligible orders", "count", "Distinct orders excluding canceled/unavailable status"),
-        ("olist_gross_merchandise_value", "Gross merchandise value", "brl", "Eligible item price; freight is reported separately"),
-        ("olist_average_order_value", "Average order value", "brl", "GMV divided by orders with item value"),
-        ("olist_average_delivery_days", "Average delivery time", "days", "Purchase to customer delivery"),
-        ("olist_delivery_sla_breach_rate", "Delivery SLA breach rate", "percent", "Delivered after the estimated date"),
-        ("olist_unique_customers", "Unique customers", "count", "Eligible customer identities in the final joined data"),
-        ("olist_repeat_customer_rate", "Repeat customer rate", "percent", "Eligible customers with at least two orders"),
+        (("eligible_orders", "olist_eligible_orders"), "Eligible orders", "count", "Distinct orders excluding canceled/unavailable status"),
+        (("net_merchandise_revenue", "olist_gross_merchandise_value"), "Net merchandise revenue", "amount", "Eligible item price; freight is reported separately"),
+        (("average_order_value", "olist_average_order_value"), "Average order value", "amount", "Net merchandise revenue divided by eligible positive-value orders"),
+        (("average_delivery_days", "olist_average_delivery_days"), "Average delivery time", "days", "Purchase to customer delivery"),
+        (("delivery_sla_breach_rate", "olist_delivery_sla_breach_rate"), "Delivery SLA breach rate", "percent", "Delivered after the estimated calendar date"),
+        (("unique_customers", "olist_unique_customers"), "Unique customers", "count", "Eligible customer identities in the final joined data"),
+        (("repeat_customer_rate", "olist_repeat_customer_rate"), "Repeat customer rate", "percent", "Eligible customers with at least two orders"),
     ]
     cards = []
-    for key, label, kind, note in specs:
-        value = kpis.get(key)
-        if value is None:
+    for keys, label, kind, note in specs:
+        key = next((k for k in keys if kpis.get(k) is not None), None)
+        if key is None:
             continue
-        if kind == "brl":
+        value = kpis[key]
+        if kind == "amount":
             display = f"{float(value):,.2f}"
         elif kind == "percent":
-            display = f"{float(value):.1%}"
+            display = f"{float(value):.2%}"
         elif kind == "days":
             display = f"{float(value):,.1f} days"
         else:
             display = _display_number(value, 0)
-        cards.append({"key": key, "label": label, "display": display, "note": note})
+        cards.append({"key": keys[0], "label": label, "display": display, "note": note})
+    eligible_val = kpis.get("eligible_orders", kpis.get("olist_eligible_orders")) or 0
     return {
-        "file": str(domain_analysis.get("master_file") or "final_analytics_dataset.csv"),
-        "row_count": int(kpis.get("olist_eligible_orders") or 0),
-        "grain": "One row per order",
+        "file": str(domain_analysis.get("master_file") or "eligible_analytics_dataset.csv"),
+        "row_count": int(eligible_val),
+        "grain": "One row per eligible order",
         "kpi_cards": cards,
     }
 
@@ -1906,20 +1932,17 @@ def derive_revenue_column(
     return_metadata: bool = False,
     precomputed_profile: Any = None,
 ) -> tuple[str | None, str | None] | tuple[str | None, str | None, dict[str, Any]]:
-    """Propose revenue only when semantic evidence supports a line-item formula.
+    """Propose a primary revenue/currency metric formula from semantic evidence.
 
-    Name matches alone are insufficient: both operands must have verified numeric
-    coverage and compatible count/currency units. A bare ``price`` is accepted as
-    per-unit price only for a profiled retail/transaction context; all detected
-    modifiers are explicitly carried as unadjusted-formula caveats.
+    1) When paired quantity (`count`) and unit price (`currency`) columns exist, derive `Quantity * Price`.
+    2) Otherwise, propose a standalone verified currency/numeric primary KPI (`revenue`, `amount`, `price`,
+       `mrr`, `arr`, `cost`, `balance`, `payment_value`) directly without requiring a paired quantity column.
     """
-    blocked: dict[str, Any] = {"status": "not_proposed", "reason": "No supported derived revenue formula was identified."}
+    blocked: dict[str, Any] = {"status": "not_proposed", "reason": "No supported primary revenue/monetary metric was identified."}
     def result(expression: str | None, name: str | None, metadata: dict[str, Any]):
         return (expression, name, metadata) if return_metadata else (expression, name)
 
     names = [str(col["name"]) for col in columns]
-    if any(_column_matches(name, _REVENUE_COLUMN_TOKENS) for name in names):
-        return result(None, None, {**blocked, "reason": "An explicit revenue/amount field is present; derivation is unnecessary."})
     if not table:
         return result(None, None, {**blocked, "reason": "Semantic profiling requires a source table."})
 
@@ -1929,6 +1952,71 @@ def derive_revenue_column(
         sample = con.execute(f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(table)} LIMIT 5000").fetchdf()
         profile = profile_dataset(sample, source_name=table)
     column_profile_by_name = {column.name: column for column in profile.columns}
+
+    def _propose_standalone() -> tuple[str | None, str | None, dict[str, Any]] | None:
+        standalone_priority = (
+            "revenue", "gmv", "netsales", "totalsales", "grosssales", "salesamount",
+            "linetotal", "totalamount", "salesvalue", "sales", "mrr", "arr",
+            "paymentvalue", "amount", "price", "unitprice", "itemprice", "cost", "balance",
+        )
+        excluded_tokens = ("freight", "shipping", "tax", "discount", "weight", "length", "height", "width", "score")
+        best_name: str | None = None
+        best_rank = len(standalone_priority) + 10
+        for cname in names:
+            cp = column_profile_by_name.get(cname)
+            if cp is None or cp.role != "metric":
+                continue
+            norm = _column_tokens(cname)
+            if any(ex in norm for ex in excluded_tokens):
+                continue
+            rank = next((idx for idx, tok in enumerate(standalone_priority) if tok in norm), None)
+            if rank is None and str(cp.unit or "").startswith("currency"):
+                rank = len(standalone_priority)
+            if rank is not None and rank < best_rank:
+                best_rank = rank
+                best_name = cname
+        if best_name is None and profile.primary_metric and profile.primary_metric in column_profile_by_name:
+            cp = column_profile_by_name[profile.primary_metric]
+            if cp.role == "metric" and str(cp.unit or "").startswith("currency"):
+                best_name = cp.name
+        if not best_name:
+            return None
+        cp = column_profile_by_name[best_name]
+        parse_rate = float(cp.numeric_parse_rate or 0.0)
+        if parse_rate < 0.95:
+            return result(None, None, {
+                **blocked, "status": "blocked", "standalone": True, "metric_name": best_name,
+                "formula": best_name, "exact_expression": f"SUM({best_name})",
+                "source_columns": [best_name], "source_units": {best_name: cp.unit},
+                "numeric_parse_rates": {best_name: parse_rate},
+                "reason": "Standalone metric column did not meet the 95% numeric parse threshold.",
+                "units_compatible": True, "hard_block": True,
+            })
+        unit_label = str(cp.unit or "currency")
+        _metric_meta = next((m for m in getattr(profile, "metrics", []) or [] if getattr(m, "column", None) == best_name), None)
+        _pref_agg = str(getattr(_metric_meta, "aggregation", "") or ("mean" if _column_tokens(best_name) == "balance" else "sum")).casefold()
+        _sql_fn = "AVG" if _pref_agg in {"mean", "avg", "average"} else "SUM"
+        return result(None, best_name, {
+            "status": "proposed", "standalone": True, "metric_name": best_name,
+            "unit": unit_label, "formula": best_name, "exact_expression": f"{_sql_fn}({best_name})",
+            "aggregation": _pref_agg,
+            "source_columns": [best_name], "source_units": {best_name: cp.unit},
+            "result_unit": unit_label, "units_compatible": True,
+            "numeric_parse_rates": {best_name: parse_rate},
+            "assumptions": [
+                f"Standalone currency/numeric column '{best_name}' is proposed directly as a primary KPI without requiring a paired quantity column.",
+                "Eligible row filtering and non-merchandise exclusions are applied at downstream aggregation.",
+            ],
+            "modifier_columns_detected": [], "modifier_caveats": [],
+            "domain_profile": profile.domain,
+        })
+
+    if any(_column_matches(name, _REVENUE_COLUMN_TOKENS) for name in names):
+        standalone_res = _propose_standalone()
+        if standalone_res is not None:
+            return standalone_res
+        return result(None, None, {**blocked, "reason": "An explicit revenue/amount field is present; derivation is unnecessary."})
+
     quantity_candidates = [
         name for name in names
         if _column_matches(name, _QUANTITY_COLUMN_TOKENS)
@@ -1941,14 +2029,18 @@ def derive_revenue_column(
         and name in column_profile_by_name
         and column_profile_by_name[name].role == "metric"
     ]
-    if not explicit_price_candidates and profile.domain == "retail":
+    if not explicit_price_candidates:
         explicit_price_candidates = [
             name for name in names
-            if _column_tokens(name) == "price"
+            if _column_tokens(name) in {"price", "amount", "mrr", "arr", "cost", "balance"}
             and name in column_profile_by_name
             and column_profile_by_name[name].role == "metric"
         ]
     if len(quantity_candidates) != 1 or len(explicit_price_candidates) != 1:
+        if len(quantity_candidates) == 0:
+            standalone_res = _propose_standalone()
+            if standalone_res is not None:
+                return standalone_res
         return result(None, None, {**blocked, "reason": "A unique quantity measure and a unique unit-price measure with count/currency units were not established.", "quantity_candidates": quantity_candidates, "price_candidates": explicit_price_candidates, "domain": profile.domain})
 
     quantity, price = quantity_candidates[0], explicit_price_candidates[0]
@@ -5151,7 +5243,11 @@ def run_pipeline(
             ).fetchdf()
             semantic_profile = profile_dataset(semantic_frame, source_name=name)
             metric_definition = quality[name].get("metric_definition", {})
-            metric_name = "revenue" if metric_definition.get("status") in {"proposed", "blocked"} else semantic_profile.primary_metric
+            metric_name = (
+                str(metric_definition.get("metric_name") or "revenue")
+                if metric_definition.get("status") in {"proposed", "blocked"}
+                else semantic_profile.primary_metric
+            )
             metric_profile = next((column for column in semantic_profile.columns if column.name == metric_name), None)
             semantic_document = semantic_profile.to_dict()
             if metric_name and metric_name in {column["name"] for column in quality[name]["columns"]}:
@@ -5200,13 +5296,17 @@ def run_pipeline(
                     "duplicate_records": ExclusionImpact(int(quality[name].get("duplicate_rows_removed", 0)), reason="Explicit-key duplicates or exact cross-sheet overlap rows removed during cleaning."),
                     "eligibility_quarantine": ExclusionImpact(int(quarantine_result["rows"]), reason="Cancelled, adjustment, or configured invalid rows isolated from metric scope."),
                 }
-                formula_derived = metric_definition.get("status") == "proposed"
-                parse_rate = min(metric_definition.get("numeric_parse_rates", {}).values(), default=1.0) if formula_derived else (metric_profile.numeric_parse_rate or 0.0)
+                formula_derived = bool(metric_definition.get("status") == "proposed" and not metric_definition.get("standalone"))
+                parse_rate = (
+                    min(metric_definition.get("numeric_parse_rates", {}).values(), default=1.0)
+                    if metric_definition.get("status") == "proposed"
+                    else (metric_profile.numeric_parse_rate or 0.0)
+                )
                 metric_verification = verify_metric(MetricEvidence(
                     metric_name=str(metric_name), value=metric_total,
-                    unit=metric_definition.get("result_unit") if formula_derived else (metric_profile.unit if metric_profile else None),
-                    expected_unit="currency" if formula_derived else (metric_profile.unit if metric_profile else None),
-                    units_compatible=metric_definition.get("units_compatible") if formula_derived else True,
+                    unit=metric_definition.get("result_unit") if metric_definition.get("status") == "proposed" else (metric_profile.unit if metric_profile else None),
+                    expected_unit=(metric_definition.get("result_unit") or "currency") if metric_definition.get("status") == "proposed" else (metric_profile.unit if metric_profile else None),
+                    units_compatible=metric_definition.get("units_compatible") if metric_definition.get("status") == "proposed" else True,
                     formula=metric_definition.get("exact_expression") if formula_derived else None,
                     formula_is_derived=formula_derived,
                     formula_valid=True if formula_derived else None,
@@ -5499,7 +5599,8 @@ def run_pipeline(
                     metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
                 )
                 if domain_analysis.get("detected") and domain_plugin.domain_id == "olist":
-                    analysis_table = "_olist_order_analytics"
+                    _tbls = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+                    analysis_table = "_olist_eligible_analytics" if "_olist_eligible_analytics" in _tbls else "_olist_order_analytics"
         else:
             fact_name = select_fact_table(quality, profiles)
             shared_join_cache: dict[str, Any] = {"col": {}, "overlap": {}}
@@ -5786,13 +5887,10 @@ def run_pipeline(
                     metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
                 )
                 if domain_analysis.get("detected"):
-                    # Domain plugin created its own analysis table (e.g., _olist_order_analytics)
-                    # We need to find which table it created
-                    # For now, check if the domain plugin uses a known table name
                     if domain_plugin.domain_id == "olist":
-                        analysis_table = "_olist_order_analytics"
+                        _tbls = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+                        analysis_table = "_olist_eligible_analytics" if "_olist_eligible_analytics" in _tbls else "_olist_order_analytics"
                     else:
-                        # Generic fallback: use the master SQL
                         con.execute(f"CREATE OR REPLACE TEMP VIEW {qi(analysis_table)} AS {master_sql}")
                 else:
                     con.execute(f"CREATE OR REPLACE TEMP VIEW {qi(analysis_table)} AS {master_sql}")
@@ -5920,13 +6018,14 @@ def run_pipeline(
                 legacy_master_csv.unlink()
             except OSError:
                 pass
+        _gov_master_csv = "eligible_analytics_dataset.csv" if (run_dir / "eligible_analytics_dataset.csv").is_file() else "final_analytics_dataset.csv"
         _governance_res: dict[str, Any] = {}
         try:
             _governance_res = apply_governance_outputs(
                 run_dir,
                 run_id=run_name,
                 input_files=files,
-                master_csv="final_analytics_dataset.csv",
+                master_csv=_gov_master_csv,
                 raw_checksums=raw_checksums,
             ) or {}
         except Exception as exc:
@@ -6173,7 +6272,9 @@ def run_pipeline(
             analysis_table=analysis_table,
         )
         if domain_plugin and domain_plugin.domain_id == "olist" and domain_analysis.get("detected"):
-            olist_reconciliation = _olist_grain_reconciliation(con, clean_tables, profiles, analysis_table)
+            _tbls_rec = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+            _audit_mart = "_olist_order_analytics" if "_olist_order_analytics" in _tbls_rec else analysis_table
+            olist_reconciliation = _olist_grain_reconciliation(con, clean_tables, profiles, _audit_mart)
             dataset_reconciliation.setdefault("row_counts", {}).update(olist_reconciliation.get("row_counts") or {})
             dataset_reconciliation.setdefault("metric_totals", {}).update(olist_reconciliation.get("metric_totals") or {})
             dataset_reconciliation.setdefault("entity_coverage", {}).update(olist_reconciliation.get("entity_coverage") or {})
@@ -6933,6 +7034,7 @@ def run_pipeline(
             _gc.collect()
             _materialize_master_analytics_csv(run_dir)
             from .analyst_package import build_analyst_package
+            _pkg_csv = "eligible_analytics_dataset.csv" if (run_dir / "eligible_analytics_dataset.csv").is_file() else "final_analytics_dataset.csv"
             analyst_package_status = build_analyst_package(
                 run_dir,
                 run_id=run_name,
@@ -6940,7 +7042,7 @@ def run_pipeline(
                 quality=quality,
                 profiles=profiles,
                 fact_table=fact_name,
-                analysis_csv="final_analytics_dataset.csv",
+                analysis_csv=_pkg_csv,
                 applied_relationships=applied_relationships or model_relationships,
                 outlier_summary=outlier_summary,
                 date_validation=date_validation,
@@ -6957,7 +7059,7 @@ def run_pipeline(
                     "metric_agg": semantic_contract.get("metric_agg"),
                     "order_date": semantic_contract.get("date_col"),
                 },
-                extra_insights=[*business_analysis.get("findings", []), *domain_analysis.get("insights", [])],
+                extra_insights=[str(x).strip() for x in [*business_analysis.get("findings", []), *domain_analysis.get("insights", [])] if str(x or "").strip()],
                 strategic_insights=business_analysis.get("strategic_insights", []),
                 cohort_rfm=cohort_rfm_payload if 'cohort_rfm_payload' in locals() else {},
                 on_core_ready=on_core_ready,
@@ -7206,49 +7308,49 @@ def run_pipeline(
                 )
 
         if domain_analysis.get("detected"):
-            mart_table_name = "final_analytics_dataset"
-            mart_ref = "'final_analytics_dataset'"
-            mart_columns = {column["name"] for column in columns_for(con, "_olist_order_analytics")}
+            mart_table_name = "eligible_analytics_dataset"
+            mart_ref = "'eligible_analytics_dataset'"
+            mart_columns = {column["name"] for column in columns_for(con, analysis_table)}
             if {"order_id", "gmv"}.issubset(mart_columns):
                 add_dax_measure(
-                    "Olist Total GMV",
-                    "Sums order-level GMV from the prepared Olist data mart; item price excludes freight.",
-                    f"Olist Total GMV = SUM({mart_ref}[gmv])",
+                    "Net Merchandise Revenue",
+                    "Sums order-level GMV from the eligible order-grain mart; item price excludes freight.",
+                    f"Net Merchandise Revenue = SUM({mart_ref}[gmv])",
                     ["SUM aggregates the materialized order-level gmv column.", "Report filters propagate through the current table context."],
                 )
             if "order_id" in mart_columns:
                 add_dax_measure(
-                    "Olist Orders",
-                    "Counts distinct orders in the order-grain Olist mart.",
-                    f"Olist Orders = DISTINCTCOUNT({mart_ref}[order_id])",
+                    "Orders",
+                    "Counts distinct orders in the order-grain eligible mart.",
+                    f"Orders = DISTINCTCOUNT({mart_ref}[order_id])",
                     ["DISTINCTCOUNT protects the measure if the imported table later contains repeated order IDs."],
                 )
                 if {"order_status", "gmv"}.issubset(mart_columns):
                     add_dax_measure(
-                        "Olist Eligible Orders",
-                        "Counts orders after excluding canceled and unavailable statuses.",
-                        f"Olist Eligible Orders = CALCULATE([Olist Orders], {mart_ref}[order_status] <> \"canceled\" && {mart_ref}[order_status] <> \"cancelled\" && {mart_ref}[order_status] <> \"unavailable\")",
+                        "Eligible Orders",
+                        "Counts orders excluding canceled and unavailable statuses.",
+                        f"Eligible Orders = CALCULATE([Orders], {mart_ref}[order_status] <> \"canceled\" && {mart_ref}[order_status] <> \"cancelled\" && {mart_ref}[order_status] <> \"unavailable\")",
                         ["CALCULATE applies the status exclusion filter to the existing report context.", "The base measure counts distinct order IDs."],
                     )
                 if "gmv" in mart_columns and {"order_status", "order_id"}.issubset(mart_columns):
                     add_dax_measure(
-                        "Olist Average Order Value",
-                        "Divides eligible order GMV by eligible distinct orders.",
-                        "Olist Average Order Value = DIVIDE([Olist Total GMV], [Olist Eligible Orders])",
-                        ["The numerator is the direct SUM-based GMV measure.", "DIVIDE returns blank when the eligible-order denominator is zero."],
+                        "Average Order Value",
+                        "Divides eligible order merchandise revenue by eligible distinct orders.",
+                        "Average Order Value = DIVIDE([Net Merchandise Revenue], [Eligible Orders])",
+                        ["The numerator is the direct SUM-based revenue measure.", "DIVIDE returns blank when the eligible-order denominator is zero."],
                     )
             if "sla_breach" in mart_columns:
                 add_dax_measure(
-                    "Olist Delivery SLA Breach Rate",
+                    "Delivery SLA Breach Rate",
                     "Average of the order-level 0/1 breach flag; blank when delivery dates are unavailable.",
-                    f"Olist Delivery SLA Breach Rate = AVERAGE({mart_ref}[sla_breach])",
-                    ["AVERAGE ignores blank SLA flags.", "The result is the fraction of observed orders delivered after estimate."],
+                    f"Delivery SLA Breach Rate = AVERAGE({mart_ref}[sla_breach])",
+                    ["AVERAGE ignores blank SLA flags.", "The result is the fraction of observed orders delivered after the promised date."],
                 )
             if "delivery_delay_days" in mart_columns:
                 add_dax_measure(
-                    "Olist Average Delivery Delay Days",
+                    "Average Delivery Delay Days",
                     "Averages delivery delay in days; negative means early, positive means late.",
-                    f"Olist Average Delivery Delay Days = AVERAGE({mart_ref}[delivery_delay_days])",
+                    f"Average Delivery Delay Days = AVERAGE({mart_ref}[delivery_delay_days])",
                     ["AVERAGE ignores blank delay values where delivery dates are unavailable."],
                 )
 
@@ -7610,6 +7712,13 @@ def run_pipeline(
                 registry_lines.append(
                     f"Month-1 cohort retention (size-weighted, complete non-sparse cohorts): {float(cohort_reg['month_1']):.2%}."
                 )
+            ht_reg = metrics_registry.get("hypothesis_tests") or {}
+            if ht_reg.get("total_tests"):
+                registry_lines.append(
+                    f"Hypothesis tests run: {int(ht_reg['total_tests'])} statistical test(s) verified across the package "
+                    f"({int(ht_reg.get('package_tests') or 0)} FDR-adjusted package test(s), "
+                    f"{int(ht_reg.get('domain_tests') or 0)} domain association test(s))."
+                )
             canonical_orders = metrics_registry.get("canonical_orders") or {}
             canonical_customers = metrics_registry.get("canonical_customers") or {}
             if canonical.get("value") is not None:
@@ -7715,6 +7824,9 @@ def run_pipeline(
                     analyst_package_status.pop("delivery_blocked", None)
                     analyst_package_status["completion"] = "completed"
             except Exception as exc:
+                from .analyst_package.qa_gate import QAAuditError
+                if isinstance(exc, QAAuditError):
+                    raise
                 qa_result = {
                     "overall": "ERROR",
                     "checks": {"reconciliation": {"status": "ERROR", "details": [f"Deferred QA failed: {type(exc).__name__}: {exc}"]}},

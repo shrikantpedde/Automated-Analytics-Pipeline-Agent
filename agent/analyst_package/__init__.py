@@ -1354,7 +1354,7 @@ def build_analyst_package(
             audit_context["semantic_profile"] = semantic_profile
             audit_context["metric_name"] = analysis.fields.metric
         definition = audit_context.get("metric_definition") or {}
-        if definition.get("exact_expression") and definition.get("metric_name") == analysis.fields.metric:
+        if definition.get("exact_expression") and definition.get("metric_name") == analysis.fields.metric and not definition.get("standalone"):
             for kpi in analysis.kpis:
                 if kpi.get("key") in {"metric_total", "total_gmv"}:
                     kpi["formula"] = definition["exact_expression"]
@@ -1411,6 +1411,11 @@ def build_analyst_package(
         status.update(status="skipped", run_id=run_id, warnings=["Analysis table is empty."])
         return ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
 
+    _sum_doc = _read_json(run_dir / "analysis_summary.json")
+    if isinstance(_sum_doc, dict) and isinstance(_sum_doc.get("domain_analysis"), dict):
+        audit_context["domain_analysis"] = _sum_doc["domain_analysis"]
+    elif isinstance(core_result, dict) and isinstance(core_result.get("domain_analysis"), dict):
+        audit_context["domain_analysis"] = core_result["domain_analysis"]
     ctx = PackageContext(
         run_dir=run_dir, run_id=run_id,
         generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1481,12 +1486,31 @@ def build_analyst_package(
         _insights_future = _insights_pool.submit(_compute_strategic)
 
     if extra_insights:
-        ctx.extra_insights = [{"id": f"PIP-{i:02d}", "category": "Pipeline", "title": _clean_insight_title(str(t)), "finding": _public_business_text(str(t)), "so_what": "Supporting finding from the domain pipeline; review alongside the analyst insights above and reconcile any figure that differs.",
-                               "evidence": "business_report", "priority": 40, "confidence": "Medium"} for i, t in enumerate(extra_insights[:8], 1)]
+        _clean_extras = [
+            (_clean_insight_title(str(t)), _public_business_text(str(t)))
+            for t in extra_insights
+        ]
+        _valid_extras = [(ttl, fnd) for ttl, fnd in _clean_extras if ttl.strip() and fnd.strip()]
+        ctx.extra_insights = [
+            {
+                "id": f"PIP-{i:02d}",
+                "category": "Pipeline",
+                "title": ttl,
+                "finding": fnd,
+                "so_what": "Supporting finding from the domain pipeline; review alongside the analyst insights above and reconcile any figure that differs.",
+                "evidence": "business_report",
+                "priority": 40,
+                "confidence": "Medium",
+            }
+            for i, (ttl, fnd) in enumerate(_valid_extras[:8], 1)
+        ]
 
     ctx.audit = _public_business_value(ctx.audit)
     ctx.insights[:] = _public_business_value(ctx.insights)
-    ctx.extra_insights = _public_business_value(ctx.extra_insights)
+    ctx.extra_insights = [
+        row for row in _public_business_value(ctx.extra_insights)
+        if isinstance(row, dict) and str(row.get("title") or "").strip() and str(row.get("finding") or "").strip()
+    ]
     ctx.recommendations[:] = _public_business_value(ctx.recommendations)
 
     # Charts, grouped tables, and independent CSV exports use the same immutable
@@ -1841,6 +1865,11 @@ def build_analyst_package(
     frame = pd.DataFrame()
     gc.collect()
     if not defer_qa:
+        if qa_result is None and (run_dir / "qa_audit_report.json").is_file():
+            try:
+                qa_result = json.loads((run_dir / "qa_audit_report.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                qa_result = None
         if qa_result:
             status["files"].append("qa_audit_report.json")
             if qa_result.get("overall") == "FAIL":

@@ -375,17 +375,18 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
     a, f = ctx.analysis, ctx.analysis.fields
     ml = label(f.metric) if f.metric else "records"
     from .metrics_registry import metrics_registry_for
-    period_registry = metrics_registry_for(ctx).get("periods") or {}
+    registry = metrics_registry_for(ctx)
+    period_registry = registry.get("periods") or {}
     out = [
         f"Scope: analysis runs on the cleaned analysis table ({a.n_rows:,} rows, {a.n_cols} columns). Source files are never modified; every cleaning step is in cleaning_log.csv.",
         (f"Primary measure: '{f.metric}' ({'summed' if f.metric_agg == 'sum' else 'averaged'}), selected from the semantic profile and metric verification metadata."
-         if f.metric else "No verified primary measure is available; metric-dependent outputs are suppressed and record counts remain available."),
+         if f.metric else "No primary measure column was identified; metric-dependent outputs are omitted and record counts remain active."),
         f"Time axis: '{f.date}' (parsed to calendar dates)." if f.date else "No reliable date column was found, so trend, seasonality and cohort analyses were skipped.",
         "Partial and sparse boundary periods (including inactive or ultra-low-volume ramp-up months) are shown but excluded from growth, trend, seasonality and anomaly maths.",
         "Trend: ordinary least-squares line over complete periods; significance at p<0.05. Anomalies: robust z-score (MAD) of the residual from a centred 5-period rolling median, |z|>3.5 AND at least 50% away from that median; a month that is also unusually high/low in the other years is treated as seasonal, not anomalous. Seasonality: classical decomposition (ratio to a centred 12-month moving average), needs >=24 complete months.",
         "Segment tests use Kruskal-Wallis (rank based, robust to skew) with epsilon-squared effect size. With very large samples tiny differences are 'significant' - the effect size is the practical measure.",
         "Correlations are descriptive. They do not establish causation, and |r|>0.98 normally means one column is derived from the other.",
-        "Outliers are flagged using 1.5xIQR and retained in every total. They are not removed or capped.",
+        "Outliers are flagged using upper-tail P99.5 / log-space MAD for non-negative right-skewed columns (zero lower-bound false positives) and 1.5xIQR otherwise, and retained in every total.",
         "Missing values remain NULL in the canonical analysis table. Aggregates use the observed non-null population; no mean, median, or mode values are written into primary data.",
         "Sign-error correction applies only to physical measures that cannot be negative (weight, length, height, width, depth, age, distance, area, volume, duration, stock quantity) and only when negatives are rare (<=2%). Sales quantities, prices and amounts are never sign-flipped: negative sales quantities are treated as returns/cancellations and matched to the original sale.",
         "Currency: " + unit_statement(ctx.currency),
@@ -415,7 +416,20 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
         "Recommended refresh cadence: On source refresh.",
         f"Run timestamp: {ctx.generated_at}.",
     ])
-    out.extend(a.notes)
+    ht_registry = registry.get("hypothesis_tests") or {}
+    total_ht = int(ht_registry.get("total_tests") or 0)
+    pkg_ht = int(ht_registry.get("package_tests") or 0)
+    dom_ht = int(ht_registry.get("domain_tests") or 0)
+    filtered_notes = [
+        n for n in (a.notes or [])
+        if not (total_ht > 0 and str(n).startswith("Hypothesis tests run:"))
+    ]
+    out.extend(filtered_notes)
+    if total_ht > 0:
+        out.append(
+            f"Hypothesis tests run: {total_ht} statistical test(s) verified across the package "
+            f"({pkg_ht} FDR-adjusted package test(s), {dom_ht} domain association test(s))."
+        )
     out.extend(ctx.audit_lines())
     return out
 
@@ -542,7 +556,7 @@ def _q(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def analysis_sql(ctx: PackageContext, csv_name: str = "final_analytics_dataset.csv") -> str:
+def analysis_sql(ctx: PackageContext, csv_name: str = "eligible_analytics_dataset.csv") -> str:
     a, f = ctx.analysis, ctx.analysis.fields
     # Scan the complete header/domain before fixing column types. A short prefix can
     # make numeric-looking identifiers fail later when an alphanumeric ID appears.

@@ -477,3 +477,40 @@ def compute_weighted_cohort_retention(
         "min_cohort_size_applied": size_floor,
     }
 
+
+def is_midnight_truncated_timestamp(
+    con: Any,
+    table_sql: str,
+    column_sql: str,
+    *,
+    threshold: float = 0.95,
+) -> bool:
+    """Return True when >95% of non-null timestamps in column_sql fall at 00:00:00."""
+    try:
+        ts_expr = f"TRY_CAST({column_sql} AS TIMESTAMP)"
+        row = con.execute(
+            f"SELECT COUNT(*), COUNT(*) FILTER ("
+            f"WHERE EXTRACT(HOUR FROM {ts_expr}) = 0 "
+            f"AND EXTRACT(MINUTE FROM {ts_expr}) = 0 "
+            f"AND EXTRACT(SECOND FROM {ts_expr}) = 0"
+            f") FROM {table_sql} WHERE {ts_expr} IS NOT NULL"
+        ).fetchone()
+    except Exception:
+        return False
+    total = int((row[0] if row else 0) or 0)
+    midnight = int((row[1] if row else 0) or 0)
+    return bool(total > 0 and (midnight / total) > threshold)
+
+
+def sql_deadline_breach_expr(
+    delivered_expr: str,
+    estimated_expr: str,
+    *,
+    midnight_truncated: bool = False,
+) -> str:
+    """Compare actual vs estimated timestamps at calendar-date granularity if midnight-truncated."""
+    if midnight_truncated:
+        return f"CAST({delivered_expr} AS DATE) > CAST({estimated_expr} AS DATE)"
+    return f"{delivered_expr} > {estimated_expr}"
+
+

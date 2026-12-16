@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
+
 from .context import PackageContext
 from .engine import entity_label, fmt_num, fmt_p, label
 from .presentation_format import source_currency_text
@@ -369,9 +371,11 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
             continue
         val_m = drv.get("validation") or {}
         low_signal = bool(drv.get("suppressed")) or (
-            val_m.get("r2") is not None and float(val_m["r2"]) <= 0.05
+            str(drv.get("model_quality_tag") or "").lower() == "low_explanatory_power"
         ) or (
-            val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) <= 0.55
+            val_m.get("r2") is not None and float(val_m["r2"]) < 0.15
+        ) or (
+            val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) < 0.60
         )
         if low_signal and drv.get("reason"):
             story.append(Paragraph(f"{esc(drv_title)}: {esc(label(str(drv.get('metric') or '')))}", H2))
@@ -547,9 +551,11 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             continue
         val_m = drv.get("validation") or {}
         low_signal = bool(drv.get("suppressed")) or (
-            val_m.get("r2") is not None and float(val_m["r2"]) <= 0.05
+            str(drv.get("model_quality_tag") or "").lower() == "low_explanatory_power"
         ) or (
-            val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) <= 0.55
+            val_m.get("r2") is not None and float(val_m["r2"]) < 0.15
+        ) or (
+            val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) < 0.60
         )
         if low_signal and drv.get("reason"):
             lines.append(f"### {heading}: {label(str(drv.get('metric') or ''))}")
@@ -665,13 +671,68 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             active = item.get("active_customers") or {}
             retained = item.get("retention_pct") or {}
             _m1_active, _m1_pct = active.get("M1"), retained.get("M1")
-            _m1_pct_text = f"{float(_m1_pct):.1f}%" if isinstance(_m1_pct, (int, float)) and _m1_pct == _m1_pct else "N/A"
-            docx_lines.append(f"TABLE | {item.get('cohort_month', '')} | {item.get('cohort_size', '')} | {_m1_active if _m1_active is not None else 'N/A'} | {_m1_pct_text}")
+            _m1_pct_text = f"{float(_m1_pct):.2f}%" if isinstance(_m1_pct, (int, float)) and _m1_pct == _m1_pct else "—"
+            docx_lines.append(f"TABLE | {item.get('cohort_month', '')} | {item.get('cohort_size', '')} | {_m1_active if _m1_active is not None else '—'} | {_m1_pct_text}")
+    else:
+        _cohort_csv = Path(ctx.run_dir) / "cohort_retention.csv"
+        if _cohort_csv.is_file():
+            try:
+                _cdf = pd.read_csv(_cohort_csv, encoding="utf-8-sig")
+                _m_cols = [c for c in _cdf.columns if re.fullmatch(r"(?:month_|m)\d+", str(c), re.I)]
+                if not _cdf.empty and "cohort_month" in _cdf.columns and _m_cols:
+                    _num_vals = pd.concat([pd.to_numeric(_cdf[c], errors="coerce") for c in _m_cols], ignore_index=True).dropna()
+                    _scale = 100.0 if (not _num_vals.empty and float(_num_vals.max()) <= 1.05) else 1.0
+                    docx_lines.extend(["", "## Cohort Retention", "TABLE_HEADER | Cohort | M1 retention | M2 retention | M3 retention"])
+                    for _, _crow in _cdf.iterrows():
+                        def _fmt_c(col_name: str) -> str:
+                            val = pd.to_numeric(_crow.get(col_name), errors="coerce")
+                            return f"{float(val) * _scale:.2f}%" if pd.notna(val) else "—"
+                        docx_lines.append(
+                            f"TABLE | {_crow.get('cohort_month', '')} | {_fmt_c('month_1')} | {_fmt_c('month_2')} | {_fmt_c('month_3')}"
+                        )
+            except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+                pass
     products = getattr(ctx, "product_revenue", None)
+    if products is None or products.empty:
+        _pr_csv = Path(ctx.run_dir) / "product_revenue.csv"
+        if _pr_csv.is_file():
+            try:
+                _cand = pd.read_csv(_pr_csv, encoding="utf-8-sig")
+                if {"product_id", "total_revenue"}.issubset(_cand.columns):
+                    _desc_col = "product_category_name_english" if "product_category_name_english" in _cand.columns else "product_id"
+                    products = pd.DataFrame({
+                        "StockCode": _cand["product_id"].astype("string"),
+                        "Description": _cand[_desc_col].astype("string"),
+                        "Total Revenue": pd.to_numeric(_cand["total_revenue"], errors="coerce"),
+                        "Cumulative Pareto %": pd.to_numeric(_cand.get("cumulative_pareto_pct"), errors="coerce"),
+                    }).dropna(subset=["Total Revenue"])
+                elif {"Description", "Total Revenue"}.issubset(_cand.columns):
+                    products = _cand
+            except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+                products = pd.DataFrame()
+        if (products is None or products.empty) and (Path(ctx.run_dir) / "pareto_analysis.csv").is_file():
+            try:
+                _par = pd.read_csv(Path(ctx.run_dir) / "pareto_analysis.csv", encoding="utf-8-sig")
+                _pr_rows = _par.loc[_par["dimension"].astype("string").str.casefold().eq("product")] if "dimension" in _par.columns else _par
+                if _pr_rows.empty and "dimension" in _par.columns:
+                    _pr_rows = _par.loc[_par["dimension"].astype("string").str.casefold().eq("category")]
+                if not _pr_rows.empty and {"entity", "gmv"}.issubset(_pr_rows.columns):
+                    products = pd.DataFrame({
+                        "StockCode": _pr_rows["entity"].astype("string"),
+                        "Description": _pr_rows["entity"].astype("string"),
+                        "Total Revenue": pd.to_numeric(_pr_rows["gmv"], errors="coerce"),
+                        "Cumulative Pareto %": pd.to_numeric(_pr_rows.get("cumulative_revenue_share_pct"), errors="coerce"),
+                    }).dropna(subset=["Total Revenue"])
+            except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+                products = pd.DataFrame()
     if products is not None and not products.empty:
         docx_lines.extend(["", "## Product Pareto", "TABLE_HEADER | SKU | Product | Merchandise Revenue | Cumulative Pareto"])
         for _, item in products.head(10).iterrows():
-            docx_lines.append(f"TABLE | {item.get('StockCode', '')} | {item.get('Description', '')} | {item.get('Total Revenue', '')} | {item.get('Cumulative Pareto %', '')}%")
+            _rev = pd.to_numeric(item.get("Total Revenue"), errors="coerce")
+            _cum = pd.to_numeric(item.get("Cumulative Pareto %"), errors="coerce")
+            _rev_str = f"{float(_rev):,.2f}" if pd.notna(_rev) else "—"
+            _cum_str = f"{float(_cum):.1f}%" if pd.notna(_cum) else "—"
+            docx_lines.append(f"TABLE | {item.get('StockCode', '')} | {item.get('Description', '')} | {_rev_str} | {_cum_str}")
     for insight in ctx.strategic_insights:
         docx_lines.extend([
             f"### {insight.get('executive_headline') or 'Executive Finding'}",

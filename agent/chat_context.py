@@ -2336,11 +2336,22 @@ def _plan_delivery_sla_rate(
         quoted_excl = ", ".join("'" + s.replace("'", "''") + "'" for s in excl_list)
         status_where = f" AND COALESCE(NULLIF(LOWER(TRIM(CAST({_q_ident(status_col)} AS VARCHAR))), ''), 'unknown') NOT IN ({quoted_excl})"
     sql = (
+        f"WITH _sla_rows AS ("
+        f"SELECT {d_expr} AS d_ts, {e_expr} AS e_ts FROM {t_ref} "
+        f"WHERE {d_expr} IS NOT NULL AND {e_expr} IS NOT NULL{status_where}"
+        f"), _sla_mode AS ("
+        f"SELECT COALESCE(AVG(CASE WHEN EXTRACT(HOUR FROM e_ts) = 0 "
+        f"AND EXTRACT(MINUTE FROM e_ts) = 0 AND EXTRACT(SECOND FROM e_ts) = 0 "
+        f"THEN 1.0 ELSE 0.0 END), 0.0) > 0.95 AS use_calendar_date FROM _sla_rows"
+        f") "
         f"SELECT "
         f"COUNT(*)::BIGINT AS \"Delivered Eligible Timestamped Orders\", "
-        f"COUNT(*) FILTER (WHERE {d_expr} > {e_expr})::BIGINT AS \"Late Orders\", "
-        f"ROUND(100.0 * COUNT(*) FILTER (WHERE {d_expr} > {e_expr}) / NULLIF(COUNT(*), 0), 2) AS \"Delivery SLA Breach Rate (%)\" "
-        f"FROM {t_ref} WHERE {d_expr} IS NOT NULL AND {e_expr} IS NOT NULL{status_where}"
+        f"COUNT(*) FILTER (WHERE CASE WHEN (SELECT use_calendar_date FROM _sla_mode) "
+        f"THEN CAST(d_ts AS DATE) > CAST(e_ts AS DATE) ELSE d_ts > e_ts END)::BIGINT AS \"Late Orders\", "
+        f"ROUND(100.0 * COUNT(*) FILTER (WHERE CASE WHEN (SELECT use_calendar_date FROM _sla_mode) "
+        f"THEN CAST(d_ts AS DATE) > CAST(e_ts AS DATE) ELSE d_ts > e_ts END) / NULLIF(COUNT(*), 0), 2) "
+        f"AS \"Delivery SLA Breach Rate (%)\" "
+        f"FROM _sla_rows"
     )
     return {
         "intent": "delivery_sla_summary",

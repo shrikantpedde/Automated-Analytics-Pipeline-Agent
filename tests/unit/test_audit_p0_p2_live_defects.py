@@ -144,7 +144,7 @@ def test_p03_governance_masks_final_analytics_dataset_csv(tmp_path: Path) -> Non
     master_out = pd.read_csv(run_dir / "master_analytics.csv")
     final_out = pd.read_csv(run_dir / "final_analytics_dataset.csv")
     assert "alice@example.com" not in final_out["email"].astype(str).tolist()
-    assert "3ce436f183e68e07877b285a838db11a" not in final_out["customer_id"].astype(str).tolist()
+    assert final_out["customer_id"].astype(str).tolist() == ["3ce436f183e68e07877b285a838db11a", "9a12b34c56d78e9012f345a678b9012c"]
     assert final_out["email"].tolist() == master_out["email"].tolist()
     assert final_out["customer_id"].tolist() == master_out["customer_id"].tolist()
 

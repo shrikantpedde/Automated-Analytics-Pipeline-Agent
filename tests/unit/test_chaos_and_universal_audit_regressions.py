@@ -41,9 +41,13 @@ def test_hex_uuid_customer_ids_never_collide_into_phone_last4_masking(tmp_path: 
 
     assert "seller_city" not in result["pii_columns"]
     assert exported["seller_city"].tolist() == ["sao paulo", "campinas", "curitiba"]
-    masked_ids = exported["customer_unique_id"].tolist()
-    assert len(set(masked_ids)) == 3
-    assert all(val.startswith("sha256:") for val in masked_ids)
+    preserved_ids = exported["customer_unique_id"].tolist()
+    assert len(set(preserved_ids)) == 3
+    assert preserved_ids == [
+        "8d50f5eadf123456789012cedfb95525",
+        "abcdef0123456789abcdef1234565525",
+        "00112233445566778899aabbccdd1234",
+    ]
     assert all(val.startswith("***") for val in exported["phone"].tolist())
     assert exported["order_delivered_customer_date"].tolist() == [
         "2024-01-05T14:35:10Z",

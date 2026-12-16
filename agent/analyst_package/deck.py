@@ -5,6 +5,8 @@ import re
 
 from pathlib import Path
 
+import pandas as pd
+
 from .context import PackageContext
 from .engine import fmt_num, fmt_p, fmt_pct, label
 from .presentation_format import presentation_kpi_display, source_currency_text
@@ -506,75 +508,257 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             lines += [f"• {r.category}: {r.description[:110]}" for r in iss.head(4).itertuples()]
         tb(s, 8.3, 2.1, 4.6, 4.7, lines or ["No issues detected."], size=13)
 
-    # 8 cohort / product Pareto visual
-    s = slide("Product Pareto", "The products driving verified merchandise value (charge and bookkeeping lines excluded)")
-    products = getattr(ctx, "product_revenue", None)
-    if products is not None and not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
-        prod = products.head(8)
-        cd = CategoryChartData()
-        cd.categories = [str(value)[:48] for value in prod["Description"].iloc[::-1]]
-        cd.add_series("Merchandise revenue", [float(value or 0) for value in prod["Total Revenue"].iloc[::-1]])
-        graph = s.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(0.6), Inches(1.9), Inches(12.1), Inches(4.5), cd)
-        style_chart(graph.chart)
-        graph.chart.has_title = False
-        graph.chart.value_axis.tick_labels.number_format = "#,##0.00"
-        graph.chart.value_axis.tick_labels.number_format_is_linked = False
-        graph.chart.value_axis.visible = False
-        graph.chart.series[0].format.fill.solid()
-        graph.chart.series[0].format.fill.fore_color.rgb = rgb(BLUE)
-        attrs = getattr(products, "attrs", {}) or {}
-        sku_80 = attrs.get("skus_for_80pct")
-        sku_total = attrs.get("total_skus")
-        pareto_note = f"{int(sku_80):,} of {int(sku_total or 0):,} SKUs drive at least 80% of merchandise revenue." if sku_80 is not None else "Pareto is calculated on the full product table."
-        tb(s, 0.7, 6.45, 11.8, 0.35, pareto_note, size=11, color=MUTED)
-    else:
-        tb(s, 0.7, 2.0, 5.7, 0.8, "No verified product-level revenue breakdown is available for this run.", size=15, color=MUTED)
+    def _fit_picture(slide_obj, img_path: Path, x: float, y: float, max_w: float, max_h: float):
+        from PIL import Image
 
-    # 8b cohort retention: every cohort, two side-by-side blocks so nothing is truncated
+        with Image.open(img_path) as im:
+            iw, ih = im.size
+        if iw <= 0 or ih <= 0:
+            return None
+        scale = min(max_w / iw, max_h / ih)
+        w_in, h_in = iw * scale, ih * scale
+        dx = x + (max_w - w_in) / 2.0
+        dy = y + (max_h - h_in) / 2.0
+        return slide_obj.shapes.add_picture(str(img_path), Inches(dx), Inches(dy), width=Inches(w_in), height=Inches(h_in))
+
+    # 8 cohort / product Pareto visual
+    run_dir_path = Path(ctx.run_dir)
+    products = getattr(ctx, "product_revenue", None)
+    if isinstance(products, pd.DataFrame) and not products.empty:
+        if not {"Description", "Total Revenue"}.issubset(products.columns):
+            if {"product_id", "total_revenue"}.issubset(products.columns):
+                _desc_col = "product_category_name_english" if "product_category_name_english" in products.columns else "product_id"
+                products = pd.DataFrame({
+                    "StockCode": products["product_id"].astype("string"),
+                    "Description": products[_desc_col].astype("string"),
+                    "Total Revenue": pd.to_numeric(products["total_revenue"], errors="coerce"),
+                    "Cumulative Pareto %": pd.to_numeric(products.get("cumulative_pareto_pct"), errors="coerce"),
+                }).dropna(subset=["Total Revenue"])
+    else:
+        products = pd.DataFrame()
+
+    if products.empty:
+        _pr_csv = run_dir_path / "product_revenue.csv"
+        if _pr_csv.is_file():
+            try:
+                _cand = pd.read_csv(_pr_csv, encoding="utf-8-sig")
+                if {"Description", "Total Revenue"}.issubset(_cand.columns):
+                    products = _cand.copy()
+                elif {"product_id", "total_revenue"}.issubset(_cand.columns):
+                    _desc_col = "product_category_name_english" if "product_category_name_english" in _cand.columns else "product_id"
+                    _desc_vals = [
+                        f"{str(d)} ({str(p)[:6]})" if d and str(d) != "nan" and str(p) else str(p)[:12]
+                        for d, p in zip(_cand[_desc_col], _cand["product_id"])
+                    ]
+                    products = pd.DataFrame({
+                        "StockCode": _cand["product_id"].astype("string"),
+                        "Description": pd.Series(_desc_vals, index=_cand.index, dtype="string"),
+                        "Total Revenue": pd.to_numeric(_cand["total_revenue"], errors="coerce"),
+                        "Cumulative Pareto %": pd.to_numeric(_cand.get("cumulative_pareto_pct"), errors="coerce"),
+                    }).dropna(subset=["Total Revenue"]).sort_values("Total Revenue", ascending=False)
+            except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+                products = pd.DataFrame()
+
+    _pareto_df = pd.DataFrame()
+    _cat_pareto = pd.DataFrame()
+    _pareto_csv = run_dir_path / "pareto_analysis.csv"
+    if _pareto_csv.is_file():
+        try:
+            _pareto_df = pd.read_csv(_pareto_csv, encoding="utf-8-sig")
+            if "dimension" in _pareto_df.columns and {"entity", "gmv"}.issubset(_pareto_df.columns):
+                _cat_pareto = _pareto_df.loc[
+                    _pareto_df["dimension"].astype("string").str.casefold().eq("category")
+                ].copy()
+                if products.empty:
+                    _prod_rows = _pareto_df.loc[
+                        _pareto_df["dimension"].astype("string").str.casefold().eq("product")
+                    ].copy()
+                    _src = _prod_rows if not _prod_rows.empty else _cat_pareto
+                    if not _src.empty:
+                        _src["gmv"] = pd.to_numeric(_src["gmv"], errors="coerce")
+                        _src = _src.dropna(subset=["gmv"]).sort_values("gmv", ascending=False)
+                        products = pd.DataFrame({
+                            "StockCode": _src["entity"].astype("string"),
+                            "Description": _src["entity"].astype("string"),
+                            "Total Revenue": _src["gmv"],
+                            "Cumulative Pareto %": pd.to_numeric(_src.get("cumulative_revenue_share_pct"), errors="coerce"),
+                        })
+        except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+            _pareto_df = pd.DataFrame()
+
+    _prod_png = run_dir_path / "product_pareto.png"
+    _cat_png = run_dir_path / "category_pareto.png"
+    _has_prod_png = _prod_png.is_file() and _prod_png.stat().st_size > 0
+    _has_cat_png = _cat_png.is_file() and _cat_png.stat().st_size > 0
+
+    if not products.empty or not _cat_pareto.empty:
+        s = slide("Product Pareto", "Top merchandise products and categories driving verified revenue (from pareto_analysis / product_revenue)")
+        pareto_notes: list[str] = []
+        if not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
+            _top3_prod = ", ".join(
+                f"{str(r['Description'])[:24]} ({fmt_num(r['Total Revenue'])})"
+                for _, r in products.head(3).iterrows()
+            )
+            pareto_notes.append(f"Top products: {_top3_prod}.")
+        if not _cat_pareto.empty and {"entity", "gmv"}.issubset(_cat_pareto.columns):
+            _cat_sorted = _cat_pareto.assign(gmv_num=pd.to_numeric(_cat_pareto["gmv"], errors="coerce")).dropna(subset=["gmv_num"]).sort_values("gmv_num", ascending=False)
+            if "top_20_percent_flag" in _cat_sorted.columns and "revenue_share_pct" in _cat_sorted.columns:
+                _top20 = _cat_sorted.loc[_cat_sorted["top_20_percent_flag"].astype(str).str.lower().isin({"true", "1", "yes"})]
+                _top20_share = float(pd.to_numeric(_top20["revenue_share_pct"], errors="coerce").fillna(0).sum())
+                pareto_notes.append(f"Top 20% categories ({len(_top20)} of {len(_cat_sorted)}) generate {_top20_share:.1f}% of category GMV.")
+            elif not _cat_sorted.empty:
+                pareto_notes.append(f"Top category: {str(_cat_sorted.iloc[0]['entity'])} ({fmt_num(_cat_sorted.iloc[0]['gmv_num'])}).")
+        attrs = getattr(products, "attrs", {}) or {}
+        if attrs.get("skus_for_80pct") is not None and not pareto_notes:
+            pareto_notes.append(f"{int(attrs['skus_for_80pct']):,} of {int(attrs.get('total_skus') or 0):,} SKUs drive at least 80% of merchandise revenue.")
+
+        if _has_prod_png and _has_cat_png:
+            _fit_picture(s, _prod_png, 0.55, 1.82, 6.0, 4.35)
+            _fit_picture(s, _cat_png, 6.78, 1.82, 6.0, 4.35)
+            tb(s, 0.65, 6.22, 12.0, 0.65, pareto_notes or ["Calculated directly from product_revenue.csv and pareto_analysis.csv."], size=10.5, color=MUTED)
+        elif _has_prod_png or _has_cat_png:
+            _chosen_png = _prod_png if _has_prod_png else _cat_png
+            _fit_picture(s, _chosen_png, 0.55, 1.82, 7.6, 4.55)
+            if not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
+                _top_p = products.head(8)
+                _ptbl = s.shapes.add_table(len(_top_p) + 1, 2, Inches(8.35), Inches(1.88), Inches(4.4), Inches(0.38 * (len(_top_p) + 1))).table
+                _ptbl.columns[0].width, _ptbl.columns[1].width = Inches(2.85), Inches(1.55)
+                for _j, _h in enumerate(("Product / Category", ml)):
+                    _ptbl.cell(0, _j).text = _h
+                    _ptbl.cell(0, _j).text_frame.paragraphs[0].font.size = Pt(9)
+                    _ptbl.cell(0, _j).text_frame.paragraphs[0].font.bold = True
+                for _i, (_, _row) in enumerate(_top_p.iterrows(), start=1):
+                    _ptbl.cell(_i, 0).text = str(_row["Description"])[:32]
+                    _ptbl.cell(_i, 1).text = fmt_num(_row["Total Revenue"])
+                    for _cell in _ptbl.rows[_i].cells:
+                        _cell.text_frame.paragraphs[0].font.size = Pt(8.5)
+                        _cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            tb(s, 0.65, 6.45, 12.0, 0.4, pareto_notes or ["Calculated directly from pareto_analysis.csv / product_revenue.csv."], size=10.5, color=MUTED)
+        elif not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
+            prod = products.head(8)
+            cd = CategoryChartData()
+            cd.categories = [str(value)[:48] for value in prod["Description"].iloc[::-1]]
+            cd.add_series("Merchandise revenue", [float(value or 0) for value in prod["Total Revenue"].iloc[::-1]])
+            graph = s.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(0.6), Inches(1.9), Inches(12.1), Inches(4.5), cd)
+            style_chart(graph.chart)
+            graph.chart.has_title = False
+            graph.chart.value_axis.tick_labels.number_format = "#,##0.00"
+            graph.chart.value_axis.tick_labels.number_format_is_linked = False
+            graph.chart.value_axis.visible = False
+            graph.chart.series[0].format.fill.solid()
+            graph.chart.series[0].format.fill.fore_color.rgb = rgb(BLUE)
+            tb(s, 0.7, 6.45, 11.8, 0.35, pareto_notes or ["Pareto is calculated on the full product table."], size=11, color=MUTED)
+
+    # 8b cohort retention: read from cohort_payload or cohort_retention.csv and embed cohort_retention.png
     retention = (cohort_payload.get("retention") or {}) if isinstance(cohort_payload, dict) else {}
     cohort_rows = retention.get("cohorts") if isinstance(retention.get("cohorts"), list) else []
-    if cohort_rows:
-        opening = retention.get("left_censored_opening_cohort")
-        s = slide(f"Cohort retention — all {len(cohort_rows)} cohorts",
-                  "Share of each first-purchase cohort active in later months; the opening cohort is left-censored")
+    _cohort_csv = run_dir_path / "cohort_retention.csv"
+    if not cohort_rows and _cohort_csv.is_file():
+        try:
+            _cdf = pd.read_csv(_cohort_csv, encoding="utf-8-sig")
+            _m_cols = [c for c in _cdf.columns if re.fullmatch(r"(?:month_|m)\d+", str(c), re.I)]
+            if not _cdf.empty and "cohort_month" in _cdf.columns and _m_cols:
+                _numeric_vals = pd.concat([pd.to_numeric(_cdf[c], errors="coerce") for c in _m_cols], ignore_index=True).dropna()
+                _scale = 100.0 if (not _numeric_vals.empty and float(_numeric_vals.max()) <= 1.05) else 1.0
+                cohort_rows = []
+                for _, _crow in _cdf.iterrows():
+                    _rates: dict[str, float] = {}
+                    for _mc in _m_cols:
+                        _m_idx = re.sub(r"[^0-9]", "", str(_mc))
+                        _v = pd.to_numeric(_crow.get(_mc), errors="coerce")
+                        if pd.notna(_v):
+                            _rates[f"M{_m_idx}"] = float(_v) * _scale
+                    cohort_rows.append({
+                        "cohort_month": str(_crow.get("cohort_month") or ""),
+                        "cohort_size": int(pd.to_numeric(_crow.get("cohort_size"), errors="coerce") or 0) if "cohort_size" in _cdf.columns else None,
+                        "retention_pct": _rates,
+                    })
+        except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+            cohort_rows = []
+
+    _cohort_png = run_dir_path / "cohort_retention.png"
+    _has_cohort_png = _cohort_png.is_file() and _cohort_png.stat().st_size > 0
+    if cohort_rows or _has_cohort_png:
+        opening = retention.get("left_censored_opening_cohort") if isinstance(retention, dict) else None
+        s = slide(
+            f"Cohort retention — all {len(cohort_rows)} cohorts" if cohort_rows else "Cohort retention",
+            "Share of each first-purchase cohort active in later months (from cohort_retention.csv)",
+        )
         ages = (0, 1, 2, 3, 6, 12)
-        headers = ["Cohort", "Size"] + [f"M{age}" for age in ages]
-        half = (len(cohort_rows) + 1) // 2
-        blocks = [cohort_rows[:half], cohort_rows[half:]]
-        for block_index, block in enumerate(blocks):
-            if not block:
-                continue
-            left = 0.6 + block_index * 6.15
-            row_h = 0.3
-            table = s.shapes.add_table(len(block) + 1, len(headers), Inches(left), Inches(1.9), Inches(5.95), Inches(row_h * (len(block) + 1))).table
-            for j, header in enumerate(headers):
-                table.cell(0, j).text = header
-                table.cell(0, j).text_frame.paragraphs[0].font.size = Pt(9)
-                table.cell(0, j).text_frame.paragraphs[0].font.bold = True
-            for i, item in enumerate(block, start=1):
-                month = str(item.get("cohort_month") or "")
-                table.cell(i, 0).text = month + (" *" if opening and month == str(opening) else "")
-                table.cell(i, 1).text = f"{int(item.get('cohort_size') or 0):,}"
-                rates = item.get("retention_pct") or {}
-                for j, age in enumerate(ages, start=2):
-                    value = rates.get(f"M{age}")
-                    table.cell(i, j).text = "—" if value is None else f"{float(value):.1f}%"
-                table.rows[i].height = Inches(row_h)
-                for cell in table.rows[i].cells:
-                    cell.text_frame.paragraphs[0].font.size = Pt(8)
-                    cell.margin_top = cell.margin_bottom = Inches(0.02)
-                    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+        if _has_cohort_png:
+            _fit_picture(s, _cohort_png, 0.55, 1.82, 6.95, 4.55)
+            if cohort_rows:
+                _show_cohorts = cohort_rows[:12]
+                _has_size = any(item.get("cohort_size") for item in _show_cohorts)
+                _sub_ages = (1, 2, 3, 6)
+                _headers = (["Cohort", "Size"] if _has_size else ["Cohort", "M0"]) + [f"M{age}" for age in _sub_ages]
+                _row_h = min(0.32, 4.1 / max(len(_show_cohorts) + 1, 2))
+                _ctbl = s.shapes.add_table(
+                    len(_show_cohorts) + 1, len(_headers),
+                    Inches(7.65), Inches(1.85), Inches(5.1), Inches(_row_h * (len(_show_cohorts) + 1))
+                ).table
+                for _j, _h in enumerate(_headers):
+                    _ctbl.cell(0, _j).text = _h
+                    _ctbl.cell(0, _j).text_frame.paragraphs[0].font.size = Pt(8.5)
+                    _ctbl.cell(0, _j).text_frame.paragraphs[0].font.bold = True
+                for _i, _item in enumerate(_show_cohorts, start=1):
+                    _month = str(_item.get("cohort_month") or "")
+                    _ctbl.cell(_i, 0).text = _month + (" *" if opening and _month == str(opening) else "")
+                    _rates = _item.get("retention_pct") or {}
+                    if _has_size:
+                        _sz = _item.get("cohort_size")
+                        _ctbl.cell(_i, 1).text = f"{int(_sz):,}" if _sz else "—"
+                    else:
+                        _m0 = _rates.get("M0")
+                        _ctbl.cell(_i, 1).text = "—" if _m0 is None else f"{float(_m0):.0f}%"
+                    for _j, _age in enumerate(_sub_ages, start=2):
+                        _val = _rates.get(f"M{_age}")
+                        _ctbl.cell(_i, _j).text = "—" if _val is None else f"{float(_val):.2f}%"
+                    _ctbl.rows[_i].height = Inches(_row_h)
+                    for _cell in _ctbl.rows[_i].cells:
+                        _cell.text_frame.paragraphs[0].font.size = Pt(8)
+                        _cell.margin_top = _cell.margin_bottom = Inches(0.02)
+                        _cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+        elif cohort_rows:
+            headers = ["Cohort", "Size"] + [f"M{age}" for age in ages]
+            half = (len(cohort_rows) + 1) // 2
+            blocks = [cohort_rows[:half], cohort_rows[half:]]
+            for block_index, block in enumerate(blocks):
+                if not block:
+                    continue
+                left = 0.6 + block_index * 6.15
+                row_h = 0.3
+                table = s.shapes.add_table(len(block) + 1, len(headers), Inches(left), Inches(1.9), Inches(5.95), Inches(row_h * (len(block) + 1))).table
+                for j, header in enumerate(headers):
+                    table.cell(0, j).text = header
+                    table.cell(0, j).text_frame.paragraphs[0].font.size = Pt(9)
+                    table.cell(0, j).text_frame.paragraphs[0].font.bold = True
+                for i, item in enumerate(block, start=1):
+                    month = str(item.get("cohort_month") or "")
+                    table.cell(i, 0).text = month + (" *" if opening and month == str(opening) else "")
+                    _sz = item.get("cohort_size")
+                    table.cell(i, 1).text = f"{int(_sz):,}" if _sz is not None else "—"
+                    rates = item.get("retention_pct") or {}
+                    for j, age in enumerate(ages, start=2):
+                        value = rates.get(f"M{age}")
+                        table.cell(i, j).text = "—" if value is None else f"{float(value):.2f}%"
+                    table.rows[i].height = Inches(row_h)
+                    for cell in table.rows[i].cells:
+                        cell.text_frame.paragraphs[0].font.size = Pt(8)
+                        cell.margin_top = cell.margin_bottom = Inches(0.02)
+                        cell.vertical_anchor = MSO_ANCHOR.MIDDLE
         footnote = f"* {opening} is the opening cohort and is left-censored: its customers may have bought before the data starts. " if opening else ""
-        benchmarks = retention.get("benchmarks") or {}
+        benchmarks = retention.get("benchmarks") or {} if isinstance(retention, dict) else {}
         adjusted = (benchmarks.get("month_1_excluding_opening_cohort") or {}).get("retention_pct") if isinstance(benchmarks, dict) else None
         raw_m1 = (benchmarks.get("month_1") or {}).get("retention_pct") if isinstance(benchmarks, dict) else None
         if adjusted is not None and raw_m1 is not None:
-            footnote += f"Month-1 retention: {float(raw_m1):.1f}% raw, {float(adjusted):.1f}% excluding the opening cohort. "
+            footnote += f"Month-1 retention: {float(raw_m1):.2f}% raw, {float(adjusted):.2f}% excluding the opening cohort. "
+        else:
+            _m1_vals = [float((r.get("retention_pct") or {})["M1"]) for r in cohort_rows if isinstance((r.get("retention_pct") or {}).get("M1"), (int, float))]
+            if _m1_vals:
+                footnote += f"Mean observed M1 retention across {len(_m1_vals)} cohorts: {sum(_m1_vals)/len(_m1_vals):.2f}%. "
         footnote += "— = not yet observed."
-        tb(s, 0.6, 6.3, 12.1, 0.6, footnote, size=10, color=MUTED)
-    else:
-        s = slide("Cohort retention", "Observed cohort retention by first-activity month")
-        tb(s, 0.9, 2.0, 11.5, 0.8, "Cohort retention was unavailable because the required entity and date evidence was not detected.", size=14, color=MUTED)
+        tb(s, 0.6, 6.42, 12.1, 0.5, footnote, size=10, color=MUTED)
 
     ht_items = (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []
     drv_block = getattr(a, "target_drivers", None) if isinstance(getattr(a, "target_drivers", None), dict) and (getattr(a, "target_drivers", None) or {}).get("available") else getattr(a, "feature_importance", None)
@@ -588,8 +772,10 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             stat_bullets.append(f"• {drv_block['reason']}")
         elif isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
             val_m = drv_block.get("validation") or {}
-            low_sig = (val_m.get("r2") is not None and float(val_m["r2"]) <= 0.05) or (
-                val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) <= 0.55
+            low_sig = bool(drv_block.get("suppressed")) or (
+                str(drv_block.get("model_quality_tag") or "").lower() == "low_explanatory_power"
+            ) or (val_m.get("r2") is not None and float(val_m["r2"]) < 0.15) or (
+                val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) < 0.60
             )
             if not low_sig:
                 top_feats = ", ".join(f"{x['feature']} ({float(x['importance']):.3f})" for x in drv_block["features"][:4])

@@ -228,14 +228,14 @@ def _deterministic_heuristic_plan(
         custom_kpis.append({
             "key": "total_primary_metric",
             "name": f"Total {primary_metric.replace('_', ' ').title()}",
-            "sql": f"SELECT SUM(TRY_CAST({pm_q} AS DOUBLE)) AS value FROM final_analytics_dataset",
+            "sql": f"SELECT SUM(TRY_CAST({pm_q} AS DOUBLE)) AS value FROM eligible_analytics_dataset",
             "unit": "currency" if (currency or {}).get("code") else "number",
             "grain": entity_col or "record",
         })
         custom_kpis.append({
             "key": "avg_primary_metric",
             "name": f"Average {primary_metric.replace('_', ' ').title()}",
-            "sql": f"SELECT AVG(TRY_CAST({pm_q} AS DOUBLE)) AS value FROM final_analytics_dataset",
+            "sql": f"SELECT AVG(TRY_CAST({pm_q} AS DOUBLE)) AS value FROM eligible_analytics_dataset",
             "unit": "currency" if (currency or {}).get("code") else "number",
             "grain": entity_col or "record",
         })
@@ -243,7 +243,7 @@ def _deterministic_heuristic_plan(
         custom_kpis.append({
             "key": "distinct_primary_entities",
             "name": f"Distinct {entity_col.replace('_', ' ').title()}",
-            "sql": f"SELECT COUNT(DISTINCT {_qi(entity_col)}) AS value FROM final_analytics_dataset",
+            "sql": f"SELECT COUNT(DISTINCT {_qi(entity_col)}) AS value FROM eligible_analytics_dataset",
             "unit": "count",
             "grain": entity_col,
         })
@@ -253,7 +253,7 @@ def _deterministic_heuristic_plan(
         custom_kpis.append({
             "key": f"avg_{m.casefold()}",
             "name": f"Average {m.replace('_', ' ').title()}",
-            "sql": f"SELECT AVG(TRY_CAST({_qi(m)} AS DOUBLE)) AS value FROM final_analytics_dataset",
+            "sql": f"SELECT AVG(TRY_CAST({_qi(m)} AS DOUBLE)) AS value FROM eligible_analytics_dataset",
             "unit": "percent" if re.search(r"(?:rate|breach|ratio|default|churn|pct|share)", m, re.I) else "number",
             "grain": entity_col or "record",
         })
@@ -269,7 +269,7 @@ def _deterministic_heuristic_plan(
                     f"COUNT(*) AS records, "
                     f"SUM(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS total_value, "
                     f"AVG(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS avg_value "
-                    f"FROM final_analytics_dataset GROUP BY 1 ORDER BY total_value DESC NULLS LAST LIMIT 15"
+                    f"FROM eligible_analytics_dataset GROUP BY 1 ORDER BY total_value DESC NULLS LAST LIMIT 15"
                 ),
             })
     if date_col and primary_metric:
@@ -279,7 +279,7 @@ def _deterministic_heuristic_plan(
             "sql": (
                 f"SELECT strftime(TRY_CAST({_qi(date_col)} AS TIMESTAMP), '%Y-%m') AS month, "
                 f"COUNT(*) AS records, SUM(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS total_value "
-                f"FROM final_analytics_dataset WHERE TRY_CAST({_qi(date_col)} AS TIMESTAMP) IS NOT NULL "
+                f"FROM eligible_analytics_dataset WHERE TRY_CAST({_qi(date_col)} AS TIMESTAMP) IS NOT NULL "
                 f"GROUP BY 1 ORDER BY 1"
             ),
         })
@@ -341,7 +341,7 @@ def _compact_schema_prompt_payload(
         for name, info in list(profiles.items())[:10]
     ]
     return {
-        "primary_view": "final_analytics_dataset",
+        "primary_view": "eligible_analytics_dataset",
         "fact_table": fact_name,
         "detected_currency": currency or {},
         "columns": cols[:32],
@@ -352,7 +352,7 @@ def _compact_schema_prompt_payload(
 
 _SEMANTIC_PLAN_SYSTEM_PROMPT = (
     "You are a Principal Data Architect generating a deterministic analytical semantic plan in JSON.\n"
-    "Analyze the provided DuckDB schema (`final_analytics_dataset` plus source tables), samples, and FK relationships.\n"
+    "Analyze the provided DuckDB schema (`eligible_analytics_dataset` plus source tables), samples, and FK relationships.\n"
     "Output strictly valid JSON with keys:\n"
     "- `domain_context`: string (e.g. 'E-Commerce', 'B2B SaaS', 'Fintech / Lending', 'Healthcare', 'Supply Chain', etc.)\n"
     "- `primary_entity_grain`: string (exact column name representing the main grain, e.g. 'order_id', 'loan_id', 'account_id')\n"
@@ -360,10 +360,10 @@ _SEMANTIC_PLAN_SYSTEM_PROMPT = (
     "- `currency_or_unit`: {\"code\": string|null, \"symbol\": string|null}\n"
     "- `lifecycle_exclusions`: {\"status_column\": string|null, \"excluded_statuses\": [string, ...]}\n"
     "- `geographic_columns`: mapping of exact geo column names to {\"level\": \"country\"|\"state_province\"|\"city\"|\"postal_code\"|\"region\"|\"lat_lng\", \"label\": string, \"share_label\": string}. CRITICAL: NEVER label a state/province column (like state, customer_state, uf, province) as 'country'!\n"
-    "- `custom_kpi_formulas`: 4 to 5 compact objects `[{\"key\": snake_case, \"name\": string, \"sql\": \"SELECT ... AS value FROM final_analytics_dataset ...\", \"unit\": \"currency\"|\"percent\"|\"count\"|\"number\", \"grain\": string}]`\n"
-    "- `deep_dive_queries`: 4 to 5 compact single-line objects `[{\"title\": string, \"category\": string, \"sql\": \"SELECT ... FROM final_analytics_dataset ... LIMIT 10\"}]`\n"
+    "- `custom_kpi_formulas`: 4 to 5 compact objects `[{\"key\": snake_case, \"name\": string, \"sql\": \"SELECT ... AS value FROM eligible_analytics_dataset ...\", \"unit\": \"currency\"|\"percent\"|\"count\"|\"number\", \"grain\": string}]`\n"
+    "- `deep_dive_queries`: 4 to 5 compact single-line objects `[{\"title\": string, \"category\": string, \"sql\": \"SELECT ... FROM eligible_analytics_dataset ... LIMIT 10\"}]`\n"
     "SQL RULES:\n"
-    "- Keep SQL concise on one line, never invent columns/values, quote special identifiers, guard divisions with `NULLIF(..., 0)`, use `TRY_CAST(... AS DOUBLE)` only where needed, read-only SELECT/WITH on `final_analytics_dataset` or listed source tables (no read_csv/read_parquet/DESCRIBE/SHOW)."
+    "- Keep SQL concise on one line, never invent columns/values, quote special identifiers, guard divisions with `NULLIF(..., 0)`, use `TRY_CAST(... AS DOUBLE)` only where needed, read-only SELECT/WITH on `eligible_analytics_dataset` or listed source tables (no read_csv/read_parquet/DESCRIBE/SHOW)."
 )
 
 
@@ -377,13 +377,15 @@ def _execute_plan_queries(
     pii_columns: set[str] | None = None,
 ) -> dict[str, Any]:
     """Validate and execute every LLM-proposed SQL KPI and deep-dive query in DuckDB."""
-    # Ensure `final_analytics_dataset` view points to active analysis_table inside DuckDB session
+    # Ensure both `eligible_analytics_dataset` and `final_analytics_dataset` views point to active analysis_table
+    if analysis_table != "eligible_analytics_dataset":
+        con.execute(f"CREATE OR REPLACE TEMP VIEW eligible_analytics_dataset AS SELECT * FROM {_qi(analysis_table)}")
     if analysis_table != "final_analytics_dataset":
         con.execute(f"CREATE OR REPLACE TEMP VIEW final_analytics_dataset AS SELECT * FROM {_qi(analysis_table)}")
 
-    allowed = {t.casefold() for t in allowed_tables} | {"final_analytics_dataset"}
+    allowed = {t.casefold() for t in allowed_tables} | {"eligible_analytics_dataset", "final_analytics_dataset"}
     try:
-        all_cols = [str(r[0]) for r in con.execute("DESCRIBE final_analytics_dataset").fetchall()]
+        all_cols = [str(r[0]) for r in con.execute("DESCRIBE eligible_analytics_dataset").fetchall()]
     except Exception:
         all_cols = []
     pii_lower = {c.casefold() for c in (pii_columns or set())}
@@ -405,9 +407,9 @@ def _execute_plan_queries(
         if _sql_references_blocked_pii(cleaned, non_id_blocked_cols):
             return None
         if not re.match(r"^(?:SELECT|WITH)\b", cleaned, re.I):
-            cleaned = f"SELECT ({cleaned}) AS value FROM final_analytics_dataset"
+            cleaned = f"SELECT ({cleaned}) AS value FROM eligible_analytics_dataset"
         try:
-            validated = validate_read_only_analytical_sql(cleaned, table_name="final_analytics_dataset", allowed_tables=allowed)
+            validated = validate_read_only_analytical_sql(cleaned, table_name="eligible_analytics_dataset", allowed_tables=allowed)
             row = con.execute(validated).fetchone()
             if not row or row[0] is None:
                 return None
@@ -453,7 +455,7 @@ def _execute_plan_queries(
         if title.casefold() in seen_titles:
             continue
         try:
-            validated = validate_read_only_analytical_sql(cleaned, table_name="final_analytics_dataset", allowed_tables=allowed)
+            validated = validate_read_only_analytical_sql(cleaned, table_name="eligible_analytics_dataset", allowed_tables=allowed)
             df = con.execute(validated).fetchdf()
             if df is None or df.empty:
                 continue
@@ -638,8 +640,8 @@ def generate_and_execute_semantic_plan(
             final_geo[str(col)] = {"column": str(col), "level": lvl, "label": lbl, "share_label": sh_lbl}
     plan["geographic_columns"] = final_geo
 
-    # Register cleaned source views so SQL referencing either final_analytics_dataset or source tables works
-    allowed_tables = {"final_analytics_dataset", analysis_table}
+    # Register cleaned source views so SQL referencing eligible_analytics_dataset, final_analytics_dataset, or source tables works
+    allowed_tables = {"eligible_analytics_dataset", "final_analytics_dataset", analysis_table}
     if clean_tables:
         for logical_name, tbl_name in clean_tables.items():
             allowed_tables.add(str(logical_name))

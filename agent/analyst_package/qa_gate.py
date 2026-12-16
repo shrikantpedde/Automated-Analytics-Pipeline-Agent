@@ -14,6 +14,10 @@ from .engine import as_jsonable
 from .quality import ISSUE_REGISTER_COLUMNS
 
 
+class QAAuditError(RuntimeError):
+    """Raised when deliverables contain false fallback error phrases despite valid backing data."""
+
+
 def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[str, Any]:
     """
     Runs a mandatory automated pre-delivery quality audit.
@@ -182,6 +186,16 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
     # Write audit report
     audit_file = run_dir / "qa_audit_report.json"
     audit_file.write_text(json.dumps(as_jsonable(audit), indent=2, allow_nan=False))
+
+    fallback_details = [
+        item for item in (audit["checks"]["visuals_tables"].get("details") or [])
+        if "Fallback error phrase" in str(item)
+    ]
+    if fallback_details:
+        raise QAAuditError(
+            "QA audit failed visuals_tables: fallback error text found despite existing data/charts: "
+            + "; ".join(fallback_details[:3])
+        )
 
     return audit
 
@@ -920,12 +934,16 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             headline_key = kpi.get("key") in ("metric_total", "total_gmv", "Total Revenue")
             if is_missing_kpi:
                 full_total = full_missing_share
+            elif headline_key and metric_agg in ("mean", "average"):
+                # Headline of a non-additive measure (balance, unit price, rate, score) is its mean, not its sum.
+                full_total = full_mean
+            elif headline_key and metric_agg == "median":
+                full_total = full_median
             elif is_sum_kpi or (headline_key and metric_agg not in ("mean", "average", "median")):
                 full_total = full_sum
-            elif is_avg_kpi or (headline_key and metric_agg in ("mean", "average")):
-                # Headline of a non-additive measure (unit price, rate, score) is its mean, not its sum.
+            elif is_avg_kpi:
                 full_total = full_mean
-            elif is_median_kpi or (headline_key and metric_agg == "median"):
+            elif is_median_kpi:
                 full_total = full_median
             elif is_p90_kpi:
                 full_total = p90
@@ -1150,7 +1168,159 @@ def _check_visuals_tables(run_dir: Path) -> list[str]:
             except Exception as e:
                 issues.append(f"Unreadable CSV {csv_file}: {e}")
 
+    issues.extend(_scan_deliverable_fallback_phrases(run_dir))
+
     return issues
+
+
+def _has_nonempty_csv(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        return not pd.read_csv(path, nrows=3).dropna(how="all").empty
+    except Exception:
+        return False
+
+
+def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
+    """Scan .pptx, .docx, .md, and .pdf deliverables for fallback error phrases when backing data exists."""
+    backing_product = any(
+        _has_nonempty_csv(run_dir / name)
+        for name in ("product_revenue.csv", "pareto_analysis.csv")
+    )
+    backing_cohort = any(
+        _has_nonempty_csv(run_dir / name)
+        for name in ("cohort_retention.csv", "cohort_rfm_segments.csv")
+    ) or ((run_dir / "cohort_retention.png").is_file() and (run_dir / "cohort_retention.png").stat().st_size > 0)
+    backing_general_csv = backing_product or backing_cohort or any(
+        _has_nonempty_csv(run_dir / name)
+        for name in ("category_revenue.csv", "advanced_metrics.csv", "delivery_review_impact.csv", "delivery_sla_analysis.csv")
+    )
+    backing_pngs = any(
+        p.is_file() and p.stat().st_size > 0
+        for p in (
+            run_dir / "product_pareto.png",
+            run_dir / "category_pareto.png",
+            run_dir / "cohort_retention.png",
+            run_dir / "chart_trend.png",
+            run_dir / "chart_distribution.png",
+        )
+    )
+    if not (backing_general_csv or backing_pngs):
+        return []
+
+    summary_metric_missing = False
+    summary_path = run_dir / "analysis_summary.json"
+    if summary_path.is_file():
+        try:
+            _sum_doc = json.loads(summary_path.read_text(encoding="utf-8"))
+            if isinstance(_sum_doc, dict):
+                summary_metric_missing = ((_sum_doc.get("fields") or {}).get("metric") is None)
+        except Exception:
+            pass
+    if summary_metric_missing and not (backing_product or backing_cohort):
+        return []
+
+    executive_na_targets = {
+        "executive_presentation.pptx",
+        "business_report.docx",
+        "executive_insight_report.pdf",
+        "executive_summary.md",
+        "executive_insight_report.md",
+        "00_readme_deliverables_index.md",
+        "reconciliation_report.md",
+        "assumptions_and_limitations.md",
+    }
+
+    phrase_patterns = (
+        ("No verified", re.compile(r"\bNo verified\b", re.IGNORECASE)),
+        ("was unavailable", re.compile(r"\bwas unavailable\b", re.IGNORECASE)),
+        ("not detected", re.compile(r"\bnot detected\b", re.IGNORECASE)),
+        ("N/A", re.compile(r"(?<![A-Za-z0-9_/])N/A(?![A-Za-z0-9_/])")),
+    )
+
+    def _extract_texts(path: Path) -> list[tuple[str, str]]:
+        suffix = path.suffix.lower()
+        chunks: list[tuple[str, str]] = []
+        if suffix == ".md":
+            chunks.append((path.name, path.read_text(encoding="utf-8", errors="ignore")))
+        elif suffix == ".pptx":
+            from pptx import Presentation
+
+            prs = Presentation(str(path))
+            for idx, sl in enumerate(prs.slides, start=1):
+                parts: list[str] = []
+                for shape in sl.shapes:
+                    if getattr(shape, "has_text_frame", False):
+                        parts.append(shape.text_frame.text)
+                    elif getattr(shape, "has_table", False):
+                        for row in shape.table.rows:
+                            parts.append(" | ".join(cell.text for cell in row.cells))
+                chunks.append((f"{path.name} slide {idx}", "\n".join(parts)))
+        elif suffix == ".docx":
+            try:
+                from docx import Document
+
+                doc = Document(str(path))
+                parts = [p.text for p in doc.paragraphs if p.text]
+                for tbl in doc.tables:
+                    for row in tbl.rows:
+                        parts.append(" | ".join(c.text for c in row.cells))
+                chunks.append((path.name, "\n".join(parts)))
+            except Exception:
+                with zipfile.ZipFile(path) as zf:
+                    root = ET.fromstring(zf.read("word/document.xml"))
+                parts = [t.text for t in root.iter() if t.tag.endswith("}t") and t.text]
+                chunks.append((path.name, " ".join(parts)))
+        elif suffix == ".pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(path))
+            for idx, page in enumerate(reader.pages, start=1):
+                txt = page.extract_text() or ""
+                if txt:
+                    chunks.append((f"{path.name} page {idx}", txt))
+        return chunks
+
+    target_files = sorted(
+        p for p in run_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".pptx", ".docx", ".md", ".pdf"}
+    )
+    findings: list[str] = []
+    seen_keys: set[str] = set()
+    for fpath in target_files:
+        try:
+            chunks = _extract_texts(fpath)
+        except Exception as exc:
+            findings.append(f"Fallback scan failed reading {fpath.name}: {exc}")
+            continue
+        is_exec_na_target = fpath.suffix.lower() in {".pptx", ".docx"} or fpath.name.casefold() in executive_na_targets
+        for loc, text in chunks:
+            for label, regex in phrase_patterns:
+                if label == "N/A" and not is_exec_na_target:
+                    continue
+                m = regex.search(text)
+                if not m:
+                    continue
+                ctx_lo = max(0, m.start() - 45)
+                ctx_hi = min(len(text), m.end() + 45)
+                snippet = " ".join(text[ctx_lo:ctx_hi].split())
+                low_snip = snippet.casefold()
+                if ("product" in low_snip or "pareto" in low_snip) and not (
+                    backing_product
+                    or ((run_dir / "product_pareto.png").is_file() and (run_dir / "product_pareto.png").stat().st_size > 0)
+                    or ((run_dir / "category_pareto.png").is_file() and (run_dir / "category_pareto.png").stat().st_size > 0)
+                ):
+                    continue
+                if "cohort" in low_snip and not backing_cohort:
+                    continue
+                dedup_key = f"{loc}:{label}"
+                if dedup_key not in seen_keys:
+                    seen_keys.add(dedup_key)
+                    findings.append(
+                        f"Fallback error phrase '{label}' found in {loc} while underlying CSV/PNG exists ('...{snippet}...')"
+                    )
+    return findings
 
 
 def _check_narrative(run_dir: Path) -> list[str]:

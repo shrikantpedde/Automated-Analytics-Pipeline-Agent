@@ -980,12 +980,23 @@ def distribution(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     s = df[f.metric].dropna().astype(float)
     if len(s) < 5:
         return {}
-    q = s.quantile([0.01, 0.05, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99])
+    q = s.quantile([0.01, 0.05, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.995])
     q1, q3 = q[0.25], q[0.75]
     iqr = q3 - q1
-    lo_b, hi_b = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-    out_hi = int((s > hi_b).sum()) if iqr > 0 else 0
-    out_lo = int((s < lo_b).sum()) if iqr > 0 else 0
+    skew_val = _finite(s.skew())
+    if (s >= 0).all() and (skew_val or 0.0) > 1.5:
+        log_vals = np.log1p(s)
+        log_med = float(log_vals.median())
+        log_mad = float((log_vals - log_med).abs().median())
+        mad_upper = float(np.expm1(log_med + 3.5 * (log_mad / 0.6745))) if log_mad > 0 else float(q[0.995])
+        lo_b = 0.0
+        hi_b = max(float(q[0.995]), mad_upper)
+        out_lo = 0
+        out_hi = int((s > hi_b).sum()) if math.isfinite(hi_b) else 0
+    else:
+        lo_b, hi_b = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        out_hi = int((s > hi_b).sum()) if iqr > 0 else 0
+        out_lo = int((s < lo_b).sum()) if iqr > 0 else 0
     clip = s.clip(q[0.01], q[0.99])
     counts, edges = np.histogram(clip, bins=20)
     top1 = s.sort_values(ascending=False).head(max(1, int(round(len(s) * 0.01))))
@@ -1385,24 +1396,26 @@ def feature_importance(
 
         val_r2 = res["validation"].get("r2")
         val_auc = res["validation"].get("roc_auc")
-        if (not is_classification and val_r2 is not None and float(val_r2) <= 0.05) or (
-            is_classification and val_auc is not None and float(val_auc) <= 0.55
+        if (not is_classification and val_r2 is not None and float(val_r2) < 0.15) or (
+            is_classification and val_auc is not None and float(val_auc) < 0.60
         ):
             res["suppressed"] = True
+            res["model_quality_tag"] = "low_explanatory_power"
             res["available"] = False
             res["features"] = []
             res["status"] = "insufficient_signal"
             if not is_classification and val_r2 is not None:
                 res["reason"] = (
-                    f"No statistically significant predictive relationship found (Holdout R² = {float(val_r2):.3f}); "
+                    f"No statistically significant predictive relationship found (Holdout R² = {float(val_r2):.3f} < 0.15); "
                     "metric variance is driven by unmeasured operational factors."
                 )
             else:
                 res["reason"] = (
-                    f"No statistically significant predictive relationship found (Holdout ROC-AUC = {float(val_auc):.3f}); "
+                    f"No statistically significant predictive relationship found (Holdout ROC-AUC = {float(val_auc):.3f} < 0.60); "
                     "metric variance is driven by unmeasured operational factors."
                 )
         else:
+            res["model_quality_tag"] = "acceptable"
             perm = permutation_importance(model_pipe, X_val, y_val, n_repeats=n_repeats, random_state=42, n_jobs=1)
             importances = pd.DataFrame({
                 "feature": X.columns,
@@ -2272,7 +2285,7 @@ def analyze(
             ent_sing = entity_label(f.entity, False)
             ent_plur_low = entity_label(f.entity, True).lower()
             ord_plur_low = entity_label(f.order, True).lower() if f.order else "records"
-            kpis.append(_kpi("repeat_rate", f"Repeat {ent_sing} Rate", cust["repeat_rate"], fmt_pct(cust["repeat_rate"]),
+            kpis.append(_kpi("repeat_rate", f"Repeat {ent_sing} Rate", cust["repeat_rate"], fmt_pct(cust["repeat_rate"], 2),
                              f"Share of {ent_plur_low} with two or more {ord_plur_low}.", f"{ent_plur_low} with frequency >= 2 / all {ent_plur_low}",
                              f"{f.entity}, {f.order or 'rows'}", "ratio"))
 
@@ -2660,7 +2673,7 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
                 "Cohort_Retention", 65, "Medium")
         is_commerce = any(tok in (f.metric or "").lower() + (f.order or "").lower() for tok in ("order", "invoice", "revenue", "sales", "gmv", "purchase"))
         entity_category = "Customers" if "customer" in ent_plur or is_commerce else entity_label(f.entity)
-        add(entity_category, f"Repeat {ent_sing} rate is {fmt_pct(cu['repeat_rate'])}",
+        add(entity_category, f"Repeat {ent_sing} rate is {fmt_pct(cu['repeat_rate'], 2)}",
             f"{cu['customers']:,} {ent_plur} recorded {cu['avg_orders_per_customer']:.2f} {ord_plur} on average; the top 10% of {ent_plur} account for "
             f"{fmt_pct(cu['top10pct_revenue_share'], 0) if cu.get('top10pct_revenue_share') is not None else 'n/a'} of value.",
             "Use this repeat rate as the baseline for retention experiments. This dataset does not establish acquisition economics because campaign or marketing spend is not measured.", entity_category,
@@ -2721,19 +2734,19 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
             "Hypothesis_Tests", 66, "High")
 
     for drv_block, prefix in ((a.target_drivers, "Outcome driver"), (a.feature_importance, "Metric driver")):
-        if isinstance(drv_block, dict) and drv_block.get("suppressed") and drv_block.get("reason"):
-            add("Predictive drivers", f"{prefix}: no statistically significant predictors detected",
-                str(drv_block["reason"]),
-                "Focus operational diagnostics and cohort/SLA segmentation rather than weak proxy features.",
-                "Feature_Importance", 55, "Medium")
-            break
-        if isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
+        if not isinstance(drv_block, dict):
+            continue
+        val_meta = drv_block.get("validation") or {}
+        low_power = (
+            bool(drv_block.get("suppressed"))
+            or str(drv_block.get("model_quality_tag") or "").lower() == "low_explanatory_power"
+            or (val_meta.get("r2") is not None and float(val_meta["r2"]) < 0.15)
+            or (val_meta.get("roc_auc") is not None and float(val_meta["roc_auc"]) < 0.60)
+        )
+        if low_power:
+            continue
+        if drv_block.get("available") and drv_block.get("features"):
             top_f = drv_block["features"][0]
-            val_meta = drv_block.get("validation") or {}
-            if (val_meta.get("r2") is not None and float(val_meta["r2"]) <= 0.05) or (
-                val_meta.get("roc_auc") is not None and float(val_meta["roc_auc"]) <= 0.55
-            ):
-                continue
             qual = (
                 f"ROC-AUC={val_meta['roc_auc']:.3f}" if val_meta.get("roc_auc") is not None
                 else f"holdout R²={val_meta['r2']:.3f}" if val_meta.get("r2") is not None
@@ -2973,11 +2986,11 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
         if cu["repeat_rate"] < 0.2:
             churn_opp = float(a.totals.get("metric_total") or 0) * (1.0 - float(cu["repeat_rate"])) * 0.05
             if is_commerce:
-                add("Build a repeat-purchase programme", f"Only {fmt_pct(cu['repeat_rate'])} of {ent_plur} transact twice. Test post-purchase journeys, loyalty incentives and replenishment reminders aimed at the second order.",
+                add("Build a repeat-purchase programme", f"Only {fmt_pct(cu['repeat_rate'], 2)} of {ent_plur} transact twice. Test post-purchase journeys, loyalty incentives and replenishment reminders aimed at the second order.",
                     "Low repeat rate.", "High", "Medium", "CRM / Marketing", f"Repeat {ent_sing} rate; month-1 retention", "Customers",
                     impact_score=churn_opp)
             else:
-                add(f"Improve repeat {ent_sing} retention", f"Only {fmt_pct(cu['repeat_rate'])} of {ent_plur} appear more than once. Audit cohort follow-up workflows and test targeted retention interventions.",
+                add(f"Improve repeat {ent_sing} retention", f"Only {fmt_pct(cu['repeat_rate'], 2)} of {ent_plur} appear more than once. Audit cohort follow-up workflows and test targeted retention interventions.",
                     "Low repeat rate.", "High", "Medium", "Operations / Retention", f"Repeat {ent_sing} rate; month-1 retention", "Customers",
                     impact_score=churn_opp)
         seg = cu["segments"]

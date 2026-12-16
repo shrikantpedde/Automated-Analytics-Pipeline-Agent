@@ -693,6 +693,35 @@ def _is_numeric_fact_key(prefix: str) -> bool:
     return normalized in _NUMERIC_FACT_KEYS or any(normalized.endswith(suffix) for suffix in _NUMERIC_FACT_SUFFIXES)
 
 
+_PRIVATE_VERIFIER_FACT_KEYS = {
+    "_verified_prompt_numeric_context",
+    "_verified_numeric_values",
+    "_strict_registry_sql_lock",
+}
+_NON_SQL_EVIDENCE_LABELS = {
+    "Stored analysis summary KPIs",
+    "Metric verification and reportability",
+    "Cohort and RFM analysis",
+    "Observed partial-period coverage",
+}
+
+
+def _scope_facts_for_verification(facts: dict[str, Any]) -> dict[str, Any]:
+    """When _strict_registry_sql_lock is enabled, restrict numeric verification to metrics_registry + executed DuckDB outputs."""
+    if not isinstance(facts, dict) or not facts.get("_strict_registry_sql_lock"):
+        return facts
+    scoped_ev = [
+        item for item in (facts.get("evidence") or [])
+        if isinstance(item, dict)
+        and item.get("label") not in _NON_SQL_EVIDENCE_LABELS
+        and not str(item.get("label") or "").startswith("Pipeline ")
+    ]
+    out = dict(facts)
+    out.pop("_verified_active_run_context", None)
+    out["evidence"] = scoped_ev
+    return out
+
+
 def _fact_numeric_values(value: Any, prefix: str = "", aliases: tuple[str, ...] = ()):
     """Yield numeric values and scoped metric aliases from active-run evidence."""
     if isinstance(value, bool) or value is None:
@@ -719,6 +748,8 @@ def _fact_numeric_values(value: Any, prefix: str = "", aliases: tuple[str, ...] 
             if isinstance(value.get(key), str) and value[key].strip()
         ) if "value" in value else ()
         for key, item in value.items():
+            if str(key) in _PRIVATE_VERIFIER_FACT_KEYS:
+                continue
             new_prefix = f"{prefix}.{key}" if prefix else key
             key_norm = re.sub(r"[^a-z0-9]", "", str(key).casefold())
             child_aliases = field_aliases if key_norm in _METRIC_STAT_KEYS else ()
@@ -1097,19 +1128,19 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
     a private registry harvested from its exact prompt context and SQL rows; a
     value in that registry is accepted only after currency marker validation.
     """
-    if _mismatched_currency_markers(text or "", facts):
+    scoped_facts = _scope_facts_for_verification(facts)
+    if _mismatched_currency_markers(text or "", scoped_facts):
         return False
-    known = list(_fact_numeric_values(facts))
-    # The API supplies this private registry only after harvesting the exact
-    # bounded prompt context and live query result. Other verifier callers keep
-    # the existing semantic-key matching contract.
+    known = list(_fact_numeric_values(scoped_facts))
+    # The API supplies this private registry strictly from metrics_registry.json +
+    # executed DuckDB outputs when _strict_registry_sql_lock is enabled.
     harvested_context_numbers = _harvest_all_context_numbers(
         facts.get("_verified_numeric_values", []) if isinstance(facts, dict) else []
     )
     derived_numeric_evidence = set(harvested_context_numbers)
     derived_numeric_evidence.update(value for _key, value in known)
-    observed_calendar_years = _facts_calendar_years(facts)
-    entity_identifiers = list(_variation_entity_identifiers(facts))
+    observed_calendar_years = _facts_calendar_years(scoped_facts)
+    entity_identifiers = list(_variation_entity_identifiers(scoped_facts))
     text_lower = (text or "").lower()
     normalized_text = re.sub(r"[^a-z0-9]+", "", text_lower)
 
@@ -1580,20 +1611,21 @@ def unverified_numeric_claims(
     question: str = "",
 ) -> list[str]:
     """Return the individual numeric tokens that fail the same strict verifier."""
+    scoped_facts = _scope_facts_for_verification(facts)
     source = text or ""
-    pattern = _number_claim_pattern(facts)
+    pattern = _number_claim_pattern(scoped_facts)
     matches = list(pattern.finditer(source))
-    rejected: list[str] = list(_mismatched_currency_markers(source, facts))
+    rejected: list[str] = list(_mismatched_currency_markers(source, scoped_facts))
     for target in matches:
         if _is_question_or_calendar_date_token(target, source, question, pattern):
             continue
-        if _is_verified_small_cardinality_claim(target, source, facts, question):
+        if _is_verified_small_cardinality_claim(target, source, scoped_facts, question):
             continue
         probe = pattern.sub(
             lambda item: item.group(0) if item.start() == target.start() else " " * (item.end() - item.start()),
             source,
         )
-        if not verify_numeric_claims(probe, facts, allow_rounding=allow_rounding):
+        if not verify_numeric_claims(probe, scoped_facts, allow_rounding=allow_rounding):
             rejected.append(target.group(0).strip())
     return list(dict.fromkeys(rejected))
 

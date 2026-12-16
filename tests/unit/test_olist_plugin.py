@@ -47,22 +47,22 @@ def test_domain_kpi_cards_have_dataset_values_and_clear_units():
 
     cards = _domain_kpi_cards(
         {
-            "olist_total_orders": 99_441,
-            "olist_eligible_orders": 98_207,
-            "olist_gross_merchandise_value": 13_494_400.74,
-            "olist_average_order_value": 137.42,
-            "olist_delivery_sla_breach_rate": 0.081,
-            "olist_average_delivery_days": 12.497,
-            "olist_top_20pct_category_gmv_share": 0.763,
+            "total_orders": 99_441,
+            "eligible_orders": 98_207,
+            "net_merchandise_revenue": 13_494_400.74,
+            "average_order_value": 137.42,
+            "delivery_sla_breach_rate": 0.0677,
+            "average_delivery_days": 12.497,
+            "top_20pct_category_revenue_share": 0.763,
         }
     )
 
     by_key = {card["key"]: card for card in cards}
-    assert by_key["olist_eligible_orders"]["display"] == "98,207"
-    assert by_key["olist_gross_merchandise_value"]["display"] == "13,494,400.74"
-    assert by_key["olist_delivery_sla_breach_rate"]["display"] == "8.1%"
-    assert by_key["olist_average_delivery_days"]["display"] == "12.5 days"
-    assert by_key["olist_top_20pct_category_gmv_share"]["display"] == "76.3%"
+    assert by_key["eligible_orders"]["display"] == "98,207"
+    assert by_key["net_merchandise_revenue"]["display"] == "13,494,400.74"
+    assert by_key["delivery_sla_breach_rate"]["display"] == "6.77%"
+    assert by_key["average_delivery_days"]["display"] == "12.5 days"
+    assert by_key["top_20pct_category_revenue_share"]["display"] == "76.3%"
 
 
 def test_olist_monthly_sparse_ramp_up_and_missing_freight_are_safe(tmp_path: Path):

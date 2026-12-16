@@ -874,8 +874,29 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
             "pct": round(float(freight_ratio_kpi["value"]) * 100, 4),
             "source_columns": freight_ratio_kpi.get("source_columns"),
         }
-    domain_kpis = ((ctx.audit or {}).get("domain_analysis") or {}).get("kpis") or {}
-    m1_rate = domain_kpis.get("olist_month_1_cohort_retention")
+    domain_analysis = dict((ctx.audit or {}).get("domain_analysis") or {})
+    if not domain_analysis and getattr(ctx, "run_dir", None):
+        _sum_path = Path(ctx.run_dir) / "analysis_summary.json"
+        if _sum_path.is_file():
+            try:
+                _sum_doc = json.loads(_sum_path.read_text(encoding="utf-8"))
+                if isinstance(_sum_doc, dict) and isinstance(_sum_doc.get("domain_analysis"), dict):
+                    domain_analysis = dict(_sum_doc["domain_analysis"])
+            except (OSError, ValueError, TypeError):
+                pass
+    domain_kpis = domain_analysis.get("kpis") or {}
+    domain_tests = list(domain_analysis.get("statistical_tests") or [])
+    if not domain_tests and getattr(ctx, "run_dir", None):
+        _drv_path = Path(ctx.run_dir) / "delivery_driver_analysis.json"
+        if _drv_path.is_file():
+            try:
+                _drv_doc = json.loads(_drv_path.read_text(encoding="utf-8"))
+                if isinstance(_drv_doc, dict) and isinstance(_drv_doc.get("statistical_tests"), list):
+                    domain_tests = list(_drv_doc["statistical_tests"])
+            except (OSError, ValueError, TypeError):
+                pass
+
+    m1_rate = domain_kpis.get("month_1_cohort_retention", domain_kpis.get("olist_month_1_cohort_retention"))
     if m1_rate is None:
         cu = getattr(ctx.analysis, "customers", None) or {}
         if isinstance(cu, dict):
@@ -886,6 +907,59 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
             "month_1_pct": round(float(m1_rate) * 100, 4),
             "method": "cohort-size-weighted average excluding sparse/cutoff cohorts",
         }
+
+    repeat_val = domain_kpis.get("repeat_customer_rate", domain_kpis.get("olist_repeat_customer_rate"))
+    if repeat_val is None:
+        cu = getattr(ctx.analysis, "customers", None) or {}
+        if isinstance(cu, dict):
+            repeat_val = cu.get("repeat_rate")
+    if repeat_val is not None and isinstance(repeat_val, (int, float)):
+        _rr = float(repeat_val)
+        registry["repeat_customer_rate"] = {
+            "label": "Repeat Customer Rate",
+            "ratio": round(_rr, 6),
+            "pct": round(_rr * 100, 2),
+            "display": f"{_rr * 100:.2f}%",
+        }
+
+    _cancelled = domain_kpis.get("cancelled_order_count", domain_kpis.get("olist_cancelled_orders", domain_kpis.get("olist_canceled_orders")))
+    if _cancelled is not None:
+        registry["cancelled_order_count"] = int(_cancelled)
+
+    _late_rate = domain_kpis.get("delivery_sla_breach_rate", domain_kpis.get("olist_late_delivery_rate"))
+    _late_cnt = domain_kpis.get("late_delivery_count", domain_kpis.get("olist_late_deliveries"))
+    _deliv_cnt = domain_kpis.get("sla_eligible_delivered_orders", domain_kpis.get("delivered_orders"))
+    _reviewed_cnt = domain_kpis.get(
+        "reviewed_delivery_order_count",
+        domain_kpis.get("reviewed_delivered_orders", domain_kpis.get("olist_reviewed_delivery_order_count")),
+    )
+    if _late_rate is not None or _late_cnt is not None:
+        registry["delivery_sla"] = {
+            "late_delivery_rate_pct": round(float(_late_rate) * 100, 2) if _late_rate is not None else None,
+            "late_delivery_count": int(_late_cnt) if _late_cnt is not None else None,
+            "delivered_orders": int(_deliv_cnt) if _deliv_cnt is not None else None,
+            "on_estimated_date_orders": int(domain_kpis["on_estimated_date_orders"]) if domain_kpis.get("on_estimated_date_orders") is not None else None,
+            "reviewed_orders": int(_reviewed_cnt) if _reviewed_cnt is not None else None,
+            "comparison_granularity": str(domain_kpis.get("sla_comparison_granularity") or "calendar_date"),
+        }
+
+    _item_hf = domain_kpis.get("high_freight_item_share")
+    _order_hf = domain_kpis.get("high_freight_order_share")
+    if _item_hf is not None or _order_hf is not None:
+        registry["freight_to_price"] = {
+            "high_freight_item_share_pct": round(float(_item_hf) * 100, 1) if _item_hf is not None else None,
+            "high_freight_item_grain": "item-level",
+            "high_freight_order_share_pct": round(float(_order_hf) * 100, 1) if _order_hf is not None else None,
+            "high_freight_order_grain": "order-level",
+            "freight_to_price_ratio_pct": round(float(domain_kpis["freight_to_price_ratio"]) * 100, 1) if domain_kpis.get("freight_to_price_ratio") is not None else None,
+        }
+
+    pkg_tests = list((getattr(ctx.analysis, "hypothesis_tests", None) or {}).get("tests") or [])
+    registry["hypothesis_tests"] = {
+        "total_tests": len(pkg_tests) + len(domain_tests),
+        "package_tests": len(pkg_tests),
+        "domain_tests": len(domain_tests),
+    }
     try:
         sp_path = Path(getattr(ctx, "run_dir", "")) / "semantic_plan.json"
         if sp_path.is_file():
@@ -979,4 +1053,13 @@ def sync_analysis_from_metrics_registry(analysis: Any, registry: dict[str, Any])
         canonical_rev = registry.get("canonical_revenue") or {}
         if canonical_rev.get("value") is not None and totals.get("metric_total") is not None:
             totals["metric_total"] = float(canonical_rev["value"])
+    repeat_reg = registry.get("repeat_customer_rate") or {}
+    if isinstance(repeat_reg, dict) and repeat_reg.get("ratio") is not None:
+        cu = getattr(analysis, "customers", None)
+        if isinstance(cu, dict) and cu.get("available"):
+            cu["repeat_rate"] = float(repeat_reg["ratio"])
+        for item in getattr(analysis, "kpis", []) or []:
+            if isinstance(item, dict) and item.get("key") == "repeat_rate":
+                item["value"] = float(repeat_reg["ratio"])
+                item["display"] = str(repeat_reg.get("display") or f"{float(repeat_reg['ratio']) * 100:.2f}%")
     analysis.insights = build_insights(analysis)

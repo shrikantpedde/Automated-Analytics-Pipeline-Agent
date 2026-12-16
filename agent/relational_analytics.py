@@ -809,12 +809,20 @@ def run_hive_analytics(
         estimated = _field(columns, ("orderestimateddeliverydate", "estimateddeliverydate", "estimateddeliveryat"))
         review = _field(columns, ("averagereviewscore", "reviewscore", "rating"))
         if actual and estimated:
+            from src.analytics_guardrails import is_midnight_truncated_timestamp, sql_deadline_breach_expr
+
             actual_sql, estimate_sql = _qi(actual), _qi(estimated)
+            est_midnight = is_midnight_truncated_timestamp(connection, "_hive_fact", estimate_sql)
+            late_expr = sql_deadline_breach_expr(
+                f"TRY_CAST({actual_sql} AS TIMESTAMP)",
+                f"TRY_CAST({estimate_sql} AS TIMESTAMP)",
+                midnight_truncated=est_midnight,
+            )
             review_sql = f"TRY_CAST({_qi(review)} AS DOUBLE)" if review else "NULL::DOUBLE"
             delivery_rows = execute(
                 "delivery_performance",
                 "Late delivery rate and review impact",
-                f"WITH eligible AS (SELECT TRY_CAST({actual_sql} AS TIMESTAMP) > TRY_CAST({estimate_sql} AS TIMESTAMP) AS is_late, "
+                f"WITH eligible AS (SELECT {late_expr} AS is_late, "
                 f"{review_sql} AS review_score FROM _hive_fact WHERE TRY_CAST({actual_sql} AS TIMESTAMP) IS NOT NULL "
                 f"AND TRY_CAST({estimate_sql} AS TIMESTAMP) IS NOT NULL) "
                 "SELECT COUNT(*)::BIGINT AS orders_with_dates, COUNT(*) FILTER (WHERE is_late)::BIGINT AS late_orders, "

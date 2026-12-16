@@ -181,7 +181,7 @@ def test_leakage_free_feature_importance_categorical_driver_routing_and_forecast
     unit_price = rng.uniform(10.0, 100.0, size=n)
     freight_value = rng.uniform(5.0, 20.0, size=n)
     delivery_days = np.where(region == "North", rng.normal(5.0, 1.0, n), rng.normal(12.0, 2.0, n))
-    gmv = unit_price + freight_value
+    gmv = unit_price + freight_value + np.where(region == "North", 80.0, 0.0) + delivery_days * 4.0
     payment_value = gmv.copy()
     df = pd.DataFrame({
         "order_id": [f"ORD-{i}" for i in range(n)],

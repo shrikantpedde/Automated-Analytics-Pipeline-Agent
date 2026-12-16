@@ -255,13 +255,55 @@ def compute_geospatial_haversine(
             except Exception as exc:
                 logger.debug("Geospatial chart skipped: %s", exc)
 
-        # Evaluate bounded ML feature importance of Haversine distance_km against cost/transit/SLA
+        # Canonical SLA driver permutation importance: reuse canonical delivery_feature_importance.csv /
+        # delivery_driver_analysis.json when targeting sla_breach so every artifact reports one exact score.
         fi_results: list[dict[str, Any]] = []
         fi_target = sla_col or transit_col or cost_col
-        if fi_target:
+        reused_canonical = False
+        if fi_target and fi_target == sla_col:
+            driver_json_path = run_dir / "delivery_driver_analysis.json"
+            fi_csv_path = run_dir / "delivery_feature_importance.csv"
+            try:
+                if driver_json_path.is_file():
+                    import json as _json_fi
+                    driver_doc = _json_fi.loads(driver_json_path.read_text(encoding="utf-8"))
+                    if isinstance(driver_doc, dict):
+                        reused_canonical = True
+                        if not driver_doc.get("model_suppressed"):
+                            for item in driver_doc.get("feature_importance", []) or []:
+                                if isinstance(item, dict) and item.get("feature") == "distance_km":
+                                    fi_results.append({
+                                        "feature": "distance_km",
+                                        "target": fi_target,
+                                        "importance_metric": "roc_auc_drop",
+                                        "importance": round(float(item.get("mean_roc_auc_drop") or 0.0), 5),
+                                        "model_validation_auc": item.get("model_validation_auc"),
+                                        "canonical_source": "delivery_feature_importance.csv",
+                                    })
+                elif fi_csv_path.is_file():
+                    fi_csv_df = pd.read_csv(fi_csv_path)
+                    if not fi_csv_df.empty and "feature" in fi_csv_df.columns:
+                        reused_canonical = True
+                        dist_rows = fi_csv_df[fi_csv_df["feature"].astype(str) == "distance_km"]
+                        if not dist_rows.empty:
+                            first = dist_rows.iloc[0]
+                            val_auc = first.get("model_validation_auc")
+                            if val_auc is None or float(val_auc) >= 0.60:
+                                fi_results.append({
+                                    "feature": "distance_km",
+                                    "target": fi_target,
+                                    "importance_metric": "roc_auc_drop",
+                                    "importance": round(float(first.get("mean_roc_auc_drop") or 0.0), 5),
+                                    "model_validation_auc": float(val_auc) if pd.notna(val_auc) else None,
+                                    "canonical_source": "delivery_feature_importance.csv",
+                                })
+            except Exception as exc:
+                logger.debug("Canonical SLA importance lookup skipped: %s", exc)
+        if fi_target and not reused_canonical:
             try:
                 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
                 from sklearn.inspection import permutation_importance
+                from sklearn.metrics import r2_score, roc_auc_score
                 from sklearn.model_selection import train_test_split
 
                 covar_cols = [
@@ -290,22 +332,26 @@ def compute_geospatial_haversine(
                             X_tr, X_val, y_tr, y_val = train_test_split(X, y_raw.astype(int), test_size=0.25, random_state=42, stratify=y_raw.astype(int))
                             est = RandomForestClassifier(n_estimators=30, max_depth=8, min_samples_leaf=10, class_weight="balanced_subsample", random_state=42, n_jobs=1)
                             est.fit(X_tr, y_tr)
-                            perm = permutation_importance(est, X_val, y_val, scoring="roc_auc", n_repeats=2, random_state=42, n_jobs=1)
-                            metric_name = "roc_auc_drop"
+                            holdout_score = float(roc_auc_score(y_val, est.predict_proba(X_val)[:, 1]))
+                            strong_model = holdout_score >= 0.60
+                            scoring_name, metric_name = "roc_auc", "roc_auc_drop"
                         else:
                             X_tr, X_val, y_tr, y_val = train_test_split(X, y_raw.astype(float), test_size=0.25, random_state=42)
                             est = RandomForestRegressor(n_estimators=30, max_depth=8, min_samples_leaf=10, random_state=42, n_jobs=1)
                             est.fit(X_tr, y_tr)
-                            perm = permutation_importance(est, X_val, y_val, scoring="r2", n_repeats=2, random_state=42, n_jobs=1)
-                            metric_name = "r2_drop"
-                        for idx_f, fname in enumerate(feat_cols):
-                            fi_results.append({
-                                "feature": fname,
-                                "target": fi_target,
-                                "importance_metric": metric_name,
-                                "importance": round(float(perm.importances_mean[idx_f]), 5),
-                            })
-                        fi_results.sort(key=lambda r: -abs(r["importance"]))
+                            holdout_score = float(r2_score(y_val, est.predict(X_val)))
+                            strong_model = holdout_score >= 0.15
+                            scoring_name, metric_name = "r2", "r2_drop"
+                        if strong_model:
+                            perm = permutation_importance(est, X_val, y_val, scoring=scoring_name, n_repeats=2, random_state=42, n_jobs=1)
+                            for idx_f, fname in enumerate(feat_cols):
+                                fi_results.append({
+                                    "feature": fname,
+                                    "target": fi_target,
+                                    "importance_metric": metric_name,
+                                    "importance": round(float(perm.importances_mean[idx_f]), 5),
+                                })
+                            fi_results.sort(key=lambda r: -abs(r["importance"]))
             except Exception as exc:
                 logger.debug("Geospatial feature importance skipped: %s", exc)
         result["feature_importance"] = fi_results
@@ -353,7 +399,8 @@ def mine_free_text_columns(
 
     pii_lower = {str(c).casefold() for c in (pii_columns or ()) if c}
     candidates: list[tuple[str, str, float, int]] = []  # (table_name, col_name, avg_len, nn_count)
-    tables_to_scan = [("final_analytics_dataset", analysis_table), *list(clean_tables.items())]
+    default_mart = "eligible_analytics_dataset" if (run_dir / "eligible_analytics_dataset.csv").is_file() else "final_analytics_dataset"
+    tables_to_scan = [(default_mart, analysis_table), *list(clean_tables.items())]
     seen_col_keys: set[str] = set()
     for logical_name, phys_name in tables_to_scan:
         for col in _table_columns(con, phys_name):

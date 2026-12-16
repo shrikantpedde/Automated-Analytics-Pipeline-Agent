@@ -167,9 +167,9 @@ def test_production_readiness_end_to_end_workspace_dataset(tmp_path: Path, monke
     pay_df = pd.read_csv(run_dir / "payment_method_breakdown.csv")
     dashboard_payload = json.loads((run_dir / "dashboard_payload.json").read_text(encoding="utf-8"))
 
-    # Canonical SLA breach rate (~8.11% on full eligible delivered orders, NOT 7.99% reviewed-only)
-    sla_rate = float(olist_doc["kpis"]["olist_delivery_sla_breach_rate"])
-    assert math.isclose(sla_rate, 7826.0 / 96470.0, rel_tol=1e-3), f"Unexpected SLA rate: {sla_rate}"
+    # Canonical SLA breach rate (~6.77% calendar-date on full eligible delivered orders, NOT 8.11% raw-timestamp)
+    sla_rate = float(olist_doc["kpis"].get("delivery_sla_breach_rate", olist_doc["kpis"].get("olist_delivery_sla_breach_rate")))
+    assert math.isclose(sla_rate, 6534.0 / 96470.0, rel_tol=1e-3), f"Unexpected SLA rate: {sla_rate}"
 
     # Eligible payment sum matches eligible payment orders (approx 15.74M, strictly < raw 16.01M)
     pay_total = float(pay_df["payment_value"].sum())
@@ -244,7 +244,7 @@ def test_production_readiness_end_to_end_workspace_dataset(tmp_path: Path, monke
         ("What are the total GMV and eligible orders?", lambda ans: rev_str_full in ans and any(tok in ans for tok in (ord_str_full, "98,199"))),
         ("What are the top product categories by GMV and units sold?", lambda ans: "health_beauty" in ans or "beleza" in ans),
         ("Compare payment methods and their share", lambda ans: "credit_card" in ans and "boleto" in ans),
-        ("What is the late delivery SLA breach rate?", lambda ans: "8.11%" in ans and "7.99%" not in ans),
+        ("What is the late delivery SLA breach rate?", lambda ans: "6.77%" in ans and "7.99%" not in ans and "8.11%" not in ans),
         ("Compare average review scores for on-time vs late deliveries", lambda ans: "late" in ans.lower() and "on" in ans.lower()),
         ("Which customer states generate the most GMV?", lambda ans: "SP" in ans),
         ("Show the monthly revenue trend", lambda ans: "2018" in ans and "2,018" not in ans),

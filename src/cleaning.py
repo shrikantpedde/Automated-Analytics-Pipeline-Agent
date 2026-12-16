@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import math
 import re
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -131,10 +132,12 @@ SKEW_LIMIT = 1.5
 def _outlier_query(con: Any, source_name: str, name: str, col: str, table: str) -> tuple[str, str]:
     """Pick the outlier rule from the column's shape and return (SELECT sql, method label).
 
-    Raw 1.5x IQR assumes a roughly symmetric distribution. On the heavily right-skewed quantity/price/amount
-    measures typical of B2B and retail data it flags ordinary large orders by the hundred thousand. So:
-    |skewness| <= 1.5 -> IQR 1.5x; skewed and strictly positive -> IQR 1.5x on ln(value);
-    skewed with zero/negative values -> median +/- 3.5 scaled MAD (modified z-score > 3.5).
+    Raw 1.5x IQR assumes a roughly symmetric distribution. For non-negative right-skewed
+    columns (price, freight_value, product_weight_g, revenue, amount), symmetric lower bounds
+    falsely flag valid low values (e.g. cheap items or small parcels), and linear MAD flags
+    ordinary heavy-tailed values. We therefore apply upper-tail P99.5 / log-space MAD (lv = ln(x+1))
+    with no lower-tail flagging when skewness > 1.5 and MIN(value) >= 0; two-sided MAD 3.5 when
+    skewed with negatives; and IQR 1.5x for roughly symmetric distributions.
     """
     row_id = _sql_identifier("__agent_source_row__")
     base = (f"SELECT CAST(t.{row_id} AS BIGINT) AS source_row, TRY_CAST(t.{col} AS DOUBLE) AS value FROM {table} t "
@@ -143,17 +146,31 @@ def _outlier_query(con: Any, source_name: str, name: str, col: str, table: str) 
         f"WITH v AS ({base}) SELECT skewness(value), MIN(value), median(value), COUNT(*) FROM v").fetchone()
     skew = float(skew) if skew is not None and skew == skew else 0.0
     head = f"{_sql_literal(source_name)} AS source_table, source_row, {_sql_literal(name)} AS column_name, value"
-    if n and abs(skew) > SKEW_LIMIT and low is not None and float(low) > 0:
+    if n and skew > SKEW_LIMIT and low is not None and float(low) >= 0.0:
+        stats_row = con.execute(
+            f"WITH vals AS ({base}), "
+            "logv AS (SELECT ln(value + 1.0) AS lv FROM vals), "
+            "lm AS (SELECT median(lv) AS log_med FROM logv) "
+            "SELECT (SELECT quantile_cont(value, 0.995) FROM vals), "
+            "(SELECT log_med FROM lm), "
+            "(SELECT median(abs(logv.lv - lm.log_med)) FROM logv CROSS JOIN lm)"
+        ).fetchone()
+        p995 = float(stats_row[0]) if stats_row and stats_row[0] is not None else 0.0
+        log_med = float(stats_row[1]) if stats_row and stats_row[1] is not None else 0.0
+        log_mad = float(stats_row[2]) if stats_row and stats_row[2] is not None else 0.0
+        if log_mad > 0.0:
+            log_mad_upper = math.expm1(min(700.0, log_med + 3.5 * log_mad / 0.6745))
+            upper = max(p995, log_mad_upper)
+        else:
+            upper = p995
         query = (
-            f"WITH vals AS ({base}), logv AS (SELECT source_row, value, ln(value) AS lv FROM vals), "
-            "lb AS (SELECT quantile_cont(lv, 0.25) AS q1l, quantile_cont(lv, 0.75) AS q3l FROM logv), "
+            f"WITH vals AS ({base}), "
             "rb AS (SELECT quantile_cont(value, 0.25) AS q1, quantile_cont(value, 0.75) AS q3 FROM vals) "
             f"SELECT {head}, rb.q1, rb.q3, rb.q3 - rb.q1 AS iqr, "
-            "exp(q1l - 1.5 * (q3l - q1l)) AS lower_bound, exp(q3l + 1.5 * (q3l - q1l)) AS upper_bound "
-            "FROM logv CROSS JOIN lb CROSS JOIN rb "
-            "WHERE lv < q1l - 1.5 * (q3l - q1l) OR lv > q3l + 1.5 * (q3l - q1l)"
+            f"0.0::DOUBLE AS lower_bound, {upper}::DOUBLE AS upper_bound "
+            f"FROM vals CROSS JOIN rb WHERE value > {upper}"
         )
-        return query, f"log-scale IQR 1.5x (skewness {skew:.1f})"
+        return query, f"log-scale MAD / upper-tail P99.5 (skewness {skew:.1f})"
     if n and abs(skew) > SKEW_LIMIT:
         mad = con.execute(
             f"WITH v AS ({base}), m AS (SELECT median(value) AS m FROM v) SELECT median(abs(value - m)) FROM v CROSS JOIN m").fetchone()[0]

@@ -957,6 +957,7 @@ def _ask_dataset_path(run_dir: Path) -> Path | None:
         *sorted(run_dir.rglob("fact_*.parquet"), key=lambda path: path.as_posix().casefold()),
     ]
     csv_candidates = [
+        run_dir / "eligible_analytics_dataset.csv",
         run_dir / "final_analytics_dataset.csv",
         run_dir / "master_analytics.csv",
         *sorted(run_dir.rglob("*cleaned*.csv"), key=lambda path: path.as_posix().casefold()),
@@ -2037,7 +2038,14 @@ def _persisted_artifact_query_result(
 
     # 1. Delivery SLA breach rate and on-time vs late delivery review scores
     olist_kpis = olist_analysis.get("kpis", {}) if isinstance(olist_analysis, dict) else {}
-    canonical_sla_rate = _finite_number(olist_kpis.get("olist_delivery_sla_breach_rate"))
+    sla_reg = registry.get("delivery_sla") if isinstance(registry.get("delivery_sla"), dict) else {}
+    canonical_sla_rate = _finite_number(
+        olist_kpis.get("delivery_sla_breach_rate", olist_kpis.get("olist_delivery_sla_breach_rate"))
+    )
+    if canonical_sla_rate is None and sla_reg.get("late_delivery_rate_pct") is not None:
+        canonical_sla_rate = _finite_number(sla_reg.get("late_delivery_rate_pct"))
+        if canonical_sla_rate is not None:
+            canonical_sla_rate = canonical_sla_rate / 100.0
     if (
         (q_words & {"late", "delayed", "sla", "breach"})
         and (q_words & {"deliver", "delivered", "delivery", "deliveries", "rate", "percent", "percentage", "share"})
@@ -2046,11 +2054,15 @@ def _persisted_artifact_query_result(
         and canonical_sla_rate is not None
     ):
         sla_row: dict[str, Any] = {
-            "scope": "All delivered eligible orders with valid delivery and estimated timestamps",
+            "scope": "All delivered eligible orders with valid delivery and estimated calendar dates",
             "delivery_sla_breach_rate_pct": round(canonical_sla_rate * 100.0, 2),
         }
-        eligible_delivered = _finite_number(olist_kpis.get("olist_sla_eligible_delivered_orders"))
-        late_count = _finite_number(olist_kpis.get("olist_late_delivery_count"))
+        eligible_delivered = _finite_number(
+            olist_kpis.get("sla_eligible_delivered_orders", olist_kpis.get("olist_sla_eligible_delivered_orders", sla_reg.get("delivered_orders")))
+        )
+        late_count = _finite_number(
+            olist_kpis.get("late_delivery_count", olist_kpis.get("olist_late_delivery_count", sla_reg.get("late_delivery_count")))
+        )
         if eligible_delivered is not None:
             sla_row["delivered_eligible_orders"] = int(eligible_delivered)
         if late_count is not None:
@@ -2547,7 +2559,15 @@ def _persisted_artifact_query_result(
 
         if q_words & {"driver", "drivers", "importance", "predictor", "predictors", "feature", "features"}:
             drv = summary_doc.get("target_drivers") if isinstance(summary_doc.get("target_drivers"), dict) and (summary_doc.get("target_drivers") or {}).get("available") else summary_doc.get("feature_importance")
-            if isinstance(drv, dict) and drv.get("available") and isinstance(drv.get("features"), list) and drv["features"]:
+            val_m = (drv.get("validation") or {}) if isinstance(drv, dict) else {}
+            low_sig = (
+                not isinstance(drv, dict)
+                or bool(drv.get("suppressed"))
+                or str(drv.get("model_quality_tag") or "").lower() == "low_explanatory_power"
+                or (val_m.get("r2") is not None and float(val_m["r2"]) < 0.15)
+                or (val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) < 0.60)
+            )
+            if not low_sig and drv.get("available") and isinstance(drv.get("features"), list) and drv["features"]:
                 drv_rows = [
                     {
                         "feature": str(ft.get("feature") or ""),
@@ -3831,18 +3851,18 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
     olist_elig = (olist_analysis.get("eligibility") if isinstance(olist_analysis, dict) else None) or {}
 
     raw_orders_funnel = (
-        olist_kpis.get("olist_total_orders")
+        olist_kpis.get("total_orders", olist_kpis.get("olist_total_orders"))
         or olist_elig.get("raw_orders")
         or recon_counts.get("raw_ingested_rows")
     )
     elig_orders_funnel = (
-        olist_kpis.get("olist_eligible_orders")
+        olist_kpis.get("eligible_orders", olist_kpis.get("olist_eligible_orders"))
         or olist_elig.get("eligible_orders_analyzed")
         or recon_counts.get("eligible_rows")
     )
-    pos_gmv_orders_funnel = olist_kpis.get("olist_positive_gmv_orders") or olist_elig.get("positive_metric_orders")
+    pos_gmv_orders_funnel = olist_kpis.get("positive_revenue_orders", olist_kpis.get("olist_positive_gmv_orders")) or olist_elig.get("positive_metric_orders")
     deliv_ts_orders_funnel = (
-        olist_kpis.get("olist_sla_eligible_delivered_orders")
+        olist_kpis.get("sla_eligible_delivered_orders", olist_kpis.get("olist_sla_eligible_delivered_orders"))
         or olist_elig.get("delivered_timestamped_orders")
     )
     analytical_retention = total_row_analytical_retention
@@ -4844,6 +4864,7 @@ def get_dashboard_drilldown(
     source_path: Path | None = None
     for candidate in (
         run_dir / "master_analytics.parquet",
+        run_dir / "eligible_analytics_dataset.csv",
         run_dir / "final_analytics_dataset.csv",
         run_dir / "master_analytics.csv",
     ):
@@ -5273,7 +5294,9 @@ def _extract_suggested_questions(
     seen: set[str] = set()
 
     def _add(q: str) -> None:
-        cleaned = re.sub(r"\s+", " ", str(q or "")).strip()
+        cleaned = re.sub(r"\[E\d+\]", "", str(q or ""))
+        cleaned = re.sub(r"(?<=\d%)\d+\b", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if not cleaned:
             return
         if not cleaned.endswith("?"):
@@ -5297,12 +5320,14 @@ def _extract_suggested_questions(
     metric_label = str(canonical.get("label") or "primary metric").strip()
     geo_shares = registry.get("country_shares") or {}
     geo_dim = str(geo_shares.get("dimension") or "").replace("_", " ").strip()
+    repeat_reg = registry.get("repeat_customer_rate") if isinstance(registry.get("repeat_customer_rate"), dict) else {}
+    repeat_display = str(repeat_reg.get("display") or "").strip()
 
     for row in insights_rows:
         if len(suggestions) >= 3:
             break
         cat = str(row.get("category") or "").strip().casefold()
-        title = str(row.get("title") or "").strip()
+        title = re.sub(r"(?<=\d%)\d+\b", "", re.sub(r"\[E\d+\]", "", str(row.get("title") or ""))).strip()
         finding = str(row.get("finding") or "").strip()
         if not title:
             continue
@@ -5311,6 +5336,9 @@ def _extract_suggested_questions(
             _add(f"Which {dim_name} values drive the highest share of {metric_label} ({title[:48]})")
         elif "trend" in cat or "season" in cat or "anomaly" in cat:
             _add(f"Explain the monthly trend and peak period for {metric_label}")
+        elif "repeat" in title.casefold() or ("customer" in cat and "repeat" in finding.casefold()):
+            rate_hint = f" (currently {repeat_display})" if repeat_display else ""
+            _add(f"Why is the repeat customer rate{rate_hint} low and which segments retain best")
         elif "sla" in title.casefold() or "delivery" in title.casefold() or "review" in title.casefold() or "late" in finding.casefold():
             _add("How do delivery delays or SLA breaches impact outcomes and review scores")
         elif "freight" in title.casefold() or "cost" in title.casefold() or "risk" in cat:
@@ -5909,16 +5937,26 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                 prompt_context = json.loads(provider_context)
             except (TypeError, json.JSONDecodeError):
                 prompt_context = provider_context
+            _duckdb_ev = [
+                item for item in (evidence_inner.get("evidence") or [])
+                if isinstance(item, dict)
+                and item.get("label") not in {
+                    "Stored analysis summary KPIs",
+                    "Metric verification and reportability",
+                    "Cohort and RFM analysis",
+                    "Observed partial-period coverage",
+                }
+                and not str(item.get("label") or "").startswith("Pipeline ")
+            ]
+            _duckdb_stats = (compact_context.get("context") or {}).get("numeric_statistics") if isinstance(compact_context.get("context"), dict) else None
             verification_payload = {
-                "active_run_context": compact_context.get("context"),
-                "prompt_context": prompt_context,
                 "metrics_registry": registry,
                 **({"currency": currency} if currency_code else {}),
                 "query_result": live_query,
-                "live_query": live_query,
-                "evidence": evidence_inner.get("evidence", []),
-                "question": resolved_question,
+                "duckdb_evidence": _duckdb_ev,
+                **({"duckdb_numeric_statistics": _duckdb_stats} if _duckdb_stats else {}),
             }
+            evidence_inner["_strict_registry_sql_lock"] = True
             evidence_inner["_verified_prompt_numeric_context"] = verification_payload
             evidence_inner["_verified_numeric_values"] = [
                 format(value, "f")

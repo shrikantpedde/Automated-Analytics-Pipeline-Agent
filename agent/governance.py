@@ -171,6 +171,14 @@ _PII_STRONG_NAME = re.compile(
     r"|(?:^|_)(?:customer|cust|client|person|employee|patient|student|user|member)_?(?:unique_)?id(?:_|$)"
     r"|(?:^|_)address(?:_line_?\d?|_1|_2)?$|^address(?:_|$)"
 )
+# Primary and foreign join keys preserved verbatim for relational traceability (never SHA-256 hashed).
+JOIN_KEY_PII_ALLOWLIST = frozenset({
+    "customer_id",
+    "customer_unique_id",
+    "order_id",
+    "seller_id",
+    "product_id",
+})
 _MACRO_GEOGRAPHY_COLUMNS = {
     "customer_city", "geolocation_city", "seller_city", "supplier_city",
     "vendor_city", "store_city", "warehouse_city", "branch_city",
@@ -232,6 +240,8 @@ def pii_column_report(frame: pd.DataFrame) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
     for column in frame.columns:
         name = snake_case(column).lower()
+        if name in JOIN_KEY_PII_ALLOWLIST:
+            continue
         if name in _MACRO_GEOGRAPHY_COLUMNS or _MACRO_GEOGRAPHY_RE.search(name):
             continue
         if _PII_NAME_EXEMPT.search(name):
@@ -264,9 +274,13 @@ def detect_pii_columns(frame: pd.DataFrame) -> list[str]:
 
 
 def _retained_unmasked_identifier_columns(frame: pd.DataFrame, pii: list[str]) -> list[str]:
-    """Identify entity keys retained verbatim so the manifest can disclose that handling."""
-    pattern = re.compile(r"(?:^|_)(?:customer(?:_unique)?|cust|client|user|member|patient|employee|account|subscriber)_?(?:id|key|no|number)(?:_|$)")
-    return [str(c) for c in frame.columns if str(c) not in pii and pattern.search(snake_case(c))]
+    """Identify entity/join keys retained verbatim so the manifest can disclose that handling."""
+    pattern = re.compile(r"(?:^|_)(?:customer(?:_unique)?|cust|client|user|member|patient|employee|account|subscriber|order|seller|product)_?(?:id|key|no|number)(?:_|$)")
+    return [
+        str(c)
+        for c in frame.columns
+        if str(c) not in pii and (snake_case(c).lower() in JOIN_KEY_PII_ALLOWLIST or pattern.search(snake_case(c)))
+    ]
 
 
 def mask_pii_value(value: object, salt: str, *, kind: str | None = None) -> object:
@@ -953,8 +967,15 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
                 )
             if master_rows is None:
                 problems.append("Order-grain master export row count is missing.")
-            elif total_source_orders is not None and master_rows != int(total_source_orders):
-                problems.append(f"order-grain master rows {master_rows:,} != source orders {int(total_source_orders):,}")
+            elif (
+                total_source_orders is not None
+                and master_rows != int(total_source_orders)
+                and not (eligible_orders is not None and master_rows == int(eligible_orders))
+            ):
+                problems.append(
+                    f"order-grain master rows {master_rows:,} != source orders {int(total_source_orders):,} "
+                    f"(and != eligible orders {int(eligible_orders) if eligible_orders is not None else 'missing'})"
+                )
             if total_source_orders is not None and order_mart_rows is not None and int(order_mart_rows) != int(total_source_orders):
                 problems.append(
                     f"order-grain mart rows {int(order_mart_rows):,} != source orders {int(total_source_orders):,}"
@@ -1132,7 +1153,9 @@ def pii_salt(run_id: str) -> tuple[str, str]:
 
 
 def is_pii_column_name(name: object) -> bool:
-    key = snake_case(name)
+    key = snake_case(name).lower()
+    if key in JOIN_KEY_PII_ALLOWLIST:
+        return False
     if key in _MACRO_GEOGRAPHY_COLUMNS or _MACRO_GEOGRAPHY_RE.search(key):
         return False
     return (key == "city" or bool(_PII_STRONG_NAME.search(key))) and not _PII_NAME_EXEMPT.search(key)

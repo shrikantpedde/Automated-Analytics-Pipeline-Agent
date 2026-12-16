@@ -215,13 +215,14 @@ def analyze_delivery_drivers(frame: Any, max_rows: int = 5000) -> dict[str, Any]
         probabilities = model.predict_proba(x_valid)[:, 1]
         auc = float(roc_auc_score(y_valid, probabilities))
         result["validation_auc"] = auc
-        if auc <= 0.55:
+        if auc < 0.60:
             result["model_suppressed"] = True
+            result["model_quality_tag"] = "low_explanatory_power"
             result["feature_importance"] = []
-            result["importance_method"] = "suppressed (insufficient holdout predictive signal)"
+            result["importance_method"] = "low_explanatory_power (holdout ROC-AUC < 0.60)"
             result["warnings"].append(
-                f"No statistically significant predictive relationship found (Holdout ROC-AUC = {auc:.3f}); "
-                "metric variance is driven by unmeasured operational factors."
+                f"Low explanatory power: held-out predictive signal is insufficient (Holdout ROC-AUC = {auc:.3f} < 0.60); "
+                "suppressed from top predictive drivers."
             )
         else:
             perm = permutation_importance(

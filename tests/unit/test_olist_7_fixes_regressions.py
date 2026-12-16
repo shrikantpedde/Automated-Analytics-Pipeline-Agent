@@ -131,8 +131,8 @@ def test_non_cogs_charges_never_compute_fake_profit_margin(tmp_path: Path) -> No
 
 # ---- Fix 3: KPI formatting & label drift ----
 def test_kpi_formatting_percentages_and_shipping_label() -> None:
-    retention_line = format_kpi_line("olist_month_1_cohort_retention", 0.052)
-    assert "5.2%" in retention_line
+    retention_line = format_kpi_line("month_1_cohort_retention", 0.052)
+    assert "5.20%" in retention_line
     assert "0.05" not in retention_line
 
     freight_line = format_kpi_line("olist_freight_to_price_ratio", 0.1661)
