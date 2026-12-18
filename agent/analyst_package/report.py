@@ -355,11 +355,50 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
             story.append(table(prows, [W * 0.43, W * 0.22, W * 0.16, W * 0.19]))
             story.append(Spacer(1, 6))
 
-    ht_items = (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []
+    def _filtered_ht_items() -> list[dict[str, Any]]:
+        raw_ht = list((getattr(a, "hypothesis_tests", None) or {}).get("tests") or [])
+        filtered: list[dict[str, Any]] = []
+        for ht in raw_ht:
+            es_name = str(ht.get("effect_size_name") or "").lower()
+            es_val = ht.get("effect_size")
+            if es_name in {"eta_squared", "epsilon_squared"} and isinstance(es_val, (int, float)) and float(es_val) < 0.01:
+                continue
+            filtered.append(ht)
+        drv_json = Path(ctx.run_dir) / "delivery_driver_analysis.json"
+        if drv_json.is_file():
+            try:
+                import json as _json_ht
+                _ddoc = _json_ht.loads(drv_json.read_text(encoding="utf-8"))
+                for dt in (_ddoc.get("statistical_tests") or []) if isinstance(_ddoc, dict) else []:
+                    if not isinstance(dt, dict):
+                        continue
+                    driver = str(dt.get("driver") or "")
+                    if "review" not in driver.casefold() and dt.get("test") not in {"welch_t_test", "mann_whitney_u"}:
+                        continue
+                    eta = dt.get("eta_squared")
+                    if isinstance(eta, (int, float)) and float(eta) < 0.01:
+                        continue
+                    es_v = dt.get("cohens_d") if dt.get("cohens_d") is not None else dt.get("rank_biserial")
+                    es_n = "Cohen's d" if dt.get("cohens_d") is not None else ("rank-biserial r" if dt.get("rank_biserial") is not None else "")
+                    filtered.append({
+                        "dimension": driver or "sla_breach",
+                        "metric": str(dt.get("target") or "sla_breach"),
+                        "test": str(dt.get("test") or ""),
+                        "statistic": dt.get("statistic"),
+                        "p_value": dt.get("p_value"),
+                        "p_value_adjusted": dt.get("p_value"),
+                        "effect_size": es_v,
+                        "effect_size_name": es_n,
+                    })
+            except (OSError, ValueError, TypeError):
+                pass
+        return filtered
+
+    ht_items = _filtered_ht_items()
     if ht_items:
-        story.append(Paragraph("Statistical Hypothesis Tests (FDR-Adjusted)", H2))
+        story.append(Paragraph("Statistical Hypothesis Tests (FDR-Adjusted, eta² >= 0.01)", H2))
         hrows = [["Dimension", "Test", "Adj p (FDR)", "Effect Size"]]
-        for ht in ht_items[:8]:
+        for ht in ht_items[:10]:
             es_txt = f"{float(ht['effect_size']):.3f} ({ht.get('effect_size_name', '')})" if isinstance(ht.get("effect_size"), (int, float)) else "n/a"
             hrows.append([str(ht.get("dimension") or ""), str(ht.get("test") or ""), fmt_p(ht.get("p_value_adjusted", ht.get("p_value"))), es_txt])
         story.append(table(hrows, [W * 0.25, W * 0.30, W * 0.17, W * 0.28]))
@@ -391,11 +430,17 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
             story.append(Spacer(1, 6))
 
     fc_block = getattr(a, "forecast", None) or {}
-    if fc_block.get("available") and fc_block.get("forecast"):
+    _fc_pts = fc_block.get("forecast") or []
+    _fc_wide = any(
+        (float(pt.get("ci_upper") or 0.0) - float(pt.get("ci_lower") or 0.0)) > max(abs(float(pt.get("value") or 0.0)), 1e-9)
+        for pt in _fc_pts
+        if isinstance(pt, dict)
+    )
+    if fc_block.get("available") and _fc_pts and not fc_block.get("suppressed") and not _fc_wide:
         story.append(Paragraph("Short-Horizon Time-Series Forecast", H2))
         frows = [["Period", "Forecast", "95% CI Lower", "95% CI Upper"]] + [
             [str(pt["period"]), fmt_num(pt["value"]), fmt_num(pt["ci_lower"]), fmt_num(pt["ci_upper"])]
-            for pt in fc_block["forecast"]
+            for pt in _fc_pts
         ]
         story.append(table(frows, [W * 0.25, W * 0.25, W * 0.25, W * 0.25]))
         story.append(Spacer(1, 6))
@@ -516,6 +561,32 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
                 f"{float(row.get('cum_share', 0) or 0) * 100:.{share_digits}f}% |"
             )
         lines.append("")
+    if _ts.get("regime_note"):
+        lines.extend([
+            "### Trend Regime Shift Analysis",
+            str(_ts["regime_note"]),
+            "",
+        ])
+
+    pay_csv_md = run_dir / "payment_method_breakdown.csv"
+    if pay_csv_md.is_file():
+        try:
+            _pdf_pay = pd.read_csv(pay_csv_md, encoding="utf-8-sig")
+            if not _pdf_pay.empty and {"payment_type", "payment_value"}.issubset(_pdf_pay.columns):
+                _tot_pay_md = float(pd.to_numeric(_pdf_pay["payment_value"], errors="coerce").fillna(0.0).sum())
+                lines.extend([
+                    "## Payment Method Attribution (Atomic `payment_type` / `payment_value`)",
+                    "| Payment Type | Eligible Orders | Total Payment Value | Payment Share |",
+                    "| --- | ---: | ---: | ---: |",
+                ])
+                for _, _pr in _pdf_pay.iterrows():
+                    _pv = float(pd.to_numeric(_pr.get("payment_value"), errors="coerce") or 0.0)
+                    _po = int(pd.to_numeric(_pr.get("orders"), errors="coerce") or 0) if "orders" in _pdf_pay.columns else 0
+                    _sh = (_pv / _tot_pay_md * 100) if _tot_pay_md > 0 else 0.0
+                    lines.append(f"| {_pr.get('payment_type', '')} | {_po:,} | {fmt_num(_pv)} | {_sh:.1f}% |")
+                lines.append("")
+        except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+            pass
 
     impact_label = _impact_field_label(ctx)
     lines.append(_sec("What we found"))
@@ -529,14 +600,48 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             "",
         ])
 
-    ht_items = (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []
+    ht_items = []
+    for ht in (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []:
+        es_name = str(ht.get("effect_size_name") or "").lower()
+        es_val = ht.get("effect_size")
+        if es_name in {"eta_squared", "epsilon_squared"} and isinstance(es_val, (int, float)) and float(es_val) < 0.01:
+            continue
+        ht_items.append(ht)
+    drv_json_md = run_dir / "delivery_driver_analysis.json"
+    if drv_json_md.is_file():
+        try:
+            import json as _json_md_ht
+            _ddoc_md = _json_md_ht.loads(drv_json_md.read_text(encoding="utf-8"))
+            for dt in (_ddoc_md.get("statistical_tests") or []) if isinstance(_ddoc_md, dict) else []:
+                if not isinstance(dt, dict):
+                    continue
+                driver = str(dt.get("driver") or "")
+                if "review" not in driver.casefold() and dt.get("test") not in {"welch_t_test", "mann_whitney_u"}:
+                    continue
+                eta = dt.get("eta_squared")
+                if isinstance(eta, (int, float)) and float(eta) < 0.01:
+                    continue
+                es_v = dt.get("cohens_d") if dt.get("cohens_d") is not None else dt.get("rank_biserial")
+                es_n = "Cohen's d" if dt.get("cohens_d") is not None else ("rank-biserial r" if dt.get("rank_biserial") is not None else "")
+                ht_items.append({
+                    "dimension": driver or "sla_breach",
+                    "metric": str(dt.get("target") or "sla_breach"),
+                    "test": str(dt.get("test") or ""),
+                    "statistic": dt.get("statistic"),
+                    "p_value": dt.get("p_value"),
+                    "p_value_adjusted": dt.get("p_value"),
+                    "effect_size": es_v,
+                    "effect_size_name": es_n,
+                })
+        except (OSError, ValueError, TypeError):
+            pass
     if ht_items:
         lines.extend([
-            "### Statistical Hypothesis Tests (FDR-Adjusted)",
+            "### Statistical Hypothesis Tests (FDR-Adjusted, eta² >= 0.01)",
             "| Dimension | Target | Test | Statistic | Raw p | Adj p (FDR) | Effect Size |",
             "| --- | --- | --- | ---: | ---: | ---: | --- |",
         ])
-        for ht in ht_items[:10]:
+        for ht in ht_items[:12]:
             es_val = f"{float(ht['effect_size']):.3f} ({ht.get('effect_size_name', '')})" if isinstance(ht.get("effect_size"), (int, float)) else "n/a"
             adj_p = ht.get("p_value_adjusted", ht.get("p_value"))
             lines.append(
@@ -572,14 +677,20 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             lines.append("")
 
     fc = getattr(a, "forecast", None) or {}
-    if fc.get("available") and fc.get("forecast"):
+    _fc_pts_md = fc.get("forecast") or []
+    _fc_wide_md = any(
+        (float(pt.get("ci_upper") or 0.0) - float(pt.get("ci_lower") or 0.0)) > max(abs(float(pt.get("value") or 0.0)), 1e-9)
+        for pt in _fc_pts_md
+        if isinstance(pt, dict)
+    )
+    if fc.get("available") and _fc_pts_md and not fc.get("suppressed") and not _fc_wide_md:
         lines.append("### Short-Horizon Time-Series Forecast")
         val_fc = fc.get("validation") or {}
         if val_fc:
             mape_str = f"{val_fc['mape'] * 100:.1f}%" if isinstance(val_fc.get("mape"), (int, float)) else "n/a"
             lines.append(f"Method: {fc.get('method', 'Time-series')} | Holdout ({val_fc.get('holdout_periods', 0)} periods) RMSE={val_fc.get('rmse')}, MAPE={mape_str}.")
         lines.extend(["| Period | Forecast | 95% CI Lower | 95% CI Upper |", "| --- | ---: | ---: | ---: |"])
-        for pt in fc["forecast"]:
+        for pt in _fc_pts_md:
             lines.append(f"| {pt['period']} | {fmt_num(pt['value'])} | {fmt_num(pt['ci_lower'])} | {fmt_num(pt['ci_upper'])} |")
         lines.append("")
 
@@ -648,6 +759,10 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             ("Matched Merchandise Returns", metric_totals.get("matched_returns_value"), "Deduct from gross merchandise sales"),
             ("Unmatched Merchandise Credits", metric_totals.get("unmatched_returns_value"), "Deduct separately; no matched original sale"),
             ("Net Merchandise Revenue", metric_totals.get("net_after_all_credits_value", metric_totals.get("net_merchandise_revenue")), "Canonical reconciled merchandise amount"),
+            ("Recognized (Delivered) Revenue", metric_totals.get("recognized_delivered_revenue"), "Delivered eligible order merchandise only"),
+            ("In-Flight / Pending GMV", metric_totals.get("in_flight_pending_gmv"), "Shipped / invoiced / processing / approved / created eligible orders"),
+            ("Price + Freight Revenue", metric_totals.get("product_plus_freight_revenue"), "Merchandise price plus customer freight"),
+            ("Eligible Payment Total", metric_totals.get("eligible_payment_total"), "SUM(payment_value) across eligible orders"),
             (str(metric_totals.get("non_merchandise_label") or "Shipping / Non-Merchandise Fees"), metric_totals.get("shipping_fees_manual_adjustments"), "Reported separately; not merchandise revenue"),
         ]
         for component, value, treatment in bridge_rows:

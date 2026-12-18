@@ -955,11 +955,55 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
         }
 
     pkg_tests = list((getattr(ctx.analysis, "hypothesis_tests", None) or {}).get("tests") or [])
+    non_negligible_pkg = [
+        t for t in pkg_tests
+        if not (
+            str(t.get("effect_size_name") or "").lower() in {"eta_squared", "epsilon_squared"}
+            and isinstance(t.get("effect_size"), (int, float))
+            and float(t["effect_size"]) < 0.01
+        )
+    ]
     registry["hypothesis_tests"] = {
         "total_tests": len(pkg_tests) + len(domain_tests),
+        "actionable_tests": len(non_negligible_pkg) + len(domain_tests),
         "package_tests": len(pkg_tests),
         "domain_tests": len(domain_tests),
+        "filtered_negligible_effect_count": len(pkg_tests) - len(non_negligible_pkg),
     }
+    if totals.get("recognized_delivered_revenue") is not None:
+        registry["revenue_recognition"] = {
+            "recognized_delivered_revenue": round(float(totals["recognized_delivered_revenue"]), 2),
+            "recognized_delivered_orders": int(totals.get("recognized_delivered_orders") or 0),
+            "in_flight_pending_gmv": round(float(totals.get("in_flight_pending_gmv") or 0.0), 2),
+            "in_flight_pending_orders": int(totals.get("in_flight_pending_orders") or 0),
+            "product_plus_freight_revenue": round(float(totals.get("product_plus_freight_revenue") or 0.0), 2)
+            if totals.get("product_plus_freight_revenue") is not None else None,
+            "eligible_payment_total": round(float(totals.get("eligible_payment_total") or 0.0), 2)
+            if totals.get("eligible_payment_total") is not None else None,
+            "price_plus_freight_vs_payment_diff": round(float(totals.get("price_plus_freight_vs_payment_diff") or 0.0), 2)
+            if totals.get("price_plus_freight_vs_payment_diff") is not None else None,
+        }
+    pay_csv = Path(getattr(ctx, "run_dir", "")) / "payment_method_breakdown.csv"
+    if pay_csv.is_file():
+        try:
+            _pay_df = pd.read_csv(pay_csv, encoding="utf-8-sig")
+            if not _pay_df.empty and {"payment_type", "payment_value"}.issubset(_pay_df.columns):
+                _tot_pay = float(pd.to_numeric(_pay_df["payment_value"], errors="coerce").fillna(0.0).sum())
+                registry["payment_breakdown"] = {
+                    "attribution_basis": "atomic payment_type summing SUM(payment_value) across eligible orders",
+                    "total_payment_value": round(_tot_pay, 2),
+                    "methods": [
+                        {
+                            "payment_type": str(r["payment_type"]),
+                            "orders": int(r["orders"]) if pd.notna(r.get("orders")) else None,
+                            "payment_value": round(float(r["payment_value"]), 2) if pd.notna(r.get("payment_value")) else 0.0,
+                            "share_pct": round(float(r["payment_value"]) / _tot_pay * 100, 2) if _tot_pay > 0 else None,
+                        }
+                        for _, r in _pay_df.iterrows()
+                    ],
+                }
+        except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
+            pass
     try:
         sp_path = Path(getattr(ctx, "run_dir", "")) / "semantic_plan.json"
         if sp_path.is_file():

@@ -17,7 +17,8 @@ def _norm(text: str) -> str:
 
 
 def _operational_next_step(ctx: Any, text: str, rationale: str = "") -> str:
-    """Derive a domain- and grain-explicit next action without generic holdout boilerplate."""
+    """Derive a domain- and topic-coherent next action without mismatched substring collisions."""
+    topic = str(text or "").casefold()
     combined = f"{text} {rationale}".casefold()
     analysis = getattr(ctx, "analysis", None)
     fields = getattr(analysis, "fields", None)
@@ -26,26 +27,48 @@ def _operational_next_step(ctx: Any, text: str, rationale: str = "") -> str:
     entity_col = getattr(fields, "entity", None)
     grain = f"{order_col}-level" if order_col else (f"{entity_col}-level" if entity_col else "record-level")
 
-    if any(k in combined for k in ("sla", "late", "delay", "delivery", "transit", "distance_km")):
+    def _match(keywords: tuple[str, ...]) -> bool:
+        return any(k in topic for k in keywords) or (
+            not any(k in topic for k in (
+                "payment", "credit_card", "credit card", "boleto", "voucher", "debit", "installment",
+                "sla", "late", "delay", "delivery", "freight", "shipping",
+                "retention", "churn", "repeat", "cohort", "at risk", "at-risk", "lapsed",
+                "review", "score", "sentiment", "complaint", "missing", "null", "timestamp", "reconcil",
+                "category", "product", "sku", "pareto", "trend", "plateau", "season",
+            ))
+            and any(k in combined for k in keywords)
+        )
+
+    if _match(("payment", "credit_card", "credit card", "boleto", "voucher", "debit", "installment", "checkout")):
+        return (
+            f"Audit payment conversion, authorization failure rates, and installment mix by atomic payment_type "
+            f"(via payment_method_breakdown.csv) at {grain} grain; never combine multi-tender labels for revenue attribution."
+        )
+    if _match(("sla", "late", "delay", "delivery", "transit", "distance_km")):
         return f"Audit late-order clusters at {grain} grain, isolate carrier/origin-destination legs exceeding SLA threshold, and track weekly on-time %."
-    if any(k in combined for k in ("freight", "shipping", "margin", "cost", "pricing")):
+    if _match(("freight", "shipping", "margin", "cost")):
         return f"Review high freight-to-price lanes and free-shipping thresholds at {grain} grain; measure net contribution effect on {metric}."
-    if any(k in combined for k in ("retention", "churn", "repeat", "cohort", "at risk", "lapsed")):
+    if _match(("retention", "churn", "repeat", "cohort", "at risk", "at-risk", "lapsed")):
         return f"Launch targeted second-order/renewal outreach on identified repeat cohorts ({grain} -> entity grain) and track 30-day cohort retention."
-    if any(k in combined for k in ("review", "score", "sentiment", "complaint", "ticket")):
-        return f"Prioritize operational remediation on top free-text complaint drivers tied to low scores; track {metric} and score recovery weekly."
-    if any(k in combined for k in ("missing", "null", "timestamp", "reconcil", "orphan", "quarantine")):
-        return f"Resolve upstream schema/ingestion gaps flagged in data_issues_register.csv at {grain} grain and re-run deterministic reconciliation."
+    if _match(("review", "score", "sentiment", "complaint", "ticket")):
+        return f"Prioritize operational remediation on top complaint drivers tied to late deliveries and low review scores; track {metric} and score recovery weekly."
+    if _match(("product", "sku", "categor", "pareto")):
+        return f"Review top-decile SKUs/categories by realized contribution at {grain} grain, verify fulfillment reliability for Pareto leaders, and monitor stockout risk."
+    if _match(("trend", "growth", "plateau", "regime", "season", "peak", "trough")):
+        return f"Benchmark operating targets against recent regime run-rate rather than early ramp-up rates; separate structural growth from seasonal peaks."
+    if _match(("missing", "null", "timestamp", "reconcil", "orphan", "quarantine", "duplicate", "blocked join")):
+        return f"Resolve upstream schema/ingestion defects flagged in data_issues_register.csv at {grain} grain and re-run deterministic reconciliation."
     return f"Assign segment owner for {metric} at {grain} grain, set target threshold from baseline percentiles, and review variance against source records."
 
 
 _THEMES = (
+    ("payment", r"payment|credit[ _]card|boleto|voucher|debit|installment"),
     ("retention", r"at[- ]risk|re-?engag|churn|reactivat|lapsed|win-?back|retention"),
-    ("geography", r"countr|region|geograph|market group|leading .* group"),
+    ("geography", r"countr|region|geograph|market group|leading .* group|state"),
     ("seasonality", r"season|peak|trough|month-of-year|holiday"),
-    ("product", r"product|sku|categor|assortment"),
+    ("product", r"product|sku|categor|assortment|pareto"),
     ("data", r"data issue|data-quality|data quality|missing|null|reconcil"),
-    ("trend", r"trend|decline|growth|year-over-year|yoy"),
+    ("trend", r"trend|decline|growth|year-over-year|yoy|plateau|regime"),
     ("pricing", r"pric|discount|margin"),
 )
 

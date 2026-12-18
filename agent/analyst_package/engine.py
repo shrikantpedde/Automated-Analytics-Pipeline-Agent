@@ -132,7 +132,13 @@ def entity_label(name: str | None, plural: bool = True) -> str:
 def fmt_p(p: float | None) -> str:
     if p is None:
         return "n/a"
-    return "<0.0001" if p < 1e-4 else f"{p:.4f}" if p < 0.01 else f"{p:.3f}"
+    try:
+        pf = float(p)
+    except (TypeError, ValueError):
+        return "n/a"
+    if not math.isfinite(pf):
+        return "n/a"
+    return "< 0.001" if pf < 1e-3 else f"{pf:.3f}"
 
 
 def fmt_num(value: Any, decimals: int | None = None) -> str:
@@ -515,6 +521,11 @@ def detect_fields(
         score += 2.5 if 3 <= nu <= 30 else 0.0
         score += 1.0 * float(s.notna().mean())
         score -= 0.5 if "__" in col else 0.0   # dims joined from other tables rank a little lower than own columns
+        sample_strs = s.dropna().head(200).astype(str)
+        if not sample_strs.empty and sample_strs.str.contains(r",\s+", regex=True).any() and (
+            c.endswith("methods") or c.endswith("states") or c.endswith("categories") or c.endswith("types")
+        ):
+            score -= 6.5
         score -= 0.02 * nu
         scored.append((score, col))
     f.dims = [col for _, col in sorted(scored, key=lambda t: (-t[0], t[1]))][:6]
@@ -621,7 +632,7 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
         out["t12m"] = float(t12)
         out["t12m_growth"] = float(t12 / p12 - 1) if p12 else None
 
-    # linear trend over complete periods
+    # linear trend + recent regime shift / plateau detection over complete periods
     vals = complete["value"].astype(float).to_numpy()
     if sps is not None and len(vals) >= 8 and np.nanstd(vals) > 0:
         x = np.arange(len(vals))
@@ -633,6 +644,52 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
             "direction": "up" if lr.slope > 0 else "down",
             "significant": bool(lr.pvalue < 0.05),
         }
+        if len(vals) >= 10:
+            recent_k = min(6, max(4, len(vals) // 3))
+            early_vals = vals[:-recent_k]
+            recent_vals = vals[-recent_k:]
+            if len(early_vals) >= 4 and len(recent_vals) >= 4 and np.nanstd(early_vals) > 0:
+                lr_e = sps.linregress(np.arange(len(early_vals)), early_vals)
+                lr_r = sps.linregress(np.arange(len(recent_vals)), recent_vals)
+                e_mean = float(np.nanmean(early_vals))
+                r_mean = float(np.nanmean(recent_vals))
+                early_pct = float(lr_e.slope / e_mean) if e_mean else 0.0
+                recent_pct = float(lr_r.slope / r_mean) if r_mean else 0.0
+                recent_cov = float(np.nanstd(recent_vals) / max(abs(r_mean), 1e-9))
+                plateau_like = (
+                    (abs(recent_pct) < 0.025 or recent_cov < 0.10 or float(lr_r.pvalue) >= 0.10)
+                    and abs(early_pct) >= 0.04
+                    and abs(recent_pct) <= 0.40 * abs(early_pct)
+                )
+                reversal_like = (early_pct * recent_pct < 0) and (abs(early_pct) >= 0.04 and abs(recent_pct) >= 0.03)
+                if plateau_like or reversal_like:
+                    regime_type = "plateau" if plateau_like else "reversal"
+                    early_s, early_e = str(complete.index[0]), str(complete.index[len(vals) - recent_k - 1])
+                    rec_s, rec_e = str(complete.index[-recent_k]), str(complete.index[-1])
+                    out["regime_shift"] = {
+                        "type": regime_type,
+                        "early_window": f"{early_s} to {early_e}",
+                        "recent_window": f"{rec_s} to {rec_e}",
+                        "recent_periods": int(recent_k),
+                        "early_pct_per_period": round(early_pct, 4),
+                        "recent_pct_per_period": round(recent_pct, 4),
+                        "recent_cov": round(recent_cov, 4),
+                        "full_pct_per_period": round(float(lr.slope / mean), 4) if mean else None,
+                    }
+                    g_low = gname.lower()
+                    if plateau_like:
+                        out["regime_headline"] = f"{label(f.metric)} ramped ({early_s}–{early_e}) then plateaued ({rec_s}–{rec_e})"
+                        out["regime_note"] = (
+                            f"Two regimes observed: early ramp ({early_pct * 100:+.1f}%/{g_low} across {early_s}–{early_e}) "
+                            f"flattened into a plateau across {rec_s}–{rec_e} ({recent_pct * 100:+.1f}%/{g_low}, CoV {recent_cov:.1%}); "
+                            f"headline {float(lr.slope / mean) * 100:+.1f}%/{g_low} blends both phases."
+                        )
+                    else:
+                        out["regime_headline"] = f"{label(f.metric)} shifted trend between {early_s}–{early_e} and {rec_s}–{rec_e}"
+                        out["regime_note"] = (
+                            f"Trend reversal observed: early phase ({early_pct * 100:+.1f}%/{g_low} across {early_s}–{early_e}) "
+                            f"shifted to {recent_pct * 100:+.1f}%/{g_low} in {rec_s}–{rec_e}."
+                        )
     # Seasonality: classical decomposition. Each month is divided by a centred 2x12 moving average (which
     # removes level and trend), the ratios are averaged per calendar month and normalised to mean 1.
     # Needs >= 24 complete months; dividing by the calendar-year mean instead would let within-year growth
@@ -1642,7 +1699,22 @@ def forecast_timeseries(ts: dict[str, Any], f: Fields, horizon: int = 3) -> dict
         except Exception as exc:
             res["warnings"].append(f"Linear trend forecast failed ({type(exc).__name__}: {exc}).")
 
-    return res if res["forecast"] else {"available": False, "warnings": res.get("warnings", [])}
+    if not res["forecast"]:
+        return {"available": False, "warnings": res.get("warnings", [])}
+    ci_ratios = [
+        (float(pt["ci_upper"]) - float(pt["ci_lower"])) / max(abs(float(pt["value"])), 1e-9)
+        for pt in res["forecast"]
+    ]
+    max_ci_ratio = max(ci_ratios) if ci_ratios else 0.0
+    res["ci_width_ratio_max"] = round(max_ci_ratio, 4)
+    if max_ci_ratio > 1.0:
+        res["suppressed"] = True
+        res["suppression_reason"] = (
+            f"Forecast suppressed from executive reporting: 95% confidence interval width "
+            f"exceeds 100% of point estimate ({max_ci_ratio:.0%})."
+        )
+        res["warnings"].append(res["suppression_reason"])
+    return res
 
 
 # --------------------------------------------------------------------------------------
@@ -2197,6 +2269,19 @@ def analyze(
 
     # ---- Time-series forecasting ------------------------------------------------------
     forecast_result = forecast_timeseries(ts, f)
+    if isinstance(forecast_result, dict) and forecast_result.get("suppressed"):
+        supp_msg = str(forecast_result.get("suppression_reason") or "Forecast suppressed due to >100% CI width.")
+        notes.append(supp_msg)
+        forecast_result = {
+            "available": False,
+            "suppressed": True,
+            "method": forecast_result.get("method"),
+            "validation": forecast_result.get("validation"),
+            "ci_width_ratio_max": forecast_result.get("ci_width_ratio_max"),
+            "reason": supp_msg,
+            "forecast": [],
+            "warnings": list(forecast_result.get("warnings") or [supp_msg]),
+        }
 
     # ---- KPIs ----------------------------------------------------------------------
     kpis: list[dict[str, Any]] = []
@@ -2495,16 +2580,22 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
     if ts.get("available"):
         tr = ts.get("trend")
         gname = ts["grain_name"].lower()
-        if tr and tr["significant"] and tr["pct_per_period"] is not None:
+        regime = ts.get("regime_shift") or {}
+        if ts.get("regime_note") and regime:
+            add("Trend", str(ts.get("regime_headline") or f"{ml} regime shift detected"),
+                str(ts["regime_note"]),
+                "Plan operational run-rate around the recent trailing plateau/regime rather than extrapolating the early ramp-up growth rate.",
+                "Trend", 94, "High")
+        elif tr and tr["significant"] and tr["pct_per_period"] is not None:
             add("Trend", f"{ml} is trending {tr['direction']} (~{abs(tr['pct_per_period']) * 100:.1f}% per {gname})",
                 f"A linear fit over {ts['n_complete']} complete {gname}s shows {mlp} {'rising' if tr['direction'] == 'up' else 'falling'} by about "
-                f"{fmt_num(abs(tr['slope_per_period']))} per {gname} ({abs(tr['pct_per_period']) * 100:.1f}% of the average), R²={tr['r2']:.2f}, p={tr['p_value']:.3g}.",
+                f"{fmt_num(abs(tr['slope_per_period']))} per {gname} ({abs(tr['pct_per_period']) * 100:.1f}% of the average), R²={tr['r2']:.2f}, p={fmt_p(tr['p_value'])}.",
                 "A statistically reliable direction, not just month-to-month noise." if tr["r2"] >= 0.3 else
                 "The direction is statistically detectable but explains little of the variation; treat it as weak evidence.",
                 "Trend", 90 + 10 * min(1, tr["r2"]), "High" if tr["r2"] >= 0.3 else "Medium")
         elif tr:
             add("Trend", f"No reliable linear trend in {mlp}",
-                f"A linear fit over {ts['n_complete']} complete {gname}s is not statistically significant (p={tr['p_value']:.2g}, R²={tr['r2']:.2f}).",
+                f"A linear fit over {ts['n_complete']} complete {gname}s is not statistically significant (p={fmt_p(tr['p_value'])}, R²={tr['r2']:.2f}).",
                 "Treat period-to-period moves as volatility unless a specific cause is identified.", "Trend", 60, "Medium")
         if ts.get("mom") is not None:
             digits = 2 if ts["mom"] is not None and 0 < abs(ts["mom"]) < 0.01 else 1
@@ -2722,7 +2813,15 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
             " ".join(rows),
             "Analyses depending on these columns cover only part of the data; improve capture at source.", "Quality", 63, "High")
 
-    ht_list = [t for t in ((a.hypothesis_tests or {}).get("tests") or []) if t.get("significant")]
+    ht_list = [
+        t for t in ((a.hypothesis_tests or {}).get("tests") or [])
+        if t.get("significant")
+        and not (
+            str(t.get("effect_size_name") or "").lower() in {"eta_squared", "epsilon_squared"}
+            and isinstance(t.get("effect_size"), (int, float))
+            and float(t["effect_size"]) < 0.01
+        )
+    ]
     for ht in ht_list[:2]:
         adj_p = ht.get("p_value_adjusted", ht.get("p_value"))
         es_name = ht.get("effect_size_name") or "effect"
@@ -2760,12 +2859,16 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
             break
 
     fc_block = a.forecast or {}
-    if fc_block.get("available") and fc_block.get("forecast"):
+    if fc_block.get("available") and fc_block.get("forecast") and not fc_block.get("suppressed"):
         first_fc = fc_block["forecast"][0]
         last_fc = fc_block["forecast"][-1]
         val_fc = fc_block.get("validation") or {}
         mape_val = val_fc.get("mape")
-        if isinstance(mape_val, (int, float)) and float(mape_val) > 0.25:
+        wide_ci = any(
+            (float(pt.get("ci_upper") or 0.0) - float(pt.get("ci_lower") or 0.0)) > max(abs(float(pt.get("value") or 0.0)), 1e-9)
+            for pt in fc_block["forecast"]
+        )
+        if wide_ci or (isinstance(mape_val, (int, float)) and float(mape_val) > 0.25):
             pass
         else:
             mape_txt = f" (holdout MAPE={float(mape_val) * 100:.1f}%)" if isinstance(mape_val, (int, float)) else ""

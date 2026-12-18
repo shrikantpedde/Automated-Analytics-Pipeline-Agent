@@ -525,7 +525,7 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
         for kpi, key, definition, formula in (
             ("Gross Merchandise Sales", "gross_sales_value", "Eligible sale lines before any cancellation or return is netted.", "SUM(revenue) over eligible sale rows before return matching"),
             ("Matched Merchandise Returns", "matched_returns_value", "Value of sales reversed by a traceable cancellation/return (same customer and SKU, latest prior sale first).", "Gross Sales - Net Revenue"),
-            ("Net Revenue before Unmatched Credits", "net_revenue_value", "Gross Merchandise Sales less matched merchandise returns, before unmatched credits. Fully reversed orders are excluded; partial returns reduce quantity and revenue pro rata. Credits booked on non-merchandise codes (manual lines, fees, bank charges) are never deducted from merchandise revenue.", "Gross Merchandise Sales - Matched Merchandise Returns"),
+            ("Net Revenue before Unmatched Credits", "net_revenue_value", "Gross Merchandise Sales less matched merchandise returns, before unmatched credits. Fully reversed orders are excluded; partial returns reduce quantity and revenue pro rata. Credits booked on standalone charge categories (shipping, freight, or adjustment fees) are never deducted from merchandise revenue.", "Gross Merchandise Sales - Matched Merchandise Returns"),
             ("Unmatched Merchandise Credits", "unmatched_returns_value", "Merchandise reversal value with no traceable original sale in the data. It is deducted from Net Merchandise Revenue in the bridge (no synthetic row is added to the fact table).", "Merchandise reversal value - Matched Returns"),
         ):
             value = metric_totals.get(key)
@@ -542,7 +542,7 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
             "kpi": "Merchandise Revenue (eligible rows)",
             "value": display_net,
             "unit": "currency",
-            "definition": "Merchandise sales net of matched returns and unmatched merchandise credits; non-merchandise charge lines (shipping, fees, manual adjustments) are reported separately.",
+            "definition": "Merchandise sales net of matched returns and unmatched merchandise credits; standalone charge entries (shipping, freight, standalone fees) are reported separately.",
             "formula": "Gross Merchandise Sales - Matched Returns - Unmatched Merchandise Credits",
             "source_columns": "revenue, revenue_class",
             "grain": "transaction",

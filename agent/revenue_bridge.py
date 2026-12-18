@@ -48,8 +48,8 @@ def build_revenue_bridge(totals: dict[str, Any]) -> dict[str, Any]:
             "Only explicit row-key duplicates and exact cross-sheet overlaps are removed; repeated rows within one source are retained")
         add("ineligible", "Ineligible rows removed", -quarantined, "delta",
             "Cancellations/credits, zero or negative price, non-product lines (their signed value is taken out)")
-        add("charges", "Non-merchandise lines (reported separately)", -nm_gross, "delta",
-            "Postage, manual and fee lines, gross of their own reversals")
+        add("charges", "Freight & standalone adjustments (reported separately)", -nm_gross, "delta",
+            "Freight, shipping, and standalone fee adjustments, gross of reversals")
         gross_step_total = running
     else:
         gross_step_total = gross

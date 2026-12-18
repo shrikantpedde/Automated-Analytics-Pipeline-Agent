@@ -148,6 +148,23 @@ class PackageContext:
                 lines.append(f"Returns not netted: {metric_totals['returns_note']} Revenue shown is gross of returns.")
             if metric_totals.get("all_eligible_revenue") is not None:
                 lines.append(f"All-eligible revenue: {money_text(float(metric_totals['all_eligible_revenue']), cur)}.")
+            if metric_totals.get("recognized_delivered_revenue") is not None:
+                rec_r = float(metric_totals["recognized_delivered_revenue"])
+                rec_n = int(metric_totals.get("recognized_delivered_orders") or 0)
+                inf_r = float(metric_totals.get("in_flight_pending_gmv") or 0.0)
+                inf_n = int(metric_totals.get("in_flight_pending_orders") or 0)
+                lines.append(
+                    f"Revenue recognition split: Recognized (Delivered) Revenue = {money_text(rec_r, cur)} ({rec_n:,} delivered orders); "
+                    f"In-Flight / Pending GMV = {money_text(inf_r, cur)} ({inf_n:,} non-delivered eligible orders)."
+                )
+            if metric_totals.get("eligible_payment_total") is not None and metric_totals.get("product_plus_freight_revenue") is not None:
+                ppf = float(metric_totals["product_plus_freight_revenue"])
+                pay_t = float(metric_totals["eligible_payment_total"])
+                p_diff = float(metric_totals.get("price_plus_freight_vs_payment_diff") or (pay_t - ppf))
+                lines.append(
+                    f"Payment reconciliation: Price + Freight = {money_text(ppf, cur)} vs SUM(payment_value) = {money_text(pay_t, cur)} "
+                    f"(delta {p_diff:+,.2f})."
+                )
             if canonical.get("value") is not None:
                 lines.append(
                     f"Canonical headline revenue: {canonical.get('label') or 'Primary Metric'} = "

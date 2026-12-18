@@ -577,8 +577,11 @@ def _trend(wb: Workbook, ctx: PackageContext) -> None:
     ws.add_chart(ch, f"J{r}")
     notes = []
     tr = ts.get("trend")
+    if ts.get("regime_note"):
+        notes.append(str(ts["regime_note"]))
     if tr:
-        notes.append(f"Linear trend: {tr['direction']} {fmt_num(abs(tr['slope_per_period']))}/{ts['grain_name'].lower()}, R²={tr['r2']:.2f}, p={tr['p_value']:.3g} ({'significant' if tr['significant'] else 'not significant'}).")
+        from .engine import fmt_p
+        notes.append(f"Linear trend (full series): {tr['direction']} {fmt_num(abs(tr['slope_per_period']))}/{ts['grain_name'].lower()}, R²={tr['r2']:.2f}, p={fmt_p(tr['p_value'])} ({'significant' if tr['significant'] else 'not significant'}).")
     for an in ts.get("anomalies", []):
         notes.append(f"Anomaly: {an['period']} {an['direction']} (robust z {an['robust_z']:+.1f}).")
     se = ts.get("seasonality")
@@ -731,7 +734,7 @@ def _top_products(wb: Workbook, ctx: PackageContext) -> str | None:
             row=note_row,
             column=1,
             value=(
-                f"Reconciliation note: Excluded {excl_count:,} non-merchandise accounting/fee/postage lines "
+                f"Reconciliation note: Excluded {excl_count:,} standalone shipping/fee/adjustment lines "
                 f"as classified by the pipeline, totaling {excl_total:,.2f} from merchandise rankings."
             ),
         )

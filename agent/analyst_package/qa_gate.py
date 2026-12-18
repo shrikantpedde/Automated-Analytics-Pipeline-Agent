@@ -1400,19 +1400,23 @@ def _check_forecast_ci_integrity(run_dir: Path) -> list[str]:
     mape = val_meta.get("mape")
     pts = fc.get("forecast") if isinstance(fc.get("forecast"), list) else []
     issues: list[str] = []
-    if isinstance(mape, (int, float)) and float(mape) > 0:
-        for idx, pt in enumerate(pts):
-            if not isinstance(pt, dict):
-                continue
-            val = pt.get("value")
-            lo = pt.get("ci_lower")
-            hi = pt.get("ci_upper")
-            if isinstance(val, (int, float)) and isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
-                if not (float(lo) < float(val) < float(hi)):
-                    issues.append(
-                        f"Forecast point {idx + 1} ({pt.get('period')}) has collapsed or invalid interval: "
-                        f"ci_lower={lo}, value={val}, ci_upper={hi} with MAPE={mape}."
-                    )
+    for idx, pt in enumerate(pts):
+        if not isinstance(pt, dict):
+            continue
+        val = pt.get("value")
+        lo = pt.get("ci_lower")
+        hi = pt.get("ci_upper")
+        if isinstance(val, (int, float)) and isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+            if (float(hi) - float(lo)) > max(abs(float(val)), 1e-9):
+                issues.append(
+                    f"Forecast point {idx + 1} ({pt.get('period')}) has >100% 95% CI width "
+                    f"[{lo}, {hi}] vs estimate={val} and must be suppressed."
+                )
+            if isinstance(mape, (int, float)) and float(mape) > 0 and not (float(lo) < float(val) < float(hi)):
+                issues.append(
+                    f"Forecast point {idx + 1} ({pt.get('period')}) has collapsed or invalid interval: "
+                    f"ci_lower={lo}, value={val}, ci_upper={hi} with MAPE={mape}."
+                )
     return issues
 
 

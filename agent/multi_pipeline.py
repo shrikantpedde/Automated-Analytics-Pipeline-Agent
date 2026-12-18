@@ -2426,14 +2426,47 @@ def make_clean_table(
             f"CREATE TABLE {qi(clean_table)} AS SELECT {row_id}, {data_cols} FROM {qi(normalized)} "
             f"WHERE {keep_predicate} AND {row_id} NOT IN ({overlaps}) ORDER BY {row_id}"
         )
+        exact_duplicate_rows_detected = duplicate_rows
     else:
-        # Without a declared row-level key, identical rows can be legitimate
-        # repeated POS scans, events, or sensor readings; retain them all.
-        order_clause = "" if raw_rows > 100_000 else f" ORDER BY {row_id}"
-        con.execute(
-            f"CREATE TABLE {qi(clean_table)} AS SELECT {row_id}, {data_cols} FROM {qi(normalized)} "
-            f"WHERE {keep_predicate}{order_clause}"
+        # Always measure exact full-row duplicates across ALL tables regardless of row count.
+        exact_duplicate_rows_detected = 0
+        if dedup_names:
+            try:
+                exact_duplicate_rows_detected = int(
+                    con.execute(
+                        f"SELECT COALESCE(SUM(cnt - 1), 0) FROM ("
+                        f"SELECT COUNT(*) AS cnt FROM {qi(normalized)} "
+                        f"WHERE {keep_predicate} GROUP BY {dedup_cols} HAVING COUNT(*) > 1)"
+                    ).fetchone()[0] or 0
+                )
+            except Exception:
+                exact_duplicate_rows_detected = 0
+        col_cf = {n.casefold() for n in dedup_names}
+        raw_cf = raw_table.casefold()
+        has_geo_lookup_cols = (
+            {"geolocation_zip_code_prefix", "geolocation_lat", "geolocation_lng"}.issubset(col_cf)
+            or (
+                any(k in raw_cf for k in ("geolocation", "zip_lookup", "postal_lookup"))
+                and any("lat" in c for c in col_cf)
+                and any(k in c for c in col_cf for k in ("lng", "lon"))
+            )
         )
+        if has_geo_lookup_cols and dedup_names:
+            con.execute(
+                f"CREATE TABLE {qi(clean_table)} AS "
+                f"SELECT MIN({row_id}) AS {row_id}, {dedup_cols} "
+                f"FROM {qi(normalized)} WHERE {keep_predicate} "
+                f"GROUP BY {dedup_cols}"
+            )
+        else:
+            # Without a declared row-level key on an event/transaction table, identical rows
+            # can be legitimate repeated POS scans or sensor readings; retain them while
+            # reporting exact_duplicate_rows_detected honestly in DQ telemetry.
+            order_clause = "" if raw_rows > 100_000 else f" ORDER BY {row_id}"
+            con.execute(
+                f"CREATE TABLE {qi(clean_table)} AS SELECT {row_id}, {data_cols} FROM {qi(normalized)} "
+                f"WHERE {keep_predicate}{order_clause}"
+            )
 
     clean_columns = columns_for(con, clean_table)
     # Nulls remain explicit in the canonical table; downstream aggregates report
@@ -2442,9 +2475,13 @@ def make_clean_table(
     cleaned_rows = int(
         con.execute(f"SELECT COUNT(*) FROM {qi(clean_table)}").fetchone()[0]
     )
-    if explicit_key_cols and "_source_sheet" not in names:
+    if (explicit_key_cols or (not explicit_key_cols and "_source_sheet" not in names and raw_rows - empty_rows > cleaned_rows)) and "_source_sheet" not in names:
         duplicate_rows = max(0, (raw_rows - empty_rows) - cleaned_rows)
         within_sheet_duplicates = duplicate_rows
+    if explicit_key_cols and "_source_sheet" not in names:
+        exact_duplicate_rows_detected = duplicate_rows
+    elif "_source_sheet" not in names:
+        exact_duplicate_rows_detected = max(int(locals().get("exact_duplicate_rows_detected", 0) or 0), duplicate_rows)
 
     null_sql = ", ".join(
         f'COUNT(*) FILTER (WHERE "{name.replace(chr(34), chr(34)*2)}" IS NULL)'
@@ -2513,6 +2550,7 @@ def make_clean_table(
         "sparse_rows_removed": 0,
         "_sparse_rows_observed": sparse_rows_observed,
         "duplicate_rows_removed": duplicate_rows,
+        "exact_duplicate_rows_detected": int(locals().get("exact_duplicate_rows_detected", duplicate_rows) or duplicate_rows),
         "cross_sheet_duplicate_rows_removed": cross_sheet_duplicates,
         "within_sheet_duplicate_rows_removed": within_sheet_duplicates,
         "revenue_class_column": revenue_class_name if stock_code else None,
@@ -4984,14 +5022,69 @@ def _olist_grain_reconciliation(
     ).fetchone()[0] if freight else 0.0
     gross = json_safe(price_totals[0])
     eligible_sales = json_safe(price_totals[1])
+    delivered_sales = None
+    in_flight_sales = None
+    delivered_orders_count = None
+    in_flight_orders_count = None
+    eligible_payment_total = None
+    product_plus_freight = json_safe(float(eligible_sales or 0.0) + float(freight_value or 0.0))
+    payment_diff = None
+    in_flight_status_breakdown: list[dict[str, Any]] = []
+    try:
+        if "orderstatus" in analysis_columns:
+            st_col = qi(analysis_columns["orderstatus"])
+            gmv_col = qi(analysis_columns["gmv"]) if "gmv" in analysis_columns else "NULL::DOUBLE"
+            fr_col = qi(analysis_columns["freightvalue"]) if "freightvalue" in analysis_columns else "0.0"
+            pay_col = qi(analysis_columns["paymentvalue"]) if "paymentvalue" in analysis_columns else "NULL::DOUBLE"
+            elig_filter = eligible_where
+            if "iseligible" in analysis_columns:
+                elig_filter = f"COALESCE({qi(analysis_columns['iseligible'])}, TRUE)"
+            split_row = con.execute(
+                f"SELECT "
+                f"COALESCE(SUM({gmv_col}) FILTER (WHERE LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) = 'delivered'), 0.0), "
+                f"COUNT(*) FILTER (WHERE LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) = 'delivered'), "
+                f"COALESCE(SUM({gmv_col}) FILTER (WHERE LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) <> 'delivered'), 0.0), "
+                f"COUNT(*) FILTER (WHERE LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) <> 'delivered'), "
+                f"SUM({pay_col}) "
+                f"FROM {qi(analysis_table)} WHERE {elig_filter}"
+            ).fetchone()
+            if split_row:
+                delivered_sales = json_safe(split_row[0])
+                delivered_orders_count = int(split_row[1] or 0)
+                in_flight_sales = json_safe(split_row[2])
+                in_flight_orders_count = int(split_row[3] or 0)
+                eligible_payment_total = json_safe(split_row[4]) if split_row[4] is not None else None
+                if eligible_payment_total is not None and product_plus_freight is not None:
+                    payment_diff = json_safe(round(float(eligible_payment_total) - float(product_plus_freight), 2))
+            bd_rows = con.execute(
+                f"SELECT LOWER(COALESCE(CAST({st_col} AS VARCHAR), 'unknown')) AS st, "
+                f"COUNT(*)::BIGINT, COALESCE(SUM({gmv_col}), 0.0) "
+                f"FROM {qi(analysis_table)} WHERE {elig_filter} "
+                f"AND LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) <> 'delivered' "
+                f"GROUP BY 1 ORDER BY 3 DESC"
+            ).fetchall()
+            in_flight_status_breakdown = [
+                {"status": str(r[0]), "orders": int(r[1] or 0), "gmv": round(float(r[2] or 0.0), 2)}
+                for r in bd_rows
+            ]
+    except Exception:
+        pass
     totals.update({
         "gross_sales_value": gross,
         "matched_returns_value": 0.0,
         "excluded_cancelled_sales_value": json_safe(float(gross or 0.0) - float(eligible_sales or 0.0)),
         "net_revenue_value": eligible_sales,
-        "all_eligible_revenue": json_safe(float(eligible_sales or 0.0) + float(freight_value or 0.0)),
-        "net_reconciled_revenue_value": json_safe(float(eligible_sales or 0.0) + float(freight_value or 0.0)),
+        "all_eligible_revenue": product_plus_freight,
+        "net_reconciled_revenue_value": product_plus_freight,
         "net_merchandise_revenue": eligible_sales,
+        "recognized_delivered_revenue": delivered_sales,
+        "recognized_delivered_orders": delivered_orders_count,
+        "in_flight_pending_gmv": in_flight_sales,
+        "in_flight_pending_orders": in_flight_orders_count,
+        "in_flight_status_breakdown": in_flight_status_breakdown,
+        "eligible_payment_total": eligible_payment_total,
+        "product_plus_freight_revenue": product_plus_freight,
+        "price_plus_freight_vs_payment_diff": payment_diff,
         "primary_revenue_label": "Net Merchandise Revenue",
         "primary_revenue_value": eligible_sales,
         "shipping_fees_manual_adjustments": json_safe(freight_value or 0.0),
@@ -7399,6 +7492,23 @@ def run_pipeline(
                 f"Net merchandise revenue: {_display_number(total_reconciliation['net_merchandise_revenue'], 2)}.",
                 f"{non_merchandise_label}: {_display_number(total_reconciliation.get('shipping_fees_manual_adjustments') or 0, 2)}.",
             ])
+        if total_reconciliation.get("recognized_delivered_revenue") is not None:
+            rec_rev = total_reconciliation["recognized_delivered_revenue"]
+            rec_ord = int(total_reconciliation.get("recognized_delivered_orders") or 0)
+            inf_rev = total_reconciliation.get("in_flight_pending_gmv") or 0.0
+            inf_ord = int(total_reconciliation.get("in_flight_pending_orders") or 0)
+            dataset_reconciliation_lines.append(
+                f"Revenue recognition split: Recognized (Delivered) Revenue = {_display_number(rec_rev, 2)} ({rec_ord:,} delivered orders); "
+                f"In-Flight / Pending GMV = {_display_number(inf_rev, 2)} ({inf_ord:,} shipped/invoiced/processing/approved/created orders)."
+            )
+        if total_reconciliation.get("eligible_payment_total") is not None and total_reconciliation.get("product_plus_freight_revenue") is not None:
+            ppf = total_reconciliation["product_plus_freight_revenue"]
+            pay_tot = total_reconciliation["eligible_payment_total"]
+            pay_diff = total_reconciliation.get("price_plus_freight_vs_payment_diff") or (float(pay_tot) - float(ppf))
+            dataset_reconciliation_lines.append(
+                f"Payment reconciliation: Price + Freight = {_display_number(ppf, 2)} vs SUM(payment_value) = {_display_number(pay_tot, 2)} "
+                f"(delta {float(pay_diff):+,.2f})."
+            )
         metric_definition = quality[fact_name].get("metric_definition") or {}
         if metric_definition.get("status") == "proposed" and metric_definition.get("exact_expression"):
             dataset_reconciliation_lines.append(
@@ -7949,31 +8059,70 @@ def run_pipeline(
             analysis_summary["quality_check_status"] = quality_check_status
             write_json(analysis_summary_path, _sanitize_ingestion_paths(analysis_summary))
 
+        _dq_overall_summary = ""
+        _dq_scorecard_lines: list[str] = []
+        try:
+            _sc_path = run_dir / "data_quality_scorecard.csv"
+            _iss_path = run_dir / "data_issues_register.csv"
+            if _sc_path.is_file() and _sc_path.stat().st_size > 0:
+                from .analyst_package.quality import overall_score as _calc_overall_dq
+
+                _sc_df = pd.read_csv(_sc_path)
+                _iss_df = pd.read_csv(_iss_path) if _iss_path.is_file() and _iss_path.stat().st_size > 0 else pd.DataFrame()
+                _blocked = [item for item in all_join_candidates if not item.get("join_allowed", True)]
+                _ov = _calc_overall_dq(_sc_df, issues=_iss_df, blocked_joins=_blocked)
+                if _ov.get("after") is not None:
+                    _dq_overall_summary = (
+                        f"Criticality- and severity-weighted DQ score: {float(_ov['before']):.1f} -> "
+                        f"{float(_ov['after']):.1f}/100 ({_ov['rag']}); "
+                        f"Open High-severity issues: {int(_ov.get('open_high_severity_issues') or 0)}; "
+                        f"Blocked 1:N joins: {int(_ov.get('blocked_joins_count') or 0)}"
+                    )
+                if not _sc_df.empty:
+                    _dq_scorecard_lines.append("TABLE_HEADER | Table | Raw Rows | Clean Rows | Duplicates Detected | Duplicates Removed | DQ Before | DQ After | RAG")
+                    for _, _sr in _sc_df.head(20).iterrows():
+                        _d_det = int(float(_sr.get("exact_duplicates_detected", _sr.get("duplicates_removed", 0)) or 0))
+                        _d_rem = int(float(_sr.get("duplicates_removed", 0) or 0))
+                        _dq_b = f"{float(_sr['dq_score_before']):.1f}" if pd.notna(_sr.get("dq_score_before")) else ""
+                        _dq_a = f"{float(_sr['dq_score_after']):.1f}" if pd.notna(_sr.get("dq_score_after")) else ""
+                        _dq_scorecard_lines.append(
+                            f"TABLE | {_sr.get('table', '')} | {int(_sr.get('rows_raw') or 0):,} | {int(_sr.get('rows_clean') or 0):,} | "
+                            f"{_d_det:,} | {_d_rem:,} | {_dq_b} | {_dq_a} | {_sr.get('rag_after', '')}"
+                        )
+        except Exception as _dq_exc:
+            logger.debug("Overall DQ summary in quality_report.pdf skipped: %s", _dq_exc)
+
         quality_lines = [
             "## 1. Data Quality Gate & Cleaning Audit",
             f"Pipeline completed; data-quality gate status: {analysis_status}",
             f"Data-quality checks: {quality_check_status}",
             *([f"Pre-delivery QA audit: {final_qa_overall}"] if final_qa_overall else []),
+            *([_dq_overall_summary] if _dq_overall_summary else []),
             *[f"Review warning: {warning}" for warning in quality_warnings],
             f"Retention review threshold: {min_retention:.1%}",
             f"Pydantic schema contract: {'PASS' if schema_validation['valid'] else 'WARN'}; details={schema_validation['errors']}",
             f"Invalid timestamp values flagged: {reconciled_invalid_ts}",
             f"Future date values flagged: {reconciled_future_dates}",
             f"Numeric/range exception values flagged (not removed): {reconciled_outliers}",
+            *(_dq_scorecard_lines if _dq_scorecard_lines else []),
             "## 2. Full-Dataset Reconciliation & Audit Trail",
             *dataset_reconciliation_lines,
             *audit_records[:15],
             "## 3. Per-Table Profile & Null Completeness",
         ]
         for name, item in quality.items():
+            _det_dups = max(
+                int(item.get("duplicate_rows_removed", 0) or 0),
+                int(item.get("exact_duplicate_rows_detected", 0) or 0),
+            )
             quality_lines.extend(
                 [
                     f"{name}: before={item['raw_rows']}, "
                     f"after={item['cleaned_rows']}, "
                     f"retention={item['retention']:.1%}",
                     f"{name}: blank rows removed="
-                    f"{item['empty_rows_removed']}; duplicates removed="
-                    f"{item['duplicate_rows_removed']}",
+                    f"{item['empty_rows_removed']}; exact duplicates detected={_det_dups}; "
+                    f"duplicates removed={item['duplicate_rows_removed']}",
                     f"{name}: nulls before={{{', '.join(f'{column}: {count}' for column, count in item['before_null_counts'].items() if not is_internal_column(str(column)))}}}",
                     f"{name}: nulls after={{{', '.join(f'{column}: {count}' for column, count in item['after_null_counts'].items() if not is_internal_column(str(column)))}}}",
                 ]

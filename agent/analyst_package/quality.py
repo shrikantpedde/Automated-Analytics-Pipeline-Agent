@@ -50,9 +50,22 @@ def table_scorecard(
     date_validation: dict[str, Any] | None = None,
     *,
     analysis_column_count: int | None = None,
+    domain_dq_rows: list[dict[str, Any]] | None = None,
 ) -> pd.DataFrame:
     """One row per table: DQ dimensions before and after cleaning plus the weighted score."""
     rows = []
+    # Aggregate unresolved domain rules / chronological violations by table for validity scoring.
+    chrono_by_table: dict[str, int] = {}
+    for item in domain_dq_rows or []:
+        if not isinstance(item, dict):
+            continue
+        rule_name = str(item.get("rule") or "")
+        flagged = int(float(item.get("flagged_count") or 0))
+        if flagged <= 0:
+            continue
+        if rule_name.startswith("lifecycle_order_") or "chronolog" in rule_name.casefold():
+            src_tbl = str(item.get("source_table") or "")
+            chrono_by_table[src_tbl] = chrono_by_table.get(src_tbl, 0) + flagged
     for name, q in quality.items():
         prof = profiles.get(name, {})
         n_cols = max(1, len(q.get("data_columns") or q.get("columns") or prof.get("columns") or []))
@@ -68,8 +81,9 @@ def table_scorecard(
         # nulls that were filled by imputation are not observed data, so the score excludes them
         comp_native = max(0.0, 1 - (nulls_after + imputed) / cells_after)
 
-        dup = int(q.get("duplicate_rows_removed", 0) or 0)
-        uniq_before = 1 - dup / raw if raw else 1.0
+        dup_removed = int(q.get("duplicate_rows_removed", 0) or 0)
+        dup_detected = max(dup_removed, int(q.get("exact_duplicate_rows_detected", dup_removed) or 0))
+        uniq_before = 1 - min(raw, dup_detected) / raw if raw else 1.0
 
         checks = [c for c in (q.get("timestamp_checks", []) + q.get("numeric_cast_checks", [])) if c.get("attempted")]
         invalid = sum(int(c.get("invalid_values", 0) or 0) for c in checks)
@@ -88,13 +102,22 @@ def table_scorecard(
         miss_after = int(next((c.get("null_count", 0) for c in prof.get("columns", []) if c.get("name") == entity_col), 0) or 0) if entity_col else 0
         before_nulls = q.get("before_null_counts") or {}
         miss_before = int(next((v for k, v in before_nulls.items() if snake(str(k)) == snake(entity_col or "")), miss_after) or 0) if entity_col else 0
+        # Attribute lifecycle chronological timestamp violations to orders/fact table (also exists pre-cleaning).
+        chrono_n = int(chrono_by_table.get(name, 0) or 0)
+        if chrono_n == 0 and any("order" in k.casefold() for k in chrono_by_table) and (
+            "order" in name.casefold() and "item" not in name.casefold() and "payment" not in name.casefold() and "review" not in name.casefold()
+        ):
+            chrono_n = sum(v for k, v in chrono_by_table.items() if "_olist_order_analytics" in k or k == name)
         if "business_rule_quarantined" in q and raw:
             invalid += business_invalid
             checked += raw
         if entity_col and raw:
             invalid += miss_before
             checked += raw
-        valid_before = 1 - invalid / checked if checked else 1.0
+        if chrono_n and raw:
+            invalid += chrono_n
+            checked += raw
+        valid_before = max(0.0, 1 - invalid / checked) if checked else 1.0
 
         std = [i for i in q.get("value_standardizations", []) if not _sign_error(i)]
         std_cols = {i.get("column") for i in std}
@@ -102,20 +125,20 @@ def table_scorecard(
         cons_before = max(0.0, 1 - incons / (raw * len(std_cols))) if std_cols and raw else 1.0
 
         # ---- residual defects that cleaning could NOT remove (measured, not assumed) ----
-        # validity: columns left as text because too few values parsed, plus future-dated values that were only flagged
+        # validity: columns left as text because too few values parsed, future dates, and chronological violations
         left_invalid = sum(int(c.get("invalid_values", 0) or 0) for c in checks if not c.get("converted"))
         left_checked = sum(int(c.get("nonempty_values", 0) or 0) for c in checks if not c.get("converted"))
         future = {k.partition(".")[2]: int(v) for k, v in ((date_validation or {}).get("future_date_by_column") or {}).items() if k.partition(".")[0] == name}
         future_n = sum(future.values())
-        denom = max(1, (clean * max(1, len(future))) + left_checked)
-        # Missing entity keys survive cleaning, so they keep counting against validity after cleaning too.
-        # Same units as 'before' (cast cells + one business-rule unit per row + one entity-key unit per row), so the two
-        # scores are comparable: after cleaning the business-rule units are all clean, but missing entity keys remain.
+        denom = max(1, (clean * max(1, len(future) + (1 if chrono_n else 0))) + left_checked)
         biz_units = clean if ("business_rule_quarantined" in q and clean) else 0
         entity_units = clean if (entity_col and clean) else 0
-        valid_after = 1 - (left_invalid + future_n + miss_after) / (denom + biz_units + entity_units) if (left_invalid or future_n or miss_after) else 1.0
-        # uniqueness: a column that is almost, but not quite, unique is a key with duplicates (a legitimately repeating
-        # foreign key sits well below 98%, so it is not penalised)
+        valid_after = (
+            max(0.0, 1 - (left_invalid + future_n + miss_after + chrono_n) / (denom + biz_units + entity_units))
+            if (left_invalid or future_n or miss_after or chrono_n)
+            else 1.0
+        )
+        # uniqueness: evaluate both near-unique PK duplication AND any unremoved exact duplicates
         n_clean = max(1, int(prof.get("rows", clean) or clean))
         table_singular = snake(name).rstrip("s")
         pk_candidates = [
@@ -137,9 +160,13 @@ def table_scorecard(
             int(c.get("distinct_count", 0) or 0) / max(1, n_clean - int(c.get("null_count", 0) or 0))
             for c in pk_candidates
         ]
-        uniq_after = min([r for r in key_ratios if 0.98 <= r < 1.0] or [1.0])
-        if dup > 0 or (clean <= raw and valid_after >= valid_before):
+        residual_dups = max(0, dup_detected - dup_removed)
+        residual_uniq = max(0.0, 1 - min(clean, residual_dups) / max(1, clean)) if residual_dups and clean else 1.0
+        uniq_after = min([*(r for r in key_ratios if 0.98 <= r < 1.0), residual_uniq])
+        if dup_removed > 0:
             uniq_after = max(uniq_before, uniq_after)
+        elif residual_dups > 0 and uniq_after < uniq_before:
+            uniq_after = uniq_before
 
         def score(c: float, v: float, u: float, k: float) -> float:
             return 100 * (WEIGHTS["completeness"] * c + WEIGHTS["validity"] * v + WEIGHTS["uniqueness"] * u + WEIGHTS["consistency"] * k)
@@ -160,6 +187,7 @@ def table_scorecard(
             "validity_before": valid_before, "validity_after": valid_after,
             "business_rule_defect_rows": business_invalid, "missing_entity_key_rows_before": miss_before,
             "missing_entity_key_rows_after": miss_after, "entity_key_column": entity_col or "",
+            "exact_duplicates_detected": dup_detected, "duplicates_removed": dup_removed,
             "uniqueness_before": uniq_before, "uniqueness_after": uniq_after,
             "consistency_before": cons_before, "consistency_after": 1.0,
             "dq_score_before": before, "dq_score_after": after, "improvement_pts": after - before,
@@ -168,13 +196,83 @@ def table_scorecard(
     return pd.DataFrame(rows)
 
 
-def overall_score(sc: pd.DataFrame) -> dict[str, Any]:
+def _table_criticality_weight(row: pd.Series) -> float:
+    """Compute bounded business-criticality weight so high-volume lookup tables don't mask core facts."""
+    import math
+
+    rows_raw = max(1.0, float(row.get("rows_raw", 1) or 1))
+    scale_w = math.log1p(rows_raw)
+    tname = str(row.get("table", "") or "").casefold()
+    biz_defects = float(row.get("business_rule_defect_rows", 0) or 0)
+    has_entity = bool(str(row.get("entity_key_column", "") or "").strip())
+    if any(tok in tname for tok in ("geolocation", "zip_lookup", "postal", "translation", "lookup", "reference")):
+        mult = 0.45
+    elif (
+        any(tok in tname for tok in ("order", "item", "payment", "fact", "sale", "invoice", "transaction", "review", "customer"))
+        or biz_defects > 0
+        or has_entity
+    ):
+        mult = 2.0
+    else:
+        mult = 1.15
+    return max(0.25, scale_w * mult)
+
+
+def overall_score(
+    sc: pd.DataFrame,
+    *,
+    issues: pd.DataFrame | None = None,
+    blocked_joins: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     if sc.empty:
         return {"before": None, "after": None, "rag": "n/a"}
-    w = sc["rows_raw"].clip(lower=1)
-    before = float((sc["dq_score_before"] * w).sum() / w.sum())
-    after = float((sc["dq_score_after"] * w).sum() / w.sum())
-    return {"before": before, "after": after, "rag": rag(after), "rag_before": rag(before)}
+    weights = sc.apply(_table_criticality_weight, axis=1).astype(float)
+    w_sum = float(weights.sum()) or 1.0
+    before = float((sc["dq_score_before"].astype(float) * weights).sum() / w_sum)
+    after = float((sc["dq_score_after"].astype(float) * weights).sum() / w_sum)
+
+    high_total = 0
+    high_open = 0
+    med_open = 0
+    chrono_violations = 0
+    blocked_join_count = len([b for b in (blocked_joins or []) if isinstance(b, dict) and not b.get("join_allowed", True)])
+    if issues is not None and not issues.empty:
+        sev = issues["severity"].astype(str)
+        st = issues["status"].astype(str).str.casefold() if "status" in issues.columns else pd.Series("", index=issues.index)
+        cat = issues["category"].astype(str).str.casefold() if "category" in issues.columns else pd.Series("", index=issues.index)
+        is_mitigated = st.str.startswith("mitigated") | st.str.startswith("removed") | st.isin({"none.", "none"})
+        high_total = int((sev == "High").sum())
+        high_open = int(((sev == "High") & (~is_mitigated)).sum())
+        med_open = int(((sev == "Medium") & (~is_mitigated)).sum())
+        chrono_violations = int(cat.str.contains("chronolog").sum())
+        if blocked_join_count == 0:
+            blocked_join_count = int((cat.str.contains("referential") & (sev == "High")).sum())
+
+    # Penalize unresolved structural defects (blocked 1:N joins, chronological violations, open High/Med issues)
+    # and enforce an honest AMBER/RED RAG cap whenever open High severity issues or blocked joins exist.
+    dup_tables_unremoved = int(sc["uniqueness_after"].astype(float).lt(0.999).sum()) if "uniqueness_after" in sc.columns else 0
+    miss_critical_tables = int(sc["missing_entity_key_rows_after"].astype(float).gt(0).sum()) if "missing_entity_key_rows_after" in sc.columns else 0
+    penalty_after = min(
+        32.0,
+        high_open * 3.0 + med_open * 0.65 + blocked_join_count * 3.5 + chrono_violations * 1.5 + dup_tables_unremoved * 1.5 + miss_critical_tables * 1.5,
+    )
+    mitigated_penalty = min(15.0, max(0, high_total - high_open) * 2.5)
+    after = max(0.0, after - penalty_after)
+    before = max(0.0, min(after, before - penalty_after - mitigated_penalty) if (penalty_after or mitigated_penalty) else before)
+    if (high_open > 0 or blocked_join_count > 0 or high_total > 0) and after >= 94.0:
+        after = min(after, 89.5)
+        before = min(before, after)
+
+    return {
+        "before": before,
+        "after": after,
+        "rag": rag(after),
+        "rag_before": rag(before),
+        "weighting": "business_criticality_and_severity",
+        "high_severity_issues": high_total,
+        "open_high_severity_issues": high_open,
+        "blocked_joins_count": blocked_join_count,
+    }
 
 
 def column_quality(quality: dict[str, Any], profiles: dict[str, Any], today: datetime | None = None) -> pd.DataFrame:
@@ -325,7 +423,8 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
                     outlier_summary: dict[str, Any] | None = None, date_validation: dict[str, Any] | None = None,
                     schema_validation: dict[str, Any] | None = None, applied_relationships: list[dict[str, Any]] | None = None,
                     drift: list[dict[str, Any]] | None = None, business_warnings: list[str] | None = None,
-                    colq: pd.DataFrame | None = None) -> pd.DataFrame:
+                    colq: pd.DataFrame | None = None, blocked_joins: list[dict[str, Any]] | None = None,
+                    domain_dq_rows: list[dict[str, Any]] | None = None) -> pd.DataFrame:
     issues: list[dict[str, Any]] = []
 
     def add(sev: str, cat: str, table: str, col: str, desc: str, affected: Any, pct: float | None, action: str,
@@ -353,10 +452,15 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
             add("High", "Retention", t, "(table)", f"Only {ret:.1%} of rows survived cleaning (threshold {min_retention:.0%}).", raw - int(q.get("cleaned_rows", 0)), 1 - ret,
                 "Rows removed per documented rules.", "Results may not represent the source population.", "Review removed rows in cleaning_log.csv with the data owner.", "Data owner", "Open")
         d = int(q.get("duplicate_rows_removed", 0) or 0)
+        d_det = max(d, int(q.get("exact_duplicate_rows_detected", d) or 0))
         if d:
-            add(_sev_by_pct(d / raw, 0.05, 0.01), "Uniqueness", t, "(row)", f"{d:,} explicit-key duplicate or cross-sheet overlap rows removed.", d, d / raw,
-                "Explicit-key duplicates and exact cross-sheet overlaps removed; unkeyed within-source repeats retained.", "A repeated primary key or cross-sheet overlap can signal a double-load; totals from the raw source may be overstated.",
-                "Add a unique constraint / idempotent load at the source.", "Data engineering", "Mitigated in cleaned copy; source fix open")
+            add(_sev_by_pct(d / raw, 0.05, 0.01), "Uniqueness", t, "(row)", f"{d:,} duplicate/overlap rows removed ({d / raw:.2%}).", d, d / raw,
+                "Exact lookup/explicit-key duplicates and cross-sheet overlaps removed; unkeyed within-source events retained.", "Repeated rows in source may inflate raw ingestion counts if uncleaned.",
+                "Add deduplication / idempotent load controls at source.", "Data engineering", "Mitigated in cleaned copy; source fix open")
+        elif d_det:
+            add(_sev_by_pct(d_det / raw, 0.05, 0.01), "Uniqueness", t, "(row)", f"{d_det:,} exact full-row duplicates detected ({d_det / raw:.2%}) on unkeyed table; retained in cleaned copy.", d_det, d_det / raw,
+                "Detected exact duplicate rows across all columns and retained them without guessing a key.", "Unkeyed exact duplicates may represent either repeated valid events or duplicate exports.",
+                "Confirm primary key / event uniqueness semantics with data owner.", "Data engineering", "Open - needs review")
         s_ = int(q.get("sparse_rows_removed", 0) or 0)
         if s_:
             add(_sev_by_pct(s_ / raw, 0.05, 0.01), "Completeness", t, "(row)", f"{s_:,} near-empty rows (<=25% of fields filled).", s_, s_ / raw,
@@ -416,6 +520,43 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
             add("High" if cov < 0.9 else "Medium", "Referential integrity", r["fromTable"], r["fromColumn"],
                 f"Only {cov:.1%} of {r['fromColumn']} values exist in {r['toTable']}.{r['toColumn']}.", None, 1 - cov,
                 "LEFT JOIN keeps unmatched rows with NULL dimension attributes.", "Breakdowns by the joined dimension omit the unmatched share.", "Fix missing dimension rows or orphan keys.", "Data engineering", "Open")
+    for b in blocked_joins or []:
+        if isinstance(b, dict) and not b.get("join_allowed", True):
+            ft = str(b.get("fact_table") or "")
+            fc = str(b.get("fact_column") or "")
+            dt = str(b.get("dimension_table") or "")
+            dc = str(b.get("dimension_column") or "")
+            reason = str(b.get("block_reason") or "Cardinality / fan-out risk blocked direct 1:N join.")
+            add("High", "Referential integrity", f"{ft} -> {dt}", f"{fc}/{dc}",
+                f"Blocked 1:N join on `{ft}.{fc} -> {dt}.{dc}`: {reason}",
+                None, None, "Direct detail join blocked to prevent row fan-out; table retained separately or pre-aggregated.",
+                "Ad-hoc cross-table joins without pre-aggregation would multiply revenue/order counts.",
+                "Pre-aggregate the many-side table to fact grain before joining.", "Data engineering", "Blocked")
+    for item in domain_dq_rows or []:
+        if not isinstance(item, dict):
+            continue
+        rule = str(item.get("rule") or "")
+        if rule in {"blank_rows_removed", "exact_duplicate_rows_removed", "iqr_outlier_values_flagged"}:
+            continue
+        flagged = int(float(item.get("flagged_count") or 0))
+        checked_n = max(1, int(float(item.get("rows_checked") or 0)))
+        if flagged <= 0:
+            continue
+        pct_f = flagged / checked_n
+        src_t = str(item.get("source_table") or "(domain)")
+        src_c = str(item.get("source_column") or "")
+        act = str(item.get("action") or "Flagged and retained for review.")
+        if rule.startswith("lifecycle_order_") or "chronolog" in rule.casefold():
+            sev = "High" if pct_f >= 0.005 else "Medium"
+            cat = "Timestamp chronology"
+            desc = f"{flagged:,} records ({pct_f:.2%}) violate chronological order `{rule}` in `{src_c}`."
+        else:
+            sev = "High" if pct_f >= 0.05 else "Medium"
+            cat = "Domain rule"
+            desc = f"{flagged:,} records ({pct_f:.2%}) triggered `{rule}` on `{src_c}`."
+        add(sev, cat, src_t, src_c, desc, flagged, pct_f, act,
+            "Chronological or domain anomalies can distort transit metrics or source reconciliation if left unfixed.",
+            "Audit source records in domain_data_quality_log.csv and invalid_timestamp_flags.csv.", "Source system owner", "Open - needs review")
     for w in drift or []:
         add("Medium", "Schema drift", "(multiple)", str(w.get("normalized_column", "")), f"Same-named column has differing types across tables: {w.get('types')}.", None, None,
             "None.", "Joins/unions may silently coerce values.", "Align types in the source schemas.", "Data engineering", "Open")

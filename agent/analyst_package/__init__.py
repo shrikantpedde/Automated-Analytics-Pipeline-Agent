@@ -51,6 +51,7 @@ from .quality import (
     column_quality,
     issues_register,
     overall_score,
+    rag,
     table_scorecard,
 )
 from .excel_dashboard import build_excel_dashboard
@@ -839,8 +840,8 @@ def _quality_recommendations(ctx: PackageContext) -> None:
     if o.get("after") is not None:
         ctx.analysis.insights.append({
             "id": f"INS-{len(ctx.analysis.insights) + 1:02d}", "category": "Quality", "priority": 64, "confidence": "High",
-            "title": f"Data quality score {o['after']:.0f}/100 ({o['rag']}) after cleaning",
-            "finding": f"Row-weighted data-quality score rose from {o['before']:.1f} to {o['after']:.1f}; {0 if iss.empty else int((iss['severity'] == 'High').sum())} high-severity issue(s) remain in the register.",
+            "title": f"Data quality score {o['after']:.1f}/100 ({o['rag']}) after cleaning",
+            "finding": f"Criticality- and severity-weighted data-quality score moved from {o['before']:.1f} ({o.get('rag_before', rag(o['before']))}) to {o['after']:.1f} ({o['rag']}); {0 if iss.empty else int((iss['severity'] == 'High').sum())} high-severity issue(s) remain in the register.",
             "so_what": "Safe to analyse, but issues that need a source-system fix are listed with owners.", "evidence": "DQ_Scorecard"})
 
 
@@ -1568,9 +1569,25 @@ def build_analyst_package(
             status["files"].append(name)
 
     # ---- governance tables (sequential on main thread to avoid 4-thread GIL contention) ----
+    core_quality = (core_result or {}).get("quality") or {}
+    blocked_joins = [
+        item for item in (core_quality.get("blocked_join_candidates") or [])
+        if isinstance(item, dict) and not item.get("join_allowed", True)
+    ]
+    domain_dq_rows: list[dict[str, Any]] = []
+    domain_dq_path = run_dir / "domain_data_quality_log.csv"
+    if domain_dq_path.is_file() and domain_dq_path.stat().st_size > 0:
+        try:
+            domain_dq_rows = pd.read_csv(domain_dq_path).to_dict(orient="records")
+        except Exception:
+            domain_dq_rows = []
     ctx.scorecard = guard(
         "DQ scorecard",
-        lambda: table_scorecard(quality, profiles, date_validation, analysis_column_count=len(ctx.frame.columns)),
+        lambda: table_scorecard(
+            quality, profiles, date_validation,
+            analysis_column_count=len(ctx.frame.columns),
+            domain_dq_rows=domain_dq_rows,
+        ),
     ) if quality else pd.DataFrame()
     ctx.scorecard = ctx.scorecard if ctx.scorecard is not None else pd.DataFrame()
     ctx.column_quality = (guard("Column quality", lambda: column_quality(quality, profiles)) if profiles else pd.DataFrame())
@@ -1582,15 +1599,16 @@ def build_analyst_package(
         lambda: build_dictionary(profiles, quality, analysis, ctx.audit.get("semantic_profile"), ctx.audit.get("metric_definition")),
     ) if profiles else pd.DataFrame())
     ctx.dictionary = ctx.dictionary if ctx.dictionary is not None else pd.DataFrame()
-    ctx.overall_dq = overall_score(ctx.scorecard) if not ctx.scorecard.empty else {}
     ctx.issues = guard("Issues register", lambda: issues_register(
         quality, profiles, min_retention=min_retention, outlier_summary=outlier_summary, date_validation=date_validation, schema_validation=schema_validation,
-        applied_relationships=applied_relationships, drift=drift, business_warnings=business_warnings, colq=ctx.column_quality)) if quality else pd.DataFrame()
+        applied_relationships=applied_relationships, drift=drift, business_warnings=business_warnings, colq=ctx.column_quality,
+        blocked_joins=blocked_joins, domain_dq_rows=domain_dq_rows)) if quality else pd.DataFrame()
     ctx.issues = ctx.issues if ctx.issues is not None else pd.DataFrame()
     audit_issue_rows = audit_issues(ctx.audit, fact_table or "(analysis)")
     if not audit_issue_rows.empty:
         ctx.issues = pd.concat([ctx.issues, audit_issue_rows], ignore_index=True)
         ctx.issues["issue_id"] = [f"DQ-{i:03d}" for i in range(1, len(ctx.issues) + 1)]
+    ctx.overall_dq = overall_score(ctx.scorecard, issues=ctx.issues, blocked_joins=blocked_joins) if not ctx.scorecard.empty else {}
     ctx.scorecard = _public_business_frame(ctx.scorecard)
     ctx.column_quality = _public_business_frame(ctx.column_quality)
     ctx.cleaning_log = _public_business_frame(ctx.cleaning_log)
@@ -1696,17 +1714,30 @@ def build_analyst_package(
         dashboard_tasks["Structured dashboard payload"] = lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx)
     def _build_quality_report_pdf() -> str:
         from ..report_styling import pdf_report
+        o_before = ctx.overall_dq.get("before")
+        o_after = ctx.overall_dq.get("after")
+        o_rag = ctx.overall_dq.get("rag", "n/a")
+        o_summary = (
+            f"criticality- and severity-weighted DQ score: {float(o_before):.1f} -> {float(o_after):.1f}/100 ({o_rag})"
+            if o_before is not None and o_after is not None
+            else f"overall DQ score improved from {o_before or 'n/a'} to {o_after or 'n/a'}"
+        )
+        high_open = int(ctx.overall_dq.get("open_high_severity_issues") or 0)
+        blocked_cnt = int(ctx.overall_dq.get("blocked_joins_count") or 0)
         q_sections: list[str] = [
             "## 1. Data Quality Scorecard",
-            f"Run {run_id} analysed {len(ctx.table_rows) or 1} table(s); "
-            f"overall DQ score improved from {ctx.overall_dq.get('before', 'n/a')} to {ctx.overall_dq.get('after', 'n/a')}.",
+            f"Run {run_id} analysed {len(ctx.table_rows) or 1} table(s); {o_summary}. "
+            f"Open High-severity issues: {high_open}; Blocked 1:N joins: {blocked_cnt}.",
         ]
         if ctx.scorecard is not None and not ctx.scorecard.empty:
-            q_sections.append("TABLE_HEADER | Table | Raw Rows | Clean Rows | Columns | DQ Before | DQ After")
+            q_sections.append("TABLE_HEADER | Table | Raw Rows | Clean Rows | Duplicates Detected | DQ Before | DQ After | RAG")
             for _, row in ctx.scorecard.head(20).iterrows():
+                dup_det = int(row.get("exact_duplicates_detected", row.get("duplicates_removed", 0)) or 0)
+                dq_b = f"{float(row['dq_score_before']):.1f}" if pd.notna(row.get("dq_score_before")) else ""
+                dq_a = f"{float(row['dq_score_after']):.1f}" if pd.notna(row.get("dq_score_after")) else ""
                 q_sections.append(
                     f"TABLE | {row.get('table', '')} | {row.get('rows_raw', '')} | {row.get('rows_clean', '')} | "
-                    f"{row.get('columns', '')} | {row.get('dq_score_before', '')} | {row.get('dq_score_after', '')}"
+                    f"{dup_det:,} | {dq_b} | {dq_a} | {row.get('rag_after', '')}"
                 )
         q_sections.append("## 2. Metric Verification & Reconciliation")
         for line in ctx.audit_lines():

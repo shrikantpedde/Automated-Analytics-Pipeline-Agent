@@ -201,15 +201,29 @@ class JSONResponse(StarletteJSONResponse):
 
 @asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
-    """Run lightweight non-blocking startup probes (300ms Ollama check)."""
-    try:
-        from agent.llm_router import probe_ollama_health
+    """Complete server startup immediately, then schedule a delayed non-blocking Ollama probe."""
+    async def _delayed_ollama_probe() -> None:
+        try:
+            await asyncio.sleep(2.0)
+            from agent.llm_router import probe_ollama_health
 
-        settings = load_settings(PROJECT_ROOT / ".env")
-        await probe_ollama_health(settings, force=True)
-    except Exception:
-        logger.debug("Startup Ollama health probe skipped.")
-    yield
+            settings = load_settings(PROJECT_ROOT / ".env")
+            await probe_ollama_health(settings, force=True)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug("Delayed startup Ollama health probe skipped.")
+
+    probe_task = asyncio.create_task(_delayed_ollama_probe())
+    try:
+        yield
+    finally:
+        if not probe_task.done():
+            probe_task.cancel()
+            try:
+                await probe_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
@@ -984,13 +998,23 @@ def _ask_dataset_sources(run_dir: Path) -> dict[str, Path]:
             path for path in run_dir.rglob("*")
             if path.is_file() and not path.is_symlink()
             and path.suffix.casefold() in {".csv", ".parquet"}
+            and not any(part.casefold() in {"raw", "work", "archive"} for part in path.relative_to(run_dir).parts[:-1])
             and (
                 path.name.casefold().startswith(("cleaned_", "staged_", "fact_", "dim_"))
                 or path.stem.casefold().endswith("_dataset")
+                or path.stem.casefold() in {
+                    "eligible_analytics_dataset", "final_analytics_dataset",
+                    "payment_method_breakdown", "delivery_sla_analysis",
+                    "category_revenue", "product_revenue", "cohort_retention",
+                    "freight_economics_by_state",
+                }
                 or any(part.casefold() in {"cleaned", "staged", "tables"} for part in path.relative_to(run_dir).parts[:-1])
             )
         ),
-        key=lambda path: path.as_posix().casefold(),
+        key=lambda path: (
+            0 if path.name.casefold().startswith(("cleaned_", "staged_", "fact_", "dim_")) else 1,
+            path.as_posix().casefold(),
+        ),
     )
     aliases: set[str] = {"active_dataset", "master_analytics"}
     for path in candidates:
@@ -1982,6 +2006,7 @@ def _ask_repairable_duckdb_error(exc: Exception) -> bool:
         or any(token in message for token in (
             "parser error", "binder error", "conversion error", "catalog error", "syntax error", "type mismatch",
             "cannot cast", "does not exist", "no function matches", "not found in from clause",
+            "ambiguous reference", "does not have a column named", "referenced column",
         ))
     )
 
@@ -2938,7 +2963,9 @@ def _ask_live_query(
         if is_introspect and cleaned_sql:
             return _local_schema_summary_result(cleaned_sql)
         table_schemas = query_schema.get("tables", []) if isinstance(query_schema, dict) else []
-        allowed_tables = [str(item["name"]) for item in table_schemas if isinstance(item, dict) and item.get("name")]
+        catalog_tables = set(dataset_path.keys()) if isinstance(dataset_path, dict) else {"active_dataset"}
+        schema_tables = {str(item["name"]) for item in table_schemas if isinstance(item, dict) and item.get("name")}
+        allowed_tables = sorted(catalog_tables | schema_tables) or ["active_dataset"]
         validated = validate_read_only_analytical_sql(
             cleaned_sql or str(raw_sql),
             allowed_tables=allowed_tables or {"active_dataset"},
@@ -3157,8 +3184,12 @@ def _ask_live_query(
             except Exception as first_error:
                 if isinstance(first_error, TimeoutError):
                     return {"status": "resource_limited", "message": str(first_error), "rate_limited": rate_limited}
-                repairable = _ask_repairable_duckdb_error(first_error) or isinstance(first_error, ValueError)
-                if repairable and time.monotonic() < routing_deadline:
+                last_sql = str(sql)
+                last_error: Exception = first_error
+                for repair_step in range(2):
+                    repairable = _ask_repairable_duckdb_error(last_error) or isinstance(last_error, ValueError)
+                    if not (repairable and time.monotonic() < routing_deadline):
+                        break
                     try:
                         if query_context is None:
                             canonical_metrics = _ask_full_population_metrics(
@@ -3171,13 +3202,18 @@ def _ask_live_query(
                             )
                         available_col_hint = ", ".join(
                             f"{c.get('table', 'active_dataset')}.{c.get('name')}"
-                            for c in visible_columns[:60]
+                            for c in visible_columns[:80]
                             if isinstance(c, dict) and c.get("name")
                         )
-                        detailed_repair_error = f"{first_error} | Available registered columns: [{available_col_hint}]"
+                        detailed_repair_error = (
+                            f"Repair step {repair_step + 1}/2 DuckDB {type(last_error).__name__}: {last_error} | "
+                            "CRITICAL: Always alias every table in FROM/JOIN and qualify EVERY column with its explicit table alias "
+                            "(e.g. o.order_id, i.price) to avoid Ambiguous reference errors. | "
+                            f"Available registered columns: [{available_col_hint}]"
+                        )
                         repaired = _call_generate_readonly_sql(
                             repair_error=detailed_repair_error,
-                            previous_sql=str(sql),
+                            previous_sql=last_sql,
                             ask_ai=True,
                             routing_deadline=routing_deadline,
                             **(
@@ -3186,23 +3222,35 @@ def _ask_live_query(
                             ),
                         )
                         repaired_sql = repaired.get("sql") if isinstance(repaired, dict) else None
-                        if repaired_sql:
-                            active_plan = _apply_generated_plan_metadata(repaired, active_plan)
-                            result = _run_validated(str(repaired_sql))
-                            _retain_result_primary(result, active_plan)
-                            return {
-                                "status": "ok",
-                                "plan": active_plan,
-                                "canonical_metrics": canonical_metrics,
-                                "rate_limited": rate_limited,
-                                **result,
-                            }
+                        if not repaired_sql:
+                            break
+                        active_plan = _apply_generated_plan_metadata(repaired, active_plan)
+                        last_sql = str(repaired_sql)
+                        result = _run_validated(last_sql)
+                        _retain_result_primary(result, active_plan)
+                        return {
+                            "status": "ok",
+                            "plan": active_plan,
+                            "canonical_metrics": canonical_metrics,
+                            "rate_limited": rate_limited,
+                            **result,
+                        }
                     except ChatProviderError as exc:
                         rate_limited = rate_limited or ("429" in str(exc) or "rate" in str(exc).casefold())
-                    except Exception as repair_error:
-                        logger.warning("DuckDB SQL repair failed for run %s (%s): %s", run_id, used_provider or "provider", " ".join(str(repair_error).split())[:500])
+                        break
+                    except Exception as step_error:
+                        if isinstance(step_error, TimeoutError):
+                            return {"status": "resource_limited", "message": str(step_error), "rate_limited": rate_limited}
+                        last_error = step_error
+                        logger.warning(
+                            "DuckDB SQL repair step %d failed for run %s (%s): %s",
+                            repair_step + 1,
+                            run_id,
+                            used_provider or "provider",
+                            " ".join(str(step_error).split())[:500],
+                        )
                 else:
-                    logger.warning("DuckDB SQL query failed for run %s (%s): %s", run_id, used_provider or "provider", " ".join(str(first_error).split())[:500])
+                    logger.warning("DuckDB SQL query failed for run %s (%s): %s", run_id, used_provider or "provider", " ".join(str(last_error).split())[:500])
 
                 if (
                     supports_sql_escalation

@@ -166,12 +166,19 @@ _PROVIDER_ORDER = ("freellmapi", "groq", "gemini", "nvidia", "cloudflare", "open
 _ASK_AI_PROVIDER_ORDER = ("gemini", "groq", "openai", "anthropic", "openrouter", "nvidia", "cloudflare", "freellmapi", "ollama")
 _FAST_TIER_ORDER = ("cloudflare", "gemini", "groq", "openrouter", "openai", "anthropic", "nvidia", "freellmapi", "ollama")
 _SQL_TIER_ORDER = ("groq", "cloudflare", "gemini", "openrouter", "openai", "anthropic", "nvidia", "freellmapi", "ollama")
+_MULTI_TABLE_SQL_TIER_ORDER = ("gemini", "groq", "openrouter", "openai", "anthropic", "nvidia", "cloudflare", "freellmapi", "ollama")
 _SYNTHESIS_TIER_ORDER = ("gemini", "nvidia", "groq", "openrouter", "cloudflare", "openai", "anthropic", "freellmapi", "ollama")
 _TIER_MODEL_HINTS: dict[str, dict[str, tuple[str, ...]]] = {
     "sql": {
         "groq": ("llama-3.3-70b-versatile", "openai/gpt-oss-20b"),
         "cloudflare": ("@cf/meta/llama-3.1-8b-instruct-fast", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
         "gemini": ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash"),
+    },
+    "multi_table_sql": {
+        "gemini": ("gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro", "gemini-3.8-flash"),
+        "groq": ("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3-32b"),
+        "openrouter": ("qwen/qwen3-coder", "deepseek/deepseek-r1", "meta-llama/llama-3.3-70b-instruct"),
+        "cloudflare": ("@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast"),
     },
     "fast": {
         "cloudflare": ("@cf/meta/llama-3.1-8b-instruct-fast", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
@@ -197,6 +204,7 @@ _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on", "enabled"})
 _COOLDOWN_LOCK = threading.RLock()
 _PROVIDER_MODEL_COOLDOWNS: dict[tuple[str, str, str], float] = {}
 _NVIDIA_MODEL_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
+_OLLAMA_MODEL_META: dict[str, dict[str, Any]] = {}
 
 
 @dataclass
@@ -471,8 +479,8 @@ def _provider_order(
             *(["ollama"] if (preferred == "ollama" and "ollama" in ordered) else []),
             *_FAST_TIER_ORDER,
         ]))
-    if task == "sql":
-        fallback_order = _SQL_TIER_ORDER
+    if task in {"sql", "multi_table_sql"}:
+        fallback_order = _MULTI_TABLE_SQL_TIER_ORDER if task == "multi_table_sql" else _SQL_TIER_ORDER
         return (
             list(dict.fromkeys([*ordered, *(p for p in fallback_order if p not in ordered)]))
             if has_explicit_task_override
@@ -1136,6 +1144,8 @@ SQL_SYSTEM_PROMPT = (
     "uploaded filenames are not DuckDB relation names. "
     "Use only the exact column names and table names in query_context.tables; quote identifiers with double quotes when needed. "
     "Use only query_context.verified_join_keys for joins, and join on the exact table and column pairs shown there. "
+    "ALWAYS assign explicit short table aliases in FROM and JOIN clauses and qualify EVERY column reference with its alias "
+    "(e.g., o.order_id, i.price, p.payment_type — NEVER use unqualified shared column names across tables or JOINs, avoiding Ambiguous reference binder errors). "
     "Treat query_context.canonical_full_population_metrics as authoritative for canonical totals; sampled summaries are not canonical. "
     "Treat query_context.metrics_registry as the authoritative source for canonical populations, eligibility rules, and period completeness. "
     "Choose aggregation and ranking from the primary requested metric; include secondary requested measures as separate outputs. "
@@ -1838,10 +1848,17 @@ async def probe_ollama_health(settings: Settings, *, force: bool = False) -> boo
             ttl_seconds=OLLAMA_PROBE_TTL_SECONDS,
         )
         return False
-    available = {
-        str(item.get("name") or item.get("model") or "").strip().casefold()
-        for item in models if isinstance(item, dict)
-    }
+    available = set()
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        m_name = str(item.get("name") or item.get("model") or "").strip().casefold()
+        if m_name:
+            available.add(m_name)
+            _OLLAMA_MODEL_META[m_name] = {
+                "size_bytes": item.get("size"),
+                "parameter_size": ((item.get("details") or {}).get("parameter_size") if isinstance(item.get("details"), dict) else None),
+            }
     if model_name.casefold() not in available:
         PROVIDER_HEALTH_REGISTRY.record_ollama_probe(
             False,
@@ -2197,6 +2214,47 @@ async def _execute_hedged_candidates(
     return None, attempts
 
 
+def _is_low_vram_ollama_model(settings: Settings) -> bool:
+    """Return True when the configured local Ollama model is <=4B/<=4.5GB or capped at <=4096 ctx."""
+    model_name = str(getattr(settings, "ollama_chat_model", "") or "").strip().casefold() or "qwen2.5:3b"
+    if re.search(r"[:_-](?:0\.5|1(?:\.5)?|2|3(?:\.\d+)?|4)b(?:\b|$)", model_name):
+        return True
+    meta = _OLLAMA_MODEL_META.get(model_name) or {}
+    size_bytes = meta.get("size_bytes")
+    if isinstance(size_bytes, (int, float)) and 0 < float(size_bytes) <= 4_500_000_000:
+        return True
+    param_txt = str(meta.get("parameter_size") or "").strip().casefold()
+    m_param = re.match(r"([0-9]+(?:\.[0-9]+)?)\s*b", param_txt)
+    if m_param and float(m_param.group(1)) <= 4.5:
+        return True
+    raw_ctx = os.getenv("OLLAMA_NUM_CTX", "") or str(getattr(settings, "ollama_num_ctx", "") or "")
+    try:
+        if raw_ctx and int(raw_ctx) <= 4096:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def _context_is_multi_table(query_context_json: str) -> bool:
+    """Detect whether the active catalog exposes multiple distinct logical tables."""
+    try:
+        doc = json.loads(query_context_json or "{}")
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    views = doc.get("registered_duckdb_view_names") or [
+        item.get("name") for item in (doc.get("tables") or []) if isinstance(item, dict)
+    ]
+    logical_views = {
+        re.sub(r"^(?:cleaned_|staged_|fact_|dim_)", "", str(v), flags=re.I).casefold()
+        for v in views
+        if v and str(v).casefold() not in {"active_dataset", "master_analytics"}
+    }
+    return len(logical_views) > 1
+
+
 async def generate_readonly_sql(
     question: str,
     query_context_json: str,
@@ -2263,12 +2321,19 @@ async def generate_readonly_sql(
             include_ollama = False
         else:
             include_ollama = await _ollama_candidate_available(settings)
+    is_multi_table = _context_is_multi_table(query_context_json)
+    effective_task = "multi_table_sql" if (task == "sql" and is_multi_table) else task
+    if is_multi_table and include_ollama and _is_low_vram_ollama_model(settings) and any(
+        isinstance(c, ProviderModelCandidate) for c in candidates
+    ):
+        logger.debug("Excluding low-VRAM/4096-ctx local Ollama model (%s) from multi-table SQL generation.", getattr(settings, "ollama_chat_model", ""))
+        include_ollama = False
     sequence = _provider_attempt_sequence(
         settings,
         candidates,
         include_ollama=include_ollama,
         ask_ai=ask_ai,
-        task=task,
+        task=effective_task,
     )
     has_configured_providers = bool(sequence)
     if preferred_provider:

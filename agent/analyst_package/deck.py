@@ -45,7 +45,15 @@ def _slide_text(value) -> str:
         protected[token] = match.group(0)
         return token
 
-    text = re.sub(r"\b(?:19|20)\d{2}(?:-\d{2}){1,2}\b", protect_date, text)
+    def _protect(match: re.Match[str]) -> str:
+        token = f"__PROTECTED_{len(protected)}__"
+        protected[token] = match.group(0)
+        return token
+
+    # Normalize extreme small p-values to p < 0.001 before decimal rounding (never "p < 0.00").
+    text = re.sub(r"\bp\s*<\s*0\.0{2,}1?\b", "p < 0.001", text, flags=re.I)
+    text = re.sub(r"\b(?:19|20)\d{2}(?:-\d{2}){1,2}\b", _protect, text)
+    text = re.sub(r"(?:p\s*[<=≈]\s*|<\s*|ε²\s*=\s*|η²\s*=\s*)?0\.\d{2,}(?![A-Za-z0-9])", _protect, text)
 
     def format_decimal(match: re.Match[str]) -> str:
         try:
@@ -54,18 +62,18 @@ def _slide_text(value) -> str:
             return match.group(0)
 
     text = re.sub(r"(?<![A-Za-z0-9])[-+]?\d[\d,]*\.\d{3,}(?![A-Za-z0-9])", format_decimal, text)
-    for token, date in protected.items():
-        text = text.replace(token, date)
+    for token, original in protected.items():
+        text = text.replace(token, original)
     return text
 
 
 _NOTE_QUESTIONS = (
     ("bridge", "Does the bridge foot? Every step carries a running total and the last line equals the canonical figure; any difference is flagged in the reconciliation report, not hidden."),
-    ("headline", "How is revenue defined? One canonical figure: gross merchandise sales less matched merchandise returns and unmatched merchandise credits; shipping, manual and fee lines are reported separately."),
+    ("headline", "How is revenue defined? One canonical figure: gross merchandise sales less matched merchandise returns and unmatched credits; shipping, freight, and standalone fee adjustments are reported separately."),
     ("summary", "Where does each number come from? kpi_definitions.csv and the Reconciliation tab give the formula, source columns and tie-out for every figure on this page."),
     ("caveat", "Which caveat could change the decision? Name the one that touches the number you are quoting; the full register is in data_issues_register.csv."),
-    ("trend", "Is the latest month comparable? Partial trailing periods are excluded from growth, so only complete months drive the percentage change."),
-    ("pareto", "Are postage or manual lines in this ranking? No: non-merchandise lines are quarantined and reported separately, so every bar is a real product."),
+    ("trend", "Is the latest month comparable? Partial trailing periods are excluded from growth and regime shifts/plateaus are highlighted separately from early ramp-up."),
+    ("pareto", "Are standalone shipping or adjustment entries in this ranking? No: non-merchandise charges are excluded from merchandise rankings, so every bar is a real product or category."),
     ("cohort", "Is retention flattered? The opening cohort is left-censored, so quote the opening-cohort-adjusted Month-1 figure when comparing periods."),
     ("recommend", "Who owns each action and how do we know it worked? Owners, KPIs and review dates are in the Recommendations tab."),
     ("next", "What is the single decision needed today? Pick the first action, agree an owner and a date, and treat the rest as the backlog."),
@@ -208,7 +216,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     span = (
         f"{str(observed_start)[:10]} – {str(observed_end)[:10]} · "
         if observed_start and observed_end
-        else f"{ts['first']:%b %Y} – {ts['last']:%b %Y} · " if ts.get("available") else ""
+        else f"{ts['first']:%b %Y} – {ts['last']:%b %Y} · " if ts.get("available") and ts.get("first") is not None and ts.get("last") is not None else ""
     )
     canonical_orders = metrics_registry.get("canonical_orders") or {}
     order_count = canonical_orders.get("value")
@@ -277,13 +285,33 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         value_text = presentation_kpi_display(k)
         value_size = 26 if len(value_text) <= 11 else 20 if len(value_text) <= 15 else 15 if len(value_text) <= 20 else 12
         tb(s, x + 0.08, yy + 0.8, 2.74, 0.9, value_text, size=value_size, bold=True, color=NAVY, wrap=False)
+    _rec_rev = canonical_totals.get("recognized_delivered_revenue")
+    _inf_gmv = canonical_totals.get("in_flight_pending_gmv")
+    _ppf_rev = canonical_totals.get("product_plus_freight_revenue")
+    _pay_tot = canonical_totals.get("eligible_payment_total")
+    if _rec_rev is not None and _inf_gmv is not None:
+        from ..currency import money_text
+        _rec_ord = int(canonical_totals.get("recognized_delivered_orders") or 0)
+        _inf_ord = int(canonical_totals.get("in_flight_pending_orders") or 0)
+        _rec_note = (
+            f"Revenue recognition split: Delivered = {money_text(float(_rec_rev), ctx.currency, decimals=2)} "
+            f"({_rec_ord:,} orders) · In-Flight/Pending GMV = {money_text(float(_inf_gmv), ctx.currency, decimals=2)} ({_inf_ord:,} orders)."
+        )
+        if _ppf_rev is not None and _pay_tot is not None:
+            _diff = float(canonical_totals.get("price_plus_freight_vs_payment_diff") or (float(_pay_tot) - float(_ppf_rev)))
+            _rec_note += f" Price + Freight = {money_text(float(_ppf_rev), ctx.currency, decimals=2)} vs SUM(payment_value) = {money_text(float(_pay_tot), ctx.currency, decimals=2)} ({_diff:+,.2f})."
+        tb(s, 0.6, 6.52, 12.1, 0.42, _rec_note, size=9.5, color=MUTED)
 
-    # 3b revenue bridge (only when cancellations/returns were matched and netted)
+    # 3b revenue bridge (only when cancellations/returns were matched or revenue split exists)
     _mt = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
-    if _mt.get("returns_netted") and _mt.get("gross_sales_value") is not None:
+    if _mt.get("gross_sales_value") is not None and (_mt.get("returns_netted") or _mt.get("recognized_delivered_revenue") is not None):
         from ..currency import money_text, unit_statement
         _steps = list((metrics_registry.get("revenue_bridge") or {}).get("steps") or [])
-        s = slide("Canonical revenue bridge", "Raw total → duplicates → ineligible rows → non-merchandise lines → gross → returns → net" if _steps else "Gross → matched returns → unmatched credits → net revenue")
+        s = slide(
+            "Canonical revenue bridge",
+            "Raw total → duplicates → ineligible rows → standalone adjustments → gross → net"
+            if _steps else "Gross eligible merchandise → recognized delivered revenue vs in-flight/pending GMV",
+        )
         quarantine_value = _mt.get("quarantined_metric_value")
         primary_value = canonical_revenue.get("value", _mt.get("primary_revenue_value", _mt.get("net_after_all_credits_value", _mt.get("net_revenue_value"))))
         if _steps:
@@ -320,17 +348,16 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             note.append(f"\u2022 Reversed: {item.get('sku')} (invoice {item.get('invoice') or 'n/a'}) \u2013 {float(item.get('units') or 0):,.0f} units, {money_text(float(item.get('value') or 0), ctx.currency, decimals=0)}")
         tb(s, 0.8, 4.4, 11.8, 2.4, note, size=13)
 
-    # 4 trend
+    # 4 trend (skip completely when no complete periods exist — never render empty "Trend unavailable" slides)
     if ts.get("available"):
         ser = ts["series"]
         if "partial" in ser.columns:
             ser = ser.loc[~ser["partial"].astype(bool)]
         tr = ts.get("trend")
-        headline = f"{title_case_metric(ml)} " + (f"is trending {tr['direction']}" if tr and tr["significant"] else "shows no reliable trend")
-        if ser.empty:
-            s = slide("Trend unavailable", "No complete periods are available for a comparable trend chart.")
-            tb(s, 0.8, 2.0, 11.8, 1.0, "The trailing period is partial, so it is excluded from this chart.", size=18, color=MUTED)
-        else:
+        if not ser.empty:
+            headline = f"{title_case_metric(ml)} " + (f"is trending {tr['direction']}" if tr and tr["significant"] else "shows no reliable trend")
+            if ts.get("regime_headline"):
+                headline = str(ts["regime_headline"])
             s = slide(headline, ("Partial periods excluded; " if ts["series"]["partial"].any() else "") + f"{len(ser)} complete {title_case_metric(ts['grain_name'].lower())}s")
             cd = CategoryChartData()
             cd.categories = [str(p) for p in ser.index]
@@ -369,6 +396,8 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
                 bullets.append(f"Seasonal peak {m[se['peak_month'] - 1]} ({se['peak_index']:.2f}x), trough {m[se['trough_month'] - 1]} ({se['trough_index']:.2f}x)")
             if ts.get("anomalies"):
                 bullets.append("Unusual periods: " + ", ".join(x["period"] for x in ts["anomalies"][:3]))
+            if ts.get("regime_note"):
+                bullets.append(str(ts["regime_note"]))
             tb(s, 9.5, 2.1, 3.4, 4.5, bullets or [""], size=14)
 
     # 5 segments
@@ -402,7 +431,10 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             bullets.append(f"Top 3 = {fmt_pct(sg['top3_share'], share_digits)} of {ml.lower()}; {sg['n_for_80pct']} segment(s) reach 80%")
         te = sg.get("test")
         if te:
-            bullets.append(f"Differences between segments: {te['effect']} effect (ε²={te['effect_size_epsilon2']:.2f}), p {'<0.0001' if te['p_value'] < 1e-4 else '= ' + format(te['p_value'], '.3f')}")
+            eps2 = float(te.get("effect_size_epsilon2") or 0.0)
+            p_raw = float(te.get("p_value") or 1.0)
+            p_str = "< 0.001" if p_raw < 1e-3 else f"= {p_raw:.3f}"
+            bullets.append(f"Differences between segments: {te['effect']} effect (ε²={eps2:.3f}), p {p_str}")
         full = sg["full"]
         under = full[(full["record_share"] >= 0.02) & (full["index_vs_avg"] < 0.8)].head(2)
         for n_, r in under.iterrows():
@@ -760,48 +792,63 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         footnote += "— = not yet observed."
         tb(s, 0.6, 6.42, 12.1, 0.5, footnote, size=10, color=MUTED)
 
-    ht_items = (getattr(a, "hypothesis_tests", None) or {}).get("tests") or []
+    ht_items = [
+        ht for ht in ((getattr(a, "hypothesis_tests", None) or {}).get("tests") or [])
+        if not (
+            str(ht.get("effect_size_name") or "").lower() in {"eta_squared", "epsilon_squared"}
+            and isinstance(ht.get("effect_size"), (int, float))
+            and float(ht["effect_size"]) < 0.01
+        )
+    ]
     drv_block = getattr(a, "target_drivers", None) if isinstance(getattr(a, "target_drivers", None), dict) and (getattr(a, "target_drivers", None) or {}).get("available") else getattr(a, "feature_importance", None)
     fc_block = getattr(a, "forecast", None) or {}
-    if ht_items or (isinstance(drv_block, dict) and (drv_block.get("available") or drv_block.get("suppressed"))) or fc_block.get("available"):
-        s = slide("Statistical tests, drivers & forecast", "Deterministic scipy / scikit-learn / statsmodels validation summaries")
-        stat_bullets: list[str] = []
-        for ht in ht_items[:3]:
-            stat_bullets.append(f"• {ht.get('test')} ({ht.get('dimension')}): adj p={fmt_p(ht.get('p_value_adjusted', ht.get('p_value')))}, {ht.get('effect_size_name', 'effect')}={float(ht['effect_size']):.3f}" if isinstance(ht.get("effect_size"), (int, float)) else f"• {ht.get('test')} ({ht.get('dimension')}): p={fmt_p(ht.get('p_value'))}")
-        if isinstance(drv_block, dict) and drv_block.get("suppressed") and drv_block.get("reason"):
-            stat_bullets.append(f"• {drv_block['reason']}")
-        elif isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
-            val_m = drv_block.get("validation") or {}
-            low_sig = bool(drv_block.get("suppressed")) or (
-                str(drv_block.get("model_quality_tag") or "").lower() == "low_explanatory_power"
-            ) or (val_m.get("r2") is not None and float(val_m["r2"]) < 0.15) or (
-                val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) < 0.60
-            )
-            if not low_sig:
-                top_feats = ", ".join(f"{x['feature']} ({float(x['importance']):.3f})" for x in drv_block["features"][:4])
-                stat_bullets.append(f"• Top predictors of {drv_block.get('metric')}: {top_feats}")
-        if fc_block.get("available") and fc_block.get("forecast"):
-            last_fc = fc_block["forecast"][-1]
+    stat_bullets: list[str] = []
+    for ht in ht_items[:4]:
+        eff = ht.get("effect_size")
+        eff_name = ht.get("effect_size_name", "effect")
+        p_disp = fmt_p(ht.get("p_value_adjusted", ht.get("p_value")))
+        if isinstance(eff, (int, float)):
+            stat_bullets.append(f"• {ht.get('test')} ({ht.get('dimension')}): p {p_disp if str(p_disp).startswith('<') else '= ' + str(p_disp)}, {eff_name}={float(eff):.3f}")
+        else:
+            stat_bullets.append(f"• {ht.get('test')} ({ht.get('dimension')}): p {p_disp if str(p_disp).startswith('<') else '= ' + str(p_disp)}")
+    if isinstance(drv_block, dict) and drv_block.get("available") and drv_block.get("features"):
+        val_m = drv_block.get("validation") or {}
+        low_sig = bool(drv_block.get("suppressed")) or (
+            str(drv_block.get("model_quality_tag") or "").lower() == "low_explanatory_power"
+        ) or (val_m.get("r2") is not None and float(val_m["r2"]) < 0.15) or (
+            val_m.get("roc_auc") is not None and float(val_m["roc_auc"]) < 0.60
+        )
+        if not low_sig:
+            top_feats = ", ".join(f"{x['feature']} ({float(x['importance']):.3f})" for x in drv_block["features"][:4])
+            stat_bullets.append(f"• Top predictors of {drv_block.get('metric')}: {top_feats}")
+    if fc_block.get("available") and fc_block.get("forecast") and not fc_block.get("suppressed"):
+        last_fc = fc_block["forecast"][-1]
+        est_v = float(last_fc.get("value") or 0.0)
+        ci_w = float(last_fc.get("ci_upper") or 0.0) - float(last_fc.get("ci_lower") or 0.0)
+        if ci_w <= max(abs(est_v), 1e-9):
             stat_bullets.append(f"• Forecast ({fc_block.get('method')}): {last_fc['period']} = {fmt_num(last_fc['value'])} (95% CI {fmt_num(last_fc['ci_lower'])}–{fmt_num(last_fc['ci_upper'])})")
+    if stat_bullets:
+        s = slide("Statistical tests & predictive drivers", "Deterministic scipy / scikit-learn / statsmodels validation (negligible η² < 0.01 & wide-CI forecasts excluded)")
         tb(s, 0.8, 1.9, 11.8, 4.6, stat_bullets, size=14)
 
-    # 9 recommendations
-    s = slide("Recommended actions", "Prioritised by impact vs effort; owners and KPIs in the Recommendations tab")
+    # 9 recommendations (skip if empty)
     recs = ctx.recommendations[:6]
-    rows, cols = len(recs) + 1, 4
-    gt = s.shapes.add_table(rows, cols, Inches(0.6), Inches(1.9), Inches(12.1), Inches(0.5 * rows)).table
-    for j, (h, w) in enumerate((("#", 0.5), ("Action", 7.6), ("Impact / effort", 1.9), ("Owner", 2.1))):
-        gt.columns[j].width = Inches(w)
-        c = gt.cell(0, j)
-        c.text = h
-        c.text_frame.paragraphs[0].font.size, c.text_frame.paragraphs[0].font.bold = Pt(12), True
-    for i, r in enumerate(recs, start=1):
-        vals = [str(r["priority"]), f"{r['title']}: {r['action']}", f"{r['impact']} / {r['effort']}", r["owner"]]
-        for j, v in enumerate(vals):
-            c = gt.cell(i, j)
-            c.text = v
-            c.text_frame.paragraphs[0].font.size = Pt(11)
-            c.vertical_anchor = MSO_ANCHOR.MIDDLE
+    if recs:
+        s = slide("Recommended actions", "Prioritised by impact vs effort; owners and KPIs in the Recommendations tab")
+        rows, cols = len(recs) + 1, 4
+        gt = s.shapes.add_table(rows, cols, Inches(0.6), Inches(1.9), Inches(12.1), Inches(0.5 * rows)).table
+        for j, (h, w) in enumerate((("#", 0.5), ("Action", 7.6), ("Impact / effort", 1.9), ("Owner", 2.1))):
+            gt.columns[j].width = Inches(w)
+            c = gt.cell(0, j)
+            c.text = h
+            c.text_frame.paragraphs[0].font.size, c.text_frame.paragraphs[0].font.bold = Pt(12), True
+        for i, r in enumerate(recs, start=1):
+            vals = [str(r["priority"]), f"{r['title']}: {r['action']}", f"{r['impact']} / {r['effort']}", r["owner"]]
+            for j, v in enumerate(vals):
+                c = gt.cell(i, j)
+                c.text = v
+                c.text_frame.paragraphs[0].font.size = Pt(11)
+                c.vertical_anchor = MSO_ANCHOR.MIDDLE
 
     # 10 caveats
     s = slide("Caveats and next steps", "What to keep in mind when using these numbers")
