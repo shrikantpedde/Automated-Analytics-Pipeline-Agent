@@ -180,7 +180,7 @@ def test_chat_escalates_sql_and_answer_across_providers_on_errors_and_verificati
 
     async def fake_groq_sql(_question, _context, _settings, *, model, repair_error=None, **_kwargs):
         sql_calls.append(("groq", repair_error))
-        # Both initial and self-repair return invalid column name to force escalation to Gemini SQL tier.
+        # Initial attempt and 2-step self-repair return invalid column name to force escalation to Gemini SQL tier.
         return router._SQLGenerationOutput("SELECT missing_col FROM active_dataset", model, {})
 
     async def fake_gemini_sql(_question, _context_json, candidate, *, repair_error=None, **_kwargs):
@@ -222,10 +222,11 @@ def test_chat_escalates_sql_and_answer_across_providers_on_errors_and_verificati
 
     assert response.status_code == 200, response.text
     body = response.json()
-    # SQL Tier: Groq initial -> Groq 1 self-repair -> escalated to Gemini
+    # SQL Tier: Groq initial -> Groq 2-step self-repair -> escalated to Gemini
     assert sql_calls[0] == ("groq", None)
-    assert sql_calls[1][0] == "groq" and sql_calls[1][1] is not None
-    assert sql_calls[2] == ("gemini", None)
+    assert sql_calls[1][0] == "groq" and sql_calls[1][1] is not None and "Repair step 1/2" in sql_calls[1][1]
+    assert sql_calls[2][0] == "groq" and sql_calls[2][1] is not None and "Repair step 2/2" in sql_calls[2][1]
+    assert sql_calls[3] == ("gemini", None)
     # Answer: Gemini initial -> Gemini 1 self-repair -> Groq 503 -> OpenAI succeeds
     assert answer_calls == [
         ("gemini", "gemini-2.5-flash"),
