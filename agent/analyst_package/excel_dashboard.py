@@ -687,11 +687,17 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     engine_ws.write("G3", "Reset All Filters", text_format)
     executive_ws.data_validation("L4", {"validate": "list", "source": "=KPI_Engine!$G$2:$G$3"})
     if date_header:
-        raw_dates = parse_dates(ctx.frame[f.date]).dropna()
-        period_data: list[tuple[str, Any, Any]] = []
+        parsed_dates_full = parse_dates(ctx.frame[f.date])
+        raw_dates = parsed_dates_full.dropna()
         period_frequency = ctx.analysis.timeseries.get("grain", "M")
+        period_series_all = (
+            parsed_dates_full.dt.to_period(period_frequency).astype(str)
+            if not raw_dates.empty
+            else pd.Series("", index=ctx.frame.index, dtype="object")
+        )
+        period_data: list[tuple[str, Any, Any]] = []
         if not raw_dates.empty:
-            period_groups = pd.DataFrame({"date": raw_dates, "period": raw_dates.dt.to_period(period_frequency).astype(str)}).groupby("period")["date"]
+            period_groups = pd.DataFrame({"date": raw_dates, "period": period_series_all.loc[raw_dates.index]}).groupby("period")["date"]
             period_data = [(str(name), values.min().to_pydatetime(), values.max().to_pydatetime()) for name, values in period_groups]
         period_values = ["All", *[row[0] for row in period_data]]
         engine_ws.write_row("H1", ["date_period", "date_start", "date_end"], f_th)
@@ -706,13 +712,16 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         executive_ws.data_validation("C4", {"validate": "list", "source": f"=KPI_Engine!$H$2:$H${len(period_values)+1}"})
     filter_cells: dict[str, str] = {}
     filter_selection_refs: dict[str, str] = {}
+    dim_str_cache: dict[str, pd.Series] = {}
     for dim_index, source in enumerate(dim_sources):
         row = 5 + dim_index
         cell = f"C{row}"
         executive_ws.write(f"B{row}", label(source), f_lbl)
         executive_ws.write(cell, "All", input_fmt)
         filter_selection_refs[source] = f"Executive_Dashboard!${cell[0]}${cell[1:]}"
-        vals = ctx.frame[source].astype("string").fillna("(missing)").value_counts().index[:100].astype(str).tolist()
+        dim_series = ctx.frame[source].astype("string").fillna("(missing)")
+        dim_str_cache[source] = dim_series
+        vals = dim_series.value_counts().index[:100].astype(str).tolist()
         list_col = 11 + dim_index
         list_letter = xlsxwriter.utility.xl_col_to_name(list_col)
         engine_ws.write(0, list_col, f"{source}_values", f_th)
@@ -811,6 +820,12 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     chart_row = 11 + len(dim_sources)
     if date_header and period_data and metric_header:
         engine_ws.write_row("A4", ["period", "period_start", "period_end", "metric_value"], f_th)
+        metric_num = pd.to_numeric(ctx.frame[f.metric], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        period_cache = (
+            metric_num.groupby(period_series_all, observed=True).sum()
+            if is_sum
+            else metric_num.groupby(period_series_all, observed=True).mean()
+        ).to_dict()
         for row_index, (period, start_date, end_date) in enumerate(period_data, start=5):
             engine_ws.write_string(row_index - 1, 0, period)
             engine_ws.write_datetime(row_index - 1, 1, start_date, date_format)
@@ -818,8 +833,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
             trend_criteria = criteria.copy()
             trend_criteria.extend([f"{clean_ref(date_header)},\">=\"&B{row_index}", f"{clean_ref(date_header)},\"<=\"&C{row_index}"])
             trend_formula = f'=IF(OR(B{row_index}>{end_ref},C{row_index}<{start_ref}),"",IFERROR({"SUMIFS" if is_sum else "AVERAGEIFS"}({metric_ref},{",".join(trend_criteria)}),0))'
-            calc = ctx.frame.loc[parse_dates(ctx.frame[f.date]).dt.to_period(period_frequency).astype(str) == period, f.metric]
-            cache_val = _safe_aggregate(calc, is_sum)
+            raw_pv = period_cache.get(period)
+            cache_val = float(raw_pv) if raw_pv is not None and pd.notna(raw_pv) and math.isfinite(float(raw_pv)) else 0.0
             if is_truncated:
                 trend_formula = f'=IF({unfiltered_full_dataset_condition},{cache_val:.15g},{trend_formula[1:]})'
             engine_ws.write_formula(row_index - 1, 3, trend_formula, numeric_format, cache_val)
@@ -835,9 +850,26 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
         executive_ws.insert_chart(chart_row, 1, trend_chart)
         chart_row += 17
 
+    dim_metric_num = (
+        pd.to_numeric(ctx.frame[f.metric], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        if metric_header
+        else None
+    )
     for dim_index, source in enumerate(dim_sources[:2]):
         dimension_key = source_to_clean[source]
-        values = ctx.frame[source].astype("string").fillna("(missing)").value_counts().index[:12].astype(str).tolist()
+        dim_series = dim_str_cache.get(source)
+        if dim_series is None:
+            dim_series = ctx.frame[source].astype("string").fillna("(missing)")
+        values = dim_series.value_counts().index[:12].astype(str).tolist()
+        if metric_header and dim_metric_num is not None:
+            grouped_dim = (
+                dim_metric_num.groupby(dim_series, observed=True).sum()
+                if is_sum
+                else dim_metric_num.groupby(dim_series, observed=True).mean()
+            )
+            dim_val_map = {str(k): v for k, v in grouped_dim.items()}
+        else:
+            dim_val_map = {str(k): float(v) for k, v in dim_series.value_counts().items()}
         list_col = 14 + dim_index * 3
         label_letter = xlsxwriter.utility.xl_col_to_name(list_col)
         value_letter = xlsxwriter.utility.xl_col_to_name(list_col + 1)
@@ -874,8 +906,8 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
                 formula = f'=IFERROR({aggregate_name}({metric_ref},{",".join(chart_criteria)}),0)'
             else:
                 formula = f'=IFERROR(COUNTIFS({row_count_ref},">0",{",".join(chart_criteria)}),0)'
-            value = ctx.frame.loc[ctx.frame[source].astype("string").fillna("(missing)") == value]
-            cache_val = _safe_aggregate(value[f.metric], is_sum) if metric_header else float(len(value))
+            raw_dv = dim_val_map.get(str(value))
+            cache_val = float(raw_dv) if raw_dv is not None and pd.notna(raw_dv) and math.isfinite(float(raw_dv)) else 0.0
             if is_truncated:
                 formula = f'=IF({unfiltered_full_dataset_condition},{cache_val:.15g},{formula[1:]})'
             engine_ws.write_formula(item_index, list_col + 1, formula, numeric_format, cache_val)

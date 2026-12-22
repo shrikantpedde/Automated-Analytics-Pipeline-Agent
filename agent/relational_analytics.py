@@ -113,7 +113,7 @@ def _parquet_files(path: Path) -> list[Path]:
     return files
 
 
-def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) -> dict[str, str] | None:
+def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) -> dict[str, Any] | None:
     """Infer a single currency only from an explicit domain, field name, or currency-code field."""
     if domain_id and domain_id.casefold() == "olist":
         return {"code": "BRL", "locale": _CURRENCY_LOCALES["BRL"], "source": "Olist domain"}
@@ -126,22 +126,31 @@ def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) ->
     try:
         connection.execute(f"CREATE VIEW _currency_source AS SELECT * FROM {reader_sql}")
         columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in connection.execute("DESCRIBE SELECT * FROM _currency_source").fetchall()]
-        normalized_names = [re.sub(r"[^a-z0-9]", "", column["name"].casefold()) for column in columns]
+        currency_field = next((column["name"] for column in columns if re.sub(r"[^a-z0-9]", "", column["name"].casefold()) in {"currency", "currencycode", "transactioncurrency", "ccy", "curr"}), None)
+        if currency_field:
+            values = connection.execute(
+                f"SELECT DISTINCT upper(trim(CAST({_qi(currency_field)} AS VARCHAR))) FROM _currency_source "
+                f"WHERE {_qi(currency_field)} IS NOT NULL AND trim(CAST({_qi(currency_field)} AS VARCHAR)) <> '' LIMIT 20"
+            ).fetchall()
+            codes = sorted({str(row[0]).strip() for row in values if row and row[0]})
+            if len(codes) > 1:
+                return {
+                    "code": "MIXED",
+                    "locale": "",
+                    "symbol": "",
+                    "mixed": True,
+                    "currencies": codes,
+                    "source": f"multiple currency codes in {currency_field} ({', '.join(codes)})",
+                    "confidence": "high",
+                }
+            if len(codes) == 1:
+                code = codes[0]
+                if code in _CURRENCY_LOCALES:
+                    return {"code": code, "locale": _CURRENCY_LOCALES[code], "source": f"{currency_field} values"}
         from .currency import currency_from_column_names  # whole-token match: 'fraud' or 'audience' must not read as AUD
         named = currency_from_column_names([column["name"] for column in columns])
         if named and named in _CURRENCY_LOCALES:
             return {"code": named, "locale": _CURRENCY_LOCALES[named], "source": "currency field name", "confidence": "high"}
-        currency_field = next((column["name"] for column in columns if re.sub(r"[^a-z0-9]", "", column["name"].casefold()) in {"currency", "currencycode", "transactioncurrency"}), None)
-        if currency_field:
-            values = connection.execute(
-                f"SELECT DISTINCT upper(trim(CAST({_qi(currency_field)} AS VARCHAR))) FROM _currency_source "
-                f"WHERE {_qi(currency_field)} IS NOT NULL LIMIT 20"
-            ).fetchall()
-            codes = {str(row[0]).strip() for row in values if row and row[0]}
-            if len(codes) == 1:
-                code = next(iter(codes))
-                if code in _CURRENCY_LOCALES:
-                    return {"code": code, "locale": _CURRENCY_LOCALES[code], "source": f"{currency_field} values"}
         return None
     finally:
         connection.close()

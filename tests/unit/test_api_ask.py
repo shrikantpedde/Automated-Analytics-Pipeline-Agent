@@ -24,14 +24,18 @@ def _isolated_provider_cooldowns(monkeypatch):
     llm_router.clear_provider_cooldowns()
     llm_router.clear_nvidia_model_cache()
     for variable in (
-        "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
-        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "GROQ_API_KEYS", "GROQ_API_KEY", "GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3",
+        "GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3",
+        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3",
+        "OPENAI_API_KEYS", "OPENAI_API_KEY", "OPENAI_API_KEY_1", "OPENAI_API_KEY_2", "OPENAI_API_KEY_3",
         "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODELS",
-        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
+        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "NVIDIA_API_KEY_1", "NVIDIA_API_KEY_2", "NVIDIA_API_KEY_3",
+        "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
         "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "FREELLMAPI_MODELS", "FREELLMAPI_MODEL",
         "FREELLMAPI_BASE_URL", "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
     ):
         monkeypatch.setenv(variable, "")
+    monkeypatch.setenv("FREELLMAPI_ENABLED", "false")
     yield
     llm_router.clear_provider_cooldowns()
     llm_router.clear_nvidia_model_cache()
@@ -277,7 +281,13 @@ def test_ask_api_uses_verified_duckdb_plan_without_configured_llm(tmp_path: Path
         "revenue": [10.0, 15.0, 22.0, 8.0],
     }).to_parquet(run_dir / "master_analytics.parquet", index=False)
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
-    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(llm_provider="disabled"))
+    monkeypatch.setattr(
+        api,
+        "load_settings",
+        lambda *_args, **_kwargs: Settings(
+            _env_file=None, llm_provider="disabled", freellmapi_enabled=False, ollama_chat_base_url="",
+        ),
+    )
     api._cached_ask_run_context.cache_clear()
     api._cached_ask_dataset_context.cache_clear()
     api._cached_question_evidence.cache_clear()
@@ -303,7 +313,13 @@ def test_ask_api_counts_rows_with_verified_duckdb_plan_when_llm_is_disabled(tmp_
         run_dir / "master_analytics.parquet", index=False
     )
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
-    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(llm_provider="disabled"))
+    monkeypatch.setattr(
+        api,
+        "load_settings",
+        lambda *_args, **_kwargs: Settings(
+            _env_file=None, llm_provider="disabled", freellmapi_enabled=False, ollama_chat_base_url="",
+        ),
+    )
     api._cached_ask_run_context.cache_clear()
     api._cached_ask_dataset_context.cache_clear()
     api._cached_question_evidence.cache_clear()
@@ -1565,7 +1581,7 @@ def test_ask_uses_deterministic_fallback_when_groq_is_unconfigured(tmp_path: Pat
     )
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
     monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(
-        llm_provider="groq", groq_api_key="",
+        _env_file=None, llm_provider="groq", groq_api_key="", freellmapi_enabled=False, ollama_chat_base_url="",
     ))
     monkeypatch.setattr(api, "build_question_evidence", lambda *_args: {
         "row_count": 2,
@@ -2264,7 +2280,13 @@ def test_ask_ai_multitable_olist_5_canonical_questions_return_http_200_with_veri
     }), encoding="utf-8")
 
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
-    monkeypatch.setattr(api, "load_settings", lambda *_args, **_kwargs: Settings(llm_provider="disabled"))
+    monkeypatch.setattr(
+        api,
+        "load_settings",
+        lambda *_args, **_kwargs: Settings(
+            _env_file=None, llm_provider="disabled", freellmapi_enabled=False, ollama_chat_base_url="",
+        ),
+    )
     api.CHAT_RESPONSE_CACHE.clear()
     api._cached_ask_run_context.cache_clear()
     api._cached_ask_dataset_context.cache_clear()

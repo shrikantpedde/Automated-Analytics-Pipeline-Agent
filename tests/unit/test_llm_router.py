@@ -33,14 +33,18 @@ def _isolated_provider_cooldowns(monkeypatch):
     clear_provider_cooldowns()
     clear_nvidia_model_cache()
     for variable in (
-        "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY",
-        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENAI_API_KEYS", "OPENAI_API_KEY",
+        "GROQ_API_KEYS", "GROQ_API_KEY", "GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3",
+        "GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3",
+        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3",
+        "OPENAI_API_KEYS", "OPENAI_API_KEY", "OPENAI_API_KEY_1", "OPENAI_API_KEY_2", "OPENAI_API_KEY_3",
         "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODELS",
-        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
+        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "NVIDIA_API_KEY_1", "NVIDIA_API_KEY_2", "NVIDIA_API_KEY_3",
+        "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
         "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "FREELLMAPI_MODELS", "FREELLMAPI_MODEL",
         "FREELLMAPI_BASE_URL", "CLOUDFLARE_ACCOUNT_ID", "ASK_AI_PROVIDER_ORDER",
     ):
         monkeypatch.setenv(variable, "")
+    monkeypatch.setenv("FREELLMAPI_ENABLED", "false")
     yield
     clear_provider_cooldowns()
     clear_nvidia_model_cache()
@@ -401,11 +405,13 @@ def test_freellmapi_blank_key_skips_sql_routing_without_cooldown(monkeypatch):
     import agent.llm_router as router
 
     settings = Settings(
+        _env_file=None,
         llm_provider="freellmapi",
         freellmapi_enabled=True,
         freellmapi_api_key="",
         freellmapi_api_keys="",
         ask_ai_provider_order="freellmapi",
+        ollama_chat_base_url="",
     )
     candidates = router.provider_model_candidates(
         settings,
@@ -871,9 +877,16 @@ def test_router_returns_clear_local_guidance_when_offline_fallback_returns_none(
 
     monkeypatch.setattr(router, "_groq_answer", unavailable_groq)
     monkeypatch.setattr(router, "_ollama_answer", unavailable_ollama)
+    async def offline_probe(*_args, **_kwargs):
+        return False
+    monkeypatch.setattr(router, "_ollama_candidate_available", offline_probe)
     monkeypatch.setattr(router, "deterministic_local_answer", lambda *_args: None)
 
-    result = asyncio.run(route_dataset_chat("What is the churn rate?", "{}", Settings(groq_api_key="")))
+    result = asyncio.run(route_dataset_chat(
+        "What is the churn rate?",
+        "{}",
+        Settings(_env_file=None, groq_api_key="", freellmapi_enabled=False, ask_ai_provider_order="groq,ollama", ollama_chat_base_url=""),
+    ))
 
     assert result["provider"] == "local-deterministic"
     assert "could not derive a verified result" in result["answer"]

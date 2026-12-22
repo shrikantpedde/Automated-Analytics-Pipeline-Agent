@@ -1174,18 +1174,20 @@ def verify_numeric_claims(text: str, facts: dict[str, Any], *, allow_rounding: b
             declared_codes, declared_symbol_pairs = _currency_metadata(facts)
             marker = currency_marker.strip().upper()
             if re.fullmatch(r"[A-Z]{3}", marker):
-                if len(declared_codes) != 1 or marker not in declared_codes:
+                if not declared_codes or marker not in declared_codes:
                     return False
             elif declared_codes:
-                if len(declared_codes) != 1:
-                    return False
-                active_code = next(iter(declared_codes))
-                marker_symbols = {symbol for code, symbol in declared_symbol_pairs if code == active_code}
                 conventional_symbols = {"£": "GBP", "€": "EUR", "₹": "INR", "¥": "JPY", "R$": "BRL", "$": "USD"}
-                if marker_symbols:
-                    if currency_marker.strip() not in marker_symbols:
-                        return False
-                elif conventional_symbols.get(currency_marker.strip()) != active_code:
+                raw_sym = currency_marker.strip()
+                allowed_by_any = any(
+                    (
+                        raw_sym in {symbol for code, symbol in declared_symbol_pairs if code == acode}
+                        if any(code == acode for code, _ in declared_symbol_pairs)
+                        else conventional_symbols.get(raw_sym) == acode
+                    )
+                    for acode in declared_codes
+                )
+                if not allowed_by_any:
                     return False
 
         # Digits inside an exact entity label are identifiers, not numeric claims.

@@ -44,7 +44,7 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
     dashboard_frame = getattr(ctx, "dashboard_frame", None)
     df = dashboard_frame if dashboard_frame is not None else ctx.frame
     ts = a.timeseries if isinstance(a.timeseries, dict) else {}
-    country = metrics_registry.get("country_shares") or {}
+    country = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
     period_rows = (metrics_registry.get("periods") or {}).get("values") or []
     country_dimension = country.get("dimension")
     dims = dashboard_dimensions(
@@ -256,7 +256,7 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
     dashboard_frame = getattr(ctx, "dashboard_frame", None)
     df = dashboard_frame if dashboard_frame is not None else ctx.frame
     ts = a.timeseries
-    country_dimension = (metrics_registry.get("country_shares") or {}).get("dimension")
+    country_dimension = (metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}).get("dimension")
     dims = dashboard_dimensions(
         df,
         ([country_dimension] if country_dimension in df.columns else []) + list(f.dims),
@@ -286,7 +286,7 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
         values_by_row = df[d].astype("string").fillna("(missing)")
         weight = df[f.metric].abs().fillna(0) if f.metric else pd.Series(1.0, index=df.index)
         order = weight.groupby(values_by_row).sum().sort_values(ascending=False)
-        country_shares = metrics_registry.get("country_shares") or {}
+        country_shares = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
         if country_shares.get("dimension") == d and country_shares.get("values"):
             registered_names = [str(item.get("label")) for item in country_shares["values"]]
             keep = [name for name in registered_names if name in order.index][:TOP_VALUES]
@@ -478,7 +478,7 @@ def _static_sections(ctx: PackageContext) -> dict[str, str]:
         out["rfm"] = _table(["Segment", "Customers", "% customers", "% value", "Avg recency (days)", "Avg orders"],
                             [[html.escape(str(i)), f"{int(r.customers):,}", f"{r.customer_share:.1%}", f"{r.revenue_share:.1%}", f"{r.avg_recency_days:.0f}", f"{r.avg_orders:.2f}"] for i, r in seg.iterrows()])
 
-    # Domain tables are written by the multi-table Olist analysis before this package runs.
+    # Domain tables are written by the active domain plugin before this package runs.
     # Embed concise tables in the self-contained HTML so the dashboard and reports tell the
     # same commerce story without making these summaries depend on a separate CSV download.
     def domain_csv(name: str) -> pd.DataFrame:
@@ -931,7 +931,7 @@ def _executive_decisions_html(ctx: PackageContext) -> str:
 
 def _dimension_title(ctx: PackageContext, dimension: str, metric: str) -> str:
     from .metrics_registry import metrics_registry_for
-    country_shares = metrics_registry_for(ctx).get("country_shares") or {}
+    country_shares = metrics_registry_for(ctx).get("geo_shares") or metrics_registry_for(ctx).get("country_shares") or {}
     if country_shares.get("dimension") == dimension and country_shares.get("values"):
         lead = country_shares["values"][0]
         if lead.get("share_pct") is not None:
@@ -997,7 +997,7 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     o = ctx.overall_dq
     date_exclusions = int(cube["missing_date_rows"])
     date_exclusion_text = (f"{date_exclusions:,} rows excluded from time-series due to missing/invalid dates; included in the all-time total"
-                           if cube["has_time"] else "0 rows excluded from time-series; no usable date series is available")
+                           if cube["has_time"] else "0 rows excluded from time-series; dataset contains no datetime column")
     date_exclusion_chip = _chip(date_exclusion_text, "warn" if date_exclusions else "info")
     dq_chip = ""
     if o.get("after") is not None:

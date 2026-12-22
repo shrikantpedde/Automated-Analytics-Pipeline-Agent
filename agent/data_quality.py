@@ -40,20 +40,58 @@ class DataQualityAuditor:
             "details": f"Found {dupes:,} exact duplicate rows"
         })
 
-        # Range / Outlier check for numeric columns
+        # Range / Outlier check for numeric columns (distribution-aware for skewed vs symmetric data)
+        import math as _math
         numeric_cols = df.select_dtypes(include="number").columns
         for col in numeric_cols:
-            s = df[col].dropna()
-            if len(s) > 0:
-                q25, q75 = s.quantile(0.25), s.quantile(0.75)
-                iqr = q75 - q25
-                outliers = ((s < (q25 - 1.5 * iqr)) | (s > (q75 + 1.5 * iqr))).sum()
-                if outliers > 0:
-                    checks.append({
-                        "check_name": f"Outlier Check: {col}",
-                        "status": "INFO",
-                        "details": f"Flagged {outliers:,} potential IQR outliers"
-                    })
+            s = pd.to_numeric(df[col], errors="coerce").replace([float("inf"), float("-inf")], pd.NA).dropna()
+            if len(s) == 0:
+                continue
+            q25, q75 = float(s.quantile(0.25)), float(s.quantile(0.75))
+            iqr = q75 - q25
+            skew = float(s.skew()) if len(s) >= 8 and s.nunique() > 2 else 0.0
+            if not _math.isfinite(skew):
+                skew = 0.0
+            s_min = float(s.min())
+            if skew > 1.0 and s_min >= 0.0 and len(s) >= 8:
+                log_s = (s + 1.0).map(_math.log)
+                log_med = float(log_s.median())
+                log_mad = float((log_s - log_med).abs().median())
+                p995 = float(s.quantile(0.995))
+                if log_mad > 0.0:
+                    upper = max(p995, _math.expm1(min(700.0, log_med + 3.5 * log_mad / 0.6745)))
+                else:
+                    upper = p995
+                outliers = int((s > upper).sum())
+                method = f"upper-tail log-MAD / P99.5 (skewness {skew:.2f})"
+                bounds_note = f"upper={upper:,.2f}, zero lower-bound flags"
+            elif abs(skew) > 1.0 and len(s) >= 8:
+                med = float(s.median())
+                mad = float((s - med).abs().median())
+                if mad > 0.0:
+                    half = 3.5 * mad / 0.6745
+                    lower, upper = med - half, med + half
+                else:
+                    lower, upper = float(s.quantile(0.005)), float(s.quantile(0.995))
+                outliers = int(((s < lower) | (s > upper)).sum())
+                method = f"MAD 3.5 (skewness {skew:.2f})"
+                bounds_note = f"bounds=[{lower:,.2f}, {upper:,.2f}]"
+            else:
+                lower, upper = q25 - 1.5 * iqr, q75 + 1.5 * iqr
+                outliers = int(((s < lower) | (s > upper)).sum())
+                method = "IQR 1.5x"
+                bounds_note = f"bounds=[{lower:,.2f}, {upper:,.2f}]"
+            flag_rate_pct = round(outliers * 100.0 / len(s), 3)
+            if outliers > 0:
+                checks.append({
+                    "check_name": f"Outlier Check: {col}",
+                    "status": "INFO",
+                    "method": method,
+                    "skewness": round(skew, 3),
+                    "flagged_count": outliers,
+                    "flag_rate_pct": flag_rate_pct,
+                    "details": f"Flagged {outliers:,} ({flag_rate_pct:.2f}%) via {method} ({bounds_note})",
+                })
 
         passed = total - dupes
         self.audit_results["records_passed"] += passed

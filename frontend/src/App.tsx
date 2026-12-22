@@ -1221,7 +1221,7 @@ export default function App() {
 
   const tableRetentionChartData = useMemo(() => {
     const abbreviateTable = (raw: string) => {
-      const cleaned = raw.replace(/_dataset$/i, "").replace(/^olist_/i, "").replaceAll("_", " ").trim() || raw;
+      const cleaned = raw.replace(/_dataset$/i, "").replaceAll("_", " ").trim() || raw;
       return cleaned.length > 28 ? `${cleaned.slice(0, 27)}…` : cleaned;
     };
     return tableRows.map((item) => ({

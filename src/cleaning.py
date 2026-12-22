@@ -126,7 +126,7 @@ def _sql_identifier(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
-SKEW_LIMIT = 1.5
+SKEW_LIMIT = 1.0
 
 
 def _outlier_query(con: Any, source_name: str, name: str, col: str, table: str) -> tuple[str, str]:
@@ -257,6 +257,10 @@ def detect_iqr_outliers(
             col = _sql_identifier(name)
             table = _sql_identifier(physical_table)
             query, method = _outlier_query(con, source_name, name, col, table)
+            skew_val = con.execute(
+                f"SELECT skewness(TRY_CAST({col} AS DOUBLE)) FROM {table} WHERE {col} IS NOT NULL AND isfinite(TRY_CAST({col} AS DOUBLE))"
+            ).fetchone()[0]
+            skew_num = round(float(skew_val), 3) if skew_val is not None and skew_val == skew_val else 0.0
             count, non_null = con.execute(
                 f"SELECT (SELECT COUNT(*) FROM ({query}) flagged), "
                 f"(SELECT COUNT(*) FROM {table} WHERE {col} IS NOT NULL)"
@@ -266,6 +270,7 @@ def detect_iqr_outliers(
                 "table": source_name,
                 "column": name,
                 "method": method,
+                "skewness": skew_num,
                 "flagged_rows": count,
                 "non_null_values": non_null,
                 "flagged_percent": round(count * 100 / non_null, 3) if non_null else 0.0,

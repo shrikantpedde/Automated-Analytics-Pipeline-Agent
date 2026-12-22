@@ -173,11 +173,33 @@ _PII_STRONG_NAME = re.compile(
 )
 # Primary and foreign join keys preserved verbatim for relational traceability (never SHA-256 hashed).
 JOIN_KEY_PII_ALLOWLIST = frozenset({
+    "account_id",
+    "campaign_id",
+    "client_id",
+    "cust_id",
     "customer_id",
     "customer_unique_id",
+    "employee_id",
+    "encounter_id",
+    "event_id",
+    "invoice_id",
+    "line_id",
+    "member_id",
+    "merchant_id",
     "order_id",
-    "seller_id",
+    "patient_id",
+    "person_id",
     "product_id",
+    "record_id",
+    "seller_id",
+    "store_id",
+    "student_id",
+    "subscriber_id",
+    "subscription_id",
+    "supplier_id",
+    "transaction_id",
+    "user_id",
+    "vendor_id",
 })
 _MACRO_GEOGRAPHY_COLUMNS = {
     "customer_city", "geolocation_city", "seller_city", "supplier_city",
@@ -235,12 +257,13 @@ def _value_pii_kind(values: list[str]) -> str | None:
     return None
 
 
-def pii_column_report(frame: pd.DataFrame) -> list[dict[str, str]]:
+def pii_column_report(frame: pd.DataFrame, *, protected_join_keys: Iterable[str] | None = None) -> list[dict[str, str]]:
     """Detect PII columns and say why. Name signals apply to any dtype; value signals to text-like columns."""
+    explicit_join_keys = {snake_case(k).lower() for k in (protected_join_keys or ())}
     found: list[dict[str, str]] = []
     for column in frame.columns:
         name = snake_case(column).lower()
-        if name in JOIN_KEY_PII_ALLOWLIST:
+        if name in JOIN_KEY_PII_ALLOWLIST or (name in explicit_join_keys and not re.search(r"(?:e_?mail|phone|mobile|ssn|aadhaar|aadhar|passport|credit_card|card_number|pan)", name)):
             continue
         if name in _MACRO_GEOGRAPHY_COLUMNS or _MACRO_GEOGRAPHY_RE.search(name):
             continue
@@ -548,6 +571,7 @@ def apply_governance_outputs(
     input_files: Iterable[Path],
     master_csv: str = "final_analytics_dataset.csv",
     raw_checksums: dict[str, str] | None = None,
+    protected_join_keys: Iterable[str] | None = None,
 ) -> dict[str, object]:
     """Normalize, PII-mask, version, and assert the canonical business handoff exports."""
     import pyarrow as pa
@@ -591,7 +615,7 @@ def apply_governance_outputs(
         sample_raw = pd.read_csv(csv_path, encoding="utf-8", nrows=5000, dtype=master_string_dtypes or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES)
         sample_norm = enforce_iso_formats(normalize_headers(sample_raw))
         sample_norm = sample_norm.loc[:, [c for c in sample_norm.columns if not is_internal_column(str(c))]]
-        pii_report = pii_column_report(sample_norm)
+        pii_report = pii_column_report(sample_norm, protected_join_keys=protected_join_keys)
         pii_columns = [item["column"] for item in pii_report]
         pii_kind_by_col = {item["column"]: item.get("kind") for item in pii_report}
         scrub_cols = {item["column"] for item in pii_report if item["kind"] in {"email-in-text", "phone-in-text"}}
@@ -707,7 +731,7 @@ def apply_governance_outputs(
         frame = enforce_iso_formats(frame)
         frame = frame.loc[:, [column for column in frame.columns if not is_internal_column(str(column))]]
 
-        pii_report = pii_column_report(frame)
+        pii_report = pii_column_report(frame, protected_join_keys=protected_join_keys)
         pii_columns = [item["column"] for item in pii_report]
         pii_kind_by_col = {item["column"]: item.get("kind") for item in pii_report}
         scrub_cols = {item["column"] for item in pii_report if item["kind"] in {"email-in-text", "phone-in-text"}}
@@ -757,7 +781,7 @@ def apply_governance_outputs(
             sample_threshold_bytes = min(large_threshold_bytes, 256 * 1024)
             if export_path.stat().st_size > sample_threshold_bytes:
                 sample_exp = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", nrows=2000, dtype=string_dtype_map or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
-                export_report = pii_column_report(sample_exp)
+                export_report = pii_column_report(sample_exp, protected_join_keys=protected_join_keys)
                 export_cols = [item["column"] for item in export_report]
                 export_kind = {item["column"]: item.get("kind") for item in export_report}
                 export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
@@ -795,7 +819,7 @@ def apply_governance_outputs(
                 if non_null and parsed.notna().sum() / non_null >= 0.95:
                     protected[column] = parsed
                     num_changed = True
-        export_report = pii_column_report(protected)
+        export_report = pii_column_report(protected, protected_join_keys=protected_join_keys)
         export_cols = [item["column"] for item in export_report]
         export_kind = {item["column"]: item.get("kind") for item in export_report}
         export_scrub = {item["column"] for item in export_report if item["kind"] in {"email-in-text", "phone-in-text"}}
@@ -903,9 +927,12 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
     mt = (reconciliation or {}).get("metric_totals") or {}
     row: dict[str, object] = {
         "run_id": run_id, "utc_timestamp": utc_timestamp, "raw_rows": None, "duplicate_rows": None,
-        "blank_or_sparse_rows": None, "quarantined_rows": None, "eligible_rows": None,
+        "conflicting_key_rows": None, "blank_or_sparse_rows": None, "quarantined_rows": None, "eligible_rows": None,
         "master_export_rows": master_rows, "metric_raw_total": mt.get("raw_normalized_total"),
-        "metric_after_dedup": mt.get("after_deduplication_total"), "metric_eligible_total": (
+        "metric_after_dedup": mt.get("after_deduplication_total"),
+        "exact_duplicate_metric_removed": mt.get("exact_duplicate_metric_removed"),
+        "conflict_quarantined_metric_value": mt.get("conflict_quarantined_metric_value"),
+        "metric_eligible_total": (
             mt.get("net_revenue_value") if rc.get("grain_counts") else mt.get("all_eligible_revenue")
         ),
         "gross_sales": mt.get("gross_sales_value"), "matched_returns": mt.get("matched_returns_value"),
@@ -924,6 +951,7 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
         "eligible_item_rows": ((rc.get("grain_counts") or {}).get("eligible_item_rows")),
         "eligible_source_items": ((rc.get("grain_counts") or {}).get("eligible_source_items")),
         "reconciliation_adjustment_rows": rc.get("reconciliation_adjustment_rows", 0),
+        "mixed_currency": "YES" if mt.get("mixed_currency") else "NO",
         "eligible_minus_raw_net": None, "returns_netted": "UNKNOWN", "reconciliation_status": "NOT_VERIFIED",
         "status_reason": "Row/metric reconciliation was not supplied to the governance step.",
         "currency_format": "#,##0.00",
@@ -931,19 +959,56 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
     if rc.get("raw_ingested_rows") is not None:
         raw = int(rc.get("raw_ingested_rows") or 0)
         dup = int(rc.get("duplicate_rows_removed") or 0)
+        conflict_rows = int(rc.get("conflicting_key_rows") or 0)
         blank = int(rc.get("blank_rows_removed") or 0) + int(rc.get("sparse_rows_removed") or 0)
         quar = int(rc.get("business_rule_quarantined_rows") or 0)
         adjustments = int(rc.get("reconciliation_adjustment_rows") or 0)
         elig = int(rc.get("eligible_rows") or 0)
-        row.update({"raw_rows": raw, "duplicate_rows": dup, "blank_or_sparse_rows": blank,
-                    "quarantined_rows": quar, "eligible_rows": elig})
+        row.update({"raw_rows": raw, "duplicate_rows": dup, "conflicting_key_rows": conflict_rows,
+                    "blank_or_sparse_rows": blank, "quarantined_rows": quar, "eligible_rows": elig})
         problems = []
         grain_counts = rc.get("grain_counts") or {}
-        if not grain_counts and raw - dup - blank - quar + adjustments != elig:
+        if not grain_counts and raw - dup - conflict_rows - blank - quar + adjustments != elig:
             problems.append(
-                f"raw-duplicates-blank-quarantined+reconciliation-adjustments="
-                f"{raw - dup - blank - quar + adjustments:,} != eligible={elig:,}"
+                f"raw-duplicates-conflicting_keys-blank-quarantined+reconciliation-adjustments="
+                f"{raw - dup - conflict_rows - blank - quar + adjustments:,} != eligible={elig:,}"
             )
+        if conflict_rows > 0 and not mt.get("conflict_quarantine_logged", True):
+            problems.append(f"{conflict_rows:,} conflicting duplicate primary-key rows were not isolated cleanly")
+        if mt.get("mixed_currency") and not mt.get("fx_converted") and mt.get("primary_revenue_value") is not None:
+            problems.append(
+                "Mixed currencies detected without verified FX conversion, yet primary_revenue_value contains a scalar cross-currency sum"
+            )
+        if mt.get("currency_partitions"):
+            for part in mt.get("currency_partitions") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("conserves") is False or abs(float(part.get("conservation_diff") or 0.0)) > 0.01:
+                    problems.append(
+                        f"Currency partition {part.get('currency_code', '?')} failed conservation check "
+                        f"(diff={float(part.get('conservation_diff') or 0.0):,.2f})"
+                    )
+        if (
+            not grain_counts
+            and mt.get("raw_normalized_total") is not None
+            and mt.get("after_deduplication_total") is not None
+            and (
+                mt.get("exact_duplicate_metric_removed") is not None
+                or mt.get("conflict_quarantined_metric_value") is not None
+            )
+        ):
+            expected_dedup = (
+                float(mt["raw_normalized_total"])
+                - float(mt.get("blank_sparse_metric_removed") or 0.0)
+                - float(mt.get("exact_duplicate_metric_removed") or 0.0)
+                - float(mt.get("conflict_quarantined_metric_value") or 0.0)
+            )
+            dedup_gap = expected_dedup - float(mt["after_deduplication_total"])
+            if abs(dedup_gap) > 0.01:
+                problems.append(
+                    f"Dedup/conflict conservation gap: raw ({float(mt['raw_normalized_total']):,.2f}) - accounted removals "
+                    f"!= after_dedup ({float(mt['after_deduplication_total']):,.2f}); diff={dedup_gap:+,.2f}"
+                )
         if grain_counts:
             total_source_orders = grain_counts.get("total_source_orders")
             eligible_orders = grain_counts.get("eligible_orders")
@@ -1011,6 +1076,8 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
                 )
         elif mt.get("returns_netted") is False:
             row["returns_netted"] = "NO"
+        elif mt.get("returns_netted") is None and mt.get("returns_data_present") is False:
+            row["returns_netted"] = "NOT_APPLICABLE"
         elif mt.get("returns_netted") is None and not mt.get("returns_note") and abs(float(row["eligible_minus_raw_net"] or 0)) <= 0.01:
             row["returns_netted"] = "NOT_APPLICABLE"
         if grain_counts:
@@ -1047,6 +1114,8 @@ def _write_signoff(run_dir: Path, *, run_id: str, utc_timestamp: str, master_row
                 "Matched and unmatched credits were netted: Gross Eligible Sales - Matched Returns/Credits - "
                 "Unmatched Credit Notes = Net Merchandise Revenue."
                 if row["returns_netted"] == "YES" and mt.get("returns_netted") is True else
+                "No source return or credit-note table was present; order cancellations were excluded and reconciled cleanly."
+                if row["returns_netted"] == "NOT_APPLICABLE" and mt.get("returns_data_present") is False else
                 "Eligible revenue differs from raw net revenue: returns/cancellations were excluded, not netted."
                 if row["returns_netted"] == "NO" else "Eligible revenue equals raw net revenue."))
     pd.DataFrame([row]).to_csv(run_dir / "metric_reconciliation_signoff.csv", index=False, encoding="utf-8")

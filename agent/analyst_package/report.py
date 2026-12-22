@@ -85,7 +85,17 @@ def _headline(ctx: PackageContext) -> str:
         entity_label(entity_col).lower() if entity_col else "entities"
     )
     parts = []
-    if full_revenue is not None:
+    is_mixed_unconverted = bool(metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"))
+    if is_mixed_unconverted:
+        part_summaries = [
+            f"{str(p.get('currency_code') or 'UNSPECIFIED')} {float(p.get('eligible_total') or 0.0):,.2f}"
+            for p in (metrics_registry.get("currency_partitions") or [])
+            if isinstance(p, dict) and p.get("eligible_total") is not None
+        ]
+        parts.append(
+            f"Currency-partitioned {metric_phrase} ({'; '.join(part_summaries) or 'unconverted multi-currency'}; never summed cross-currency)"
+        )
+    elif full_revenue is not None:
         val = full_revenue
         if isinstance(val, (int, float)):
             # "net" is only truthful when returns are netted; otherwise say exactly what the figure is.
@@ -187,8 +197,11 @@ def _cohort_section_lines(ctx: PackageContext) -> list[str]:
         lines.append(" · ".join(parts) + ".")
     retention = cohort.get("retention") if isinstance(cohort.get("retention"), dict) else {}
     benchmark = (retention.get("benchmarks") or {}).get("month_1") if isinstance(retention.get("benchmarks"), dict) else None
+    reg_cohort = (getattr(ctx, "metrics_registry", {}) or {}).get("cohort_retention") or {}
     if isinstance(benchmark, dict) and benchmark.get("retention_pct") is not None:
-        lines.append(f"Raw Month-1 cohort retention: {float(benchmark['retention_pct']):.1f}% (opening cohort included).")
+        lines.append(f"Raw Month-1 cohort retention: {float(benchmark['retention_pct']):.2f}% (opening cohort included).")
+    elif reg_cohort.get("month_1_pct") is not None:
+        lines.append(f"Canonical Month-1 cohort retention: {float(reg_cohort['month_1_pct']):.2f}% ({reg_cohort.get('method') or 'weighted'}).")
     adjusted = (retention.get("benchmarks") or {}).get("month_1_excluding_opening_cohort") if isinstance(retention.get("benchmarks"), dict) else None
     if isinstance(adjusted, dict) and adjusted.get("retention_pct") is not None:
         lines.append(f"Opening-cohort-adjusted Month-1 retention: {float(adjusted['retention_pct']):.1f}% (left-censored opening cohort excluded).")
@@ -337,7 +350,8 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         segment = segments[0]
         top_segments = segment["table"].head(10)
         if not top_segments.empty:
-            registry_country = (ctx.metrics_registry.get("country_shares") or {}).get("dimension") == segment.get("dim")
+            _geo_reg = ctx.metrics_registry.get("geo_shares") or ctx.metrics_registry.get("country_shares") or {}
+            registry_country = _geo_reg.get("dimension") == segment.get("dim")
             share_digits = 2 if registry_country else 1
             dim_title = label(segment["dim"])
             metric_col_title = label(a.fields.metric) if a.fields.metric else "Records"
@@ -546,7 +560,8 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     if segments:
         segment = segments[0]
         dim_title = label(segment["dim"])
-        registry_country = (ctx.metrics_registry.get("country_shares") or {}).get("dimension") == segment.get("dim")
+        _geo_reg = ctx.metrics_registry.get("geo_shares") or ctx.metrics_registry.get("country_shares") or {}
+        registry_country = _geo_reg.get("dimension") == segment.get("dim")
         share_digits = 2 if registry_country else 1
         metric_col_title = label(a.fields.metric) if a.fields.metric else "Records"
         lines.extend([

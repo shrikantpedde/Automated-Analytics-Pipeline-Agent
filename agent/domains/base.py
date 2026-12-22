@@ -81,6 +81,25 @@ class DomainPlugin(ABC):
     # Human-readable name
     domain_name: str = ""
 
+    # Whether this plugin materializes the final canonical dataset directly
+    owns_final_dataset: bool = False
+
+    def get_kpi_labels(self) -> dict[str, str]:
+        """Return optional display labels keyed by domain KPI identifier."""
+        return {}
+
+    def get_currency_hint(self) -> dict[str, str] | None:
+        """Return optional currency hint dict (code, symbol) for this domain."""
+        return None
+
+    def preferred_analysis_table(self, available_tables: set[str]) -> str | None:
+        """Return optional materialized analysis table name owned by this plugin."""
+        return None
+
+    def get_dax_measures(self, con: Any, analysis_table: str) -> list[dict[str, Any]]:
+        """Return optional domain-specific DAX measure definitions."""
+        return []
+
     # List of required tables. The pipeline will try to find tables matching these.
     required_tables: list[DomainTable] = field(default_factory=list)
 

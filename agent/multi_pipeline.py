@@ -324,25 +324,7 @@ _DOMAIN_KPI_LABELS = {
     "shipping_revenue": "Shipping / Freight Revenue",
     "shipping_fees_manual_adjustments": "Shipping / Freight Revenue",
     "freight_to_revenue_pct": "Freight-to-Revenue Ratio",
-    # Legacy alias fallback labels (domain-neutral text)
-    "olist_total_orders": "Orders (all statuses)",
-    "olist_eligible_orders": "Eligible orders (excluding canceled/unavailable)",
-    "olist_gross_merchandise_value": "Net Merchandise Revenue",
-    "olist_average_order_value": "Average order value",
-    "olist_average_delivery_days": "Average purchase-to-delivery days",
-    "olist_delivery_sla_breach_rate": "Delivery SLA breach rate",
-    "olist_unique_customers": "Eligible unique customers",
-    "olist_repeat_customers": "Repeat customers",
-    "olist_repeat_customer_rate": "Repeat customer rate",
-    "olist_top_20pct_category_gmv_share": "Top 20% category GMV share",
-    "olist_historical_clv_proxy_mean": "Mean historical customer value (CLV proxy)",
-    "olist_review_score_delivery_delay_correlation": "Review score / delivery-delay Pearson correlation",
-    "olist_month_1_cohort_retention": "Month 1 cohort retention",
-    "olist_freight_to_price_ratio": "Freight-to-price ratio",
-    "olist_product_revenue": "Product revenue",
-    "olist_shipping_revenue": "Shipping / Freight Revenue",
 }
-_OLIST_KPI_LABELS = _DOMAIN_KPI_LABELS
 
 
 def format_kpi_line(
@@ -351,6 +333,7 @@ def format_kpi_line(
     currency_sym: str = "",
     *,
     kpi_labels: dict[str, str] | None = None,
+    currency_keys: set[str] | None = None,
 ) -> str:
     label = (kpi_labels or {}).get(name) or _DOMAIN_KPI_LABELS.get(name, name.replace("_", " ").title())
     if value is None:
@@ -361,20 +344,15 @@ def format_kpi_line(
     ):
         num = float(value)
         rendered = f"{num:.2%}" if 0 < abs(num) < 0.1 else f"{num:.1%}"
-    elif name in {
+    elif (currency_keys and name in currency_keys) or name in {
         "net_merchandise_revenue",
-        "olist_gross_merchandise_value",
         "average_order_value",
-        "olist_average_order_value",
         "historical_clv_proxy_mean",
-        "olist_historical_clv_proxy_mean",
         "product_revenue",
-        "olist_product_revenue",
         "shipping_revenue",
-        "olist_shipping_revenue",
         "shipping_fees_manual_adjustments",
         "all_eligible_revenue",
-    }:
+    } or name.endswith(("_revenue", "_gmv", "_clv_proxy_mean")):
         rendered = f"{currency_sym} {float(value):,.2f}" if currency_sym else f"{float(value):,.2f}"
     elif "correlation" in name:
         rendered = f"{float(value):.3f}"
@@ -411,6 +389,7 @@ def _generic_joined_dataset(
     applied_relationships: list[dict[str, Any]] | None = None,
     preferred_metric: str | None = None,
     preferred_agg: str = "sum",
+    clean_tables: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Summarize the actual exported master join without loading it into Python memory."""
     names = [str(column.get("name", "")) for column in table_columns]
@@ -522,8 +501,32 @@ def _generic_joined_dataset(
         joined_rows = int(values.get("joined_rows") or 0)
         fact_rows = int(con.execute(f"SELECT COUNT(*) FROM {qi(fact_table)}").fetchone()[0]) if fact_table else joined_rows
         fact_total = None
-        if fact_table:
-            fact_total = con.execute(f"SELECT SUM(CAST({qi(metric_name)} AS DOUBLE)) FROM {qi(fact_table)}").fetchone()[0]
+        reconcile_source = False
+        fact_cols = {str(col["name"]) for col in columns_for(con, fact_table)} if fact_table else set()
+        if fact_table and metric_name in fact_cols:
+            fact_total = con.execute(f"SELECT SUM(TRY_CAST({qi(metric_name)} AS DOUBLE)) FROM {qi(fact_table)}").fetchone()[0]
+            reconcile_source = bool(applied) and agg_sql == "SUM"
+        elif applied and "__" in metric_name and clean_tables:
+            child_tbl, _, orig_col = metric_name.partition("__")
+            matching_rel = next((r for r in applied if str(r.get("toTable") or "") == child_tbl), None)
+            if child_tbl in clean_tables and matching_rel and fact_table:
+                child_phys = clean_tables[child_tbl]
+                child_cols = {str(col["name"]) for col in columns_for(con, child_phys)}
+                fk_cols = list(matching_rel.get("fromColumns") or [matching_rel.get("fromColumn")])
+                dk_cols = list(matching_rel.get("toColumns") or [matching_rel.get("toColumn")])
+                if (
+                    orig_col in child_cols
+                    and len(fk_cols) == len(dk_cols) == 1
+                    and fk_cols[0] in fact_cols
+                    and dk_cols[0] in child_cols
+                ):
+                    fk_q, dk_q = qi(fk_cols[0]), qi(dk_cols[0])
+                    fact_total = con.execute(
+                        f"SELECT SUM(TRY_CAST(c.{qi(orig_col)} AS DOUBLE)) FROM {qi(child_phys)} c "
+                        f"WHERE EXISTS (SELECT 1 FROM {qi(fact_table)} f "
+                        f"WHERE NULLIF(TRIM(CAST(f.{fk_q} AS VARCHAR)), '') = NULLIF(TRIM(CAST(c.{dk_q} AS VARCHAR)), ''))"
+                    ).fetchone()[0]
+                    reconcile_source = (agg_sql == "SUM")
         exclusions: dict[str, ExclusionImpact] = {}
         for key, label in (("empty_rows_removed", "blank rows"), ("sparse_rows_removed", "near-empty rows"),
                            ("duplicate_rows_removed", "exact duplicates"), ("business_rule_quarantined", "eligibility quarantine")):
@@ -551,9 +554,9 @@ def _generic_joined_dataset(
             unexpected_null_rows=null_count,
             unexpected_null_rate=null_count / joined_rows if joined_rows else 0.0,
             exclusions=exclusions,
-            expected_total=fact_total if applied else None,
-            actual_total=total if applied else None,
-            reconciliation_required=bool(applied), reconciliation_tolerance=tolerance,
+            expected_total=fact_total if reconcile_source else None,
+            actual_total=total if reconcile_source else None,
+            reconciliation_required=reconcile_source, reconciliation_tolerance=tolerance,
         )).to_dict()
         if not metric_verification["reportable"]:
             metric_name = None
@@ -603,6 +606,7 @@ def analyze_joined_business_metrics(
     preferred_metric: str | None = None,
     preferred_agg: str = "sum",
     domain: str = "unknown",
+    mixed_currency: bool = False,
 ) -> dict[str, Any]:
     """Calculate only metrics supported by fields in the final fact-grain join."""
     columns = [
@@ -682,7 +686,39 @@ def analyze_joined_business_metrics(
             return None
 
     metric_name = str(revenue["name"]) if revenue else None
-    if revenue:
+    is_mixed_currency = bool(mixed_currency)
+    if revenue and not is_mixed_currency:
+        curr_cand = next(
+            (
+                str(col["name"])
+                for col in columns
+                if str(col["name"]) == "__agent_row_currency"
+                or normalized.get(str(col["name"])) in {"currency", "currencycode", "ccy", "curr"}
+            ),
+            None,
+        )
+        if curr_cand:
+            row_curr = query_one(
+                "currency cardinality",
+                f"SELECT COUNT(DISTINCT NULLIF(UPPER(TRIM(CAST({qi(curr_cand)} AS VARCHAR))), '')) FROM {qi(table)}",
+            )
+            if row_curr and int(row_curr[0] or 0) > 1:
+                is_mixed_currency = True
+
+    if revenue and is_mixed_currency and agg_fn != "COUNT":
+        from .analyst_package.engine import label as _humanize_label
+        kpis["joined_metric_total"] = None
+        kpis["joined_metric_column"] = metric_name
+        kpis["joined_metric_agg"] = str(preferred_agg or "sum").casefold()
+        kpis["mixed_currency"] = True
+        findings.append(
+            f"{_humanize_label(metric_name)} contains multiple unconverted currencies; "
+            "cross-currency totals are withheld pending verified FX normalization."
+        )
+        warnings.append(
+            f"Cross-currency {metric_name} aggregations were withheld because multiple unconverted currencies are present."
+        )
+    elif revenue:
         metric = qi(metric_name)
         row = query_one(
             "revenue summary",
@@ -697,7 +733,7 @@ def analyze_joined_business_metrics(
                 from .analyst_package.engine import label as _humanize_label
                 findings.append(f"{_humanize_label(metric_name)} {agg_verb} {_display_number(total, 2)} across {int(row[1] or 0):,} non-null final-join rows.")
 
-    if revenue and (profit or cost):
+    if revenue and (profit or cost) and not is_mixed_currency:
         revenue_col = qi(str(revenue["name"]))
         if profit:
             numerator = f"SUM(CAST({qi(str(profit['name']))} AS DOUBLE))"
@@ -715,7 +751,7 @@ def analyze_joined_business_metrics(
             if float(row[0]) < 0:
                 recommendations.append("Review the revenue and profit/cost definitions: the observed aggregate margin is below zero.")
 
-    if revenue and order_date:
+    if revenue and order_date and not is_mixed_currency:
         date_col = qi(str(order_date["name"]))
         revenue_col = qi(str(revenue["name"]))
         date_type = str(order_date.get("type", "")).upper()
@@ -906,16 +942,18 @@ def analyze_joined_business_metrics(
             if float(row[0]) > 0:
                 recommendations.append("Review return/refund reasons and compare the observed return rate across product and customer segments before changing policy.")
 
-    if region and revenue:
+    if region and revenue and not is_mixed_currency:
         region_col, metric_col = qi(str(region["name"])), qi(str(revenue["name"]))
         rows = query_one(
             "regional variance",
             f"WITH region_totals AS (SELECT CAST({region_col} AS VARCHAR) AS region, "
-            f"SUM(CAST({metric_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
-            f"WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL GROUP BY 1) "
+            f"SUM(CAST({metric_col} AS DOUBLE)) AS metric_total, COUNT(*) AS row_count FROM {qi(table)} "
+            f"WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL GROUP BY 1), "
+            "eligible_regions AS (SELECT region, metric_total, row_count FROM region_totals "
+            "WHERE row_count >= 30 OR ((SELECT SUM(row_count) FROM region_totals) < 60 AND row_count >= 2)) "
             "SELECT (MAX(metric_total) - MIN(metric_total)) / NULLIF(ABS(AVG(metric_total)), 0), "
             "COUNT(*), MAX_BY(region, metric_total), MAX(metric_total), MIN_BY(region, metric_total), MIN(metric_total) "
-            "FROM region_totals",
+            "FROM eligible_regions",
         )
         if rows and int(rows[1] or 0) >= 2:
             if rows[0] is not None and math.isfinite(float(rows[0])):
@@ -923,13 +961,16 @@ def analyze_joined_business_metrics(
             from .analyst_package.engine import label as _humanize_label
             findings.append(f"Regional {_humanize_label(str(revenue['name']))} ranges from {rows[4]} ({_display_number(rows[5], 2)}) to {rows[2]} ({_display_number(rows[3], 2)}); relative max-to-min spread is {_display_number(rows[0] * 100, 1) if rows[0] is not None else 'not defined'}% of the mean regional total.")
             region_rows = con.execute(
-                f"SELECT CAST({region_col} AS VARCHAR) AS region, SUM(CAST({metric_col} AS DOUBLE)) AS metric_total "
-                f"FROM {qi(table)} WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL "
-                "GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
+                f"WITH region_totals AS (SELECT CAST({region_col} AS VARCHAR) AS region, "
+                f"SUM(CAST({metric_col} AS DOUBLE)) AS metric_total, COUNT(*) AS row_count "
+                f"FROM {qi(table)} WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL GROUP BY 1) "
+                "SELECT region, metric_total FROM region_totals "
+                "WHERE row_count >= 30 OR ((SELECT SUM(row_count) FROM region_totals) < 60 AND row_count >= 2) "
+                "ORDER BY metric_total DESC LIMIT 12"
             ).fetchall()
             chart_data["region"] = [{"label": str(label), "value": json_safe(value)} for label, value in region_rows]
 
-    if category and revenue:
+    if category and revenue and not is_mixed_currency:
         category_col, metric_col = qi(str(category["name"])), qi(str(revenue["name"]))
         revenue_class = next((str(column["name"]) for column in columns if str(column["name"]) == "__agent_revenue_class"), None)
         product_dimension = any(token in _column_tokens(str(category["name"])) for token in ("product", "sku", "stockcode", "itemcode"))
@@ -1513,9 +1554,9 @@ def _clean_sentinel_text_sql(source_col: str, *, include_symbolic: bool = True) 
 
 
 _STRICT_NUMERIC_TEXT_REGEX = (
-    r"^\(?\s*[+-]?\s*(?:R\$|US\$|CA\$|AU\$|[$€£¥₹]|USD|EUR|GBP|BRL|CAD|AUD|INR)?\s*"
+    r"(?i)^\(?\s*[+-]?\s*(?:R\$|US\$|CA\$|AU\$|[$€£¥₹]|USD|EUR|GBP|BRL|CAD|AUD|INR|JPY|CHF|CNY|MXN|SEK|NZD|ZAR|SGD|AED)?\s*"
     r"\(?\s*[+-]?\s*(?:[0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?"
-    r"(?:[eE][+-]?[0-9]+)?\s*\)?(?:\s*(?:%|USD|EUR|GBP|BRL|CAD|AUD|INR|[$€£¥₹]))?$"
+    r"(?:[eE][+-]?[0-9]+)?\s*\)?(?:\s*(?:%|USD|EUR|GBP|BRL|CAD|AUD|INR|JPY|CHF|CNY|MXN|SEK|NZD|ZAR|SGD|AED|[$€£¥₹]))?$"
 )
 
 
@@ -1552,31 +1593,63 @@ def _numeric_text_content_ratio(con: duckdb.DuckDBPyConnection, table: str, col:
     return nonempty_i, (matched_i / nonempty_i if nonempty_i else 0.0), has_leading_zero_codes
 
 
-def _extract_raw_currency_hint(con: duckdb.DuckDBPyConnection, table: str, col: str) -> dict[str, str] | None:
+def _extract_raw_currency_hint(con: duckdb.DuckDBPyConnection, table: str, col: str) -> dict[str, Any] | None:
     """Capture explicit currency symbol/ISO markers from raw text before symbol stripping."""
     ref = qi(col)
-    row = con.execute(
-        f"SELECT "
-        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), 'R$')), "
-        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), '€') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])EUR([^A-Z]|$)')), "
-        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), '£') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])GBP([^A-Z]|$)')), "
-        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), '₹') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])INR([^A-Z]|$)')), "
-        f"COUNT(*) FILTER (WHERE contains(CAST({ref} AS VARCHAR), '¥') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])JPY([^A-Z]|$)')), "
-        f"COUNT(*) FILTER (WHERE (contains(CAST({ref} AS VARCHAR), '$') AND NOT contains(CAST({ref} AS VARCHAR), 'R$')) OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])USD([^A-Z]|$)')) "
-        f"FROM {qi(table)}"
-    ).fetchone()
-    candidates = [
-        (int(row[0] or 0), "BRL", "R$"),
-        (int(row[1] or 0), "EUR", "€"),
-        (int(row[2] or 0), "GBP", "£"),
-        (int(row[3] or 0), "INR", "₹"),
-        (int(row[4] or 0), "JPY", "¥"),
-        (int(row[5] or 0), "USD", "$"),
+    specs = [
+        ("BRL", "R$", f"contains(CAST({ref} AS VARCHAR), 'R$') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])BRL([^A-Z]|$)')"),
+        ("EUR", "€", f"contains(CAST({ref} AS VARCHAR), '€') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])EUR([^A-Z]|$)')"),
+        ("GBP", "£", f"contains(CAST({ref} AS VARCHAR), '£') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])GBP([^A-Z]|$)')"),
+        ("INR", "₹", f"contains(CAST({ref} AS VARCHAR), '₹') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])INR([^A-Z]|$)')"),
+        ("JPY", "¥", f"contains(CAST({ref} AS VARCHAR), '¥') OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])JPY([^A-Z]|$)')"),
+        ("USD", "$", f"(contains(CAST({ref} AS VARCHAR), '$') AND NOT contains(CAST({ref} AS VARCHAR), 'R$')) OR regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])USD([^A-Z]|$)')"),
+        ("CHF", "CHF", f"regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])CHF([^A-Z]|$)')"),
+        ("CAD", "C$", f"regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])CAD([^A-Z]|$)')"),
+        ("AUD", "A$", f"regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])AUD([^A-Z]|$)')"),
+        ("SGD", "S$", f"regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])SGD([^A-Z]|$)')"),
+        ("MXN", "MX$", f"regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])MXN([^A-Z]|$)')"),
+        ("ZAR", "R", f"regexp_matches(UPPER(CAST({ref} AS VARCHAR)), '(^|[^A-Z])ZAR([^A-Z]|$)')"),
     ]
-    best = max(candidates, key=lambda item: item[0])
-    if best[0] > 0:
-        return {"code": best[1], "symbol": best[2], "count": str(best[0])}
-    return None
+    expr = ", ".join(f"COUNT(*) FILTER (WHERE {cond})" for _, _, cond in specs)
+    row = con.execute(f"SELECT {expr} FROM {qi(table)}").fetchone()
+    present = sorted(
+        [(int(row[i] or 0), code, sym) for i, (code, sym, _) in enumerate(specs) if int(row[i] or 0) > 0],
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    if not present:
+        return None
+    if len(present) == 1:
+        cnt, code, sym = present[0]
+        return {"code": code, "symbol": sym, "count": str(cnt)}
+    return {
+        "code": "MIXED",
+        "symbol": "MIXED",
+        "mixed": True,
+        "currencies": [code for _, code, _ in present],
+        "counts": {code: int(cnt) for cnt, code, _ in present},
+        "count": str(sum(cnt for cnt, _, _ in present)),
+    }
+
+
+def _inline_currency_case_sql(source_col: str) -> str:
+    """Return a SQL CASE expression extracting ISO currency code from inline numeric text."""
+    return (
+        "CASE "
+        f"WHEN contains(CAST({source_col} AS VARCHAR), 'R$') OR regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])BRL([^A-Z]|$)') THEN 'BRL' "
+        f"WHEN contains(CAST({source_col} AS VARCHAR), '€') OR regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])EUR([^A-Z]|$)') THEN 'EUR' "
+        f"WHEN contains(CAST({source_col} AS VARCHAR), '£') OR regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])GBP([^A-Z]|$)') THEN 'GBP' "
+        f"WHEN contains(CAST({source_col} AS VARCHAR), '₹') OR regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])INR([^A-Z]|$)') THEN 'INR' "
+        f"WHEN contains(CAST({source_col} AS VARCHAR), '¥') OR regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])JPY([^A-Z]|$)') THEN 'JPY' "
+        f"WHEN (contains(CAST({source_col} AS VARCHAR), '$') AND NOT contains(CAST({source_col} AS VARCHAR), 'R$')) OR regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])USD([^A-Z]|$)') THEN 'USD' "
+        f"WHEN regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])CHF([^A-Z]|$)') THEN 'CHF' "
+        f"WHEN regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])CAD([^A-Z]|$)') THEN 'CAD' "
+        f"WHEN regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])AUD([^A-Z]|$)') THEN 'AUD' "
+        f"WHEN regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])SGD([^A-Z]|$)') THEN 'SGD' "
+        f"WHEN regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])MXN([^A-Z]|$)') THEN 'MXN' "
+        f"WHEN regexp_matches(UPPER(CAST({source_col} AS VARCHAR)), '(^|[^A-Z])ZAR([^A-Z]|$)') THEN 'ZAR' "
+        "ELSE NULL END"
+    )
 
 
 def _date_content_candidate(con: duckdb.DuckDBPyConnection, table: str, col: str) -> bool:
@@ -1634,6 +1707,10 @@ def _numeric_text_expression(source_col: str) -> str:
     cleaned = (
         f"regexp_replace({strict_text}, "
         "'[^0-9eE+.,()-]', '', 'g')"
+    )
+    cleaned = (
+        f"regexp_replace(regexp_replace({cleaned}, '(^|[^0-9])[eE]+', '\\1', 'g'), "
+        f"'[eE]+([^0-9+-]|$)', '\\1', 'g')"
     )
     unsigned = f"replace(replace({cleaned}, '(', ''), ')', '')"
     normalized = (
@@ -1888,8 +1965,13 @@ _COORDINATE_COLUMN = re.compile(r"(^|_)(lat|latitude|lon|lng|long|longitude)(_|$
 
 # Tokens that name an existing line-item revenue/total column. If one of these is already
 # present, the pipeline uses it directly and does not synthesize a derived revenue column.
-_REVENUE_COLUMN_TOKENS = ("revenue", "sales", "gmv", "total_amount", "total_sales", "line_total",
-                          "amount", "sales_amount", "salesvalue", "net_sales")
+_REVENUE_COLUMN_TOKENS = (
+    "revenue", "sales", "gmv", "total_amount", "total_sales", "line_total",
+    "amount", "sales_amount", "salesvalue", "net_sales",
+    "mrr", "arr", "acv", "ltv", "bookings", "billings", "payment_value",
+    "subscription_revenue", "recurring_revenue", "subscription_fee",
+    "contract_value", "fee", "payout", "turnover",
+)
 # Tokens that name a unit quantity column.
 _QUANTITY_COLUMN_TOKENS = ("quantity", "qty", "units", "unit_qty", "unitquantity", "units_sold", "volume")
 # Tokens that name a unit price column. "rate" is included because many datasets store a
@@ -1955,9 +2037,12 @@ def derive_revenue_column(
 
     def _propose_standalone() -> tuple[str | None, str | None, dict[str, Any]] | None:
         standalone_priority = (
-            "revenue", "gmv", "netsales", "totalsales", "grosssales", "salesamount",
-            "linetotal", "totalamount", "salesvalue", "sales", "mrr", "arr",
-            "paymentvalue", "amount", "price", "unitprice", "itemprice", "cost", "balance",
+            "revenue", "netrevenue", "grossrevenue", "totalrevenue", "gmv", "netsales",
+            "totalsales", "grosssales", "salesamount", "linetotal", "totalamount", "salesvalue",
+            "sales", "mrr", "arr", "acv", "recurringrevenue", "subscriptionrevenue",
+            "subscriptionfee", "contractvalue", "bookings", "billings",
+            "paymentvalue", "amount", "price", "unitprice", "itemprice", "fee", "payout",
+            "cost", "balance",
         )
         excluded_tokens = ("freight", "shipping", "tax", "discount", "weight", "length", "height", "width", "score")
         best_name: str | None = None
@@ -1977,7 +2062,10 @@ def derive_revenue_column(
                 best_name = cname
         if best_name is None and profile.primary_metric and profile.primary_metric in column_profile_by_name:
             cp = column_profile_by_name[profile.primary_metric]
-            if cp.role == "metric" and str(cp.unit or "").startswith("currency"):
+            if cp.role == "metric" and (
+                str(cp.unit or "").startswith("currency")
+                or (not quantity_candidates_hint and not price_candidates_hint and profile.domain not in {"retail", "ecommerce"})
+            ):
                 best_name = cp.name
         if not best_name:
             return None
@@ -1992,7 +2080,7 @@ def derive_revenue_column(
                 "reason": "Standalone metric column did not meet the 95% numeric parse threshold.",
                 "units_compatible": True, "hard_block": True,
             })
-        unit_label = str(cp.unit or "currency")
+        unit_label = str(cp.unit or ("currency" if _column_matches(best_name, _REVENUE_COLUMN_TOKENS) else "numeric"))
         _metric_meta = next((m for m in getattr(profile, "metrics", []) or [] if getattr(m, "column", None) == best_name), None)
         _pref_agg = str(getattr(_metric_meta, "aggregation", "") or ("mean" if _column_tokens(best_name) == "balance" else "sum")).casefold()
         _sql_fn = "AVG" if _pref_agg in {"mean", "avg", "average"} else "SUM"
@@ -2004,12 +2092,25 @@ def derive_revenue_column(
             "result_unit": unit_label, "units_compatible": True,
             "numeric_parse_rates": {best_name: parse_rate},
             "assumptions": [
-                f"Standalone currency/numeric column '{best_name}' is proposed directly as a primary KPI without requiring a paired quantity column.",
-                "Eligible row filtering and non-merchandise exclusions are applied at downstream aggregation.",
+                f"Standalone column '{best_name}' ({unit_label}) is proposed directly as the primary KPI without requiring a paired quantity column.",
+                "Eligible row filtering and exclusions are applied cleanly during downstream aggregation.",
             ],
             "modifier_columns_detected": [], "modifier_caveats": [],
             "domain_profile": profile.domain,
         })
+
+    quantity_candidates_hint = [
+        name for name in names
+        if _column_matches(name, _QUANTITY_COLUMN_TOKENS)
+        and name in column_profile_by_name
+        and column_profile_by_name[name].role == "metric"
+    ]
+    price_candidates_hint = [
+        name for name in names
+        if _column_matches(name, _PRICE_COLUMN_TOKENS)
+        and name in column_profile_by_name
+        and column_profile_by_name[name].role == "metric"
+    ]
 
     if any(_column_matches(name, _REVENUE_COLUMN_TOKENS) for name in names):
         standalone_res = _propose_standalone()
@@ -2017,18 +2118,8 @@ def derive_revenue_column(
             return standalone_res
         return result(None, None, {**blocked, "reason": "An explicit revenue/amount field is present; derivation is unnecessary."})
 
-    quantity_candidates = [
-        name for name in names
-        if _column_matches(name, _QUANTITY_COLUMN_TOKENS)
-        and name in column_profile_by_name
-        and column_profile_by_name[name].role == "metric"
-    ]
-    explicit_price_candidates = [
-        name for name in names
-        if _column_matches(name, _PRICE_COLUMN_TOKENS)
-        and name in column_profile_by_name
-        and column_profile_by_name[name].role == "metric"
-    ]
+    quantity_candidates = quantity_candidates_hint
+    explicit_price_candidates = price_candidates_hint
     if not explicit_price_candidates:
         explicit_price_candidates = [
             name for name in names
@@ -2037,7 +2128,7 @@ def derive_revenue_column(
             and column_profile_by_name[name].role == "metric"
         ]
     if len(quantity_candidates) != 1 or len(explicit_price_candidates) != 1:
-        if len(quantity_candidates) == 0:
+        if len(quantity_candidates) == 0 or not explicit_price_candidates:
             standalone_res = _propose_standalone()
             if standalone_res is not None:
                 return standalone_res
@@ -2046,7 +2137,8 @@ def derive_revenue_column(
     quantity, price = quantity_candidates[0], explicit_price_candidates[0]
     q_profile, p_profile = column_profile_by_name[quantity], column_profile_by_name[price]
     formula = f"{quantity} * {price}"
-    if q_profile.unit != "count" or p_profile.unit != "currency":
+    p_unit_str = str(p_profile.unit or "")
+    if q_profile.unit != "count" or not (p_unit_str == "currency" or p_unit_str.startswith("currency:")):
         return result(None, None, {
             **blocked, "status": "blocked", "metric_name": "revenue", "formula": formula,
             "exact_expression": f"SUM({formula})", "source_columns": [quantity, price],
@@ -2123,7 +2215,8 @@ def make_clean_table(
     numeric_cast_checks: list[dict[str, Any]] = []
     nonfinite_numeric_checks: list[dict[str, Any]] = []
     value_standardizations: list[dict[str, Any]] = []
-    raw_currency_hints: dict[str, dict[str, str]] = {}
+    raw_currency_hints: dict[str, dict[str, Any]] = {}
+    inline_currency_source_cols: list[str] = []
     for column in columns:
         name = column["name"]
         dtype = column["type"].upper()
@@ -2215,6 +2308,8 @@ def make_clean_table(
             currency_hint = _extract_raw_currency_hint(con, raw_table, name) if converted else None
             if currency_hint:
                 raw_currency_hints[name] = currency_hint
+                if currency_hint.get("mixed"):
+                    inline_currency_source_cols.append(source_col)
             numeric_cast_checks.append({
                 "column": name,
                 "attempted": bool(nonempty),
@@ -2288,6 +2383,19 @@ def make_clean_table(
         )
         names.append(revenue_class_name)
 
+    existing_curr_col = next(
+        (
+            n for n in names
+            if _column_tokens(n) in {"currency", "currencycode", "transactioncurrency", "ccy", "curr", "currencyiso", "isocurrency"}
+        ),
+        None,
+    )
+    if inline_currency_source_cols and existing_curr_col is None and "__agent_row_currency" not in names:
+        coalesce_parts = [_inline_currency_case_sql(sc) for sc in inline_currency_source_cols]
+        curr_expr = coalesce_parts[0] if len(coalesce_parts) == 1 else f"COALESCE({', '.join(coalesce_parts)})"
+        expressions.append(f"{curr_expr} AS {qi('__agent_row_currency')}")
+        names.append("__agent_row_currency")
+
     row_id = '"__agent_source_row__"'
     data_cols = ", ".join('"' + name.replace(chr(34), chr(34)*2) + '"' for name in names)
     normalized = f"normalized_{clean_table}"
@@ -2341,11 +2449,12 @@ def make_clean_table(
             })
 
     dq = chr(34) + chr(34)  # ""
-    all_null = " AND ".join(f'"{name.replace(chr(34), dq)}" IS NULL' for name in names)
+    real_names = [name for name in names if name != "__agent_row_currency"]
+    all_null = " AND ".join(f'"{name.replace(chr(34), dq)}" IS NULL' for name in real_names)
     keep_predicate = f"NOT ({all_null})"
-    if len(names) >= 4:
-        filled = " + ".join(f'CASE WHEN "{name.replace(chr(34), dq)}" IS NOT NULL THEN 1 ELSE 0 END' for name in names)
-        threshold = max(1, int(0.25 * len(names)))
+    if len(real_names) >= 4:
+        filled = " + ".join(f'CASE WHEN "{name.replace(chr(34), dq)}" IS NOT NULL THEN 1 ELSE 0 END' for name in real_names)
+        threshold = max(1, int(0.25 * len(real_names)))
         counts_row = con.execute(
             f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {all_null}), "
             f"COUNT(*) FILTER (WHERE NOT ({all_null}) AND ({filled}) <= {threshold}) "
@@ -2376,27 +2485,77 @@ def make_clean_table(
     cross_sheet_duplicates = 0
     within_sheet_duplicates = 0
     duplicate_rows = 0
+    conflicting_key_rows = 0
+    conflicting_key_distinct_keys = 0
+    pk_conflict_table: str | None = None
+    exact_dup_table = f"{clean_table}__exact_dups"
 
     if explicit_key_cols:
         key_cols = ", ".join(qi(name) for name in explicit_key_cols)
         valid_key = " AND ".join(f"{qi(name)} IS NOT NULL" for name in explicit_key_cols)
         if "_source_sheet" in names:
             sheet_counts = con.execute(
-                f"WITH ranked AS (SELECT {qi('_source_sheet')} AS sheet, {row_id} AS source_row, "
-                f"ROW_NUMBER() OVER (PARTITION BY {key_cols} ORDER BY {row_id}) AS rn, "
-                f"MIN({qi('_source_sheet')}) OVER (PARTITION BY {key_cols}) AS canonical_sheet "
+                f"WITH exact_ranked AS (SELECT {qi('_source_sheet')} AS sheet, {row_id} AS source_row, "
+                f"ROW_NUMBER() OVER (PARTITION BY {dedup_cols} ORDER BY {row_id}) AS rn_exact, "
+                f"MIN({qi('_source_sheet')}) OVER (PARTITION BY {dedup_cols}) AS canonical_sheet "
                 f"FROM {qi(normalized)} WHERE {keep_predicate} AND {valid_key}) "
-                "SELECT COUNT(*) FILTER (WHERE rn > 1 AND sheet <> canonical_sheet), "
-                "COUNT(*) FILTER (WHERE rn > 1 AND sheet = canonical_sheet) FROM ranked"
+                "SELECT COUNT(*) FILTER (WHERE rn_exact > 1 AND sheet <> canonical_sheet), "
+                "COUNT(*) FILTER (WHERE rn_exact > 1 AND sheet = canonical_sheet) FROM exact_ranked"
             ).fetchone()
             cross_sheet_duplicates, within_sheet_duplicates = map(lambda value: int(value or 0), sheet_counts)
             duplicate_rows = cross_sheet_duplicates + within_sheet_duplicates
+        # Step 1: Remove ONLY exact full-row duplicates and keep exact removed rows for metric conservation.
         con.execute(
-            f"CREATE TABLE {qi(clean_table)} AS WITH ranked AS ("
-            f"SELECT {row_id} AS source_row, ROW_NUMBER() OVER (PARTITION BY {key_cols} ORDER BY {row_id}) AS rn "
+            f"CREATE TEMP TABLE {qi(exact_dup_table)} AS "
+            f"WITH exact_ranked AS ("
+            f"SELECT {row_id} AS source_row, ROW_NUMBER() OVER (PARTITION BY {dedup_cols} ORDER BY {row_id}) AS rn_exact "
             f"FROM {qi(normalized)} WHERE {keep_predicate} AND {valid_key}) "
+            f"SELECT n.* FROM {qi(normalized)} n JOIN exact_ranked r ON n.{row_id} = r.source_row WHERE r.rn_exact > 1"
+        )
+        duplicate_rows = int(con.execute(f"SELECT COUNT(*) FROM {qi(exact_dup_table)}").fetchone()[0] or 0)
+        if "_source_sheet" not in names:
+            within_sheet_duplicates = duplicate_rows
+        exact_duplicate_rows_detected = duplicate_rows
+        # Step 2: Quarantine conflicting duplicate primary keys (same explicit PK, different non-key values).
+        conflict_candidate_table = f"{clean_table}__pk_conflicts"
+        pk_cols_label = ", ".join(explicit_key_cols)
+        pk_val_expr = (
+            f"CAST({qi(explicit_key_cols[0])} AS VARCHAR)"
+            if len(explicit_key_cols) == 1
+            else "concat_ws('|', " + ", ".join(f"CAST({qi(k)} AS VARCHAR)" for k in explicit_key_cols) + ")"
+        )
+        json_snapshot_cols = [c for c in names if not str(c).startswith("__agent_")]
+        json_snapshot_sql = (
+            "json_object(" + ", ".join(f"{ql(c)}, {qi(c)}" for c in json_snapshot_cols) + ")"
+            if json_snapshot_cols else "'{}'"
+        )
+        con.execute(
+            f"CREATE TEMP TABLE {qi(conflict_candidate_table)} AS "
+            f"WITH exact_dedup AS ("
+            f"SELECT n.* FROM {qi(normalized)} n "
+            f"WHERE {keep_predicate} AND {valid_key} AND n.{row_id} NOT IN (SELECT {row_id} FROM {qi(exact_dup_table)})"
+            f"), pk_groups AS ("
+            f"SELECT *, COUNT(*) OVER (PARTITION BY {key_cols}) AS __dp_pk_cnt FROM exact_dedup"
+            f") SELECT {ql(raw_table)} AS __dp_source_table, CAST({row_id} AS BIGINT) AS __dp_source_row_number, "
+            f"{ql(pk_cols_label)} AS __dp_pk_columns, {pk_val_expr} AS __dp_pk_value, "
+            f"'Conflicting duplicate primary key (distinct non-key values)' AS __dp_conflict_reason, "
+            f"{json_snapshot_sql} AS __dp_source_values_json, * "
+            f"FROM pk_groups WHERE __dp_pk_cnt > 1 ORDER BY {row_id}"
+        )
+        conflicting_key_rows = int(con.execute(f"SELECT COUNT(*) FROM {qi(conflict_candidate_table)}").fetchone()[0] or 0)
+        if conflicting_key_rows > 0:
+            conflicting_key_distinct_keys = int(
+                con.execute(f"SELECT COUNT(DISTINCT __dp_pk_value) FROM {qi(conflict_candidate_table)}").fetchone()[0] or 0
+            )
+            pk_conflict_table = conflict_candidate_table
+        else:
+            con.execute(f"DROP TABLE IF EXISTS {qi(conflict_candidate_table)}")
+        con.execute(
+            f"CREATE TABLE {qi(clean_table)} AS "
             f"SELECT n.{row_id}, {', '.join('n.' + qi(name) for name in names)} FROM {qi(normalized)} n "
-            f"WHERE {keep_predicate} AND (NOT ({valid_key}) OR n.{row_id} IN (SELECT source_row FROM ranked WHERE rn = 1)) "
+            f"WHERE {keep_predicate} "
+            f"AND n.{row_id} NOT IN (SELECT {row_id} FROM {qi(exact_dup_table)}) "
+            f"{f'AND n.{row_id} NOT IN (SELECT __dp_source_row_number FROM {qi(conflict_candidate_table)}) ' if conflicting_key_rows > 0 else ''}"
             f"ORDER BY n.{row_id}"
         )
     elif "_source_sheet" in names:
@@ -2476,7 +2635,10 @@ def make_clean_table(
         con.execute(f"SELECT COUNT(*) FROM {qi(clean_table)}").fetchone()[0]
     )
     if (explicit_key_cols or (not explicit_key_cols and "_source_sheet" not in names and raw_rows - empty_rows > cleaned_rows)) and "_source_sheet" not in names:
-        duplicate_rows = max(0, (raw_rows - empty_rows) - cleaned_rows)
+        if explicit_key_cols:
+            duplicate_rows = max(0, (raw_rows - empty_rows - conflicting_key_rows) - cleaned_rows)
+        else:
+            duplicate_rows = max(0, (raw_rows - empty_rows) - cleaned_rows)
         within_sheet_duplicates = duplicate_rows
     if explicit_key_cols and "_source_sheet" not in names:
         exact_duplicate_rows_detected = duplicate_rows
@@ -2503,44 +2665,133 @@ def make_clean_table(
         else []
     )
 
+    curr_col = "__agent_row_currency" if "__agent_row_currency" in names else existing_curr_col
+    detected_currencies: list[str] = []
+    mixed_currency_detected = False
+    raw_currency_partitions: list[dict[str, Any]] = []
+    if curr_col and curr_col in names:
+        c_ref = qi(curr_col)
+        curr_rows = con.execute(
+            f"SELECT UPPER(TRIM(CAST({c_ref} AS VARCHAR))) AS c, COUNT(*) AS cnt "
+            f"FROM {qi(normalized)} WHERE NULLIF(TRIM(CAST({c_ref} AS VARCHAR)), '') IS NOT NULL "
+            f"GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 25"
+        ).fetchall()
+        detected_currencies = [str(r[0]).upper() for r in curr_rows if r[0]]
+        if len(detected_currencies) > 1:
+            mixed_currency_detected = True
+
     metric_reconciliation = None
-    if revenue_name:
-        raw_total = con.execute(f"SELECT SUM({qi(revenue_name)}) FROM {qi(normalized)}").fetchone()[0]
-        clean_total = con.execute(f"SELECT SUM({qi(revenue_name)}) FROM {qi(clean_table)}").fetchone()[0]
-        metric_reconciliation = {
-            "metric": revenue_name,
-            "normalized_total": json_safe(raw_total),
-            "cleaned_total": json_safe(clean_total),
-            "difference": json_safe((float(clean_total or 0) - float(raw_total or 0))),
-            "rows_before": raw_rows,
-            "rows_after": cleaned_rows,
-            "excluded_rows": max(0, raw_rows - cleaned_rows),
-            "interpretation": "Difference reflects blank/sparse/duplicate cleaning exclusions; formula scope and totals are retained for audit.",
-        }
-    elif any(
+    reconcile_metric: str | None = revenue_name if revenue_name else None
+    if reconcile_metric is None and any(
         _numeric_type(str(c["type"]))
         and not key_like(str(c["name"]))
         and not re.search(r"(?:^|_)(?:lat|lng|lon|latitude|longitude|zip|postal|year|month|day)(?:$|_)", str(c["name"]), re.I)
         for c in clean_columns
-        if c["name"] != "__agent_source_row__"
+        if not str(c["name"]).startswith("__agent_")
     ):
         explicit_metric = getattr(_raw_profile, "primary_metric", None) if _raw_profile is not None else None
         if not (explicit_metric and explicit_metric in names):
-            metric_sample = con.execute(f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(clean_table)} LIMIT 5000").fetchdf()
+            exclude_cols = ", ".join(qi(c) for c in ("__agent_source_row__", "__agent_row_currency") if c in names or c == "__agent_source_row__")
+            metric_sample = con.execute(f"SELECT * EXCLUDE ({exclude_cols}) FROM {qi(clean_table)} LIMIT 5000").fetchdf()
             metric_profile = profile_dataset(metric_sample, source_name=clean_table)
             explicit_metric = metric_profile.primary_metric
         if explicit_metric and explicit_metric in names:
-            raw_metric_total = con.execute(f"SELECT SUM(TRY_CAST({qi(explicit_metric)} AS DOUBLE)) FROM {qi(normalized)}").fetchone()[0]
-            clean_metric_total = con.execute(f"SELECT SUM(TRY_CAST({qi(explicit_metric)} AS DOUBLE)) FROM {qi(clean_table)}").fetchone()[0]
-            metric_reconciliation = {
-                "metric": explicit_metric,
-                "normalized_total": json_safe(raw_metric_total),
-                "cleaned_total": json_safe(clean_metric_total),
-                "difference": json_safe(float(clean_metric_total or 0) - float(raw_metric_total or 0)),
-                "rows_before": raw_rows, "rows_after": cleaned_rows,
-                "excluded_rows": max(0, raw_rows - cleaned_rows),
-                "interpretation": "Explicit profiled source metric; differences reflect cleaning exclusions and are retained for audit.",
+            reconcile_metric = explicit_metric
+
+    if reconcile_metric and reconcile_metric in names:
+        m_ref = f"TRY_CAST({qi(reconcile_metric)} AS DOUBLE)"
+        raw_total = con.execute(f"SELECT SUM({m_ref}) FROM {qi(normalized)}").fetchone()[0]
+        clean_total = con.execute(f"SELECT SUM({m_ref}) FROM {qi(clean_table)}").fetchone()[0]
+        blank_removed_total = con.execute(
+            f"SELECT COALESCE(SUM({m_ref}), 0.0) FROM {qi(normalized)} WHERE NOT ({keep_predicate})"
+        ).fetchone()[0]
+        exact_dup_removed_total = 0.0
+        if explicit_key_cols:
+            exact_dup_removed_total = float(
+                con.execute(f"SELECT COALESCE(SUM({m_ref}), 0.0) FROM {qi(exact_dup_table)}").fetchone()[0] or 0.0
+            )
+        elif duplicate_rows > 0:
+            nonblank_total = float(
+                con.execute(f"SELECT COALESCE(SUM({m_ref}), 0.0) FROM {qi(normalized)} WHERE {keep_predicate}").fetchone()[0] or 0.0
+            )
+            exact_dup_removed_total = nonblank_total - float(clean_total or 0.0)
+        conflict_removed_total = 0.0
+        if pk_conflict_table:
+            conflict_removed_total = float(
+                con.execute(f"SELECT COALESCE(SUM({m_ref}), 0.0) FROM {qi(pk_conflict_table)}").fetchone()[0] or 0.0
+            )
+        if mixed_currency_detected and curr_col:
+            c_expr = f"COALESCE(NULLIF(UPPER(TRIM(CAST({qi(curr_col)} AS VARCHAR))), ''), 'UNSPECIFIED')"
+            norm_by_c = {
+                str(r[0]): (float(r[1] or 0.0), float(r[2] or 0.0), int(r[3] or 0))
+                for r in con.execute(
+                    f"SELECT {c_expr}, COALESCE(SUM({m_ref}), 0.0), "
+                    f"COALESCE(SUM({m_ref}) FILTER (WHERE NOT ({keep_predicate})), 0.0), COUNT(*) "
+                    f"FROM {qi(normalized)} GROUP BY 1"
+                ).fetchall()
             }
+            clean_by_c = {
+                str(r[0]): (float(r[1] or 0.0), int(r[2] or 0))
+                for r in con.execute(
+                    f"SELECT {c_expr}, COALESCE(SUM({m_ref}), 0.0), COUNT(*) FROM {qi(clean_table)} GROUP BY 1"
+                ).fetchall()
+            }
+            dup_by_c: dict[str, float] = {}
+            if explicit_key_cols:
+                dup_by_c = {
+                    str(r[0]): float(r[1] or 0.0)
+                    for r in con.execute(f"SELECT {c_expr}, COALESCE(SUM({m_ref}), 0.0) FROM {qi(exact_dup_table)} GROUP BY 1").fetchall()
+                }
+            conf_by_c: dict[str, float] = {}
+            if pk_conflict_table:
+                conf_by_c = {
+                    str(r[0]): float(r[1] or 0.0)
+                    for r in con.execute(f"SELECT {c_expr}, COALESCE(SUM({m_ref}), 0.0) FROM {qi(pk_conflict_table)} GROUP BY 1").fetchall()
+                }
+            for code in sorted(set(norm_by_c) | set(clean_by_c) | set(dup_by_c) | set(conf_by_c)):
+                r_tot, b_rem, r_cnt = norm_by_c.get(code, (0.0, 0.0, 0))
+                c_tot, c_cnt = clean_by_c.get(code, (0.0, 0))
+                d_rem = dup_by_c.get(code, 0.0)
+                cf_rem = conf_by_c.get(code, 0.0)
+                raw_currency_partitions.append({
+                    "currency_code": code,
+                    "metric": reconcile_metric,
+                    "raw_rows": int(r_cnt),
+                    "cleaned_rows": int(c_cnt),
+                    "raw_total": json_safe(r_tot),
+                    "blank_sparse_removed": json_safe(b_rem),
+                    "exact_duplicate_removed": json_safe(d_rem),
+                    "conflict_quarantined": json_safe(cf_rem),
+                    "cleaned_total": json_safe(c_tot),
+                })
+        metric_reconciliation = {
+            "metric": reconcile_metric,
+            "normalized_total": None if mixed_currency_detected else json_safe(raw_total),
+            "cleaned_total": None if mixed_currency_detected else json_safe(clean_total),
+            "difference": None if mixed_currency_detected else json_safe(float(clean_total or 0) - float(raw_total or 0)),
+            "blank_sparse_metric_removed": None if mixed_currency_detected else json_safe(blank_removed_total),
+            "exact_duplicate_metric_removed": None if mixed_currency_detected else json_safe(exact_dup_removed_total),
+            "conflict_quarantined_metric_value": None if mixed_currency_detected else json_safe(conflict_removed_total),
+            "rows_before": raw_rows,
+            "rows_after": cleaned_rows,
+            "excluded_rows": max(0, raw_rows - cleaned_rows),
+            "conflicting_key_rows": conflicting_key_rows,
+            "conflict_quarantine_logged": True,
+            "mixed_currency": mixed_currency_detected,
+            "currencies": detected_currencies,
+            "currency_partitions": raw_currency_partitions,
+            "interpretation": (
+                f"Mixed currencies detected ({', '.join(detected_currencies)}); totals partitioned strictly by currency without cross-currency aggregation."
+                if mixed_currency_detected
+                else (
+                    "Derived revenue metric; differences reflect blank/duplicate/conflict cleaning removals and are conserved cleanly."
+                    if revenue_name
+                    else "Explicit profiled source metric; differences reflect blank/duplicate/conflict cleaning removals and are conserved cleanly."
+                )
+            ),
+        }
+    if explicit_key_cols:
+        con.execute(f"DROP TABLE IF EXISTS {qi(exact_dup_table)}")
     return {
         "columns": clean_columns,
         "domain": domain,
@@ -2550,6 +2801,10 @@ def make_clean_table(
         "sparse_rows_removed": 0,
         "_sparse_rows_observed": sparse_rows_observed,
         "duplicate_rows_removed": duplicate_rows,
+        "conflicting_key_rows": conflicting_key_rows,
+        "conflicting_key_distinct_keys": conflicting_key_distinct_keys,
+        "pk_conflict_table": pk_conflict_table,
+        "explicit_key_columns": explicit_key_cols,
         "exact_duplicate_rows_detected": int(locals().get("exact_duplicate_rows_detected", duplicate_rows) or duplicate_rows),
         "cross_sheet_duplicate_rows_removed": cross_sheet_duplicates,
         "within_sheet_duplicate_rows_removed": within_sheet_duplicates,
@@ -2573,6 +2828,9 @@ def make_clean_table(
         "nonfinite_numeric_checks": nonfinite_numeric_checks,
         "imputation_checks": imputation_checks,
         "raw_currency_hints": raw_currency_hints,
+        "currency_column": curr_col,
+        "mixed_currency_detected": mixed_currency_detected,
+        "detected_currencies": detected_currencies,
         "metric_definition": metric_definition,
         "metric_reconciliation": metric_reconciliation,
     }
@@ -3151,7 +3409,8 @@ def _explicit_primary_key_columns(names: list[str]) -> list[str]:
     explicit = {
         "pk", "primarykey", "recordid", "rowid", "eventid", "scanid",
         "readingid", "logid", "lineid", "transactionlineid", "invoiceitemid",
-        "recordkey", "eventkey",
+        "recordkey", "eventkey", "txnid", "txnkey", "entryid", "ledgerid",
+        "inspectionid", "claimid", "ticketid", "visitid",
     }
     return [
         name for name in names
@@ -4462,10 +4721,10 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
     # to remain legible when viewed or printed at page width.
     fig.savefig(path, facecolor=background, bbox_inches="tight", pad_inches=0.22, dpi=120)
 def _retention_gate_exemption(name: str, item: dict[str, Any]) -> str | None:
-    """Avoid a false retention failure for the Olist geolocation lookup.
+    """Avoid a false retention failure for coordinate/reference lookup tables.
 
-    Its source intentionally repeats identical postal-code coordinate samples.
-    Only exempt it when every removed row is an exact duplicate and no blank
+    Reference coordinate tables often repeat identical postal-code coordinate samples.
+    Only exempt when every removed row is an exact duplicate and no blank
     row was dropped; the raw retention and duplicate count remain in reports.
     """
     columns = {
@@ -4473,24 +4732,26 @@ def _retention_gate_exemption(name: str, item: dict[str, Any]) -> str | None:
         for column in item.get("columns", [])
         if isinstance(column, dict)
     }
-    required = {
-        "geolocation_zip_code_prefix",
-        "geolocation_lat",
-        "geolocation_lng",
-    }
+    has_geo_lookup_cols = (
+        {"geolocation_zip_code_prefix", "geolocation_lat", "geolocation_lng"}.issubset(columns)
+        or (
+            any(tok in name.casefold() for tok in ("geolocation", "zip_lookup", "postal_lookup"))
+            and any("lat" in c for c in columns)
+            and any(k in c for c in columns for k in ("lng", "lon"))
+        )
+    )
     raw_rows = int(item.get("raw_rows", 0) or 0)
     cleaned_rows = int(item.get("cleaned_rows", 0) or 0)
     duplicates = int(item.get("duplicate_rows_removed", 0) or 0)
     blank_rows = int(item.get("empty_rows_removed", 0) or 0)
     if (
-        "geolocation" in name.casefold()
-        and required.issubset(columns)
+        has_geo_lookup_cols
         and duplicates > 0
         and blank_rows == 0
         and raw_rows - cleaned_rows == duplicates
     ):
         return (
-            "Olist-style geolocation lookup: all removed rows were exact "
+            "Coordinate/geolocation lookup table: all removed rows were exact "
             "duplicates and no blank rows were removed. The raw retention "
             "and duplicate count remain reported; this table does not fail "
             "the minimum-retention gate for intentional exact deduplication."
@@ -4615,7 +4876,7 @@ def _is_sales_transaction(
     } for k in keys)
     if any("price" in k for k in keys):
         return has_transaction_key
-    if include_revenue and any(tok in k for k in keys for tok in ("revenue", "sales", "gmv", "linetotal")):
+    if include_revenue and any(tok in k for k in keys for tok in ("revenue", "sales", "gmv", "linetotal", "amount", "ordertotal", "subtotal")):
         return has_transaction_key
     return False
 
@@ -4628,6 +4889,8 @@ def quarantine_business_rule_rows(
     quarantine_table: str = "_datapilot_business_quarantine",
     *,
     domain: str | None = None,
+    metric_hint: str | None = None,
+    currency_column: str | None = None,
 ) -> dict[str, Any]:
     """Write rule violations to a shared audit table and exclude them from analysis.
 
@@ -4662,10 +4925,31 @@ def quarantine_business_rule_rows(
         f"FROM {qi(table)} WHERE {where_sql}",
         [table_name],
     )
-    metric_column = next((str(column["name"]) for column in columns if _column_tokens(str(column["name"])) == "revenue"), None)
+    col_names = [str(column["name"]) for column in columns]
+    metric_candidates = []
+    if metric_hint and metric_hint in col_names:
+        metric_candidates.append(metric_hint)
+    for column in columns:
+        cname = str(column["name"])
+        tok = _column_tokens(cname)
+        if tok in {"revenue", "sales", "gmv", "amount", "totalamount", "linetotal", "mrr", "arr", "price", "value", "total"} and cname not in metric_candidates:
+            metric_candidates.append(cname)
+    metric_column = metric_candidates[0] if metric_candidates else None
+    curr_col = currency_column if currency_column and currency_column in col_names else next(
+        (n for n in col_names if _column_tokens(n) in {"currency", "currencycode", "transactioncurrency", "ccy", "curr", "currencyiso", "isocurrency"} or n == "__agent_row_currency"),
+        None,
+    )
     metric_total_before = None
+    by_curr_before: dict[str, float] = {}
     if metric_column:
-        metric_total_before = con.execute(f"SELECT SUM(TRY_CAST({qi(metric_column)} AS DOUBLE)) FROM {qi(table)}").fetchone()[0]
+        m_expr = f"TRY_CAST({qi(metric_column)} AS DOUBLE)"
+        metric_total_before = con.execute(f"SELECT SUM({m_expr}) FROM {qi(table)}").fetchone()[0]
+        if curr_col:
+            c_expr = f"COALESCE(NULLIF(UPPER(TRIM(CAST({qi(curr_col)} AS VARCHAR))), ''), 'UNSPECIFIED')"
+            by_curr_before = {
+                str(r[0]): float(r[1] or 0.0)
+                for r in con.execute(f"SELECT {c_expr}, COALESCE(SUM({m_expr}), 0.0) FROM {qi(table)} GROUP BY 1").fetchall()
+            }
     per_rule = []
     for item, predicate in zip(plan, predicates):
         count = int(con.execute(
@@ -4674,11 +4958,21 @@ def quarantine_business_rule_rows(
         per_rule.append({"rule": item["rule"], "rows": count})
     removed = int(con.execute(f"SELECT COUNT(*) FROM {qi(table)} WHERE {where_sql}").fetchone()[0] or 0)
     metric_total_after = metric_total_before
+    by_curr_excluded: dict[str, float] = {}
     if removed:
         if metric_column:
+            m_expr = f"TRY_CAST({qi(metric_column)} AS DOUBLE)"
             metric_total_after = con.execute(
-                f"SELECT SUM(TRY_CAST({qi(metric_column)} AS DOUBLE)) FROM {qi(table)} WHERE NOT ({where_sql})"
+                f"SELECT SUM({m_expr}) FROM {qi(table)} WHERE NOT ({where_sql})"
             ).fetchone()[0]
+            if curr_col:
+                c_expr = f"COALESCE(NULLIF(UPPER(TRIM(CAST({qi(curr_col)} AS VARCHAR))), ''), 'UNSPECIFIED')"
+                by_curr_after = {
+                    str(r[0]): float(r[1] or 0.0)
+                    for r in con.execute(f"SELECT {c_expr}, COALESCE(SUM({m_expr}), 0.0) FROM {qi(table)} WHERE NOT ({where_sql}) GROUP BY 1").fetchall()
+                }
+                for code in set(by_curr_before) | set(by_curr_after):
+                    by_curr_excluded[code] = float(by_curr_before.get(code, 0.0)) - float(by_curr_after.get(code, 0.0))
         replacement = f"{table}_business_clean"
         con.execute(
             f"CREATE TABLE {qi(replacement)} AS SELECT * FROM {qi(table)} WHERE NOT ({where_sql})"
@@ -4688,8 +4982,10 @@ def quarantine_business_rule_rows(
     impact = {}
     if metric_column:
         impact[metric_column] = {
-            "before": json_safe(metric_total_before), "after": json_safe(metric_total_after),
+            "before": json_safe(metric_total_before),
+            "after": json_safe(metric_total_after),
             "excluded_value": json_safe(float(metric_total_before or 0) - float(metric_total_after or 0)),
+            **({"excluded_by_currency": json_safe(by_curr_excluded)} if by_curr_excluded else {}),
         }
     return {"rows": removed, "rules": per_rule, "metric_impact": impact}
 
@@ -4732,22 +5028,24 @@ def _dataset_reconciliation(
     eligible_rows = int(row[0] or 0)
     raw_rows = int(table_quality.get("raw_rows", eligible_rows) or 0)
     duplicates = int(table_quality.get("duplicate_rows_removed", 0) or 0)
+    conflict_rows = int(table_quality.get("conflicting_key_rows", 0) or 0)
     empty_rows = int(table_quality.get("empty_rows_removed", 0) or 0)
     sparse_rows = int(table_quality.get("sparse_rows_removed", 0) or 0)
     quarantine_rows = int(table_quality.get("business_rule_quarantined", 0) or 0)
     adjustment_rows = int((table_quality.get("returns_netting") or {}).get("unmatched_adjustment_rows", 0) or 0)
     within_duplicates = int(table_quality.get("within_sheet_duplicate_rows_removed", duplicates) or 0)
     cross_duplicates = int(table_quality.get("cross_sheet_duplicate_rows_removed", 0) or 0)
-    post_dedup_rows = max(0, raw_rows - empty_rows - sparse_rows - duplicates)
+    post_dedup_rows = max(0, raw_rows - empty_rows - sparse_rows - duplicates - conflict_rows)
     metric_reconciliation = table_quality.get("metric_reconciliation") or {}
-    raw_metric_total = metric_reconciliation.get("normalized_total")
-    deduplicated_metric_total = metric_reconciliation.get("cleaned_total")
+    mixed_currency = bool(table_quality.get("mixed_currency_detected") or metric_reconciliation.get("mixed_currency"))
+    raw_metric_total = None if mixed_currency else metric_reconciliation.get("normalized_total")
+    deduplicated_metric_total = None if mixed_currency else metric_reconciliation.get("cleaned_total")
     eligible_metric_total = None
     headline_metric_value = None
     merchandise_total = None
     charge_total = None
     charge_rows = 0
-    if metric and metric in normalized:
+    if metric and metric in normalized and not mixed_currency:
         metric_ref = qi(metric)
         metric_type = next((str(column.get("type", "")).upper() for column in columns if str(column.get("name")) == metric), "")
         metric_value = f"CAST({metric_ref} AS DOUBLE)" if _numeric_type(metric_type) else f"TRY_CAST({metric_ref} AS DOUBLE)"
@@ -4817,7 +5115,40 @@ def _dataset_reconciliation(
     elif netting.get("skipped") or netting.get("error"):
         bridge = {"returns_netted": False, "returns_note": netting.get("skipped") or netting.get("error")}
     elif returns_excluded_not_netted(table_quality.get("business_rule_quarantine_rules") or [], netting):
-        bridge = {"returns_netted": False, "returns_note": "Cancellation/negative-quantity rows were excluded, not netted against sales."}
+        _q_rules = table_quality.get("business_rule_quarantine_rules") or []
+        _has_return_or_neg = any(
+            int(r.get("rows") or 0) > 0
+            and re.search(r"negative\s+quantity|credit|return", str(r.get("rule", "")), re.I)
+            for r in _q_rules
+        )
+        _impact_entry = (table_quality.get("business_rule_metric_impact") or {}).get(metric) if metric else None
+        _excl_canc = abs(float(_impact_entry.get("excluded_value") or 0.0)) if isinstance(_impact_entry, dict) else 0.0
+        _dedup_val = json_safe(deduplicated_metric_total)
+        if (
+            not _has_return_or_neg
+            and eligible_metric_total is not None
+            and _dedup_val is not None
+            and _excl_canc > 0.0
+            and abs((float(_dedup_val) - _excl_canc) - float(eligible_metric_total)) <= 0.01
+        ):
+            bridge = {
+                "gross_sales_value": float(_dedup_val),
+                "excluded_cancelled_sales_value": _excl_canc,
+                "net_revenue_value": float(eligible_metric_total),
+                "returns_data_present": False,
+                "returns_or_reversals_present": False,
+                "returns_netted": None,
+                "returns_note": "No source return or credit-note table was present; order cancellations were excluded and reconciled cleanly.",
+            }
+        else:
+            bridge = {
+                "returns_netted": False,
+                "returns_data_present": True,
+                "returns_or_reversals_present": True,
+                "returns_note": "Cancellation/negative-quantity rows were excluded, not netted against sales.",
+            }
+    else:
+        bridge = {"returns_data_present": False, "returns_or_reversals_present": False}
     # The fact table holds real rows only. Canonical net = merchandise in the fact table less any unmatched
     # MERCHANDISE credits (credits on non-merchandise codes never reduce merchandise revenue).
     canonical_net = None
@@ -4846,7 +5177,13 @@ def _dataset_reconciliation(
         bridge["revenue_reconciliation_difference"] = json_safe(
             float(merchandise_total) + float(charge_total) - float(eligible_metric_total)
         )
-    if merchandise_total is not None:
+    if mixed_currency:
+        primary_revenue_label = (
+            f"{metric.replace('_', ' ').title()} (Mixed Unconverted Currencies)"
+            if metric else "Primary Metric (Mixed Unconverted Currencies)"
+        )
+        primary_revenue_value = None
+    elif merchandise_total is not None:
         primary_revenue_label = "Net Merchandise Revenue"
         primary_revenue_value = canonical_net if canonical_net is not None else merchandise_total
     elif bridge.get("returns_netted") and bridge.get("net_revenue_value") is not None:
@@ -4863,7 +5200,59 @@ def _dataset_reconciliation(
         primary_revenue_value = headline_metric_value if headline_metric_value is not None else eligible_metric_total
     impact_by_column = table_quality.get("business_rule_metric_impact") or {}
     impact_entry = impact_by_column.get(metric) if metric else None
-    impact_value = impact_entry.get("excluded_value") if isinstance(impact_entry, dict) else None
+    impact_value = None if mixed_currency else (impact_entry.get("excluded_value") if isinstance(impact_entry, dict) else None)
+    impact_by_curr = (impact_entry.get("excluded_by_currency") if isinstance(impact_entry, dict) else {}) or {}
+
+    currency_partitions: list[dict[str, Any]] = []
+    if mixed_currency:
+        curr_col = table_quality.get("currency_column")
+        if not curr_col:
+            curr_col = next(
+                (
+                    n for n in normalized
+                    if normalized[n] in {"currency", "currencycode", "transactioncurrency", "ccy", "curr", "currencyiso", "isocurrency"}
+                    or n == "__agent_row_currency"
+                ),
+                None,
+            )
+        elig_by_c: dict[str, tuple[float, int]] = {}
+        if curr_col and metric and metric in normalized:
+            c_expr = f"COALESCE(NULLIF(UPPER(TRIM(CAST({qi(curr_col)} AS VARCHAR))), ''), 'UNSPECIFIED')"
+            m_expr = f"TRY_CAST({qi(metric)} AS DOUBLE)"
+            elig_by_c = {
+                str(r[0]): (float(r[1] or 0.0), int(r[2] or 0))
+                for r in con.execute(
+                    f"SELECT {c_expr}, COALESCE(SUM({m_expr}), 0.0), COUNT(*) FROM {qi(fact_table)} GROUP BY 1"
+                ).fetchall()
+            }
+        raw_parts = list(metric_reconciliation.get("currency_partitions") or [])
+        part_codes = list(dict.fromkeys([*(str(p.get("currency_code") or "") for p in raw_parts), *elig_by_c.keys()]))
+        raw_map = {str(p.get("currency_code") or ""): p for p in raw_parts if isinstance(p, dict)}
+        for code in sorted(c for c in part_codes if c):
+            rp = raw_map.get(code, {})
+            r_tot = float(rp.get("raw_total") or 0.0)
+            b_rem = float(rp.get("blank_sparse_removed") or 0.0)
+            d_rem = float(rp.get("exact_duplicate_removed") or 0.0)
+            cf_rem = float(rp.get("conflict_quarantined") or 0.0)
+            bz_rem = float(impact_by_curr.get(code) or 0.0)
+            el_tot, el_cnt = elig_by_c.get(code, (float(rp.get("cleaned_total") or 0.0), int(rp.get("cleaned_rows") or 0)))
+            expected_el = r_tot - b_rem - d_rem - cf_rem - bz_rem
+            c_diff = expected_el - el_tot
+            currency_partitions.append({
+                "currency_code": code,
+                "metric": rp.get("metric") or metric,
+                "raw_rows": int(rp.get("raw_rows") or 0),
+                "eligible_rows": int(el_cnt),
+                "raw_total": json_safe(r_tot),
+                "blank_sparse_removed": json_safe(b_rem),
+                "exact_duplicate_removed": json_safe(d_rem),
+                "conflict_quarantined": json_safe(cf_rem),
+                "business_rule_removed": json_safe(bz_rem),
+                "eligible_total": json_safe(el_tot),
+                "conservation_diff": json_safe(c_diff),
+                "conserves": abs(c_diff) <= 0.01,
+            })
+
     result = {
         "fact_table": fact_name,
         "metric_column": metric,
@@ -4874,6 +5263,7 @@ def _dataset_reconciliation(
             "cross_sheet_duplicate_rows_removed": cross_duplicates,
             "within_sheet_duplicate_rows_removed": within_duplicates,
             "duplicate_rows_removed": duplicates,
+            "conflicting_key_rows": conflict_rows,
             "blank_rows_removed": empty_rows,
             "sparse_rows_removed": sparse_rows,
             "rows_after_deduplication": post_dedup_rows,
@@ -4884,17 +5274,29 @@ def _dataset_reconciliation(
         "metric_totals": {
             "raw_normalized_total": raw_metric_total,
             "after_deduplication_total": deduplicated_metric_total,
-            "all_eligible_revenue": eligible_metric_total,
-            "net_merchandise_revenue": (canonical_net if canonical_net is not None else merchandise_total),
-            "shipping_fees_manual_adjustments": charge_total,
+            "blank_sparse_metric_removed": None if mixed_currency else metric_reconciliation.get("blank_sparse_metric_removed"),
+            "exact_duplicate_metric_removed": None if mixed_currency else metric_reconciliation.get("exact_duplicate_metric_removed"),
+            "conflict_quarantined_metric_value": None if mixed_currency else metric_reconciliation.get("conflict_quarantined_metric_value"),
+            "conflict_quarantine_logged": bool(metric_reconciliation.get("conflict_quarantine_logged", True)),
+            "all_eligible_revenue": None if mixed_currency else eligible_metric_total,
+            "net_merchandise_revenue": None if mixed_currency else (canonical_net if canonical_net is not None else merchandise_total),
+            "shipping_fees_manual_adjustments": None if mixed_currency else charge_total,
             "non_merchandise_label": (
                 "Shipping / Non-Merchandise Fees" if charge_total is not None else None
             ),
             "non_merchandise_charge_rows": charge_rows,
-            "net_reconciled_revenue_value": eligible_metric_total,
+            "net_reconciled_revenue_value": None if mixed_currency else eligible_metric_total,
             "primary_revenue_label": primary_revenue_label,
             "primary_revenue_value": primary_revenue_value,
-            "primary_revenue_currency_basis": "run currency" if primary_revenue_value is not None else None,
+            "primary_revenue_currency_basis": (
+                "mixed unconverted currencies (partitioned only)"
+                if mixed_currency
+                else ("run currency" if primary_revenue_value is not None else None)
+            ),
+            "mixed_currency": mixed_currency,
+            "fx_converted": False,
+            "currencies": list(table_quality.get("detected_currencies") or metric_reconciliation.get("currencies") or []),
+            "currency_partitions": currency_partitions,
             "quarantined_metric_value": impact_value,
             **bridge,
         },
@@ -4951,8 +5353,9 @@ def _olist_grain_reconciliation(
         "net_revenue_value": None,
         "primary_revenue_value": None,
         "shipping_fees_manual_adjustments": None,
-        "returns_netted": False,
-        "returns_note": "No source return or credit table was available; order cancellations were excluded from eligible merchandise sales.",
+        "returns_data_present": False,
+        "returns_netted": None,
+        "returns_note": "Source return or credit-note table not present in schema (NOT_APPLICABLE); order cancellations were excluded from eligible merchandise sales.",
     }
     if not orders_name or not items_name:
         counts["grain_counts_status"] = "MISSING_SOURCE_TABLES"
@@ -5261,7 +5664,9 @@ def run_pipeline(
             except Exception as exc:  # analytic enhancement: fall back to the documented exclusion, but say so
                 quality[name]["returns_netting"] = {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
             quarantine_result = quarantine_business_rule_rows(
-                con, clean_table, name, quality[name]["columns"], domain=quality[name].get("domain")
+                con, clean_table, name, quality[name]["columns"], domain=quality[name].get("domain"),
+                metric_hint=(quality[name].get("metric_definition") or {}).get("metric_name"),
+                currency_column=quality[name].get("currency_column"),
             )
             quality[name]["business_rule_metric_impact"] = quarantine_result.get("metric_impact") or {}
             if return_plan is not None:
@@ -5365,16 +5770,23 @@ def run_pipeline(
                     hint = raw_currency_hints.get(col_name)
                     if hint:
                         patterns = list(col_doc.get("sample_patterns") or [])
-                        for tag in (f"currency:{hint['symbol']}", f"currency:{hint['code']}"):
-                            if tag not in patterns:
-                                patterns.append(tag)
+                        if hint.get("mixed"):
+                            for code in hint.get("currencies") or []:
+                                tag = f"currency:{code}"
+                                if tag not in patterns:
+                                    patterns.append(tag)
+                            col_doc["unit"] = "currency:MIXED"
+                        else:
+                            for tag in (f"currency:{hint['symbol']}", f"currency:{hint['code']}"):
+                                if tag not in patterns:
+                                    patterns.append(tag)
+                            col_doc["unit"] = f"currency:{hint['symbol']}"
                         col_doc["sample_patterns"] = patterns
-                        col_doc["unit"] = f"currency:{hint['symbol']}"
                 for m_doc in semantic_document.get("metrics", []) or []:
                     col_name = str(m_doc.get("column") or "")
                     hint = raw_currency_hints.get(col_name)
                     if hint:
-                        m_doc["unit"] = f"currency:{hint['symbol']}"
+                        m_doc["unit"] = "currency:MIXED" if hint.get("mixed") else f"currency:{hint['symbol']}"
             semantic_profiles[name] = semantic_document
             metric_verification = None
             metric_exists = metric_name in {column["name"] for column in quality[name]["columns"]} if metric_name else False
@@ -5386,7 +5798,8 @@ def run_pipeline(
                 exclusions = {
                     "empty_rows": ExclusionImpact(int(quality[name].get("empty_rows_removed", 0)), reason="Fully blank rows removed during cleaning."),
                     "sparse_rows": ExclusionImpact(int(quality[name].get("sparse_rows_removed", 0)), reason="Near-empty rows removed during cleaning."),
-                    "duplicate_records": ExclusionImpact(int(quality[name].get("duplicate_rows_removed", 0)), reason="Explicit-key duplicates or exact cross-sheet overlap rows removed during cleaning."),
+                    "duplicate_records": ExclusionImpact(int(quality[name].get("duplicate_rows_removed", 0)), reason="Exact duplicate rows or exact cross-sheet overlaps removed during cleaning."),
+                    "conflicting_duplicate_keys": ExclusionImpact(int(quality[name].get("conflicting_key_rows", 0)), reason="Conflicting duplicate primary-key rows isolated to duplicate_key_conflicts.csv."),
                     "eligibility_quarantine": ExclusionImpact(int(quarantine_result["rows"]), reason="Cancelled, adjustment, or configured invalid rows isolated from metric scope."),
                 }
                 formula_derived = bool(metric_definition.get("status") == "proposed" and not metric_definition.get("standalone"))
@@ -5396,10 +5809,15 @@ def run_pipeline(
                     else (metric_profile.numeric_parse_rate or 0.0)
                 )
                 metric_verification = verify_metric(MetricEvidence(
-                    metric_name=str(metric_name), value=metric_total,
-                    unit=metric_definition.get("result_unit") if metric_definition.get("status") == "proposed" else (metric_profile.unit if metric_profile else None),
+                    metric_name=str(metric_name),
+                    value=None if quality[name].get("mixed_currency_detected") else metric_total,
+                    unit=(
+                        "currency:MIXED"
+                        if quality[name].get("mixed_currency_detected")
+                        else (metric_definition.get("result_unit") if metric_definition.get("status") == "proposed" else (metric_profile.unit if metric_profile else None))
+                    ),
                     expected_unit=(metric_definition.get("result_unit") or "currency") if metric_definition.get("status") == "proposed" else (metric_profile.unit if metric_profile else None),
-                    units_compatible=metric_definition.get("units_compatible") if metric_definition.get("status") == "proposed" else True,
+                    units_compatible=False if quality[name].get("mixed_currency_detected") else (metric_definition.get("units_compatible") if metric_definition.get("status") == "proposed" else True),
                     formula=metric_definition.get("exact_expression") if formula_derived else None,
                     formula_is_derived=formula_derived,
                     formula_valid=True if formula_derived else None,
@@ -5413,10 +5831,15 @@ def run_pipeline(
                 if not isinstance(quality[name].get("metric_reconciliation"), dict):
                     quality[name]["metric_reconciliation"] = {
                         "metric": metric_name,
-                        "cleaned_total_before_eligibility": json_safe(metric_total),
+                        "cleaned_total_before_eligibility": None if quality[name].get("mixed_currency_detected") else json_safe(metric_total),
                         "rows_before_eligibility": int(metric_rows),
                         "interpretation": "Explicit source metric; eligibility exclusions are tracked separately.",
                     }
+                else:
+                    quality[name]["metric_reconciliation"]["cleaned_total_before_eligibility"] = (
+                        None if quality[name].get("mixed_currency_detected") else json_safe(metric_total)
+                    )
+                    quality[name]["metric_reconciliation"]["rows_before_eligibility"] = int(metric_rows)
                 quality[name]["metric_reconciliation"]["business_rule_total"] = (quarantine_result.get("metric_impact") or {}).get(metric_name)
                 quality[name]["metric_reconciliation"]["business_rule_rows"] = int(quarantine_result["rows"])
             elif metric_definition.get("status") == "blocked":
@@ -5445,6 +5868,9 @@ def run_pipeline(
                     f"{sparse_rows_observed_by_table[name]}",
                     f"{name}: exact duplicate rows removed="
                     f"{quality[name]['duplicate_rows_removed']}",
+                    f"{name}: conflicting duplicate primary-key rows quarantined="
+                    f"{quality[name].get('conflicting_key_rows', 0)} "
+                    f"(distinct keys={quality[name].get('conflicting_key_distinct_keys', 0)})",
                     f"{name}: text values were trimmed; blank text normalized "
                     "to NULL.",
                     f"{name}: sample source row numbers for fully blank rows="
@@ -5507,6 +5933,34 @@ def run_pipeline(
             "file": quarantine_file.name,
             "tables": quarantine_by_table,
         }
+        conflict_tables = [
+            (tbl_name, info["pk_conflict_table"])
+            for tbl_name, info in quality.items()
+            if info.get("pk_conflict_table") and int(info.get("conflicting_key_rows") or 0) > 0
+        ]
+        conflict_count = sum(int(info.get("conflicting_key_rows") or 0) for info in quality.values())
+        conflict_file = run_dir / "duplicate_key_conflicts.csv"
+        if conflict_tables:
+            conflict_parts = []
+            for _src_tbl, _ctbl in conflict_tables:
+                conflict_parts.append(
+                    f"SELECT __dp_source_table AS source_table, __dp_source_row_number AS source_row_number, "
+                    f"__dp_pk_columns AS pk_columns, __dp_pk_value AS pk_value, "
+                    f"__dp_conflict_reason AS conflict_reason, CAST(__dp_source_values_json AS VARCHAR) AS source_values_json "
+                    f"FROM {qi(_ctbl)}"
+                )
+            conflict_unmasked = protected_output_path(conflict_file)
+            con.execute(
+                f"COPY ({' UNION ALL '.join(conflict_parts)} ORDER BY source_table, source_row_number) "
+                f"TO {ql(str(conflict_unmasked))} (HEADER, DELIMITER ',')"
+            )
+            finalize_sidecar(conflict_unmasked, conflict_file, run_name)
+            audit_records.append(
+                f"Primary-key conflicts quarantined: {conflict_count} row(s) sharing duplicate primary keys "
+                f"with conflicting values exported to {conflict_file.name}."
+            )
+            for _src_tbl, _ctbl in conflict_tables:
+                con.execute(f"DROP TABLE IF EXISTS {qi(_ctbl)}")
         if returns_audit_frames:
             audit_all = pd.concat([f.assign(source_table=n) for n, f in returns_audit_frames.items()], ignore_index=True)
             _returns_final = run_dir / "matched_returns_audit.csv"
@@ -5691,9 +6145,11 @@ def run_pipeline(
                     semantic_profiles=semantic_profiles,
                     metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
                 )
-                if domain_analysis.get("detected") and domain_plugin.domain_id == "olist":
+                if domain_analysis.get("detected") and getattr(domain_plugin, "owns_final_dataset", False):
                     _tbls = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-                    analysis_table = "_olist_eligible_analytics" if "_olist_eligible_analytics" in _tbls else "_olist_order_analytics"
+                    _pref = domain_plugin.preferred_analysis_table(_tbls) if hasattr(domain_plugin, "preferred_analysis_table") else None
+                    if _pref and _pref in _tbls:
+                        analysis_table = _pref
         else:
             fact_name = select_fact_table(quality, profiles)
             shared_join_cache: dict[str, Any] = {"col": {}, "overlap": {}}
@@ -5909,8 +6365,8 @@ def run_pipeline(
                 )
                 return True
 
-            if domain_plugin and getattr(domain_plugin, "domain_id", "") == "olist":
-                # Olist builds canonical order-grain SQL & tables directly in domain_plugin.analyze();
+            if domain_plugin and getattr(domain_plugin, "owns_final_dataset", False):
+                # Plugin owns canonical fact-grain SQL & tables in domain_plugin.analyze();
                 # retain validated relationships from model_relationships without redundant join scans.
                 applied_relationships = [
                     rel for rel in model_relationships if rel.get("usedInMasterTable")
@@ -5980,9 +6436,13 @@ def run_pipeline(
                     metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
                 )
                 if domain_analysis.get("detected"):
-                    if domain_plugin.domain_id == "olist":
+                    if getattr(domain_plugin, "owns_final_dataset", False):
                         _tbls = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-                        analysis_table = "_olist_eligible_analytics" if "_olist_eligible_analytics" in _tbls else "_olist_order_analytics"
+                        _pref = domain_plugin.preferred_analysis_table(_tbls) if hasattr(domain_plugin, "preferred_analysis_table") else None
+                        if _pref and _pref in _tbls:
+                            analysis_table = _pref
+                        else:
+                            con.execute(f"CREATE OR REPLACE TEMP VIEW {qi(analysis_table)} AS {master_sql}")
                     else:
                         con.execute(f"CREATE OR REPLACE TEMP VIEW {qi(analysis_table)} AS {master_sql}")
                 else:
@@ -6001,8 +6461,8 @@ def run_pipeline(
         analysis_master_sql = f"SELECT * FROM {qi(analysis_table)}"
         _contract_cols = columns_for(con, analysis_table)
         _fact_semantic_doc = semantic_profiles.get(fact_name, {})
-        if domain_analysis.get("detected"):
-            _contract_domain = "olist" if domain_plugin and domain_plugin.domain_id == "olist" else str(_fact_semantic_doc.get("domain") or "unknown")
+        if domain_analysis.get("detected") and domain_plugin:
+            _contract_domain = str(getattr(domain_plugin, "domain_id", "") or _fact_semantic_doc.get("domain") or "unknown")
         else:
             _contract_domain = str(_fact_semantic_doc.get("domain") or "unknown")
         semantic_contract = resolve_semantic_contract(
@@ -6030,11 +6490,12 @@ def run_pipeline(
             "relationships": model_relationships,
             "masterTableRelationships": applied_relationships,
         }
-        _pre_currency = (
-            {"code": "BRL", "symbol": "R$"}
-            if domain_plugin and domain_plugin.domain_id == "olist"
-            else {"code": semantic_contract.get("unit"), "symbol": None}
+        _plugin_currency = (
+            domain_plugin.get_currency_hint()
+            if domain_plugin and domain_analysis.get("detected") and hasattr(domain_plugin, "get_currency_hint")
+            else None
         )
+        _pre_currency = _plugin_currency or {"code": semantic_contract.get("unit"), "symbol": None}
         _early_pii_cols = {
             str(col.get("name") or "")
             for tbl in profiles.values()
@@ -6063,6 +6524,7 @@ def run_pipeline(
                 fact_quality=quality[fact_name], applied_relationships=applied_relationships,
                 preferred_metric=semantic_contract.get("metric"),
                 preferred_agg=str(semantic_contract.get("metric_agg") or "sum"),
+                clean_tables=clean_tables,
             )
             kpis.update(joined_kpis)
 
@@ -6098,7 +6560,7 @@ def run_pipeline(
         export_table(con, analysis_table, actual_columns, master_path, format="parquet")
         domain_built_final = bool(
             domain_plugin
-            and domain_plugin.domain_id == "olist"
+            and getattr(domain_plugin, "owns_final_dataset", False)
             and domain_analysis.get("detected")
             and canonical_csv_path.with_suffix(".csv").is_file()
         )
@@ -6112,6 +6574,18 @@ def run_pipeline(
             except OSError:
                 pass
         _gov_master_csv = "eligible_analytics_dataset.csv" if (run_dir / "eligible_analytics_dataset.csv").is_file() else "final_analytics_dataset.csv"
+        _protected_join_keys: set[str] = set()
+        for _rel in [*(model_relationships or []), *(applied_relationships or [])]:
+            for _rk in ("fromColumn", "toColumn", "fact_column", "dimension_column"):
+                if _rel.get(_rk):
+                    _protected_join_keys.add(str(_rel[_rk]))
+            for _rk in ("fact_columns", "dimension_columns"):
+                for _c in (_rel.get(_rk) or []):
+                    if _c:
+                        _protected_join_keys.add(str(_c))
+        for _q_info in quality.values():
+            for _ek in (_q_info.get("explicit_key_columns") or []):
+                _protected_join_keys.add(str(_ek))
         _governance_res: dict[str, Any] = {}
         try:
             _governance_res = apply_governance_outputs(
@@ -6120,6 +6594,7 @@ def run_pipeline(
                 input_files=files,
                 master_csv=_gov_master_csv,
                 raw_checksums=raw_checksums,
+                protected_join_keys=_protected_join_keys,
             ) or {}
         except Exception as exc:
             write_json(run_dir / "governance_error.json", {"status": "FAILED", "error": str(exc)})
@@ -6186,6 +6661,16 @@ def run_pipeline(
                 _enrichment_state["error"] = exc
                 raise
 
+        _raw_currency_warnings: list[dict[str, Any]] = []
+        for _t_name, _q_info in quality.items():
+            for _col_name, _hint in (_q_info.get("raw_currency_hints") or {}).items():
+                if isinstance(_hint, dict) and _hint.get("mixed"):
+                    _raw_currency_warnings.append({
+                        "table": _t_name,
+                        "column": _col_name,
+                        "detected_markers": list(_hint.get("currencies") or []),
+                        "currency_counts": dict(_hint.get("counts") or {}),
+                    })
         semantic_plan = generate_and_execute_semantic_plan(
             con,
             run_dir,
@@ -6201,6 +6686,7 @@ def run_pipeline(
             on_llm_pending=_run_enrichment_analyzers,
             llm_future=_sp_llm_future,
             pii_columns=_semantic_pii_cols,
+            raw_currency_warnings=_raw_currency_warnings,
         )
         if _enrichment_state["error"] is not None:
             raise _enrichment_state["error"]
@@ -6345,6 +6831,7 @@ def run_pipeline(
             preferred_metric=semantic_contract.get("metric"),
             preferred_agg=str(semantic_contract.get("metric_agg") or "sum"),
             domain=str(semantic_contract.get("domain") or "unknown"),
+            mixed_currency=bool(semantic_plan.get("mixed_currency_warnings") or any(q.get("mixed_currency_detected") for q in quality.values())),
         )
         kpis.update(business_analysis.get("kpis", {}))
         kpis.update(domain_analysis.get("kpis", {}))
@@ -6364,7 +6851,7 @@ def run_pipeline(
             metric_agg=str(semantic_contract.get("metric_agg") or "sum"),
             analysis_table=analysis_table,
         )
-        if domain_plugin and domain_plugin.domain_id == "olist" and domain_analysis.get("detected"):
+        if domain_plugin and getattr(domain_plugin, "owns_final_dataset", False) and domain_analysis.get("detected"):
             _tbls_rec = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
             _audit_mart = "_olist_order_analytics" if "_olist_order_analytics" in _tbls_rec else analysis_table
             olist_reconciliation = _olist_grain_reconciliation(con, clean_tables, profiles, _audit_mart)
@@ -7146,7 +7633,7 @@ def run_pipeline(
                 gate_status=analysis_status,
                 quality_status=quality_check_status,
                 use_ai=use_ai,
-                domain="Olist" if domain_analysis.get("detected") else str(semantic_plan.get("domain_context") or semantic_contract.get("domain") or ""),
+                domain=str(getattr(domain_plugin, "domain_name", None) or getattr(domain_plugin, "domain_id", "")).strip() if (domain_analysis.get("detected") and domain_plugin) else str(semantic_plan.get("domain_context") or semantic_contract.get("domain") or ""),
                 hints={
                     "metric": semantic_contract.get("metric"),
                     "metric_agg": semantic_contract.get("metric_agg"),
@@ -7400,51 +7887,13 @@ def run_pipeline(
                     ["The current report context is preserved for numerator and denominator.", "Confirm the source field's return-status meaning before comparing across datasets."],
                 )
 
-        if domain_analysis.get("detected"):
-            mart_table_name = "eligible_analytics_dataset"
-            mart_ref = "'eligible_analytics_dataset'"
-            mart_columns = {column["name"] for column in columns_for(con, analysis_table)}
-            if {"order_id", "gmv"}.issubset(mart_columns):
+        if domain_analysis.get("detected") and domain_plugin and hasattr(domain_plugin, "get_dax_measures"):
+            for _dm in domain_plugin.get_dax_measures(con, analysis_table):
                 add_dax_measure(
-                    "Net Merchandise Revenue",
-                    "Sums order-level GMV from the eligible order-grain mart; item price excludes freight.",
-                    f"Net Merchandise Revenue = SUM({mart_ref}[gmv])",
-                    ["SUM aggregates the materialized order-level gmv column.", "Report filters propagate through the current table context."],
-                )
-            if "order_id" in mart_columns:
-                add_dax_measure(
-                    "Orders",
-                    "Counts distinct orders in the order-grain eligible mart.",
-                    f"Orders = DISTINCTCOUNT({mart_ref}[order_id])",
-                    ["DISTINCTCOUNT protects the measure if the imported table later contains repeated order IDs."],
-                )
-                if {"order_status", "gmv"}.issubset(mart_columns):
-                    add_dax_measure(
-                        "Eligible Orders",
-                        "Counts orders excluding canceled and unavailable statuses.",
-                        f"Eligible Orders = CALCULATE([Orders], {mart_ref}[order_status] <> \"canceled\" && {mart_ref}[order_status] <> \"cancelled\" && {mart_ref}[order_status] <> \"unavailable\")",
-                        ["CALCULATE applies the status exclusion filter to the existing report context.", "The base measure counts distinct order IDs."],
-                    )
-                if "gmv" in mart_columns and {"order_status", "order_id"}.issubset(mart_columns):
-                    add_dax_measure(
-                        "Average Order Value",
-                        "Divides eligible order merchandise revenue by eligible distinct orders.",
-                        "Average Order Value = DIVIDE([Net Merchandise Revenue], [Eligible Orders])",
-                        ["The numerator is the direct SUM-based revenue measure.", "DIVIDE returns blank when the eligible-order denominator is zero."],
-                    )
-            if "sla_breach" in mart_columns:
-                add_dax_measure(
-                    "Delivery SLA Breach Rate",
-                    "Average of the order-level 0/1 breach flag; blank when delivery dates are unavailable.",
-                    f"Delivery SLA Breach Rate = AVERAGE({mart_ref}[sla_breach])",
-                    ["AVERAGE ignores blank SLA flags.", "The result is the fraction of observed orders delivered after the promised date."],
-                )
-            if "delivery_delay_days" in mart_columns:
-                add_dax_measure(
-                    "Average Delivery Delay Days",
-                    "Averages delivery delay in days; negative means early, positive means late.",
-                    f"Average Delivery Delay Days = AVERAGE({mart_ref}[delivery_delay_days])",
-                    ["AVERAGE ignores blank delay values where delivery dates are unavailable."],
+                    _dm["name"],
+                    _dm["business_logic"],
+                    _dm["formula"],
+                    _dm["steps"],
                 )
 
         dax_blocks = []
@@ -7480,6 +7929,7 @@ def run_pipeline(
                 f"Duplicate / overlap rows removed: {int(row_reconciliation.get('duplicate_rows_removed', 0)):,} total; "
                 f"{int(row_reconciliation.get('cross_sheet_duplicate_rows_removed', 0)):,} cross-sheet + "
                 f"{int(row_reconciliation.get('within_sheet_duplicate_rows_removed', 0)):,} explicit-key within-source.",
+                f"Conflicting duplicate primary-key rows quarantined: {int(row_reconciliation.get('conflicting_key_rows', 0)):,}.",
                 f"Business-rule quarantines: {int(row_reconciliation.get('business_rule_quarantined_rows', 0)):,}.",
                 f"Final eligible rows: {int(row_reconciliation.get('eligible_rows', 0)):,}.",
             ])
@@ -7541,7 +7991,13 @@ def run_pipeline(
             if kpis.get("yoy_basis") == "like_for_like" and kpis.get("yoy_months")
             else "Full-Year YoY Growth"
         )
+        _plugin_kpi_labels = (
+            domain_plugin.get_kpi_labels()
+            if domain_plugin and hasattr(domain_plugin, "get_kpi_labels")
+            else {}
+        )
         _kpi_label_overrides = {
+            **_plugin_kpi_labels,
             "shipping_fees_manual_adjustments": non_merchandise_label,
             "yoy_growth_pct": f"{yoy_prefix} ({kpis.get('yoy_months') or ''} {kpis.get('yoy_prior_year', '')} vs {kpis.get('yoy_latest_year', '')})".replace("  ", " ").strip(),
         }
@@ -7640,7 +8096,7 @@ def run_pipeline(
             "- Primary measure is summed (if additive) or averaged (if rate-like); see methodology.md for exact formulas.",
             "- Entity identity uses the detected entity key; fallback to order/transaction ID if unique ID is missing.",
             "- Relationships are descriptive; hypotheses are not causal conclusions.",
-            "- Historical values are observed, not predictive forecasts. Cost, margin, returns, campaign spend, and carrier-level event data are unavailable unless present in source.",
+            "- Historical values are observed, not predictive forecasts. Cost, margin, returns, campaign spend, and carrier-level event data are excluded where absent from source schema (NOT_APPLICABLE).",
             "- Anomalies are flagged for review and retained. Numeric IQR and domain-specific range exceptions are flagged and retained unless an audit rule documents a removal.",
         ]
         if con is not None:
@@ -7787,7 +8243,7 @@ def run_pipeline(
                 f"Canonical headline revenue: {canonical.get('label') or 'Primary Metric'} = "
                 f"{money_text(float(canonical['value']), relational_analysis.get('currency'), decimals=2)}."
             ] if canonical.get("value") is not None else []
-            country = metrics_registry.get("country_shares") or {}
+            country = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
             _reg_geo_lbl = str(country.get("geo_label") or str(country.get("dimension") or "Geographic Segment").replace("_", " ").title())
             _reg_share_lbl = str(
                 country.get("share_label")

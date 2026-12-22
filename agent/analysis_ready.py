@@ -100,6 +100,8 @@ def _measure_stats(con: Any, table: str, candidates: list[str]) -> dict[str, dic
             ("q1", f"quantile_cont({value}, 0.25) FILTER (WHERE {finite})"),
             ("q3", f"quantile_cont({value}, 0.75) FILTER (WHERE {finite})"),
             ("skew", f"SKEWNESS({value}) FILTER (WHERE {finite})"),
+            ("p995", f"quantile_cont({value}, 0.995) FILTER (WHERE {finite})"),
+            ("log_med", f"MEDIAN(CASE WHEN {finite} AND {value} >= 0 THEN LN({value} + 1.0) ELSE NULL END)"),
             ("log_q1", f"quantile_cont(LN({positive_value}), 0.25)"),
             ("log_q3", f"quantile_cont(LN({positive_value}), 0.75)"),
             ("missing", f"COUNT(*) FILTER (WHERE {qi(name)} IS NULL OR NOT isfinite(TRY_CAST({qi(name)} AS DOUBLE)))"),
@@ -113,6 +115,7 @@ def _measure_stats(con: Any, table: str, candidates: list[str]) -> dict[str, dic
     if medians:
         mad_expressions: list[str] = []
         mad_indexes: dict[str, int] = {}
+        log_mad_indexes: dict[str, int] = {}
         for name, median in medians.items():
             value = f"TRY_CAST({qi(name)} AS DOUBLE)"
             finite = f"{value} IS NOT NULL AND isfinite({value})"
@@ -120,9 +123,17 @@ def _measure_stats(con: Any, table: str, candidates: list[str]) -> dict[str, dic
             mad_expressions.append(
                 f"MEDIAN(ABS({value} - {float(median):.17g})) FILTER (WHERE {finite})"
             )
+            log_med = stats[name].get("log_med")
+            if log_med is not None and math.isfinite(float(log_med)):
+                log_mad_indexes[name] = len(mad_expressions)
+                mad_expressions.append(
+                    f"MEDIAN(CASE WHEN {finite} AND {value} >= 0 THEN ABS(LN({value} + 1.0) - {float(log_med):.17g}) ELSE NULL END)"
+                )
         mad_row = con.execute(f"SELECT {', '.join(mad_expressions)} FROM {qi(table)}").fetchone() or ()
         for name, position in mad_indexes.items():
             stats[name]["mad"] = mad_row[position]
+        for name, position in log_mad_indexes.items():
+            stats[name]["log_mad"] = mad_row[position]
     return stats
 
 
@@ -164,19 +175,25 @@ def _bounds(item: dict[str, Any]) -> tuple[float, float, str] | None:
     iqr = q3 - q1
     skew = float(item.get("skew") or 0.0)
     minimum = float(item.get("minimum") or 0.0)
-    if abs(skew) > 1.5 and minimum > 0 and item.get("log_q1") is not None and item.get("log_q3") is not None:
-        q1_log, q3_log = float(item["log_q1"]), float(item["log_q3"])
-        log_iqr = q3_log - q1_log
-        lower, upper = math.exp(q1_log - 1.5 * log_iqr), math.exp(q3_log + 1.5 * log_iqr)
-        return lower, upper, "log-scale IQR 1.5x"
+    if count >= 30 and skew > 1.0 and minimum >= 0.0:
+        p995 = float(item.get("p995") or q3)
+        log_med = item.get("log_med")
+        log_mad = item.get("log_mad")
+        if log_med is not None and log_mad is not None and float(log_mad) > 0.0:
+            upper = max(p995, math.expm1(min(700.0, float(log_med) + 3.5 * float(log_mad) / 0.6745)))
+        else:
+            upper = p995
+        return 0.0, upper, f"upper-tail log-MAD / P99.5 (skew {skew:.1f})"
     mad = item.get("mad")
-    if abs(skew) > 1.5 and mad is not None and float(mad) > 0:
+    if abs(skew) > 1.0 and mad is not None and float(mad) > 0:
         half_width = 3.5 * float(mad) / 0.6745
         median = float(item["median"])
-        return median - half_width, median + half_width, "MAD 3.5"
+        lower = max(0.0, median - half_width) if minimum >= 0.0 else (median - half_width)
+        return lower, median + half_width, f"MAD 3.5 (skew {skew:.1f})"
     if iqr <= 0 or not math.isfinite(iqr):
         return None
-    return q1 - 1.5 * iqr, q3 + 1.5 * iqr, "IQR 1.5x"
+    lower = max(0.0, q1 - 1.5 * iqr) if minimum >= 0.0 else (q1 - 1.5 * iqr)
+    return lower, q3 + 1.5 * iqr, "IQR 1.5x"
 
 
 def prepare_master_analytics_for_eda(con: Any, table: str) -> dict[str, Any]:

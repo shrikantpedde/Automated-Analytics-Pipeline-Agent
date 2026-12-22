@@ -413,12 +413,26 @@ def test_fresh_run_q2_mom_uses_purchase_timestamp_and_includes_state_drivers(tmp
 
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
     monkeypatch.setenv("ALLOW_LOCAL_NO_AUTH", "true")
+    for _env_k in (
+        "GROQ_API_KEYS", "GROQ_API_KEY", "GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3",
+        "GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3",
+        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3",
+        "OPENAI_API_KEYS", "OPENAI_API_KEY", "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY",
+        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID",
+        "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "ASK_AI_PROVIDER_ORDER", "LLM_PROVIDER_ORDER",
+    ):
+        monkeypatch.setenv(_env_k, "")
+    monkeypatch.setenv("FREELLMAPI_ENABLED", "false")
     clear_provider_cooldowns()
     api.CHAT_RESPONSE_CACHE.clear()
     api._cached_ask_run_context.cache_clear()
     api._cached_ask_dataset_context.cache_clear()
     api._cached_question_evidence.cache_clear()
-    monkeypatch.setattr(api, "load_settings", lambda *_a, **_kw: Settings(_env_file=None, llm_provider="disabled"))
+    monkeypatch.setattr(
+        api,
+        "load_settings",
+        lambda *_a, **_kw: Settings(_env_file=None, llm_provider="disabled", freellmapi_enabled=False, ollama_chat_base_url=""),
+    )
 
     client = TestClient(api.app)
     for question in (
@@ -489,12 +503,26 @@ def test_fresh_run_q4_payment_and_category_scope_resolution_and_canonical_routin
 
     monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
     monkeypatch.setenv("ALLOW_LOCAL_NO_AUTH", "true")
+    for _env_k in (
+        "GROQ_API_KEYS", "GROQ_API_KEY", "GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3",
+        "GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3",
+        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3",
+        "OPENAI_API_KEYS", "OPENAI_API_KEY", "ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY",
+        "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID",
+        "FREELLMAPI_API_KEYS", "FREELLMAPI_API_KEY", "ASK_AI_PROVIDER_ORDER", "LLM_PROVIDER_ORDER",
+    ):
+        monkeypatch.setenv(_env_k, "")
+    monkeypatch.setenv("FREELLMAPI_ENABLED", "false")
     clear_provider_cooldowns()
     api.CHAT_RESPONSE_CACHE.clear()
     api._cached_ask_run_context.cache_clear()
     api._cached_ask_dataset_context.cache_clear()
     api._cached_question_evidence.cache_clear()
-    monkeypatch.setattr(api, "load_settings", lambda *_a, **_kw: Settings(_env_file=None, llm_provider="disabled"))
+    monkeypatch.setattr(
+        api,
+        "load_settings",
+        lambda *_a, **_kw: Settings(_env_file=None, llm_provider="disabled", freellmapi_enabled=False, ollama_chat_base_url=""),
+    )
 
     client = TestClient(api.app)
 

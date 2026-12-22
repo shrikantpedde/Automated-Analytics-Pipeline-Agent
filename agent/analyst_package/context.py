@@ -99,6 +99,7 @@ class PackageContext:
                 lines.append(
                     "Reconciliation: "
                     f"{int(row_counts.get('raw_ingested_rows', 0)):,} raw rows; {duplicate_text}; "
+                    f"{int(row_counts.get('conflicting_key_rows', 0)):,} conflicting primary-key quarantines; "
                     f"{int(row_counts.get('business_rule_quarantined_rows', 0)):,} business-rule quarantines; "
                     f"{int(row_counts.get('eligible_rows', 0)):,} eligible rows."
                 )
@@ -165,7 +166,19 @@ class PackageContext:
                     f"Payment reconciliation: Price + Freight = {money_text(ppf, cur)} vs SUM(payment_value) = {money_text(pay_t, cur)} "
                     f"(delta {p_diff:+,.2f})."
                 )
-            if canonical.get("value") is not None:
+            if metric_totals.get("mixed_currency") and not metric_totals.get("fx_converted"):
+                lines.append(
+                    f"Mixed unconverted currencies ({', '.join(metric_totals.get('currencies') or [])}); "
+                    "headline cross-currency scalar sum suppressed."
+                )
+                for part in metric_totals.get("currency_partitions") or []:
+                    if isinstance(part, dict):
+                        code = str(part.get("currency_code") or "UNSPECIFIED")
+                        lines.append(
+                            f"Currency partition {code}: eligible={float(part.get('eligible_total') or 0.0):,.2f} "
+                            f"(raw={float(part.get('raw_total') or 0.0):,.2f})."
+                        )
+            elif canonical.get("value") is not None:
                 lines.append(
                     f"Canonical headline revenue: {canonical.get('label') or 'Primary Metric'} = "
                     f"{money_text(float(canonical['value']), cur)}."

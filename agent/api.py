@@ -111,14 +111,53 @@ from agent.relational_analytics import build_question_evidence
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-OUTPUT_ROOT = PROJECT_ROOT / "outputs"
+
+def _configured_root(env_name: str, default: Path) -> Path:
+    raw = os.getenv(env_name, "").strip()
+    return Path(raw) if raw else default
+
+
+_DEFAULT_OUTPUT_ROOT = _configured_root("DATAPILOT_OUTPUT_ROOT", PROJECT_ROOT / "outputs")
+OUTPUT_ROOT = _DEFAULT_OUTPUT_ROOT
 _RUN_ID_RE = re.compile(r"run_\d{8}_\d{6}(?:_[a-f0-9]{12})?")
 
-JOB_STATE_ROOT = PROJECT_ROOT / "work" / "jobs"
+_DEFAULT_JOB_STATE_ROOT = _configured_root("DATAPILOT_JOB_STATE_ROOT", PROJECT_ROOT / "work" / "jobs")
+JOB_STATE_ROOT = _DEFAULT_JOB_STATE_ROOT
 
-UPLOAD_ROOT = PROJECT_ROOT / "work" / "web_uploads"
+_DEFAULT_UPLOAD_ROOT = _configured_root("DATAPILOT_UPLOAD_ROOT", PROJECT_ROOT / "work" / "web_uploads")
+UPLOAD_ROOT = _DEFAULT_UPLOAD_ROOT
 
-STAGED_UPLOAD_ROOT = UPLOAD_ROOT / "staged"
+_DEFAULT_STAGED_UPLOAD_ROOT = _configured_root("DATAPILOT_STAGED_UPLOAD_ROOT", UPLOAD_ROOT / "staged")
+STAGED_UPLOAD_ROOT = _DEFAULT_STAGED_UPLOAD_ROOT
+
+
+def _output_root() -> Path:
+    if OUTPUT_ROOT != _DEFAULT_OUTPUT_ROOT:
+        return OUTPUT_ROOT
+    return _configured_root("DATAPILOT_OUTPUT_ROOT", OUTPUT_ROOT)
+
+
+def _job_state_root() -> Path:
+    if JOB_STATE_ROOT != _DEFAULT_JOB_STATE_ROOT:
+        return JOB_STATE_ROOT
+    return _configured_root("DATAPILOT_JOB_STATE_ROOT", JOB_STATE_ROOT)
+
+
+def _upload_root() -> Path:
+    if UPLOAD_ROOT != _DEFAULT_UPLOAD_ROOT:
+        return UPLOAD_ROOT
+    return _configured_root("DATAPILOT_UPLOAD_ROOT", UPLOAD_ROOT)
+
+
+def _staged_upload_root() -> Path:
+    if STAGED_UPLOAD_ROOT != _DEFAULT_STAGED_UPLOAD_ROOT:
+        return STAGED_UPLOAD_ROOT
+    raw = os.getenv("DATAPILOT_STAGED_UPLOAD_ROOT", "").strip()
+    if raw:
+        return Path(raw)
+    if _upload_root() != _DEFAULT_UPLOAD_ROOT:
+        return _upload_root() / "staged"
+    return STAGED_UPLOAD_ROOT
 
 STAGED_UPLOAD_TTL_SECONDS = 6 * 60 * 60
 
@@ -506,7 +545,7 @@ def _remember_chat_follow_up(session_id: str | None, run_id: str, question: str)
 def _job_state_path(job_id: str) -> Path | None:
     if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", job_id, re.IGNORECASE):
         return None
-    return JOB_STATE_ROOT / f"{job_id}.json"
+    return _job_state_root() / f"{job_id}.json"
 
 
 def _persist_job_locked(job_id: str) -> None:
@@ -514,7 +553,7 @@ def _persist_job_locked(job_id: str) -> None:
     path = _job_state_path(job_id)
     if job is None or path is None:
         return
-    JOB_STATE_ROOT.mkdir(parents=True, exist_ok=True)
+    _job_state_root().mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         temporary.write_text(json.dumps(_strict_json_value(job), ensure_ascii=False, default=str, allow_nan=False), encoding="utf-8")
@@ -525,13 +564,14 @@ def _persist_job_locked(job_id: str) -> None:
 
 def _recover_persisted_jobs() -> None:
     """Load job records and mark jobs interrupted by a server restart as failed."""
-    if not JOB_STATE_ROOT.is_dir():
+    job_root = _job_state_root()
+    if not job_root.is_dir():
         return
     restart_message = (
         "The server restarted while this job was queued or running. The analysis may have been "
         "interrupted by an out-of-memory kill; start a new run."
     )
-    for path in JOB_STATE_ROOT.glob("*.json"):
+    for path in job_root.glob("*.json"):
         if path.is_symlink() or not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json", path.name, re.IGNORECASE):
             continue
         try:
@@ -1400,24 +1440,32 @@ def _ask_query_context(
     if isinstance(canonical_orders, dict) and canonical_orders.get("value") is not None:
         distinct_orders = canonical_orders["value"]
     full_population_metrics["distinct_orders"] = distinct_orders
-    canonical_reg = (metrics_registry or compact_context.get("metrics_registry") or {}).get("canonical_revenue") or {}
+    reg_dict = metrics_registry or compact_context.get("metrics_registry") or {}
+    canonical_reg = reg_dict.get("canonical_revenue") or {}
+    is_mixed_unconverted = bool(isinstance(reg_dict, dict) and reg_dict.get("mixed_currency") and not reg_dict.get("fx_converted"))
+    mixed_curr_codes = [str(c).upper() for c in (reg_dict.get("currencies") or []) if c] if is_mixed_unconverted else []
     context_currency = context_data.get("currency") if isinstance(context_data, dict) else None
-    currency_code = str(
+    currency_code = "" if is_mixed_unconverted else str(
         canonical_reg.get("currency_code")
         or (context_currency.get("code") if isinstance(context_currency, dict) else "")
         or ""
     ).strip().upper()
-    currency_symbol = str(
+    currency_symbol = "" if is_mixed_unconverted else str(
         canonical_reg.get("currency_symbol")
         or (context_currency.get("symbol") if isinstance(context_currency, dict) else "")
         or ""
     ).strip()
     currency_instruction = (
-        f"CRITICAL: Dataset currency is {currency_code}"
-        + (f" ({currency_symbol})" if currency_symbol else "")
-        + (". NEVER output $ or USD." if currency_code != "USD" else ". Use $ for USD amounts.")
-        if currency_code
-        else "Dataset unit/currency is numeric/neutral unless otherwise stated in schema."
+        f"CRITICAL: Dataset contains MIXED UNCONVERTED CURRENCIES ({', '.join(mixed_curr_codes) or 'multiple'}). "
+        "NEVER sum amounts across currencies into a single scalar total; always report amounts strictly partitioned per currency using verified currency_partitions or SQL GROUP BY currency."
+        if is_mixed_unconverted
+        else (
+            f"CRITICAL: Dataset currency is {currency_code}"
+            + (f" ({currency_symbol})" if currency_symbol else "")
+            + (". NEVER output $ or USD." if currency_code != "USD" else ". Use $ for USD amounts.")
+            if currency_code
+            else "Dataset unit/currency is numeric/neutral unless otherwise stated in schema."
+        )
     )
     raw_samples = query_schema.get("categorical_samples", {})
     compact_samples = {
@@ -1427,7 +1475,11 @@ def _ask_query_context(
     } if isinstance(raw_samples, dict) else {}
     compact_registry = {
         key: (metrics_registry or compact_context.get("metrics_registry", {})).get(key)
-        for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "custom_kpis", "country_shares")
+        for key in (
+            "canonical_revenue", "canonical_orders", "canonical_customers",
+            "custom_kpis", "geo_shares", "country_shares",
+            "mixed_currency", "fx_converted", "currencies", "currency_partitions", "mixed_currency_warnings",
+        )
         if isinstance(metrics_registry or compact_context.get("metrics_registry"), dict)
         and (metrics_registry or compact_context.get("metrics_registry")).get(key) is not None
     }
@@ -1578,13 +1630,15 @@ def _ask_full_population_metrics(
         if str(column.get("type") or "").upper().split("(", 1)[0] in NUMERIC_TYPES
     ]
     registry_revenue = (metrics_registry or {}).get("canonical_revenue", {})
+    is_mixed_unconverted = bool(isinstance(metrics_registry, dict) and metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"))
     registered_source = str(registry_revenue.get("source_column") or "") if isinstance(registry_revenue, dict) else ""
     sums: list[dict[str, str]] = []
-    for column in numeric:
-        name = str(column["name"])
-        unit = _column_unit_class(name, str(column.get("type") or ""))
-        if unit == "currency" or name.casefold() == registered_source.casefold():
-            sums.append({"name": name, "alias": f"sum_metric_{len(sums)}"})
+    if not is_mixed_unconverted:
+        for column in numeric:
+            name = str(column["name"])
+            unit = _column_unit_class(name, str(column.get("type") or ""))
+            if unit == "currency" or name.casefold() == registered_source.casefold():
+                sums.append({"name": name, "alias": f"sum_metric_{len(sums)}"})
     order_columns = [
         str(column["name"]) for column in columns
         if re.search(r"(?:^|[^a-z0-9])order(?:s)?(?:[^a-z0-9]|$)", str(column["name"]), re.I)
@@ -1642,6 +1696,17 @@ def _ask_full_population_metrics(
                 "currency_symbol": registry_revenue.get("currency_symbol"),
             }
     values["monetary_totals"] = totals
+    if is_mixed_unconverted and isinstance(metrics_registry, dict):
+        values["mixed_currency"] = True
+        values["currency_partitions"] = list(metrics_registry.get("currency_partitions") or [])
+        values["mixed_currency_warnings"] = list(metrics_registry.get("mixed_currency_warnings") or [])
+        values["canonical_revenue"] = {
+            "label": registry_revenue.get("label") if isinstance(registry_revenue, dict) else "Primary Metric",
+            "source_column": registered_source or None,
+            "aggregation": (registry_revenue.get("aggregation") if isinstance(registry_revenue, dict) else None) or "sum",
+            "value": None,
+            "mixed_currency_partitioned": True,
+        }
     values["population_scope"] = "Full active_dataset relation; recomputed at query time. Stored sampled summaries are not canonical."
     if verification_summary:
         values["metric_verification"] = verification_summary
@@ -3555,13 +3620,14 @@ def _cleanup_staged_uploads() -> None:
 
     """Remove upload selections abandoned for more than six hours."""
 
-    if not STAGED_UPLOAD_ROOT.is_dir():
+    staged_root = _staged_upload_root()
+    if not staged_root.is_dir():
 
         return
 
     cutoff = datetime.now().timestamp() - STAGED_UPLOAD_TTL_SECONDS
 
-    for path in STAGED_UPLOAD_ROOT.iterdir():
+    for path in staged_root.iterdir():
 
         try:
 
@@ -3613,7 +3679,7 @@ def _cleanup_stored_runs() -> int:
 
         maximum = DEFAULT_MAX_STORED_RUNS
 
-    root = OUTPUT_ROOT.resolve()
+    root = _output_root().resolve()
 
     if not root.is_dir():
 
@@ -3691,7 +3757,7 @@ def _cleanup_stored_runs() -> int:
 def _cleanup_orphaned_work_dirs() -> int:
     """Remove stale upload and DuckDB temp entries without touching job/cache state."""
     work_root = (PROJECT_ROOT / "work").resolve()
-    upload_root = UPLOAD_ROOT
+    upload_root = _upload_root()
     duckdb_temp_root = work_root / "duckdb_tmp"
     cutoff = datetime.now().timestamp() - ORPHANED_WORK_TTL_SECONDS
 
@@ -3767,12 +3833,13 @@ def _run_directory(run_id: str) -> Path:
 
         raise HTTPException(status_code=404, detail="Analysis run was not found.")
 
-    output_root = OUTPUT_ROOT.resolve()
-    candidates = [OUTPUT_ROOT / run_id]
-    if OUTPUT_ROOT.is_dir():
+    out_root = _output_root()
+    output_root = out_root.resolve()
+    candidates = [out_root / run_id]
+    if out_root.is_dir():
         candidates.extend(
             workspace / run_id
-            for workspace in OUTPUT_ROOT.iterdir()
+            for workspace in out_root.iterdir()
             if workspace.is_dir() and not workspace.is_symlink()
         )
     for candidate in candidates:
@@ -4096,7 +4163,7 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
 
             input_dir=input_dir,
 
-            output_dir=OUTPUT_ROOT,
+            output_dir=_output_root(),
 
             min_retention=min_retention,
 
@@ -4251,11 +4318,12 @@ async def stage_upload(
 
     _cleanup_staged_uploads()
 
-    STAGED_UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+    staged_root_dir = _staged_upload_root()
+    staged_root_dir.mkdir(parents=True, exist_ok=True)
 
     upload_id = uuid.uuid4().hex
 
-    stage_dir = STAGED_UPLOAD_ROOT / upload_id
+    stage_dir = staged_root_dir / upload_id
 
     stage_dir.mkdir(parents=True, exist_ok=False)
 
@@ -4410,11 +4478,12 @@ async def start_run(
 
             raise HTTPException(status_code=400, detail="The staged upload has expired or is invalid. Upload the files again.")
 
-        STAGED_UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+        staged_root_dir = _staged_upload_root()
+        staged_root_dir.mkdir(parents=True, exist_ok=True)
 
-        staged_root = STAGED_UPLOAD_ROOT.resolve()
+        staged_root = staged_root_dir.resolve()
 
-        staged_dir = (STAGED_UPLOAD_ROOT / upload_id).resolve()
+        staged_dir = (staged_root_dir / upload_id).resolve()
 
         if staged_dir.parent != staged_root or not staged_dir.is_dir():
 
@@ -4471,7 +4540,7 @@ async def start_run(
         _active_job_ids.add(job_id)
         _active_job_id = job_id
 
-    input_dir = UPLOAD_ROOT / job_id
+    input_dir = _upload_root() / job_id
 
     input_dir.mkdir(parents=True, exist_ok=False)
 
@@ -4729,11 +4798,12 @@ def get_job(job_id: str) -> dict[str, Any]:
 
 def list_runs() -> dict[str, Any]:
 
-    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out_root = _output_root()
+    out_root.mkdir(parents=True, exist_ok=True)
 
     runs = []
 
-    for path in OUTPUT_ROOT.glob("run_*"):
+    for path in out_root.glob("run_*"):
 
         if path.is_dir() and _RUN_ID_RE.fullmatch(path.name):
 
@@ -4757,7 +4827,8 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
     if run_id:
         run_dir = _run_directory(run_id)
     else:
-        if not OUTPUT_ROOT.is_dir():
+        out_root = _output_root()
+        if not out_root.is_dir():
             return {
                 "available": False, "run_id": None, "summary": None,
                 "missing_values_handled": 0,
@@ -4765,7 +4836,7 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
                 "metrics": {"columns": [], "rows": [], "total_rows": 0, "truncated": False},
             }
         candidates = [
-            path for path in OUTPUT_ROOT.glob("run_*")
+            path for path in out_root.glob("run_*")
             if path.is_dir() and _RUN_ID_RE.fullmatch(path.name)
         ]
         if not candidates:
@@ -5366,7 +5437,7 @@ def _extract_suggested_questions(
     registry = run_context.get("metrics_registry") if isinstance(run_context.get("metrics_registry"), dict) else {}
     canonical = registry.get("canonical_revenue") or {}
     metric_label = str(canonical.get("label") or "primary metric").strip()
-    geo_shares = registry.get("country_shares") or {}
+    geo_shares = registry.get("geo_shares") or registry.get("country_shares") or {}
     geo_dim = str(geo_shares.get("dimension") or "").replace("_", " ").strip()
     repeat_reg = registry.get("repeat_customer_rate") if isinstance(registry.get("repeat_customer_rate"), dict) else {}
     repeat_display = str(repeat_reg.get("display") or "").strip()
@@ -5495,14 +5566,23 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
         if isinstance(currency, dict):
             from .currency import dashboard_currency
             currency = dashboard_currency(currency)
+        is_mixed_unconverted_chat = bool(isinstance(registry, dict) and registry.get("mixed_currency") and not registry.get("fx_converted"))
+        if is_mixed_unconverted_chat:
+            currency = None
         currency_code = str(currency.get("code") or "").strip().upper() if isinstance(currency, dict) else ""
         currency_symbol = str(currency.get("symbol") or "").strip() if isinstance(currency, dict) else ""
+        mixed_chat_codes = [str(c).upper() for c in (registry.get("currencies") or []) if c] if is_mixed_unconverted_chat else []
         currency_instruction = (
-            f"CRITICAL: Dataset currency is {currency_code}"
-            + (f" ({currency_symbol})" if currency_symbol else "")
-            + (". NEVER output $ or USD." if currency_code != "USD" else ". Format USD amounts with $.")
-            if currency_code
-            else "Dataset metric unit is numeric/count unless otherwise indicated."
+            f"CRITICAL: Dataset contains MIXED UNCONVERTED CURRENCIES ({', '.join(mixed_chat_codes) or 'multiple'}). "
+            "NEVER combine or sum amounts across currencies into a single scalar total; always report amounts strictly partitioned by currency using verified currency_partitions or SQL GROUP BY currency."
+            if is_mixed_unconverted_chat
+            else (
+                f"CRITICAL: Dataset currency is {currency_code}"
+                + (f" ({currency_symbol})" if currency_symbol else "")
+                + (". NEVER output $ or USD." if currency_code != "USD" else ". Format USD amounts with $.")
+                if currency_code
+                else "Dataset metric unit is numeric/count unless otherwise indicated."
+            )
         )
         suggested_questions = _extract_suggested_questions(run_dir, run_context, currency_code or None)
 
@@ -5511,27 +5591,55 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
             if emit_stage:
                 await emit_stage("synthesizing", "Synthesizing dataset overview...")
             periods = (registry.get("periods") or {}) if isinstance(registry, dict) else {}
-            canonical_orders = (registry.get("canonical_orders") or {}) if isinstance(registry, dict) else {}
+            canonical_orders = registry.get("canonical_orders") if isinstance(registry, dict) else None
+            canonical_customers = registry.get("canonical_customers") if isinstance(registry, dict) else None
+            orders_val = canonical_orders.get("value") if isinstance(canonical_orders, dict) else canonical_orders
             row_count_val = (
-                canonical_orders.get("value")
+                orders_val
+                or summary.get("source_rows")
                 or summary.get("rows_analysed")
                 or summary.get("rows_analyzed")
                 or summary.get("total_rows")
             )
             date_range = None
-            complete_periods = periods.get("complete_periods") or periods.get("all_periods") or []
-            if isinstance(complete_periods, list) and complete_periods:
-                first_p = complete_periods[0].get("period") or complete_periods[0].get("label") if isinstance(complete_periods[0], dict) else None
-                last_p = complete_periods[-1].get("period") or complete_periods[-1].get("label") if isinstance(complete_periods[-1], dict) else None
-                if first_p and last_p:
-                    date_range = f"{first_p} to {last_p}"
+            obs_start = periods.get("observation_start")
+            obs_end = periods.get("observation_end")
+            if obs_start and obs_end:
+                date_range = f"{str(obs_start)[:10]} to {str(obs_end)[:10]}"
+            else:
+                period_vals = periods.get("values") or periods.get("complete_periods") or periods.get("all_periods") or []
+                if isinstance(period_vals, list) and period_vals:
+                    first_p = period_vals[0].get("period") or period_vals[0].get("label") if isinstance(period_vals[0], dict) else None
+                    last_p = period_vals[-1].get("period") or period_vals[-1].get("label") if isinstance(period_vals[-1], dict) else None
+                    if first_p and last_p:
+                        date_range = f"{first_p} to {last_p}"
+            primary_kpi_label = str(canonical_rev.get("label") or "").strip() if isinstance(canonical_rev, dict) else ""
+            primary_kpi_val = canonical_rev.get("value") if isinstance(canonical_rev, dict) else None
+            currency_partitions = (registry.get("currency_partitions") or []) if isinstance(registry, dict) else []
+            primary_kpi_display: str | None = None
+            if primary_kpi_val is not None and isinstance(primary_kpi_val, (int, float)):
+                sym_or_code = (f"{currency_symbol} " if currency_symbol else (f"{currency_code} " if currency_code else ""))
+                primary_kpi_display = f"{sym_or_code}{float(primary_kpi_val):,.2f}".strip()
+            elif currency_partitions:
+                part_strs = [
+                    f"{str(p.get('currency_code') or 'UNSPECIFIED')} {float(p.get('eligible_total') or 0.0):,.2f}"
+                    for p in currency_partitions
+                    if isinstance(p, dict) and p.get("eligible_total") is not None
+                ]
+                if part_strs:
+                    primary_kpi_display = "; ".join(part_strs) + " (partitioned by currency)"
+            cust_count_val = canonical_customers.get("value") if isinstance(canonical_customers, dict) else None
             overview_facts: dict[str, Any] = {
                 "row_count": int(row_count_val) if isinstance(row_count_val, (int, float)) else row_count_val,
+                "entity_count": int(cust_count_val) if isinstance(cust_count_val, (int, float)) else cust_count_val,
+                "entity_label": str(canonical_customers.get("label") or "unique entities") if isinstance(canonical_customers, dict) else "unique entities",
+                "record_label": str(canonical_orders.get("label") or "records") if isinstance(canonical_orders, dict) else "records",
                 "date_range": date_range or "not specified",
-                "currency_code": currency_code or "numeric/count",
+                "currency_code": currency_code or ("MIXED" if registry.get("mixed_currency") else "numeric/count"),
                 "currency_symbol": currency_symbol or None,
                 "table_count": len(dataset_sources),
-                "primary_metric": canonical_rev.get("label") if isinstance(canonical_rev, dict) else None,
+                "primary_metric": primary_kpi_label or None,
+                "primary_metric_display": primary_kpi_display,
                 "suggested_questions": suggested_questions,
             }
             ev_list = [{"id": "E1", "label": "Active dataset overview", "facts": overview_facts}]
@@ -5541,7 +5649,7 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                 "evidence": ev_list,
                 "metrics_registry": {
                     key: registry[key]
-                    for key in ("canonical_revenue", "canonical_orders", "canonical_customers")
+                    for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "currency_partitions")
                     if isinstance(registry, dict) and key in registry
                 },
             }
@@ -5556,7 +5664,8 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                     "currency_instruction": currency_instruction,
                     "instruction": (
                         "Respond warmly and concisely in 2-3 sentences introducing the active dataset "
-                        "(row count, date range if known, and detected currency/unit) and invite the user to pick one of the 3 suggested questions. Cite [E1]."
+                        "(row/entity count, date range if known, primary verified KPI with units, and detected currency/unit) "
+                        "and list 3 grounded example questions. Cite [E1]."
                     ),
                 },
                 ensure_ascii=False,
@@ -5577,7 +5686,15 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                     timeout=8.0,
                 )
                 cand = _unwrap_chat_answer(greet_res.get("answer"))
-                if cand and not unverified_numeric_claims(re.sub(r"\[E\d+\]", "", cand), greeting_ev, allow_rounding=True, question=resolved_question):
+                cand_low = str(cand or "").casefold()
+                is_abstention = (
+                    str(greet_res.get("provider") or "").casefold() == "local-deterministic"
+                    or any(tok in cand_low for tok in (
+                        "no external llm", "not configured", "cannot verify", "cannot answer",
+                        "could not finish", "no matching aggregate", "abstain", "ask a specific analytical",
+                    ))
+                )
+                if cand and not is_abstention and not unverified_numeric_claims(re.sub(r"\[E\d+\]", "", cand), greeting_ev, allow_rounding=True, question=resolved_question):
                     ans_text = cand
                     if not re.search(r"\[(E\d+)\]", ans_text):
                         ans_text = ans_text.rstrip() + " [E1]"
@@ -5587,11 +5704,23 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                 ans_text = ""
             if not ans_text:
                 row_txt = f"{int(overview_facts['row_count']):,}" if isinstance(overview_facts.get("row_count"), int) else "the active"
-                date_txt = f" spanning {date_range}" if date_range else ""
-                cur_txt = f" in **{currency_code}**" if currency_code else ""
+                rec_lbl = str(overview_facts.get("record_label") or "records").lower()
+                ent_txt = (
+                    f" and **{int(overview_facts['entity_count']):,} {str(overview_facts['entity_label']).lower()}**"
+                    if isinstance(overview_facts.get("entity_count"), int) and int(overview_facts["entity_count"]) > 0
+                    else ""
+                )
+                tbl_txt = f" across **{int(overview_facts['table_count'])} table(s)**" if int(overview_facts.get("table_count") or 0) > 1 else ""
+                date_txt = f" spanning **{date_range}**" if date_range else ""
+                kpi_txt = (
+                    f" Verified headline **{primary_kpi_label or 'Primary Metric'}**: **{primary_kpi_display}**."
+                    if primary_kpi_display
+                    else ""
+                )
+                cur_txt = f" (currency: **{overview_facts['currency_code']}**)" if overview_facts.get("currency_code") not in {None, "", "numeric/count"} and not primary_kpi_display else ""
                 ans_text = (
-                    f"Hello! I am ready to analyze your dataset covering **{row_txt} records**{date_txt}{cur_txt} [E1]. "
-                    f"Try one of these questions:\n" + "\n".join(f"- {q}" for q in suggested_questions)
+                    f"Hello! I am ready to answer questions on your dataset covering **{row_txt} {rec_lbl}**{ent_txt}{tbl_txt}{date_txt}{cur_txt}.{kpi_txt} [E1]\n\n"
+                    f"Try one of these grounded questions:\n" + "\n".join(f"- {q}" for q in suggested_questions)
                 )
             cites = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", ans_text))) or ["E1"]
             out_payload = {
@@ -5761,7 +5890,12 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                     "label": "Persisted canonical metrics registry",
                     "facts": {
                         key: registry[key]
-                        for key in ("canonical_revenue", "canonical_orders", "canonical_customers", "periods", "custom_kpis")
+                        for key in (
+                            "canonical_revenue", "canonical_orders", "canonical_customers",
+                            "periods", "custom_kpis",
+                            "mixed_currency", "fx_converted", "currencies",
+                            "currency_partitions", "mixed_currency_warnings",
+                        )
                         if key in registry
                     },
                 })
@@ -5940,7 +6074,7 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
             # Resolve env DATAPILOT_CURRENCY for verifier metadata when dataset metadata omitted currency,
             # while only stamping it into LLM prompt context when the query/result itself is monetary.
             from .currency import dashboard_currency as _dash_cur
-            env_currency = _dash_cur(None) if not currency_code else None
+            env_currency = _dash_cur(None) if (not currency_code and not is_mixed_unconverted_chat) else None
             verifier_currency = currency if currency_code else (
                 env_currency if isinstance(env_currency, dict) and str(env_currency.get("code") or "").strip() else None
             )

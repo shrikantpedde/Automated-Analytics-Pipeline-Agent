@@ -24,6 +24,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -968,20 +969,20 @@ def _write_category_tables(run_dir: Path, ctx: PackageContext) -> list[str]:
     a, frame = ctx.analysis, ctx.frame
     written: list[str] = []
 
-    # Preserve the Olist domain export, which carries translated category labels
-    # and a different, explicitly documented column contract from generic SKU tables.
+    # Preserve domain-enriched category product export when it carries translated labels
+    # and its documented column contract.
     product_path = run_dir / "product_revenue.csv"
-    olist_product_file = False
-    if str(getattr(ctx, "domain", "")).casefold() == "olist" and product_path.is_file():
+    domain_product_file = False
+    if product_path.is_file():
         try:
             existing_columns = set(pd.read_csv(product_path, nrows=0, encoding="utf-8-sig").columns)
-            olist_product_file = {
+            domain_product_file = {
                 "product_id", "product_category_name_english", "total_revenue", "units_sold",
                 "order_count", "revenue_share_pct", "cumulative_pareto_pct",
             }.issubset(existing_columns)
         except (OSError, pd.errors.ParserError, UnicodeError):
-            olist_product_file = False
-    if not olist_product_file and hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
+            domain_product_file = False
+    if not domain_product_file and hasattr(ctx, "product_revenue") and ctx.product_revenue is not None and not ctx.product_revenue.empty:
         prod_path = run_dir / "product_revenue.csv"
         prod_cols = ["StockCode", "Description", "Total Revenue", "Units Sold", "Order Count", "Revenue Share %", "Cumulative Pareto %"]
         prod_data = ctx.product_revenue[[c for c in prod_cols if c in ctx.product_revenue.columns]]
@@ -1344,7 +1345,7 @@ def build_analyst_package(
             df, hints, sampled=sampled, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
             raw_status_counts=raw_status_counts,
-            skip_customer_rfm=bool(full_rfm_available and len(df) > 25_000),
+            skip_customer_rfm=bool(full_rfm_available),
         )
         frame = analysis.analyzed_frame if analysis.analyzed_frame is not None else detect_fields(
             df, hints, semantic_profile=semantic_for_engine,
@@ -1435,8 +1436,8 @@ def build_analyst_package(
     )
     from .metrics_registry import build_metrics_registry, sync_analysis_from_metrics_registry
     ctx.metrics_registry = build_metrics_registry(ctx)
-    from .metrics_registry import apply_country_shares_to_segments
-    apply_country_shares_to_segments(ctx.analysis, ctx.metrics_registry)
+    from .metrics_registry import apply_geo_shares_to_segments
+    apply_geo_shares_to_segments(ctx.analysis, ctx.metrics_registry)
     sync_analysis_from_metrics_registry(ctx.analysis, ctx.metrics_registry)
     (run_dir / "metrics_registry.json").write_text(
         json.dumps(as_jsonable(ctx.metrics_registry), indent=2, default=str, allow_nan=False), encoding="utf-8"
@@ -1745,9 +1746,13 @@ def build_analyst_package(
         if ctx.reconciliation:
             q_sections.append("TABLE_HEADER | Check | Expected | Actual | Difference | Status")
             for rec in ctx.reconciliation[:20]:
+                def _fmt_rec_cell(v: Any) -> str:
+                    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+                        return "—"
+                    return str(v)
                 q_sections.append(
-                    f"TABLE | {rec.get('check', '')} | {rec.get('expected', '')} | {rec.get('actual', '')} | "
-                    f"{rec.get('difference', '')} | {rec.get('status', '')}"
+                    f"TABLE | {_fmt_rec_cell(rec.get('check'))} | {_fmt_rec_cell(rec.get('expected'))} | "
+                    f"{_fmt_rec_cell(rec.get('actual'))} | {_fmt_rec_cell(rec.get('difference'))} | {_fmt_rec_cell(rec.get('status'))}"
                 )
         q_sections.append("## 3. Cleaning Audit & Open Data Issues")
         if ctx.cleaning_log is not None and not ctx.cleaning_log.empty:

@@ -33,7 +33,7 @@ _MONETARY_TOKENS = {
     "revenue", "sales", "price", "amount", "cost", "salary", "fee", "balance",
     "income", "expense", "payment", "profit", "spend", "debit", "credit", "mrr", "arr",
 }
-_CURRENCY_COLUMN_NAMES = {"currency", "currencycode", "transactioncurrency"}
+_CURRENCY_COLUMN_NAMES = {"currency", "currencycode", "transactioncurrency", "ccy", "curr", "currencyiso", "isocurrency"}
 _CURRENCY_HEADER_SYMBOLS = ("R$", "$", "€", "£", "₹", "¥")
 
 
@@ -196,9 +196,30 @@ def currency_from_dominant_country(
     return None
 
 
+def _profile_mixed_currencies(semantic_profiles: dict[str, Any] | None) -> list[str]:
+    if not isinstance(semantic_profiles, dict):
+        return []
+    found: list[str] = []
+    profiles = [semantic_profiles, *[v for v in semantic_profiles.values() if isinstance(v, dict)]]
+    for profile in profiles:
+        for col in (profile.get("columns") or []):
+            if not isinstance(col, dict):
+                continue
+            unit = str(col.get("unit") or "").strip()
+            if unit.casefold() == "currency:mixed":
+                for pat in (col.get("sample_patterns") or []):
+                    if isinstance(pat, str) and pat.startswith("currency:"):
+                        code = pat.split(":", 1)[1].strip().upper()
+                        if code in KNOWN_CODES and code not in found:
+                            found.append(code)
+                if not found:
+                    found.append("MIXED")
+    return found
+
+
 def detect_currency(
     parquet_path: Path | None, domain_id: str | None, semantic_profiles: dict[str, Any] | None, input_files: list[Path] | None,
-) -> dict[str, str] | None:
+) -> dict[str, Any] | None:
     from .relational_analytics import infer_currency_metadata
     from .sql_utils import extract_currency_symbol
 
@@ -206,11 +227,24 @@ def detect_currency(
     declared = os.environ.get("DATAPILOT_CURRENCY", "").strip().upper()
     if declared in KNOWN_CODES:  # the operator knows the dataset's currency even if the file does not say
         return {"code": declared, "locale": KNOWN_CODES[declared], "source": "declared via DATAPILOT_CURRENCY", "confidence": "high"}
+    mixed_codes = _profile_mixed_currencies(semantic_profiles)
+    if len(mixed_codes) > 1 or mixed_codes == ["MIXED"]:
+        return {
+            "code": "MIXED",
+            "locale": "",
+            "symbol": "",
+            "mixed": True,
+            "currencies": [c for c in mixed_codes if c != "MIXED"],
+            "source": f"mixed currencies detected in source values ({', '.join(c for c in mixed_codes if c != 'MIXED') or 'multiple'})",
+            "confidence": "high",
+        }
+    found = infer_currency_metadata(parquet_path, domain_id) if parquet_path else None
+    if found and found.get("mixed"):
+        return found
     monetary_evidence = _parquet_has_monetary_evidence(parquet_path) or _profile_has_monetary_evidence(semantic_profiles)
     excel_currency = currency_from_excel_formats([Path(p) for p in (input_files or [])])
     if not monetary_evidence and excel_currency is None:
         return None
-    found = infer_currency_metadata(parquet_path, domain_id) if parquet_path else None
     if found:
         found.setdefault("confidence", "high")
         return found
@@ -234,6 +268,17 @@ def dashboard_currency(currency: dict[str, Any] | None = None) -> dict[str, str]
 
     configured = os.environ.get("DATAPILOT_CURRENCY", "").strip().upper()
     detected = str((currency or {}).get("code") or "").upper()
+    if (currency or {}).get("mixed") or detected == "MIXED":
+        currencies = [str(c) for c in ((currency or {}).get("currencies") or []) if str(c)]
+        return {
+            "code": "",
+            "locale": "",
+            "symbol": "",
+            "mixed": "true",
+            "currencies": ", ".join(currencies),
+            "source": str((currency or {}).get("source") or f"mixed currencies detected ({', '.join(currencies) or 'multiple'}) without verified FX conversion"),
+            "confidence": "none",
+        }
     code = configured if configured in KNOWN_CODES else detected if detected in KNOWN_CODES else ""
     if not code:
         return {
@@ -258,11 +303,19 @@ def money_text(value: float | int | None, currency: dict[str, Any] | str | None,
     if value is None:
         return "n/a"
     code = currency.get("code") if isinstance(currency, dict) else currency
+    if str(code or "").upper() == "MIXED":
+        code = ""
     body = f"{float(value):,.{decimals}f}"
     return f"{code} {body}" if code else body
 
 
 def unit_statement(currency: dict[str, Any] | str | None) -> str:
+    if isinstance(currency, dict) and (currency.get("mixed") or str(currency.get("code") or "").upper() == "MIXED"):
+        codes = ", ".join(str(c) for c in (currency.get("currencies") or []) if str(c)) or "multiple currencies"
+        return (
+            f"Mixed currencies ({codes}) detected in source data without verified FX conversion; "
+            "amounts are strictly partitioned by currency and never summed across currencies."
+        )
     code = currency.get("code") if isinstance(currency, dict) else currency
     if not code:
         return "Currency is not specified in the source; amounts are shown as currency-neutral units (no conversion applied)."

@@ -244,7 +244,7 @@ def _normalized_name(value: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(value).casefold())
 
 
-def _country_column(frame: pd.DataFrame, dimensions: list[str]) -> str | None:
+def _geo_column(frame: pd.DataFrame, dimensions: list[str]) -> str | None:
     candidates = [*dimensions, *[str(column) for column in frame.columns]]
     unique_candidates = [col for col in dict.fromkeys(candidates) if col in frame.columns]
     for column in unique_candidates:
@@ -261,6 +261,9 @@ def _country_column(frame: pd.DataFrame, dimensions: list[str]) -> str | None:
         ):
             return column
     return None
+
+
+_country_column = _geo_column
 
 
 def _resolve_geo_metadata(ctx: Any, dimension: str | None) -> dict[str, str]:
@@ -306,12 +309,42 @@ def _resolve_geo_metadata(ctx: Any, dimension: str | None) -> dict[str, str]:
     return {"geo_level": lvl, "geo_label": human, "share_label": f"{human} Share"}
 
 
-def _country_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
+def _is_mixed_unconverted(ctx: Any) -> bool:
+    totals = ((getattr(ctx, "audit", {}) or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    currency = getattr(ctx, "currency", None) or {}
+    is_mixed = bool(totals.get("mixed_currency") or currency.get("mixed") or str(currency.get("code") or "").upper() == "MIXED")
+    return is_mixed and not bool(totals.get("fx_converted", False))
+
+
+def _has_nonempty_artifact(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        return not pd.read_csv(path, nrows=3).dropna(how="all").empty
+    except Exception:
+        return False
+
+
+def _geo_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
     frame = ctx.frame
     fields = ctx.analysis.fields
     metric = getattr(fields, "metric", None)
-    dimension = _country_column(frame, list(getattr(fields, "dims", []) or []))
+    dimension = _geo_column(frame, list(getattr(fields, "dims", []) or []))
     geo_meta = _resolve_geo_metadata(ctx, dimension)
+    if _is_mixed_unconverted(ctx) and str(getattr(fields, "metric_agg", "sum") or "sum").casefold() == "sum":
+        return {
+            "dimension": dimension,
+            "geo_level": geo_meta["geo_level"],
+            "geo_label": geo_meta["geo_label"],
+            "share_label": geo_meta["share_label"],
+            "denominator": None,
+            "grouped_total": None,
+            "reconciliation_adjustments": [],
+            "reconciled_total": None,
+            "reconciles": None,
+            "values": [],
+            "mixed_currency_suppressed": True,
+        }
     if not metric or metric not in frame.columns or not dimension:
         return {
             "dimension": dimension,
@@ -427,6 +460,33 @@ def _periods(ctx: Any) -> dict[str, Any]:
     metric = getattr(ctx.analysis.fields, "metric", None)
     grain = str(timeseries.get("grain") or "M")
     aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum").casefold()
+    if _is_mixed_unconverted(ctx) and aggregation == "sum":
+        obs_start = None
+        obs_end = None
+        if source and date and date in ctx.frame.columns:
+            import duckdb
+            date_col = qi(date)
+            d_expr = f"CAST({date_col} AS TIMESTAMP)" if pd.api.types.is_datetime64_any_dtype(ctx.frame[date].dtype) else f"TRY_CAST({date_col} AS TIMESTAMP)"
+            domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+            elig = _eligibility_filter([str(c) for c in ctx.frame.columns], domain=domain) or "TRUE"
+            conn = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+            try:
+                mn, mx = conn.execute(f"SELECT MIN({d_expr}), MAX({d_expr}) FROM {source} WHERE {d_expr} IS NOT NULL AND ({elig})").fetchone()
+                obs_start = mn.isoformat() if hasattr(mn, "isoformat") else (str(mn) if mn is not None else None)
+                obs_end = mx.isoformat() if hasattr(mx, "isoformat") else (str(mx) if mx is not None else None)
+            finally:
+                conn.close()
+        return {
+            "grain": str(timeseries.get("grain_name") or timeseries.get("grain") or ""),
+            "values": [],
+            "latest_period": None,
+            "latest_period_label": None,
+            "latest_observed_period": None,
+            "incomplete_trailing_periods": [],
+            "observation_start": obs_start,
+            "observation_end": obs_end,
+            "mixed_currency": True,
+        }
     if source and date and date in ctx.frame.columns:
         import duckdb
         dashboard_frame = getattr(ctx, "dashboard_frame", None)
@@ -811,37 +871,82 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
     totals = reconciliation.get("metric_totals") or {}
     metric = ctx.analysis.fields.metric
     aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum")
-    raw_value = totals.get("primary_revenue_value")
-    if raw_value is None:
-        raw_value = _raw_analysis_metric_value(ctx, metric, aggregation)
-    if raw_value is None:
-        raw_value = next(
-            (item.get("value") for item in ctx.analysis.kpis if item.get("key") in {"metric_total", "total_gmv"}),
-            None,
-        )
-    source_row_count = int(getattr(ctx, "source_row_count", len(ctx.frame)) or 0)
-    sampled_frame = source_row_count > len(ctx.frame)
-    full_value = _full_population_metric_value(ctx, metric, aggregation) if metric and sampled_frame else None
-    if full_value is not None:
-        raw_value = full_value
-    canonical_value = _cents(raw_value)
     currency = ctx.currency or {}
+    mixed_currency = bool(
+        totals.get("mixed_currency")
+        or currency.get("mixed")
+        or str(currency.get("code") or "").upper() == "MIXED"
+    )
+    fx_converted = bool(totals.get("fx_converted", False))
+    mixed_unconverted = mixed_currency and not fx_converted
+    if mixed_unconverted and aggregation.casefold() in {"sum", "total"}:
+        canonical_value = None
+    else:
+        raw_value = totals.get("primary_revenue_value")
+        if raw_value is None:
+            raw_value = _raw_analysis_metric_value(ctx, metric, aggregation)
+        if raw_value is None:
+            raw_value = next(
+                (item.get("value") for item in ctx.analysis.kpis if item.get("key") in {"metric_total", "total_gmv"}),
+                None,
+            )
+        source_row_count = int(getattr(ctx, "source_row_count", len(ctx.frame)) or 0)
+        sampled_frame = source_row_count > len(ctx.frame)
+        full_value = _full_population_metric_value(ctx, metric, aggregation) if metric and sampled_frame else None
+        if full_value is not None:
+            raw_value = full_value
+        canonical_value = _cents(raw_value)
     raw_label = str(totals.get("primary_revenue_label") or "").strip()
     if raw_label in {"", "Primary Metric", "primary metric"}:
         resolved_label = label(metric) if metric else "Primary Metric"
     else:
         resolved_label = raw_label
+    geo_shares = _geo_shares(ctx, canonical_value)
+    def _currency_tokens(raw_val: Any) -> list[str]:
+        if isinstance(raw_val, str):
+            return [tok.strip().upper() for tok in raw_val.split(",") if tok.strip()]
+        if isinstance(raw_val, (list, tuple, set)):
+            out: list[str] = []
+            for item in raw_val:
+                if isinstance(item, str):
+                    out.extend(tok.strip().upper() for tok in item.split(",") if tok.strip())
+                elif item:
+                    out.append(str(item).strip().upper())
+            return out
+        return []
+
+    currencies = list(dict.fromkeys([
+        *_currency_tokens(totals.get("currencies")),
+        *_currency_tokens(currency.get("currencies")),
+    ]))
+    currency_partitions = list(totals.get("currency_partitions") or [])
+    mixed_currency_warnings = (
+        [
+            f"Mixed unconverted currencies ({', '.join(currencies) or 'multiple'}) detected; "
+            "cross-currency headline sum suppressed and partitioned strictly by currency."
+        ]
+        if mixed_unconverted
+        else []
+    )
     registry = {
         "version": 1,
+        "mixed_currency": mixed_currency,
+        "fx_converted": fx_converted,
+        "currencies": currencies,
+        "currency_partitions": currency_partitions,
+        "mixed_currency_warnings": mixed_currency_warnings,
         "canonical_revenue": {
             "label": resolved_label,
             "value": canonical_value,
             "source_column": totals.get("metric_column") or metric,
             "aggregation": aggregation,
-            "currency_code": currency.get("code"),
-            "currency_symbol": currency.get("symbol"),
+            "currency_code": None if mixed_unconverted else currency.get("code"),
+            "currency_symbol": None if mixed_unconverted else currency.get("symbol"),
+            "mixed_currency_partitioned": mixed_unconverted,
         },
-        "country_shares": _country_shares(ctx, canonical_value),
+        "geo_shares": geo_shares,
+        # Backward-compatible schema alias for downstream consumers expecting country_shares
+        "country_shares": geo_shares,
         "periods": _periods(ctx),
         "revenue_bridge": _bridge(ctx),
     }
@@ -1015,6 +1120,35 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
                     registry["custom_kpis"] = list(sp["executed_custom_kpis"])
     except (OSError, ValueError, TypeError):
         pass
+    col_norms = {_normalized_name(c) for c in getattr(ctx.frame, "columns", [])}
+    run_dir_path = Path(getattr(ctx, "run_dir", "")) if getattr(ctx, "run_dir", None) else None
+    has_prod_csv = bool(run_dir_path and any(_has_nonempty_artifact(run_dir_path / n) for n in ("product_revenue.csv", "pareto_analysis.csv")))
+    has_cohort_csv = bool(run_dir_path and any(_has_nonempty_artifact(run_dir_path / n) for n in ("cohort_retention.csv", "cohort_rfm_segments.csv")))
+    has_prod_cols = has_prod_csv or any(t in col_norms for t in ("productid", "sku", "stockcode", "itemid", "productname", "description"))
+    has_cohort_cols = has_cohort_csv or bool(getattr(ctx.analysis.fields, "entity", None) and getattr(ctx.analysis.fields, "date", None))
+    registry["metric_applicability"] = {
+        "returns_credit_table": {
+            "status": "APPLIED" if totals.get("returns_netted") is True else "NOT_APPLICABLE",
+            "missing_columns": [] if totals.get("returns_data_present") else ["return_table", "credit_note_table"],
+        },
+        "profit_margin": {
+            "status": "APPLIED" if registry.get("profit_margin") is not None else "NOT_APPLICABLE",
+            "missing_columns": [] if registry.get("profit_margin") is not None else ["cost", "cogs", "profit"],
+        },
+        "product_pareto": {
+            "status": "APPLIED" if has_prod_cols else "NOT_APPLICABLE",
+            "missing_columns": [] if has_prod_cols else ["product_id", "sku", "description"],
+        },
+        "cohort_retention": {
+            "status": "APPLIED" if has_cohort_cols else "NOT_APPLICABLE",
+            "missing_columns": [
+                m for m, ok in (
+                    ("entity_id", bool(getattr(ctx.analysis.fields, "entity", None) or has_cohort_csv)),
+                    ("event_date", bool(getattr(ctx.analysis.fields, "date", None) or has_cohort_csv)),
+                ) if not ok
+            ],
+        },
+    }
     return registry
 
 
@@ -1026,9 +1160,9 @@ def metrics_registry_for(ctx: Any) -> dict[str, Any]:
     return registry
 
 
-def apply_country_shares_to_segments(analysis: Any, registry: dict[str, Any]) -> None:
-    """Use registered country numerators and denominator in every segment renderer."""
-    country = registry.get("country_shares") or {}
+def apply_geo_shares_to_segments(analysis: Any, registry: dict[str, Any]) -> None:
+    """Use registered geographic segment numerators and denominator in every segment renderer."""
+    country = registry.get("geo_shares") or registry.get("country_shares") or {}
     dimension = country.get("dimension")
     values = country.get("values") or []
     if not dimension or not values:
@@ -1066,6 +1200,10 @@ def apply_country_shares_to_segments(analysis: Any, registry: dict[str, Any]) ->
         segment["n_segments"] = len(full)
 
 
+_country_shares = _geo_shares
+apply_country_shares_to_segments = apply_geo_shares_to_segments
+
+
 def sync_analysis_from_metrics_registry(analysis: Any, registry: dict[str, Any]) -> None:
     """Sync observation window and canonical totals on ``analysis`` from ``metrics_registry``."""
     from .engine import build_insights
@@ -1095,7 +1233,37 @@ def sync_analysis_from_metrics_registry(analysis: Any, registry: dict[str, Any])
         if canonical_rows.get("value") is not None:
             totals["records"] = int(canonical_rows["value"])
         canonical_rev = registry.get("canonical_revenue") or {}
-        if canonical_rev.get("value") is not None and totals.get("metric_total") is not None:
+        if registry.get("mixed_currency") and not registry.get("fx_converted"):
+            totals["metric_total"] = None
+            scalar_keys = {"metric_total", "total_gmv", "avg_order_value", "avg_per_record", "median", "p90", "top_category_gmv", "bottom_category_gmv", "quarterly_baseline"}
+            if isinstance(getattr(analysis, "kpis", None), list):
+                analysis.kpis[:] = [k for k in analysis.kpis if isinstance(k, dict) and k.get("key") not in scalar_keys]
+                for part in registry.get("currency_partitions") or []:
+                    if not isinstance(part, dict) or part.get("eligible_total") is None:
+                        continue
+                    code = str(part.get("currency_code") or "UNSPECIFIED")
+                    val = float(part["eligible_total"])
+                    analysis.kpis.insert(0, {
+                        "key": f"partition_total_{code.lower()}",
+                        "name": f"Total Revenue ({code})",
+                        "value": val,
+                        "display": f"{code} {val:,.2f}",
+                        "unit": f"currency:{code}",
+                        "definition": f"Verified eligible total partitioned strictly for currency {code} (not combined across currencies).",
+                        "formula": f"SUM({canonical_rev.get('source_column') or 'amount'}) FILTER (WHERE currency = '{code}')",
+                        "source_columns": str(canonical_rev.get("source_column") or ""),
+                        "grain": f"currency={code}",
+                    })
+            if isinstance(ts, dict):
+                ts["latest_value"] = None
+                ts["mom"] = None
+                ts["yoy"] = None
+                ts["t12m"] = None
+                ts["t12m_growth"] = None
+            if isinstance(getattr(analysis, "segments", None), list) and str((canonical_rev or {}).get("aggregation") or "sum").casefold() == "sum":
+                analysis.segments[:] = []
+            analysis.mixed_currency = True
+        elif canonical_rev.get("value") is not None and totals.get("metric_total") is not None:
             totals["metric_total"] = float(canonical_rev["value"])
     repeat_reg = registry.get("repeat_customer_rate") or {}
     if isinstance(repeat_reg, dict) and repeat_reg.get("ratio") is not None:

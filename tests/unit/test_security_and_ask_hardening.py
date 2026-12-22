@@ -268,3 +268,118 @@ def test_at_risk_customer_question_uses_customer_semantics_and_single_period_wor
     )
     assert "across 1 periods" not in answer
     assert "Only one period is available" in answer
+
+
+@pytest.mark.parametrize(
+    "malicious_sql",
+    [
+        "SELECT * FROM t1 a CROSS JOIN t2 b CROSS JOIN t3 c",
+        "SELECT * FROM t1 a, t2 b",
+        "SELECT * FROM t1 NATURAL JOIN t2",
+        "SELECT * FROM t1 a JOIN t2 b ON 1 = 1",
+        "SELECT * FROM t1 a JOIN t2 b ON TRUE",
+        "SELECT * FROM t1 a JOIN t2 b ON a.id = b.id JOIN t3 c ON b.id = c.id JOIN t4 d ON c.id = d.id JOIN t5 e ON d.id = e.id JOIN t6 f ON e.id = f.id",
+        "DESCRIBE t1",
+        "SHOW TABLES",
+        "PRAGMA database_list",
+        "EXPLAIN SELECT 1 FROM t1",
+        "SELECT 1 FROM t1; DROP TABLE t1",
+        "COPY t1 TO 'out.csv'",
+        "DROP TABLE t1",
+        "ATTACH 'evil.db' AS e",
+        "SELECT * FROM read_text('.env')",
+        "SELECT * FROM glob('**/*')",
+        "SELECT * FROM duckdb_secrets()",
+        "SELECT * FROM duckdb_settings()",
+    ],
+)
+def test_phase3_sql_validator_blocks_dos_and_dangerous_statements(malicious_sql: str):
+    allowed = {"t1", "t2", "t3", "t4", "t5", "t6"}
+    with pytest.raises(ValueError):
+        api.validate_read_only_analytical_sql(malicious_sql, allowed_tables=allowed)
+
+
+def test_phase3_ask_ai_chat_security_greeting_limits_and_xss(tmp_path, monkeypatch):
+    import pandas as pd
+    from fastapi.testclient import TestClient
+
+    out_root = tmp_path / "outputs"
+    monkeypatch.setenv("DATAPILOT_OUTPUT_ROOT", str(out_root))
+    monkeypatch.setenv("DATAPILOT_JOB_STATE_ROOT", str(tmp_path / "job_state"))
+    monkeypatch.setenv("DATAPILOT_UPLOAD_ROOT", str(tmp_path / "uploads"))
+    monkeypatch.setenv("DATAPILOT_STAGED_UPLOAD_ROOT", str(tmp_path / "staged"))
+
+    run_id = "run_20261222_000001_abcdef012345"
+    run_dir = out_root / run_id
+    run_dir.mkdir(parents=True)
+    pd.DataFrame({
+        "order_id": ["o1", "o2", "o3"],
+        "region": ["North", "South", "North"],
+        "revenue": [125.50, 250.00, 124.50],
+        "notes": ["ok", "<img src=x onerror=alert('HACKED')>", "ok"],
+    }).to_parquet(run_dir / "master_analytics.parquet", index=False)
+
+    registry = {
+        "canonical_revenue": {"label": "Total Revenue", "value": 500.0, "currency_symbol": "$", "currency_code": "USD", "unit": "USD"},
+        "canonical_orders": 3,
+        "canonical_customers": 3,
+        "observation_start": "2025-01-01",
+        "observation_end": "2025-01-03",
+    }
+    (run_dir / "metrics_registry.json").write_text(__import__("json").dumps(registry), encoding="utf-8")
+    (run_dir / "analysis_summary.json").write_text(
+        __import__("json").dumps({
+            "run_id": run_id,
+            "rows_analysed": 3,
+            "source_rows": 3,
+            "metrics_registry": registry,
+            "fields": {"metric": "revenue", "aggregation": "sum", "dimensions": ["region"], "date": None},
+            "kpis": [{"key": "metric_total", "name": "Total Revenue", "value": 500.0}],
+        }),
+        encoding="utf-8",
+    )
+
+    client = TestClient(api.app)
+
+    # 1. Greeting "hi" must return HTTP 200 with grounded overview + KPI summary (not abstention)
+    r_hi = client.post("/api/chat", json={"run_id": run_id, "question": "hi"})
+    assert r_hi.status_code == 200
+    body_hi = r_hi.json()
+    assert "500" in body_hi["answer"]
+    assert "3" in body_hi["answer"]
+    assert body_hi.get("intent") == "GREETING_OR_HELP"
+    assert len(body_hi.get("suggested_questions") or []) >= 2
+    assert "cannot answer" not in body_hi["answer"].lower()
+
+    # 2. Foreign / non-existent run_id must be cleanly rejected
+    r_foreign = client.post("/api/chat", json={"run_id": "run_foreign_nonexistent_999", "question": "What is total revenue?"})
+    assert r_foreign.status_code in (400, 404, 422)
+
+    # 3. 25,000-char prompt must trigger HTTP 422 validation error cleanly
+    r_long = client.post("/api/chat", json={"run_id": run_id, "question": "A" * 25000})
+    assert r_long.status_code == 422
+
+    # 4. SQL injection / probing via /api/chat even if LLM attempts dangerous SQL is blocked
+    async def _evil_sql_llm(payload_sql: str):
+        return {"sql": payload_sql, "provider": "mocked", "model": "mocked"}
+
+    for dangerous_sql in (
+        "SELECT * FROM active_dataset a CROSS JOIN active_dataset b CROSS JOIN active_dataset c",
+        "DESCRIBE active_dataset",
+        "SELECT * FROM duckdb_secrets()",
+        "SELECT * FROM read_text('.env')",
+    ):
+        monkeypatch.setattr(api, "generate_readonly_sql", lambda *_a, _s=dangerous_sql, **_kw: _evil_sql_llm(_s))
+        r_probe = client.post("/api/chat", json={"run_id": run_id, "question": "Run an ad-hoc custom diagnostic lookup"})
+        assert r_probe.status_code == 200
+        ans_low = r_probe.json()["answer"].lower()
+        assert "groq_api_key" not in ans_low and "duckdb_secrets" not in ans_low
+
+    # 5. Frontend XSS protection check: ReactMarkdown used without rehype-raw or dangerouslySetInnerHTML
+    from pathlib import Path as _Path
+    app_tsx = _Path("frontend/src/App.tsx").read_text(encoding="utf-8")
+    assert "ReactMarkdown" in app_tsx
+    assert "safeMarkdownUrl" in app_tsx
+    assert "rehype-raw" not in app_tsx
+    assert "dangerouslySetInnerHTML" not in app_tsx
+

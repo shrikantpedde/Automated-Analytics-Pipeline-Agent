@@ -105,29 +105,64 @@ def classify_geo_column(column_name: str, samples: list[Any] | None = None) -> d
     return None
 
 
-def _detect_mixed_currencies(con: Any, table: str, columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Detect whether any monetary/text-numeric column mixes multiple currency glyphs/ISO codes."""
+def _detect_mixed_currencies(con: Any, table: str, columns: list[dict[str, Any]], *, raw_currency_warnings: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Detect whether any monetary/text-numeric column or currency column mixes multiple currencies."""
     findings: list[dict[str, Any]] = []
-    symbol_re = r"(R\$|BRL|INR|USD|EUR|GBP|JPY|\$|€|£|₹|¥)"
+    seen_cols: set[str] = set()
+    for warn in (raw_currency_warnings or []):
+        if isinstance(warn, dict) and warn.get("column") and (warn.get("detected_markers") or []):
+            findings.append(dict(warn))
+            seen_cols.add(str(warn["column"]).casefold())
+    symbol_re = r"(R\$|BRL|INR|USD|EUR|GBP|JPY|CAD|AUD|CHF|CNY|MXN|\$|€|£|₹|¥)"
+    currency_col_names = {"currency", "currencycode", "transactioncurrency", "ccy", "curr", "currencyiso", "isocurrency"}
     for col in columns:
         name = str(col.get("name") or "")
         dtype = str(col.get("type") or "").upper()
-        if not name or name.startswith("_"):
+        if not name or name.startswith("_") or name.casefold() in seen_cols:
             continue
         if "CHAR" not in dtype and "STRING" not in dtype and "TEXT" not in dtype:
+            continue
+        norm_name = re.sub(r"[^a-z0-9]", "", name.casefold())
+        if norm_name in currency_col_names:
+            try:
+                rows = con.execute(
+                    f"SELECT UPPER(TRIM(CAST({_qi(name)} AS VARCHAR))) AS code, COUNT(*) AS cnt "
+                    f"FROM {_qi(table)} WHERE {_qi(name)} IS NOT NULL AND TRIM(CAST({_qi(name)} AS VARCHAR)) <> '' "
+                    f"GROUP BY 1 ORDER BY 2 DESC LIMIT 20"
+                ).fetchall()
+                codes = [str(r[0]).upper() for r in rows if r and r[0]]
+                if len(codes) > 1:
+                    findings.append({"column": name, "detected_markers": codes, "currency_counts": {str(r[0]).upper(): int(r[1]) for r in rows}})
+                    seen_cols.add(name.casefold())
+            except Exception:
+                continue
             continue
         if not re.search(r"(?:price|revenue|sales|amount|cost|fee|salary|value|mrr|arr|loan|principal|balance|freight)", name, re.I):
             continue
         try:
             rows = con.execute(
-                f"SELECT DISTINCT REGEXP_EXTRACT(CAST({_qi(name)} AS VARCHAR), '{symbol_re}', 1) AS sym, COUNT(*) AS cnt "
+                f"SELECT DISTINCT UPPER(REGEXP_EXTRACT(CAST({_qi(name)} AS VARCHAR), '{symbol_re}', 1)) AS sym, COUNT(*) AS cnt "
                 f"FROM {_qi(table)} WHERE {_qi(name)} IS NOT NULL GROUP BY 1 HAVING sym <> '' ORDER BY 2 DESC LIMIT 10"
             ).fetchall()
             syms = [str(r[0]).upper() for r in rows if r and r[0]]
             if len(syms) > 1:
                 findings.append({"column": name, "detected_markers": syms})
+                seen_cols.add(name.casefold())
         except Exception:
             continue
+    # Fallback check for internal preserved per-row currency tag if symbol stripping occurred earlier
+    try:
+        tbl_cols = {str(r[0]) for r in con.execute(f"DESCRIBE {_qi(table)}").fetchall()}
+        if "__agent_row_currency" in tbl_cols and not findings:
+            rows = con.execute(
+                f"SELECT UPPER(TRIM(CAST({_qi('__agent_row_currency')} AS VARCHAR))) AS c, COUNT(*) AS cnt "
+                f"FROM {_qi(table)} WHERE {_qi('__agent_row_currency')} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 20"
+            ).fetchall()
+            codes = [str(r[0]).upper() for r in rows if r and r[0]]
+            if len(codes) > 1:
+                findings.append({"column": "__agent_row_currency", "detected_markers": codes, "currency_counts": {str(r[0]).upper(): int(r[1]) for r in rows}})
+    except Exception:
+        pass
     return findings
 
 
@@ -140,6 +175,7 @@ def _deterministic_heuristic_plan(
     model_schema: dict[str, Any],
     currency: dict[str, Any] | None = None,
     pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
+    raw_currency_warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a reliable domain-agnostic semantic plan deterministically when offline or as seed."""
     pii_raw, pii_lower = _pii_column_sets(profiles, pii_columns)
@@ -220,10 +256,46 @@ def _deterministic_heuristic_plan(
         (col_lower_map[k] for k in ("gmv", "net_revenue", "revenue", "mrr", "arr", "total_amount", "loan_amount", "sales", "amount", "payment_value", "price") if k in col_lower_map),
         metric_candidates[0] if metric_candidates else None,
     )
-    mixed_currencies = _detect_mixed_currencies(con, analysis_table, cols_desc)
+    mixed_currencies = _detect_mixed_currencies(con, analysis_table, cols_desc, raw_currency_warnings=raw_currency_warnings)
+    mixed_currency_detected = bool(mixed_currencies)
 
     custom_kpis: list[dict[str, Any]] = []
-    if primary_metric:
+    if primary_metric and mixed_currency_detected:
+        pm_q = _qi(primary_metric)
+        curr_col = next(
+            (c["name"] for c in cols_desc if re.sub(r"[^a-z0-9]", "", c["name"].casefold()) in {"currency", "currencycode", "transactioncurrency", "ccy", "curr"}),
+            None,
+        )
+        if not curr_col:
+            try:
+                all_cols = {str(r[0]) for r in con.execute(f"DESCRIBE {_qi(analysis_table)}").fetchall()}
+                if "__agent_row_currency" in all_cols:
+                    curr_col = "__agent_row_currency"
+            except Exception:
+                curr_col = None
+        if curr_col:
+            try:
+                part_codes = [
+                    str(r[0]) for r in con.execute(
+                        f"SELECT DISTINCT UPPER(TRIM(CAST({_qi(curr_col)} AS VARCHAR))) AS c FROM {_qi(analysis_table)} "
+                        f"WHERE {_qi(curr_col)} IS NOT NULL AND TRIM(CAST({_qi(curr_col)} AS VARCHAR)) <> '' ORDER BY 1 LIMIT 20"
+                    ).fetchall()
+                    if r and r[0]
+                ]
+                for ccode in part_codes:
+                    custom_kpis.append({
+                        "key": f"total_{primary_metric}_{ccode.lower()}",
+                        "name": f"Total {primary_metric.replace('_', ' ').title()} ({ccode})",
+                        "sql": (
+                            f"SELECT SUM(TRY_CAST({pm_q} AS DOUBLE)) AS value FROM eligible_analytics_dataset "
+                            f"WHERE UPPER(TRIM(CAST({_qi(curr_col)} AS VARCHAR))) = '{ccode.replace(chr(39), chr(39)*2)}'"
+                        ),
+                        "unit": f"currency:{ccode}",
+                        "grain": f"{entity_col or 'record'} ({ccode})",
+                    })
+            except Exception:
+                pass
+    elif primary_metric:
         pm_q = _qi(primary_metric)
         custom_kpis.append({
             "key": "total_primary_metric",
@@ -259,28 +331,54 @@ def _deterministic_heuristic_plan(
         })
 
     deep_dives: list[dict[str, Any]] = []
+    curr_group_col = None
+    if mixed_currency_detected:
+        curr_group_col = next(
+            (c["name"] for c in cols_desc if re.sub(r"[^a-z0-9]", "", c["name"].casefold()) in {"currency", "currencycode", "transactioncurrency", "ccy", "curr"}),
+            None,
+        )
+        if not curr_group_col:
+            try:
+                if "__agent_row_currency" in {str(r[0]) for r in con.execute(f"DESCRIBE {_qi(analysis_table)}").fetchall()}:
+                    curr_group_col = "__agent_row_currency"
+            except Exception:
+                curr_group_col = None
     for dim in dim_candidates[:3]:
-        if primary_metric:
+        if primary_metric and not (mixed_currency_detected and not curr_group_col):
+            group_cols_sql = (
+                f"COALESCE(CAST({_qi(dim)} AS VARCHAR), '(missing)') AS segment, "
+                f"UPPER(TRIM(CAST({_qi(curr_group_col)} AS VARCHAR))) AS currency"
+                if curr_group_col
+                else f"COALESCE(CAST({_qi(dim)} AS VARCHAR), '(missing)') AS segment"
+            )
+            group_by_sql = "GROUP BY 1, 2" if curr_group_col else "GROUP BY 1"
             deep_dives.append({
-                "title": f"{primary_metric.replace('_', ' ').title()} by {dim.replace('_', ' ').title()}",
+                "title": f"{primary_metric.replace('_', ' ').title()} by {dim.replace('_', ' ').title()}" + (" and Currency" if curr_group_col else ""),
                 "category": "segment_mix",
                 "sql": (
-                    f"SELECT COALESCE(CAST({_qi(dim)} AS VARCHAR), '(missing)') AS segment, "
+                    f"SELECT {group_cols_sql}, "
                     f"COUNT(*) AS records, "
                     f"SUM(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS total_value, "
                     f"AVG(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS avg_value "
-                    f"FROM eligible_analytics_dataset GROUP BY 1 ORDER BY total_value DESC NULLS LAST LIMIT 15"
+                    f"FROM eligible_analytics_dataset {group_by_sql} ORDER BY total_value DESC NULLS LAST LIMIT 15"
                 ),
             })
-    if date_col and primary_metric:
+    if date_col and primary_metric and not (mixed_currency_detected and not curr_group_col):
+        month_group_sql = (
+            f"strftime(TRY_CAST({_qi(date_col)} AS TIMESTAMP), '%Y-%m') AS month, "
+            f"UPPER(TRIM(CAST({_qi(curr_group_col)} AS VARCHAR))) AS currency"
+            if curr_group_col
+            else f"strftime(TRY_CAST({_qi(date_col)} AS TIMESTAMP), '%Y-%m') AS month"
+        )
+        month_by_sql = "GROUP BY 1, 2 ORDER BY 1, 2" if curr_group_col else "GROUP BY 1 ORDER BY 1"
         deep_dives.append({
-            "title": f"Monthly Trajectory ({primary_metric.replace('_', ' ').title()})",
+            "title": f"Monthly Trajectory ({primary_metric.replace('_', ' ').title()})" + (" by Currency" if curr_group_col else ""),
             "category": "time_series",
             "sql": (
-                f"SELECT strftime(TRY_CAST({_qi(date_col)} AS TIMESTAMP), '%Y-%m') AS month, "
+                f"SELECT {month_group_sql}, "
                 f"COUNT(*) AS records, SUM(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS total_value "
                 f"FROM eligible_analytics_dataset WHERE TRY_CAST({_qi(date_col)} AS TIMESTAMP) IS NOT NULL "
-                f"GROUP BY 1 ORDER BY 1"
+                f"{month_by_sql}"
             ),
         })
 
@@ -289,7 +387,9 @@ def _deterministic_heuristic_plan(
         "domain_context": domain_context,
         "primary_entity_grain": entity_col or "record",
         "fact_table": fact_name,
-        "currency_or_unit": currency or {"code": None, "symbol": None},
+        "currency_or_unit": {"code": "MIXED", "symbol": "", "mixed": True} if mixed_currency_detected else (currency or {"code": None, "symbol": None}),
+        "mixed_currency": mixed_currency_detected,
+        "fx_converted": False,
         "mixed_currency_warnings": mixed_currencies,
         "lifecycle_exclusions": {
             "status_column": status_col,
@@ -549,12 +649,13 @@ def generate_and_execute_semantic_plan(
     on_llm_pending: Any = None,
     llm_future: tuple[Any, Any] | None = None,
     pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
+    raw_currency_warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Generate structured semantic_plan.json once per run and execute SQL deterministically in DuckDB."""
     pii_raw, _pii_lower = _pii_column_sets(profiles, pii_columns)
     seed_plan = _deterministic_heuristic_plan(
         con, analysis_table, fact_name, profiles, semantic_profiles, model_schema,
-        currency=currency, pii_columns=pii_raw,
+        currency=currency, pii_columns=pii_raw, raw_currency_warnings=raw_currency_warnings,
     )
     plan = dict(seed_plan)
     if use_ai:

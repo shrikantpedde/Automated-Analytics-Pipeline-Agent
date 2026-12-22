@@ -708,8 +708,19 @@ def reconcile_monetary_ledgers(
         return result
 
     audit_rows: list[dict[str, Any]] = []
+    orders_tbl_info: tuple[str, str, str] | None = None
+    for lname, phys in clean_tables.items():
+        cols = _table_columns(con, phys)
+        col_names = {c["name"].casefold(): c["name"] for c in cols}
+        status_col = next((col_names[k] for k in ("order_status", "orderstatus", "status") if k in col_names), None)
+        id_cand = next((col_names[k] for k in ("order_id", "invoice_id", "loan_id", "transaction_id", "account_id") if k in col_names), None)
+        if status_col and id_cand and "order" in lname.casefold():
+            orders_tbl_info = (phys, id_cand, status_col)
+            break
+
     # Pair tables sharing the same logical key
     names = sorted(table_money.keys())
+    tol = 0.01
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
             left_n, right_n = names[i], names[j]
@@ -718,55 +729,78 @@ def reconcile_monetary_ledgers(
                 continue
             left_expr = " + ".join(f"COALESCE(TRY_CAST({_qi(c)} AS DOUBLE), 0.0)" for c in left["cols"])
             right_expr = " + ".join(f"COALESCE(TRY_CAST({_qi(c)} AS DOUBLE), 0.0)" for c in right["cols"])
-            try:
-                stats = con.execute(
-                    f"""
-                    WITH l AS (
-                        SELECT CAST({_qi(left['key'])} AS VARCHAR) AS k, SUM({left_expr}) AS lv
-                        FROM {_qi(left['phys'])} WHERE {_qi(left['key'])} IS NOT NULL GROUP BY 1
-                    ),
-                    r AS (
-                        SELECT CAST({_qi(right['key'])} AS VARCHAR) AS k, SUM({right_expr}) AS rv
-                        FROM {_qi(right['phys'])} WHERE {_qi(right['key'])} IS NOT NULL GROUP BY 1
-                    )
-                    SELECT
-                        COUNT(*)::BIGINT AS total_keys,
-                        COUNT(*) FILTER (WHERE l.k IS NOT NULL AND r.k IS NOT NULL AND ABS(l.lv - r.rv) <= 0.05)::BIGINT AS exact_match_keys,
-                        COUNT(*) FILTER (WHERE l.k IS NOT NULL AND r.k IS NOT NULL AND ABS(l.lv - r.rv) > 0.05)::BIGINT AS variance_keys,
-                        COUNT(*) FILTER (WHERE l.k IS NOT NULL AND r.k IS NULL)::BIGINT AS left_only_orphans,
-                        COUNT(*) FILTER (WHERE l.k IS NULL AND r.k IS NOT NULL)::BIGINT AS right_only_orphans,
-                        SUM(COALESCE(l.lv, 0.0)) AS total_left,
-                        SUM(COALESCE(r.rv, 0.0)) AS total_right,
-                        SUM(COALESCE(l.lv, 0.0) - COALESCE(r.rv, 0.0)) AS net_variance,
-                        SUM(ABS(COALESCE(l.lv, 0.0) - COALESCE(r.rv, 0.0))) AS abs_variance
-                    FROM l FULL OUTER JOIN r USING (k)
-                    """
-                ).fetchone()
-                entry = {
-                    "left_table": f"{left_n} ({' + '.join(left['cols'])})",
-                    "right_table": f"{right_n} ({' + '.join(right['cols'])})",
-                    "join_key": left["key"],
-                    "total_keys": int(stats[0] or 0),
-                    "exact_match_keys": int(stats[1] or 0),
-                    "variance_keys": int(stats[2] or 0),
-                    "left_only_orphans": int(stats[3] or 0),
-                    "right_only_orphans": int(stats[4] or 0),
-                    "total_left": round(float(stats[5] or 0.0), 2),
-                    "total_right": round(float(stats[6] or 0.0), 2),
-                    "net_variance": round(float(stats[7] or 0.0), 2),
-                    "abs_variance": round(float(stats[8] or 0.0), 2),
-                }
-                audit_rows.append(entry)
-                result["available"] = True
-                result["comparisons"].append(entry)
-                result["insights"].append(
-                    f"Cross-table ledger reconciliation ({entry['left_table']} vs {entry['right_table']}): "
-                    f"{entry['exact_match_keys']:,} / {entry['total_keys']:,} {entry['join_key']}s match within 0.05; "
-                    f"{entry['variance_keys']:,} show variance (net diff {entry['net_variance']:,.2f}; "
-                    f"orphans left={entry['left_only_orphans']:,}, right={entry['right_only_orphans']:,})."
+            scopes: list[tuple[str, str, str]] = [("all_source_orders", "", "")]
+            if orders_tbl_info and left["key"].casefold() == orders_tbl_info[1].casefold():
+                o_phys, o_id, o_stat = orders_tbl_info
+                elig_sub = (
+                    f"SELECT DISTINCT CAST({_qi(o_id)} AS VARCHAR) AS k FROM {_qi(o_phys)} "
+                    f"WHERE COALESCE(LOWER(TRIM(CAST({_qi(o_stat)} AS VARCHAR))), '') NOT IN ('canceled', 'cancelled', 'unavailable')"
                 )
-            except Exception as exc:
-                logger.debug("Ledger reconciliation skipped for %s vs %s: %s", left_n, right_n, exc)
+                scopes.append(("eligible_orders", f"WHERE CAST({_qi(left['key'])} AS VARCHAR) IN ({elig_sub})", f"WHERE CAST({_qi(right['key'])} AS VARCHAR) IN ({elig_sub})"))
+            for scope_name, left_where, right_where in scopes:
+                try:
+                    stats = con.execute(
+                        f"""
+                        WITH l AS (
+                            SELECT CAST({_qi(left['key'])} AS VARCHAR) AS k, ROUND(SUM({left_expr}), 2) AS lv
+                            FROM {_qi(left['phys'])} WHERE {_qi(left['key'])} IS NOT NULL
+                            {('AND ' + left_where[6:]) if left_where else ''} GROUP BY 1
+                        ),
+                        r AS (
+                            SELECT CAST({_qi(right['key'])} AS VARCHAR) AS k, ROUND(SUM({right_expr}), 2) AS rv
+                            FROM {_qi(right['phys'])} WHERE {_qi(right['key'])} IS NOT NULL
+                            {('AND ' + right_where[6:]) if right_where else ''} GROUP BY 1
+                        )
+                        SELECT
+                            COUNT(*)::BIGINT AS total_keys,
+                            COUNT(*) FILTER (WHERE l.k IS NOT NULL AND r.k IS NOT NULL AND ROUND(ABS(l.lv - r.rv), 2) <= {tol})::BIGINT AS exact_match_keys,
+                            COUNT(*) FILTER (WHERE l.k IS NOT NULL AND r.k IS NOT NULL AND ROUND(ABS(l.lv - r.rv), 2) > {tol})::BIGINT AS variance_keys,
+                            COUNT(*) FILTER (WHERE l.k IS NOT NULL AND r.k IS NULL)::BIGINT AS left_only_orphans,
+                            COUNT(*) FILTER (WHERE l.k IS NULL AND r.k IS NOT NULL)::BIGINT AS right_only_orphans,
+                            SUM(COALESCE(l.lv, 0.0)) AS total_left,
+                            SUM(COALESCE(r.rv, 0.0)) AS total_right,
+                            SUM(COALESCE(l.lv, 0.0) - COALESCE(r.rv, 0.0)) AS net_variance,
+                            SUM(ABS(COALESCE(l.lv, 0.0) - COALESCE(r.rv, 0.0))) AS abs_variance
+                        FROM l FULL OUTER JOIN r USING (k)
+                        """
+                    ).fetchone()
+                    orphan_no_order = 0
+                    if orders_tbl_info and left["key"].casefold() == orders_tbl_info[1].casefold():
+                        o_phys, o_id, _ = orders_tbl_info
+                        orphan_no_order = int(con.execute(
+                            f"SELECT COUNT(DISTINCT CAST(r.{_qi(right['key'])} AS VARCHAR)) FROM {_qi(right['phys'])} r "
+                            f"WHERE r.{_qi(right['key'])} IS NOT NULL AND NOT EXISTS ("
+                            f"SELECT 1 FROM {_qi(o_phys)} o WHERE CAST(o.{_qi(o_id)} AS VARCHAR) = CAST(r.{_qi(right['key'])} AS VARCHAR))"
+                        ).fetchone()[0] or 0)
+                    entry = {
+                        "population_scope": scope_name,
+                        "tolerance": tol,
+                        "left_table": f"{left_n} ({' + '.join(left['cols'])})",
+                        "right_table": f"{right_n} ({' + '.join(right['cols'])})",
+                        "join_key": left["key"],
+                        "total_keys": int(stats[0] or 0),
+                        "exact_match_keys": int(stats[1] or 0),
+                        "variance_keys": int(stats[2] or 0),
+                        "left_only_orphans": int(stats[3] or 0),
+                        "right_only_orphans": int(stats[4] or 0),
+                        "payment_orphans_no_order": orphan_no_order,
+                        "total_left": round(float(stats[5] or 0.0), 2),
+                        "total_right": round(float(stats[6] or 0.0), 2),
+                        "net_variance": round(float(stats[7] or 0.0), 2),
+                        "abs_variance": round(float(stats[8] or 0.0), 2),
+                    }
+                    audit_rows.append(entry)
+                    result["available"] = True
+                    result["comparisons"].append(entry)
+                    result["insights"].append(
+                        f"Cross-table ledger reconciliation [{scope_name}] ({entry['left_table']} vs {entry['right_table']}): "
+                        f"{entry['exact_match_keys']:,} / {entry['total_keys']:,} {entry['join_key']}s match within {tol:.2f}; "
+                        f"{entry['variance_keys']:,} show variance (net diff {entry['net_variance']:,.2f}; "
+                        f"left_only_zero_payment={entry['left_only_orphans']:,}, right_only_no_left={entry['right_only_orphans']:,}, "
+                        f"missing_from_orders={orphan_no_order:,})."
+                    )
+                except Exception as exc:
+                    logger.debug("Ledger reconciliation skipped for %s vs %s (%s): %s", left_n, right_n, scope_name, exc)
 
     if audit_rows:
         pd.DataFrame(audit_rows).to_csv(run_dir / "monetary_reconciliation_audit.csv", index=False, encoding="utf-8-sig")

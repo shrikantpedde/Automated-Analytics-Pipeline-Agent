@@ -421,7 +421,9 @@ class OlistPlugin:
             "SUM(gmv) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) <> 'delivered'), "
             "COUNT(*) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) <> 'delivered'), "
             "SUM(payment_value) FILTER (WHERE is_eligible), "
-            "SUM(payment_value) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) = 'delivered') "
+            "SUM(payment_value) FILTER (WHERE is_eligible AND LOWER(COALESCE(order_status, '')) = 'delivered'), "
+            "COUNT(*) FILTER (WHERE sla_breach IS NOT NULL), "
+            "SUM(sla_breach) FILTER (WHERE sla_breach IS NOT NULL) "
             "FROM _olist_order_analytics"
         ).fetchone()
         total_gmv = float(row[2]) if row[2] is not None else None
@@ -431,6 +433,8 @@ class OlistPlugin:
         in_flight_pending_orders = int(row[11] or 0)
         eligible_payment_total = float(row[12]) if row[12] is not None else None
         recognized_delivered_payment_total = float(row[13]) if row[13] is not None else None
+        all_source_sla_delivered = int(row[14] or 0)
+        all_source_late_count = int(row[15] or 0)
         in_flight_rows = con.execute(
             "SELECT LOWER(COALESCE(order_status, 'unknown')) AS status, "
             "COUNT(*)::BIGINT AS orders, COALESCE(SUM(gmv), 0.0) AS gmv "
@@ -471,6 +475,8 @@ class OlistPlugin:
             "delivery_sla_breach_rate": sla_breach_rate,
             "sla_eligible_delivered_orders": int(row[5] or 0),
             "late_delivery_count": int(row[6] or 0),
+            "all_source_sla_delivered_orders": all_source_sla_delivered,
+            "all_source_late_delivery_count": all_source_late_count,
             "on_estimated_date_orders": int(row[7] or 0),
             "sla_comparison_granularity": "calendar_date" if est_midnight_truncated else "timestamp",
         }
@@ -480,6 +486,21 @@ class OlistPlugin:
         warnings = []
         analysis_notes = []
         correlations = []
+
+        def _write_csv_sig(df_out: pd.DataFrame, target_path: Path) -> None:
+            if not df_out.empty and len(df_out) >= 1000:
+                try:
+                    import pyarrow as pa
+                    import pyarrow.csv as pacsv
+
+                    tbl = pa.Table.from_pandas(df_out, preserve_index=False)
+                    with target_path.open("wb") as fh:
+                        fh.write(b"\xef\xbb\xbf")
+                        pacsv.write_csv(tbl, fh)
+                    return
+                except Exception:
+                    pass
+            df_out.to_csv(target_path, index=False, encoding="utf-8-sig")
 
         # Customer counts/cohorts remain available if only monetary verification fails.
         if cid:
@@ -499,7 +520,7 @@ class OlistPlugin:
                 ) SELECT customer_key,dataset_as_of,recency_days,frequency,historical_clv_proxy
                   FROM with_recency ORDER BY historical_clv_proxy DESC""").fetchdf()
                 frames["rfm"] = score_rfm_quantiles(rfm_base)
-                frames["rfm"].to_csv(run_dir / "customer_rfm.csv", index=False, encoding="utf-8-sig")
+                _write_csv_sig(frames["rfm"], run_dir / "customer_rfm.csv")
                 if not frames["rfm"].empty:
                     kpis["historical_clv_proxy_mean"] = float(frames["rfm"].historical_clv_proxy.fillna(0).mean())
             else:
@@ -669,7 +690,7 @@ class OlistPlugin:
         frames["advanced_metrics"] = pd.DataFrame(advanced_rows)
         frames["advanced_metrics"].to_csv(run_dir / "advanced_metrics.csv", index=False, encoding="utf-8-sig")
 
-        frames["sla"] = con.execute("SELECT CASE WHEN delivery_delay_days < -7 THEN 'More than 7 days early' WHEN delivery_delay_days<0 THEN '1-7 days early' WHEN delivery_delay_days=0 THEN 'On estimated date' WHEN delivery_delay_days<=7 THEN '1-7 days late' ELSE 'More than 7 days late' END delivery_bucket,COUNT(*) orders,ROUND(AVG(delivery_delay_days),2) average_delay_days FROM _olist_eligible_analytics WHERE delivery_delay_days IS NOT NULL GROUP BY 1 ORDER BY 1").fetchdf()
+        frames["sla"] = con.execute("SELECT 'eligible_delivered_orders' AS population_scope, CASE WHEN delivery_delay_days < -7 THEN 'More than 7 days early' WHEN delivery_delay_days<0 THEN '1-7 days early' WHEN delivery_delay_days=0 THEN 'On estimated date' WHEN delivery_delay_days<=7 THEN '1-7 days late' ELSE 'More than 7 days late' END delivery_bucket,COUNT(*) orders,ROUND(AVG(delivery_delay_days),2) average_delay_days FROM _olist_eligible_analytics WHERE delivery_delay_days IS NOT NULL GROUP BY 1, 2 ORDER BY 2").fetchdf()
         frames["sla"].to_csv(run_dir / "delivery_sla_analysis.csv", index=False, encoding="utf-8-sig")
 
         # Category analysis
@@ -801,9 +822,9 @@ class OlistPlugin:
                     })
                     product_revenue["revenue_share_pct"] = product_revenue["total_revenue"] / merchandise_total * 100
                     product_revenue["cumulative_pareto_pct"] = product_revenue["revenue_share_pct"].cumsum()
-                    product_revenue.to_csv(run_dir / "product_revenue.csv", index=False, encoding="utf-8-sig")
+                    _write_csv_sig(product_revenue, run_dir / "product_revenue.csv")
         frames["pareto"] = pd.concat(pareto_parts, ignore_index=True) if pareto_parts else pd.DataFrame()
-        frames["pareto"].to_csv(run_dir / "pareto_analysis.csv", index=False, encoding="utf-8-sig")
+        _write_csv_sig(frames["pareto"], run_dir / "pareto_analysis.csv")
         kpis["top_3_category_revenue_share"] = _category_gmv_share_for(frames["pareto"], "top_3_flag")
         kpis["top_10pct_category_revenue_share"] = _category_gmv_share_for(frames["pareto"], "top_10_percent_flag")
 
@@ -1680,6 +1701,101 @@ class OlistPlugin:
         from src.visualization import save_diagnostic_charts
         return save_diagnostic_charts(analysis_frame, driver_analysis, run_dir)
 
+    owns_final_dataset: bool = True
+
+    def get_kpi_labels(self) -> dict[str, str]:
+        return {
+            "olist_total_orders": "Orders (all statuses)",
+            "olist_eligible_orders": "Eligible orders (excluding canceled/unavailable)",
+            "olist_gross_merchandise_value": "Net Merchandise Revenue",
+            "olist_average_order_value": "Average order value",
+            "olist_average_delivery_days": "Average purchase-to-delivery days",
+            "olist_delivery_sla_breach_rate": "Delivery SLA breach rate",
+            "olist_unique_customers": "Eligible unique customers",
+            "olist_repeat_customer_rate": "Repeat customer rate",
+            "olist_top_20pct_category_gmv_share": "Top 20% category GMV share",
+            "olist_historical_clv_proxy_mean": "Mean historical customer value (CLV proxy)",
+            "olist_review_score_delivery_delay_correlation": "Review score / delivery-delay Pearson correlation",
+            "olist_month_1_cohort_retention": "Month 1 cohort retention",
+            "olist_freight_to_price_ratio": "Freight-to-price ratio",
+            "olist_product_revenue": "Product revenue",
+            "olist_shipping_revenue": "Shipping / Freight Revenue",
+        }
+
+    def get_currency_hint(self) -> dict[str, str]:
+        return {"code": "BRL", "symbol": "R$"}
+
+    def preferred_analysis_table(self, available_tables: set[str]) -> str | None:
+        if "_olist_eligible_analytics" in available_tables:
+            return "_olist_eligible_analytics"
+        if "_olist_order_analytics" in available_tables:
+            return "_olist_order_analytics"
+        return None
+
+    def get_dax_measures(self, con: Any, analysis_table: str) -> list[dict[str, Any]]:
+        mart_ref = "'eligible_analytics_dataset'"
+        mart_columns = {str(r[0]) for r in con.execute(f'DESCRIBE "{analysis_table.replace(chr(34), chr(34) * 2)}"').fetchall()}
+        measures: list[dict[str, Any]] = []
+        if {"order_id", "gmv"}.issubset(mart_columns):
+            measures.append({
+                "name": "Net Merchandise Revenue",
+                "business_logic": "Sums order-level GMV from the eligible order-grain mart; item price excludes freight.",
+                "formula": f"Net Merchandise Revenue = SUM({mart_ref}[gmv])",
+                "steps": [
+                    "SUM aggregates the materialized order-level gmv column.",
+                    "Report filters propagate through the current table context.",
+                ],
+            })
+        if "order_id" in mart_columns:
+            measures.append({
+                "name": "Orders",
+                "business_logic": "Counts distinct orders in the order-grain eligible mart.",
+                "formula": f"Orders = DISTINCTCOUNT({mart_ref}[order_id])",
+                "steps": [
+                    "DISTINCTCOUNT protects the measure if the imported table later contains repeated order IDs.",
+                ],
+            })
+            if {"order_status", "gmv"}.issubset(mart_columns):
+                measures.append({
+                    "name": "Eligible Orders",
+                    "business_logic": "Counts orders excluding canceled and unavailable statuses.",
+                    "formula": f'Eligible Orders = CALCULATE([Orders], {mart_ref}[order_status] <> "canceled" && {mart_ref}[order_status] <> "cancelled" && {mart_ref}[order_status] <> "unavailable")',
+                    "steps": [
+                        "CALCULATE applies the status exclusion filter to the existing report context.",
+                        "The base measure counts distinct order IDs.",
+                    ],
+                })
+            if "gmv" in mart_columns and {"order_status", "order_id"}.issubset(mart_columns):
+                measures.append({
+                    "name": "Average Order Value",
+                    "business_logic": "Divides eligible order merchandise revenue by eligible distinct orders.",
+                    "formula": "Average Order Value = DIVIDE([Net Merchandise Revenue], [Eligible Orders])",
+                    "steps": [
+                        "The numerator is the direct SUM-based revenue measure.",
+                        "DIVIDE returns blank when the eligible-order denominator is zero.",
+                    ],
+                })
+        if "sla_breach" in mart_columns:
+            measures.append({
+                "name": "Delivery SLA Breach Rate",
+                "business_logic": "Average of the order-level 0/1 breach flag; blank when delivery dates are unavailable.",
+                "formula": f"Delivery SLA Breach Rate = AVERAGE({mart_ref}[sla_breach])",
+                "steps": [
+                    "AVERAGE ignores blank SLA flags.",
+                    "The result is the fraction of observed orders delivered after the promised date.",
+                ],
+            })
+        if "delivery_delay_days" in mart_columns:
+            measures.append({
+                "name": "Average Delivery Delay Days",
+                "business_logic": "Averages delivery delay in days; negative means early, positive means late.",
+                "formula": f"Average Delivery Delay Days = AVERAGE({mart_ref}[delivery_delay_days])",
+                "steps": [
+                    "AVERAGE ignores blank delay values where delivery dates are unavailable.",
+                ],
+            })
+        return measures
+
     def get_executive_kpis(self, kpis: dict[str, Any], currency_sym: str = "") -> list[str]:
         """Return executive KPI callout lines for reports (EXEC_KPI format)."""
         def _val(primary: str, legacy: str, default: Any = None) -> Any:
@@ -1770,7 +1886,16 @@ class OlistPlugin:
                     f"vs SUM(payment_value) of {currency_display}{pay_tot:,.2f} (delta {currency_display}{pay_diff:+,.2f} from installment/voucher rounding)."
                 )
         if sla is not None:
-            takeaways.append(f"{sla:.2%} of delivered eligible orders arrived after their estimated calendar date.")
+            late_elig = kpis.get("late_delivery_count")
+            deliv_elig = kpis.get("sla_eligible_delivered_orders")
+            late_all = kpis.get("all_source_late_delivery_count")
+            deliv_all = kpis.get("all_source_sla_delivered_orders")
+            scope_note = (
+                f" ({int(late_elig):,} / {int(deliv_elig):,} eligible delivered orders; {int(late_all):,} / {int(deliv_all):,} across all source orders)"
+                if late_elig is not None and deliv_elig and late_all is not None and deliv_all and int(late_all) != int(late_elig)
+                else ""
+            )
+            takeaways.append(f"{sla:.2%} of delivered eligible orders arrived after their estimated calendar date{scope_note}.")
         if rep is not None:
             takeaways.append(f"Repeat purchase rate is {rep:.2%} using customer_unique_id where available.")
         if top20 is not None:

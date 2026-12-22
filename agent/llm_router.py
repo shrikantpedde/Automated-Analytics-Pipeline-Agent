@@ -1737,7 +1737,7 @@ async def _ollama_sql(
             "instruction": "Output ONLY a single valid DuckDB SELECT or WITH ... SELECT query inside JSON {\"sql\": \"...\"}. Never use DESCRIBE, SHOW, PRAGMA, EXPLAIN, or DDL/DML statements.",
         }
     model = settings.ollama_chat_model.strip() or "qwen2.5:3b"
-    base_url = settings.ollama_chat_base_url.rstrip("/")
+    base_url = _normalize_ollama_base_url(settings.ollama_chat_base_url)
     await _require_ollama_model(base_url, model)
     payload = {
         "model": model,
@@ -1809,13 +1809,23 @@ def _validated_sql_output(payload: dict[str, Any], model: str) -> _SQLGeneration
     return _SQLGenerationOutput(sanitized, model, metadata)
 
 
+def _normalize_ollama_base_url(base_url: str | None) -> str:
+    """Resolve `localhost` directly to IPv4 loopback so Windows does not stall >300ms on ::1."""
+    raw = str(base_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    if not raw:
+        return "http://127.0.0.1:11434"
+    return re.sub(r"^(https?://)localhost(?=[:/]|$)", r"\g<1>127.0.0.1", raw, flags=re.IGNORECASE)
+
+
 async def probe_ollama_health(settings: Settings, *, force: bool = False) -> bool:
     """Probe local Ollama `/api/tags` with a strict 300ms timeout and cache for 60 seconds."""
+    if hasattr(settings, "ollama_chat_base_url") and not str(getattr(settings, "ollama_chat_base_url", "") or "").strip():
+        return False
     if not force:
         cached = PROVIDER_HEALTH_REGISTRY.get_ollama_cached_probe(OLLAMA_PROBE_TTL_SECONDS)
         if cached is not None:
             return cached
-    base_url = str(getattr(settings, "ollama_chat_base_url", "") or "http://localhost:11434").rstrip("/")
+    base_url = _normalize_ollama_base_url(getattr(settings, "ollama_chat_base_url", "") or "http://127.0.0.1:11434")
     model_name = str(getattr(settings, "ollama_chat_model", "") or "").strip() or "qwen2.5:3b"
     probe_timeout = httpx.Timeout(
         connect=OLLAMA_PROBE_TIMEOUT_SECONDS,
@@ -1878,6 +1888,7 @@ async def probe_ollama_health(settings: Settings, *, force: bool = False) -> boo
 
 async def _require_ollama_model(base_url: str, model_name: str) -> None:
     """Skip local Ollama quickly when its server or configured model is unavailable."""
+    resolved_base_url = _normalize_ollama_base_url(base_url)
     probe_timeout = httpx.Timeout(
         connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
         read=OLLAMA_PROBE_TIMEOUT_SECONDS,
@@ -1887,7 +1898,7 @@ async def _require_ollama_model(base_url: str, model_name: str) -> None:
     try:
         async with httpx.AsyncClient(timeout=probe_timeout) as client:
             response = await asyncio.wait_for(
-                client.get(base_url.rstrip("/") + "/api/tags"),
+                client.get(resolved_base_url + "/api/tags"),
                 timeout=OLLAMA_PROBE_TIMEOUT_SECONDS,
             )
         response.raise_for_status()
@@ -2551,7 +2562,7 @@ async def _generate_ollama_sql(
 
 async def _ollama_answer(question: str, context_json: str, settings: Settings) -> tuple[str, str]:
     model_name = settings.ollama_chat_model.strip() or "qwen2.5:3b"
-    base_url = settings.ollama_chat_base_url.rstrip("/")
+    base_url = _normalize_ollama_base_url(settings.ollama_chat_base_url)
     await _require_ollama_model(base_url, model_name)
     timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url, ask_ai=True)
     payload = {

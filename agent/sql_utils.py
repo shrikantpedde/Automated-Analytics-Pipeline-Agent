@@ -25,7 +25,7 @@ def extract_currency_symbol(semantic_profiles: dict[str, Any] | None) -> str:
                     unit = metric.get("unit")
                     if not isinstance(unit, str):
                         continue
-                    if unit.startswith("currency:"):
+                    if isinstance(unit, str) and unit.startswith("currency:") and unit.casefold() != "currency:mixed":
                         currency_code = unit.split(":", 1)[1]
                         return symbols.get(currency_code, currency_code)
                     if unit == "currency":

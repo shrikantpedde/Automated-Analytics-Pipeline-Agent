@@ -22,6 +22,27 @@ MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS * 4 - 64
 MAX_SAMPLE_ROWS = 10
 ASK_AI_DETERMINISTIC_QUERY_TIMEOUT_SECONDS = 6.0
 
+_REAL_DUCKDB_CONNECT = duckdb.connect
+_AST_CON_LOCK = threading.RLock()
+_AST_CON: duckdb.DuckDBPyConnection | None = None
+
+
+def _serialize_sql_ast(sql: str) -> dict[str, Any]:
+    global _AST_CON
+    with _AST_CON_LOCK:
+        if _AST_CON is None:
+            _AST_CON = _REAL_DUCKDB_CONNECT(database=":memory:")
+        try:
+            serialized = _AST_CON.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0]
+        except duckdb.Error:
+            try:
+                _AST_CON.close()
+            except Exception:
+                pass
+            _AST_CON = _REAL_DUCKDB_CONNECT(database=":memory:")
+            serialized = _AST_CON.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0]
+    return json.loads(serialized)
+
 _RUN_DUCKDB_CONNECTIONS_LOCK = threading.Lock()
 _RUN_DUCKDB_CONNECTIONS: dict[int, tuple[str, Any]] = {}
 
@@ -215,6 +236,69 @@ def _sql_relation_keyword_positions(tokens: list[re.Match[str]]) -> set[int]:
     return positions
 
 
+_JOIN_REF_BLOCKED = {"CROSS", "NATURAL", "POSITIONAL"}
+_MAX_ANALYTICAL_JOINS = 4
+
+
+def _ast_condition_has_column_ref(node: Any) -> bool:
+    if isinstance(node, dict):
+        if node.get("type") == "COLUMN_REF" or node.get("class") == "COLUMN_REF":
+            return True
+        return any(_ast_condition_has_column_ref(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_ast_condition_has_column_ref(v) for v in node)
+    return False
+
+
+def _ast_condition_is_tautology(node: Any) -> bool:
+    """Return True if a JOIN ON expression is a constant tautology or lacks column predicates."""
+    if not isinstance(node, dict):
+        return True
+    if not _ast_condition_has_column_ref(node):
+        return True
+    ntype = str(node.get("type") or "").upper()
+    if ntype in {"CONJUNCTION_OR"}:
+        children = node.get("children") or []
+        return any(_ast_condition_is_tautology(child) for child in children)
+    if ntype in {"CONJUNCTION_AND"}:
+        children = node.get("children") or []
+        return all(_ast_condition_is_tautology(child) for child in children)
+    return False
+
+
+def _validate_ast_joins(ast_doc: Any) -> None:
+    """Reject Cartesian/CROSS/NATURAL joins, tautological predicates, and >4 JOINs."""
+    join_count = 0
+
+    def _walk(node: Any) -> None:
+        nonlocal join_count
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        ntype = str(node.get("type") or "").upper()
+        if ntype == "CROSS_PRODUCT":
+            raise ValueError("CROSS JOIN and Cartesian products are not allowed in analytical queries.")
+        if ntype == "JOIN":
+            ref_type = str(node.get("ref_type") or "").upper()
+            if ref_type in _JOIN_REF_BLOCKED:
+                raise ValueError(f"{ref_type} JOIN is not allowed in analytical queries.")
+            join_count += 1
+            if join_count > _MAX_ANALYTICAL_JOINS:
+                raise ValueError(f"Analytical queries may include at most {_MAX_ANALYTICAL_JOINS} JOIN clauses.")
+            condition = node.get("condition")
+            using_cols = node.get("using_columns") or []
+            if not using_cols and _ast_condition_is_tautology(condition):
+                raise ValueError("Each JOIN must specify a valid non-tautological key predicate (e.g. ON a.id = b.id).")
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                _walk(value)
+
+    _walk(ast_doc)
+
+
 def validate_read_only_analytical_sql(
     sql: str,
     table_name: str = "active_dataset",
@@ -334,6 +418,18 @@ def validate_read_only_analytical_sql(
                 active_from_depths.discard(depth)
         elif token.group(0) == "," and depth in active_from_depths:
             raise ValueError("Comma-separated relations are not allowed in analytical queries.")
+
+    # AST check via DuckDB parser guarantees Cartesian/CROSS/tautology joins and nested CTE abuse are blocked.
+    try:
+        ast_doc = _serialize_sql_ast(sql)
+    except duckdb.Error as exc:
+        raise ValueError(f"The analytical query has a parser error: {exc}") from exc
+    if ast_doc.get("error"):
+        raise ValueError(f"The analytical query has a parser error: {ast_doc.get('error_message') or 'invalid SQL'}")
+    stmts = ast_doc.get("statements") or []
+    if len(stmts) != 1 or (stmts[0].get("node") or {}).get("type") not in {"SELECT_NODE", "SET_OPERATION_NODE", "CTE_NODE"}:
+        raise ValueError("Only one read-only SELECT statement is allowed.")
+    _validate_ast_joins(stmts[0])
 
     return sql.strip()
 
@@ -497,6 +593,7 @@ def execute_read_only_analytical_query(
             check_deadline("table snapshot setup")
         connection.execute("SET enable_external_access=false")
         connection.execute(f"SET memory_limit={_ql(duck_cfg['memory_limit'])}")
+        connection.execute("SET threads=2")
         connection.execute("SET lock_configuration=true")
         check_deadline("session setup")
         capped_limit = max(1, min(int(row_limit), 500))

@@ -81,3 +81,19 @@ class DomainPlugin(Protocol):
     def get_chart_insights(self, chart_files: list[str], frames: dict[str, Any]) -> list[dict[str, Any]]:
         """Return chart insight dicts for each generated chart."""
         ...
+
+    def get_kpi_labels(self) -> dict[str, str]:
+        """Return optional display labels keyed by domain KPI identifier."""
+        ...
+
+    def get_currency_hint(self) -> dict[str, str] | None:
+        """Return optional currency hint dict (code, symbol) when known for this domain."""
+        ...
+
+    def preferred_analysis_table(self, available_tables: set[str]) -> str | None:
+        """Return preferred materialized analysis table name if this domain owns final outputs."""
+        ...
+
+    def get_dax_measures(self, con: Any, analysis_table: str) -> list[dict[str, Any]]:
+        """Return optional domain-specific DAX measure definitions."""
+        ...

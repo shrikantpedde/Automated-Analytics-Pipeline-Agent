@@ -370,16 +370,22 @@ def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, 
         for c in q.get("nonfinite_numeric_checks", []):
             add("Type conversion", t, c["column"], "NaN/Infinity -> NULL", "Non-finite numbers cannot be summed or averaged.", int(c.get("count", 0)), raw, raw)
         e, s_, d = int(q.get("empty_rows_removed", 0) or 0), int(q.get("sparse_rows_removed", 0) or 0), int(q.get("duplicate_rows_removed", 0) or 0)
+        conf_k = int(q.get("conflicting_key_rows", 0) or 0)
         add("Remove rows", t, "(row)", "Remove fully blank rows", "Rows with every field empty carry no information.", e, raw, raw - e, "", "Yes" if e else "No")
         add("Remove rows", t, "(row)", "Remove near-empty rows (<=25% of columns filled)",
             "Applied only when such rows are a small minority of a mostly-filled table, so naturally sparse tables are untouched.", s_, raw - e, raw - e - s_, "", "Yes" if s_ else "No")
         after_empty = max(0, raw - e)
         after_sparse = max(0, after_empty - s_)
         after_dedup = max(0, after_sparse - d)
-        add("Remove rows", t, "(row)", "Remove exact duplicates only with explicit-key / cross-sheet evidence",
-            "no line-item sequence key is available, so unkeyed same-source repeats are retained; only repeated explicit row keys or exact row occurrences overlapping across source sheets are removed.",
+        add("Remove rows", t, "(row)", "Remove exact duplicates (only with explicit-key / cross-sheet evidence)",
+            "no line-item sequence key is available, so unkeyed same-source repeats are retained; only identical explicit-key rows or exact cross-sheet overlaps are removed (conflicting keys are quarantined).",
             d, after_sparse, after_dedup, "", "Yes" if d else "No")
-        removed_after_dedup = max(0, after_dedup - clean)
+        after_conflicts = max(0, after_dedup - conf_k)
+        if conf_k:
+            add("Quarantine", t, "(row)", "Quarantine conflicting duplicate primary keys",
+                f"{conf_k:,} rows sharing duplicate explicit primary keys with different non-key values isolated for audit.",
+                conf_k, after_dedup, after_conflicts, "duplicate_key_conflicts.csv", "Yes")
+        removed_after_dedup = max(0, after_conflicts - clean)
         netting = q.get("returns_netting") if isinstance(q.get("returns_netting"), dict) else {}
         full_reversal_rows = int(netting.get("rows_removed", 0) or 0)
         # Counts in nested audit objects are evidence, while the cleaned table
@@ -387,10 +393,10 @@ def cleaning_log(quality: dict[str, Any], applied_relationships: list[dict[str, 
         # row count if a provider/version reports overlapping rule counts.
         full_reversal_rows = min(full_reversal_rows, removed_after_dedup)
         quarantine_rows = max(0, removed_after_dedup - full_reversal_rows)
-        after_quarantine = max(0, after_dedup - quarantine_rows)
+        after_quarantine = max(0, after_conflicts - quarantine_rows)
         add("Eligibility", t, "(row)", "Quarantine and non-product removal",
             "Rows excluded by detected eligibility, adjustment, service-line, or non-product rules.",
-            quarantine_rows, after_dedup, after_quarantine, "quarantined_rows.csv", "Yes" if quarantine_rows else "No")
+            quarantine_rows, after_conflicts, after_quarantine, "quarantined_rows.csv", "Yes" if quarantine_rows else "No")
         add("Returns", t, "(row)", "Remove fully reversed rows",
             "Fully reversed transactions removed after matched return/cancellation reconciliation.",
             full_reversal_rows, after_quarantine, clean, "returns_netting_audit.csv", "Yes" if full_reversal_rows else "No")
@@ -461,6 +467,22 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
             add(_sev_by_pct(d_det / raw, 0.05, 0.01), "Uniqueness", t, "(row)", f"{d_det:,} exact full-row duplicates detected ({d_det / raw:.2%}) on unkeyed table; retained in cleaned copy.", d_det, d_det / raw,
                 "Detected exact duplicate rows across all columns and retained them without guessing a key.", "Unkeyed exact duplicates may represent either repeated valid events or duplicate exports.",
                 "Confirm primary key / event uniqueness semantics with data owner.", "Data engineering", "Open - needs review")
+        conf_k = int(q.get("conflicting_key_rows", 0) or 0)
+        if conf_k:
+            add("High", "Primary key conflict", t, ", ".join(q.get("explicit_key_columns") or ["(key)"]),
+                f"{conf_k:,} row(s) shared duplicate primary keys with conflicting non-key values across {int(q.get('conflicting_key_distinct_keys') or 0):,} key(s).",
+                conf_k, conf_k / raw,
+                "Quarantined conflicting rows to duplicate_key_conflicts.csv instead of dropping them silently.",
+                "Conflicting source keys are excluded from primary metrics until resolved upstream.",
+                "Resolve conflicting duplicate key records in source system and re-run.", "Data engineering", "Quarantined")
+        if q.get("mixed_currency_detected"):
+            cur_list = ", ".join(q.get("detected_currencies") or [])
+            add("High", "Mixed currency", t, str(q.get("currency_column") or "(currency)"),
+                f"Detected multiple unconverted currencies ({cur_list or 'multiple'}); cross-currency scalar aggregation blocked.",
+                raw, 1.0,
+                "Partitioned monetary metrics and reconciliations strictly by currency code.",
+                "Unconverted currency sums are invalid; convert with verified FX rates before combining.",
+                "Supply verified FX rates or keep reporting partitioned by currency.", "Finance / Data owner", "Partitioned (no FX rates)")
         s_ = int(q.get("sparse_rows_removed", 0) or 0)
         if s_:
             add(_sev_by_pct(s_ / raw, 0.05, 0.01), "Completeness", t, "(row)", f"{s_:,} near-empty rows (<=25% of fields filled).", s_, s_ / raw,

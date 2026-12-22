@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from datetime import date, datetime, timezone
@@ -196,16 +197,57 @@ def _bounded_records(
     byte_limit = max(1, int(max_bytes))
     step = max(1, int(np.ceil(len(frame) / row_limit)))
     preview = frame.iloc[::step][columns]
+    out_keys = [key_map[column] for column in columns]
+    # Pre-convert columns once instead of calling pd.isna() per cell in an inner Python loop.
+    col_lists: list[list[Any]] = []
+    for column in columns:
+        s = preview[column]
+        if pd.api.types.is_datetime64_any_dtype(s):
+            stamps = s.dt.tz_localize(timezone.utc) if getattr(s.dt, "tz", None) is None else s.dt.tz_convert(timezone.utc)
+            col_lists.append([None if pd.isna(v) else v.isoformat().replace("+00:00", "Z") for v in stamps])
+        elif pd.api.types.is_bool_dtype(s):
+            col_lists.append([None if pd.isna(v) else bool(v) for v in s.tolist()])
+        elif pd.api.types.is_integer_dtype(s):
+            col_lists.append([None if pd.isna(v) else int(v) for v in s.tolist()])
+        elif pd.api.types.is_float_dtype(s):
+            vals = s.to_numpy(dtype="float64", na_value=float("nan"))
+            col_lists.append([float(v) if math.isfinite(v) else None for v in vals.tolist()])
+        else:
+            col_lists.append([None if pd.isna(v) else (bool(v) if isinstance(v, (np.bool_, bool)) else str(v)) for v in s.tolist()])
+
+    dumps = json.dumps
     records: list[dict[str, Any]] = []
-    used_bytes = 2  # JSON list delimiters.
-    for values in preview.itertuples(index=False, name=None):
-        record = {key_map[column]: _primitive(value) for column, value in zip(columns, values)}
-        row_bytes = len(json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
-        row_bytes += 1 if records else 0  # comma between JSON objects
-        if used_bytes + row_bytes > byte_limit:
-            break
-        records.append(record)
-        used_bytes += row_bytes
+    used_bytes = 2  # JSON array brackets []
+    total_rows = len(col_lists[0]) if col_lists else 0
+    batch_size = 400
+    for start in range(0, total_rows, batch_size):
+        end = min(start + batch_size, total_rows)
+        batch = [
+            dict(zip(out_keys, row_vals))
+            for row_vals in zip(*(col[start:end] for col in col_lists))
+        ]
+        # Serialize batch object elements cleanly without leading/trailing []
+        batch_json = dumps(batch, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        inner_bytes = max(0, len(batch_json) - 2)
+        sep = 1 if records and inner_bytes else 0
+        if used_bytes + sep + inner_bytes <= byte_limit:
+            records.extend(batch)
+            used_bytes += sep + inner_bytes
+            continue
+        # Binary-search exact boundary prefix inside this single batch.
+        lo, hi = 0, len(batch)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            sub_json = dumps(batch[:mid], ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            sub_inner = max(0, len(sub_json) - 2)
+            sub_sep = 1 if records and sub_inner else 0
+            if used_bytes + sub_sep + sub_inner <= byte_limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo > 0:
+            records.extend(batch[:lo])
+        break
     return records
 
 
@@ -229,7 +271,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     from .metrics_registry import metrics_registry_for
     metrics_registry = metrics_registry_for(ctx)
     canonical_revenue = metrics_registry.get("canonical_revenue") or {}
-    country_shares = metrics_registry.get("country_shares") or {}
+    country_shares = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
     registered_periods = (metrics_registry.get("periods") or {}).get("values") or []
     source_columns = presentation_columns(frame, ctx.safe_columns, fields)
     required_columns = [dimension["key"] for dimension in cube_dimensions]
@@ -277,6 +319,8 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         current = _number(metric_values.mean())
     if canonical_revenue.get("value") is not None:
         current = _number(canonical_revenue.get("value"))
+    elif metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted") and agg == "sum":
+        current = None
 
     baseline: float | None = None
     latest_value: float | None = None
@@ -316,6 +360,27 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         "baseline": baseline,
         "variance_pct": None,
     }]
+    if metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"):
+        for part in metrics_registry.get("currency_partitions") or []:
+            if not isinstance(part, dict) or part.get("eligible_total") is None:
+                continue
+            code = str(part.get("currency_code") or "UNSPECIFIED")
+            pkey = f"partition_total_{re.sub(r'[^a-z0-9]+', '_', code.lower()).strip('_') or 'unspecified'}"
+            plabel = f"{metric_label} ({code})"
+            definitions.append({
+                "key": pkey,
+                "label": plabel,
+                "definition": f"Verified eligible total for currency {code} (not summed across unconverted currencies).",
+            })
+            kpis.append({
+                "key": pkey,
+                "label": plabel,
+                "metric_key": metric_key,
+                "aggregation": "sum",
+                "value": _number(part.get("eligible_total")),
+                "baseline": _number(part.get("raw_total")),
+                "variance_pct": None,
+            })
     if latest_period is not None:
         latest_variance = ((latest_value / latest_baseline) - 1) if latest_value is not None and latest_baseline not in (None, 0) else None
         definitions.append({
@@ -392,6 +457,8 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
             continue
         value_index = 1 + len(cube_dimensions)
         non_null_index = value_index + 2
+        if metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted") and agg == "sum":
+            continue
         groups_by_index = [0.0] * len(cube_dimensions[dimension_index].get("values") or [])
         counts_by_index = [0] * len(groups_by_index)
         for row in full_rollup.get("rows") or []:
@@ -478,7 +545,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                         "values": [_number(v) or 0.0 for v in disp_vol.to_list()],
                         "total_value": vol_total,
                     })
-    if date_key and metric_values is not None:
+    if date_key and metric_values is not None and not (metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted") and agg == "sum"):
         if registered_periods:
             charts.append({
                 "key": "metric_trend",
@@ -504,6 +571,17 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
                         "total_value": _number(grouped.sum()) or 0.0,
                     })
 
+    if not charts and metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"):
+        parts = [p for p in (metrics_registry.get("currency_partitions") or []) if isinstance(p, dict) and p.get("currency_code")]
+        if parts:
+            charts.append({
+                "key": "currency_volume_breakdown",
+                "title": "Eligible Records by Currency Partition (Mixed Unconverted Currencies)",
+                "dimension": "currency",
+                "labels": [str(p["currency_code"]) for p in parts],
+                "values": [_number(p.get("eligible_rows") or 0) or 0.0 for p in parts],
+                "total_value": float(sum(int(p.get("eligible_rows") or 0) for p in parts)),
+            })
     caveats = [*ctx.audit_lines(), *ctx.assumptions]
     ts_series = (ctx.analysis.timeseries or {}).get("series") if isinstance(ctx.analysis.timeseries, dict) else None
     if isinstance(ts_series, pd.DataFrame) and not ts_series.empty and "partial" in ts_series.columns and fields.date in frame.columns:
@@ -530,9 +608,10 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         caveats.append(f"The drill-down table shows {len(records):,} bounded preview rows from {int(ctx.source_row_count or len(frame)):,} cleaned rows; "
                        "canonical metrics and dashboard rollups use the full cleaned table.")
     for adjustment in country_shares.get("reconciliation_adjustments") or []:
+        geo_lbl = str(country_shares.get("geo_label") or "geographic segment").casefold()
         caveats.append(
-            f"Country-share attribution: {adjustment.get('label')} = "
-            f"{_number(adjustment.get('value')) or 0.0:.2f}; the source does not support assigning this bridge adjustment to a country."
+            f"{str(country_shares.get('share_label') or 'Segment share')} attribution: {adjustment.get('label')} = "
+            f"{_number(adjustment.get('value')) or 0.0:.2f}; the source does not support assigning this bridge adjustment to a {geo_lbl}."
         )
     caveats = list(dict.fromkeys(" ".join(str(item).split()) for item in caveats if str(item).strip()))
     source_name = ", ".join(Path(name).name for name in ctx.input_files) or "Uploaded dataset"
@@ -558,15 +637,38 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         "filters": as_jsonable({"date_field": date_key, "dimensions": filter_dims}),
         "kpis": as_jsonable(kpis),
         "charts": as_jsonable(charts),
-        "records": as_jsonable(records),
+        "records": records,
         "rollup": full_rollup,
     }
 
+    rollup_obj = payload["rollup"]
+    cube_rows_valid = (
+        isinstance(rollup_obj, dict)
+        and isinstance(rollup_obj.get("rows"), list)
+        and isinstance(rollup_obj.get("undated_rows"), list)
+        and all(
+            isinstance(r, list) and all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in r)
+            for key_name in ("rows", "undated_rows")
+            for r in rollup_obj.get(key_name, [])
+        )
+    )
     validator = globals().get("_COMPILED_PAYLOAD_VALIDATOR")
     if validator is None:
         validator = Draft202012Validator(PAYLOAD_SCHEMA, format_checker=Draft202012Validator.FORMAT_CHECKER)
         globals()["_COMPILED_PAYLOAD_VALIDATOR"] = validator
-    errors = sorted(validator.iter_errors(payload), key=lambda error: list(map(str, error.absolute_path)))
+    payload_to_validate = (
+        {
+            **payload,
+            "rollup": {
+                **rollup_obj,
+                "rows": rollup_obj["rows"][:2],
+                "undated_rows": rollup_obj["undated_rows"][:2],
+            },
+        }
+        if cube_rows_valid
+        else payload
+    )
+    errors = sorted(validator.iter_errors(payload_to_validate), key=lambda error: list(map(str, error.absolute_path)))
     if errors:
         details = "; ".join(f"{'/'.join(map(str, error.absolute_path)) or '<root>'}: {error.message}" for error in errors[:10])
         raise ValueError(f"dashboard_payload.json failed schema validation: {details}")

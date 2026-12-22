@@ -266,22 +266,36 @@ def _sample(series: pd.Series, limit: int) -> pd.Series:
     return values.iloc[chosen.to_numpy()]
 
 
+_NON_NUM_RE = re.compile(r"(?<!\d)[eE]+|[eE]+(?![+-]?\d)|[^0-9eE+.,-]")
+_HAS_DIGIT_RE = re.compile(r"\d")
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{1,2}-\d{1,2}\b")
+_SLASH_DATE_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b")
+_DOT_DATE_RE = re.compile(r"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b")
+_TEXT_MONTH_RE = re.compile(
+    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b",
+    re.I,
+)
+_TIME_COMP_RE = re.compile(r"\d\s*:\s*\d")
+
+
 def _parse_number(value: Any) -> float | None:
-    if value is None or pd.isna(value):
+    if value is None:
         return None
-    if isinstance(value, (bool,)):
+    if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         number = float(value)
         return number if math.isfinite(number) else None
+    if pd.isna(value):
+        return None
     text = str(value).strip().replace("\u00a0", "").replace("\u202f", "")
     if not text:
         return None
     negative = text.startswith("(") and text.endswith(")")
     if negative:
         text = text[1:-1].strip()
-    text = re.sub(r"[^0-9eE+.,-]", "", text)
-    if not text or not re.search(r"\d", text):
+    text = _NON_NUM_RE.sub("", text)
+    if not text or not _HAS_DIGIT_RE.search(text):
         return None
     # For mixed separators, the rightmost separator is treated as decimal mark.
     comma, dot = text.rfind(","), text.rfind(".")
@@ -338,15 +352,15 @@ def _date_parse(sample: pd.Series) -> tuple[float, tuple[str, ...]]:
         return 0.0, ()
     patterns: set[str] = set()
     raw_list = strings.astype(str).tolist()
-    if any(re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", raw) for raw in raw_list):
+    if any(_ISO_DATE_RE.search(raw) for raw in raw_list):
         patterns.add("iso_date")
-    if any(re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", raw) for raw in raw_list):
+    if any(_SLASH_DATE_RE.search(raw) for raw in raw_list):
         patterns.add("slash_date")
-    if any(re.search(r"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b", raw) for raw in raw_list):
+    if any(_DOT_DATE_RE.search(raw) for raw in raw_list):
         patterns.add("dot_date")
-    if any(re.search(r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b", raw, re.I) for raw in raw_list):
+    if any(_TEXT_MONTH_RE.search(raw) for raw in raw_list):
         patterns.add("text_month_date")
-    if any(re.search(r"\d\s*:\s*\d", raw) for raw in raw_list):
+    if any(_TIME_COMP_RE.search(raw) for raw in raw_list):
         patterns.add("time_component")
     if len(patterns - {"time_component"}) > 1:
         patterns.add("mixed_date_formats")
@@ -433,6 +447,8 @@ def _unit(tokens: tuple[str, ...], patterns: tuple[str, ...], sample: pd.Series 
         values = pd.to_numeric(sample, errors="coerce").dropna()
         if not values.empty and (values.between(0, 1).all() or values.between(0, 100).all()):
             return "percent"
+    if token_set & {"ratio", "rate"} and not _is_physical_rate(name, tokens):
+        return "ratio"
     compact = _compact(tokens)
     if set(tokens) & _CURRENCY_TOKENS:
         return "currency"
@@ -442,8 +458,20 @@ def _unit(tokens: tuple[str, ...], patterns: tuple[str, ...], sample: pd.Series 
         return "currency"
     if set(tokens) & _COUNT_TOKENS:
         return "count"
-    if compact.endswith(("days", "hours", "minutes", "seconds", "duration")):
+    if compact.endswith(("seconds", "second", "sec")) or token_set & {"seconds", "sec"}:
+        return "duration_seconds"
+    if compact.endswith(("minutes", "minute", "mins")) or token_set & {"minutes", "mins"}:
+        return "duration_minutes"
+    if compact.endswith(("hours", "hour", "hrs")) or token_set & {"hours", "hrs"}:
+        return "duration_hours"
+    if compact.endswith(("days", "day")) or token_set & {"days"}:
+        return "duration_days"
+    if compact.endswith("duration") or token_set & {"duration", "latency", "lag", "delay"}:
         return "duration"
+    if token_set & {"weight", "kg", "grams", "gram", "lbs", "oz"} or compact.endswith(("weight", "mass")):
+        return "weight"
+    if token_set & {"distance", "km", "miles", "meters"} or compact.endswith("distance"):
+        return "distance"
     return None
 
 
@@ -686,7 +714,15 @@ def profile_dataset(
                 is_topline_metric = bool(token_set & _TOPLINE_METRIC_TOKENS) and not is_cost_metric and not is_unit_price
                 is_secondary_price = ("price" in token_set) and not is_cost_metric and not is_unit_price
                 confidence = min(0.99, 0.50 + 0.18 * token_signal + 0.17 * (numeric_parse_rate or 0.0) + 0.14 * coverage)
-                metric_kind = "currency" if unit == "currency" else "percentage" if unit == "percent" else "count" if unit == "count" else "numeric"
+                unit_str = str(unit or "")
+                metric_kind = (
+                    "currency" if (unit_str == "currency" or unit_str.startswith("currency:"))
+                    else "percentage" if unit_str == "percent"
+                    else "ratio" if unit_str == "ratio"
+                    else "duration" if unit_str.startswith("duration")
+                    else unit_str if unit_str in {"count", "weight", "distance"}
+                    else "numeric"
+                )
                 aggregation = "mean" if unit == "percent" or is_unit_price or bool(token_set & _RATE_TOKENS) else "sum"
                 metric_evidence = list(evidence)
                 metric_evidence.append("numeric_distribution")

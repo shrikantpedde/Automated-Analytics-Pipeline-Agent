@@ -216,6 +216,63 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
     expected_value = (canonical or {}).get("value")
     if expected_value is None:
         expected_value = totals.get("primary_revenue_value")
+    if totals.get("mixed_currency") and not totals.get("fx_converted"):
+        issues: list[str] = []
+        if canonical and canonical.get("value") is not None:
+            issues.append(
+                f"Mixed unconverted currencies present, yet metrics_registry canonical_revenue.value="
+                f"{canonical.get('value')} was populated."
+            )
+        if totals.get("primary_revenue_value") is not None:
+            issues.append(
+                f"Mixed unconverted currencies present, yet dataset_reconciliation primary_revenue_value="
+                f"{totals.get('primary_revenue_value')} was populated."
+            )
+        parts = list(registry.get("currency_partitions") or totals.get("currency_partitions") or [])
+        if not parts:
+            issues.append("Mixed unconverted currencies detected, but currency_partitions is empty.")
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            c_diff = float(part.get("conservation_diff") or 0.0)
+            if part.get("conserves") is False or abs(c_diff) > 0.01:
+                issues.append(
+                    f"Currency partition {part.get('currency_code', '?')} failed mathematical conservation "
+                    f"(diff={c_diff:+,.2f})."
+                )
+        if not registry.get("mixed_currency_warnings"):
+            issues.append("Mixed unconverted currencies detected, but mixed_currency_warnings is empty.")
+        for fname in ("analysis_summary.json", "dashboard_payload.json"):
+            fpath = run_dir / fname
+            if not fpath.is_file():
+                continue
+            try:
+                doc = json.loads(fpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if fname == "analysis_summary.json":
+                if (doc.get("primary_revenue") or {}).get("value") is not None:
+                    issues.append("analysis_summary.json: invented scalar primary_revenue under mixed currencies.")
+                for k in (doc.get("kpis") or []):
+                    if isinstance(k, dict) and k.get("key") in {"metric_total", "total_gmv"} and k.get("value") is not None:
+                        issues.append(f"analysis_summary.json: KPI {k.get('key')} summed across mixed currencies.")
+            else:
+                if (doc.get("metadata") or {}).get("primary_revenue_value") is not None:
+                    issues.append("dashboard_payload.json: invented metadata.primary_revenue_value under mixed currencies.")
+                for k in (doc.get("kpis") or []):
+                    if isinstance(k, dict) and k.get("key") == "primary_metric" and k.get("value") is not None:
+                        issues.append("dashboard_payload.json: KPI primary_metric summed across mixed currencies.")
+        signoff = run_dir / "metric_reconciliation_signoff.csv"
+        if signoff.is_file():
+            try:
+                srow = pd.read_csv(signoff).to_dict(orient="records")[0]
+                if pd.notna(srow.get("primary_revenue_value")):
+                    issues.append("metric_reconciliation_signoff.csv: invented scalar primary_revenue_value under mixed currencies.")
+                if str(srow.get("reconciliation_status") or "").upper() != "PASS":
+                    issues.append(f"metric_reconciliation_signoff.csv: reconciliation_status is {srow.get('reconciliation_status') or 'missing'}.")
+            except (OSError, IndexError, pd.errors.ParserError) as exc:
+                issues.append(f"metric_reconciliation_signoff.csv: unreadable ({exc}).")
+        return issues
     if not totals or (expected_value is None and not reconciliation.get("metric_column")):
         # The dataset has no monetary primary metric (e.g. an HR, ops or survey table): there is no canonical figure
         # to cross-check, so this check is not applicable. It is a hard FAIL only when a metric exists but its
@@ -224,7 +281,7 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
     if expected_label is None or expected_value is None:
         return ["Canonical primary metric is missing from dataset reconciliation."]
     expected_value = float(expected_value)
-    issues: list[str] = []
+    issues = []
 
     def check_value(name: str, label_value: Any, metric_value: Any) -> None:
         try:
@@ -487,6 +544,16 @@ def _check_text_registry_facts(name: str, content: str, registry: dict[str, Any]
         ):
             issues.append(f"{name}: bridge amount for {step.get('label')} is missing or disagrees with metrics_registry.json.")
             break
+    reg_cohort = registry.get("cohort_retention") or {}
+    if reg_cohort.get("month_1_pct") is not None and name in {"executive_presentation.pptx", "executive_insight_report.pdf"}:
+        expected_m1 = float(reg_cohort["month_1_pct"])
+        for m in re.finditer(r"(?:Mean observed M1 retention|Canonical Month-1 cohort retention|Month-1(?:\s+cohort)?\s+retention)[^0-9\n%]{0,40}(\d+(?:\.\d+)?)%", content, re.I):
+            observed_m1 = float(m.group(1))
+            if abs(observed_m1 - expected_m1) > 0.25:
+                issues.append(
+                    f"{name}: Month-1 cohort retention ({observed_m1:.2f}%) contradicts metrics_registry ({expected_m1:.2f}%)."
+                )
+                break
 
 
 def validate_executive_summary_registry(run_dir: Path, registry: dict[str, Any]) -> list[str]:
@@ -530,16 +597,19 @@ def _check_workbook_registry(rows: list[tuple[Any, ...]], registry: dict[str, An
     if not any(row[metric_i] == "Canonical revenue" and row[label_i] == canonical.get("label")
                and _same_number(row[value_i], canonical.get("value")) for row in data):
         issues.append("analysis_workbook.xlsx: canonical revenue disagrees with metrics_registry.json.")
-    country = registry.get("country_shares") or {}
+    country = registry.get("geo_shares") or registry.get("country_shares") or {}
+    share_title = str(country.get("share_label") or "Country share")
+    share_prefixes = (share_title.casefold(), "country share")
+    adj_labels = {f"{share_title} reconciliation adjustment".casefold(), "country share reconciliation adjustment"}
     for item in (country.get("values") or [])[:10]:
-        if not any(str(row[metric_i]).startswith("Country share") and row[label_i] == item.get("label")
+        if not any(any(str(row[metric_i]).casefold().startswith(p) for p in share_prefixes) and row[label_i] == item.get("label")
                    and _same_number(row[value_i], item.get("value")) and _same_number(row[share_i], item.get("share_pct")) for row in data):
-            issues.append(f"analysis_workbook.xlsx: country share for {item.get('label')} disagrees with metrics_registry.json.")
+            issues.append(f"analysis_workbook.xlsx: {share_title.lower()} for {item.get('label')} disagrees with metrics_registry.json.")
             break
     for item in country.get("reconciliation_adjustments") or []:
-        if not any(row[metric_i] == "Country share reconciliation adjustment" and row[label_i] == item.get("label")
+        if not any(str(row[metric_i]).casefold() in adj_labels and row[label_i] == item.get("label")
                    and _same_number(row[value_i], item.get("value")) for row in data):
-            issues.append(f"analysis_workbook.xlsx: country share adjustment for {item.get('label')} disagrees with metrics_registry.json.")
+            issues.append(f"analysis_workbook.xlsx: {share_title.lower()} adjustment for {item.get('label')} disagrees with metrics_registry.json.")
             break
     for item in (registry.get("periods") or {}).get("values") or []:
         if not any(row[metric_i] == "Reporting period" and row[label_i] == item.get("label")
@@ -773,9 +843,81 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             signoff = pd.read_csv(signoff_path)
             if signoff.empty:
                 issues.append("metric_reconciliation_signoff.csv contains no signoff row.")
-            elif str(signoff.iloc[0].get("reconciliation_status", "")).upper() != "PASS":
-                reason = str(signoff.iloc[0].get("status_reason") or "no reason provided")
-                issues.append(f"Metric reconciliation signoff is not PASS: {reason}")
+            else:
+                srow = signoff.iloc[0]
+                if str(srow.get("reconciliation_status", "")).upper() != "PASS":
+                    reason = str(srow.get("status_reason") or "no reason provided")
+                    issues.append(f"Metric reconciliation signoff is not PASS: {reason}")
+                ret_net = str(srow.get("returns_netted") or "").strip().upper()
+                if ret_net == "NO":
+                    quar_cnt = pd.to_numeric(srow.get("quarantined_rows"), errors="coerce")
+                    excl_cnt = pd.to_numeric(srow.get("excluded_cancelled_sales"), errors="coerce")
+                    reg_doc = getattr(context, "metrics_registry", None) or {}
+                    canc_orders = reg_doc.get("cancelled_order_count") or 0
+                    if (pd.notna(quar_cnt) and float(quar_cnt) > 0) or (pd.notna(excl_cnt) and float(excl_cnt) > 0) or int(canc_orders or 0) > 0:
+                        issues.append(
+                            "metric_reconciliation_signoff.csv has returns_netted=NO while canceled/returned rows exist in source data."
+                        )
+                raw_r = pd.to_numeric(srow.get("raw_rows"), errors="coerce")
+                elig_r = pd.to_numeric(srow.get("eligible_rows"), errors="coerce")
+                blank_r = pd.to_numeric(srow.get("blank_or_sparse_rows"), errors="coerce")
+                quar_r = pd.to_numeric(srow.get("quarantined_rows"), errors="coerce")
+                raw_m = pd.to_numeric(srow.get("metric_raw_total"), errors="coerce")
+                dedup_m = pd.to_numeric(srow.get("metric_after_dedup"), errors="coerce")
+                elig_m = pd.to_numeric(srow.get("metric_eligible_total"), errors="coerce")
+                exact_dup_m = pd.to_numeric(srow.get("exact_duplicate_metric_removed"), errors="coerce")
+                conf_m = pd.to_numeric(srow.get("conflict_quarantined_metric_value"), errors="coerce")
+                excl_m = pd.to_numeric(srow.get("excluded_cancelled_sales"), errors="coerce")
+                ret_m = pd.to_numeric(srow.get("matched_returns"), errors="coerce")
+                is_grain_bridge = pd.notna(srow.get("total_source_orders"))
+                if pd.notna(raw_m) and pd.notna(dedup_m) and not is_grain_bridge and (pd.isna(blank_r) or float(blank_r) == 0.0):
+                    exp_dedup = float(raw_m) - (0.0 if pd.isna(exact_dup_m) else float(exact_dup_m)) - (0.0 if pd.isna(conf_m) else float(conf_m))
+                    if abs(exp_dedup - float(dedup_m)) > 0.01:
+                        issues.append(
+                            f"metric_reconciliation_signoff.csv conservation mismatch: raw ({float(raw_m):,.2f}) - dups/conflicts != after_dedup ({float(dedup_m):,.2f})."
+                        )
+                if (
+                    pd.notna(raw_m)
+                    and pd.notna(elig_m)
+                    and not is_grain_bridge
+                    and (pd.isna(blank_r) or float(blank_r) == 0.0)
+                    and (pd.isna(quar_r) or float(quar_r) == 0.0)
+                ):
+                    removed = (
+                        (0.0 if pd.isna(exact_dup_m) else float(exact_dup_m))
+                        + (0.0 if pd.isna(conf_m) else float(conf_m))
+                        + (0.0 if pd.isna(excl_m) else float(excl_m))
+                        + (0.0 if pd.isna(ret_m) else float(ret_m))
+                    )
+                    if abs((float(raw_m) - removed) - float(elig_m)) > 0.01:
+                        issues.append(
+                            f"metric_reconciliation_signoff.csv mathematical conservation gap: "
+                            f"raw ({float(raw_m):,.2f}) - removed ({removed:,.2f}) != eligible ({float(elig_m):,.2f})."
+                        )
+                reconciliation_audit = ((getattr(context, "audit", {}) or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+                if reconciliation_audit.get("mixed_currency") and not reconciliation_audit.get("fx_converted"):
+                    for part in reconciliation_audit.get("currency_partitions") or []:
+                        if isinstance(part, dict) and (part.get("conserves") is False or abs(float(part.get("conservation_diff") or 0.0)) > 0.01):
+                            issues.append(
+                                f"Currency partition {part.get('currency_code', '?')} conservation mismatch "
+                                f"(diff={float(part.get('conservation_diff') or 0.0):+,.2f})."
+                            )
+                elif (
+                    reconciliation_audit.get("raw_normalized_total") is not None
+                    and reconciliation_audit.get("all_eligible_revenue") is not None
+                ):
+                    r_tot = float(reconciliation_audit["raw_normalized_total"])
+                    b_rem = float(reconciliation_audit.get("blank_sparse_metric_removed") or 0.0)
+                    d_rem = float(reconciliation_audit.get("exact_duplicate_metric_removed") or 0.0)
+                    c_rem = float(reconciliation_audit.get("conflict_quarantined_metric_value") or 0.0)
+                    bz_rem = float(reconciliation_audit.get("quarantined_metric_value") or 0.0)
+                    n_rem = float(reconciliation_audit.get("matched_returns_value") or 0.0) if reconciliation_audit.get("returns_netted") else 0.0
+                    el_tot = float(reconciliation_audit["all_eligible_revenue"])
+                    gap = (r_tot - b_rem - d_rem - c_rem - bz_rem - n_rem) - el_tot
+                    if abs(gap) > 0.01 and not ((getattr(context, "audit", {}) or {}).get("dataset_reconciliation") or {}).get("row_counts", {}).get("grain_counts"):
+                        issues.append(
+                            f"Mathematical conservation failure: raw ({r_tot:,.2f}) - accounted removals != eligible ({el_tot:,.2f}); gap={gap:+,.2f}."
+                        )
         except (OSError, UnicodeError, pd.errors.ParserError) as exc:
             issues.append(f"Could not audit metric_reconciliation_signoff.csv: {exc}")
 
@@ -832,7 +974,9 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
         metric_agg = getattr(context.analysis.fields, 'metric_agg', 'sum')
         order_col = getattr(context.analysis.fields, 'order', None)
 
-    if metric_col and metric_col in fact_table.columns:
+    recon_mt = ((getattr(context, "audit", {}) or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    is_mixed_unconverted = bool(recon_mt.get("mixed_currency") and not recon_mt.get("fx_converted"))
+    if metric_col and metric_col in fact_table.columns and not is_mixed_unconverted:
         source_path = getattr(context, "data_source_path", None)
         is_sampled = bool(getattr(getattr(context, "analysis", None), "sampled", False))
         domain = str(
@@ -1182,8 +1326,28 @@ def _has_nonempty_csv(path: Path) -> bool:
         return False
 
 
+def _extract_html_visible_text(html_text: str) -> str:
+    """Extract visible text from HTML excluding style/script bodies."""
+    cleaned = re.sub(r"<script\b[^>]*>.*?</script>", " ", html_text, flags=re.I | re.S)
+    cleaned = re.sub(r"<style\b[^>]*>.*?</style>", " ", cleaned, flags=re.I | re.S)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    import html as _html
+    return " ".join(_html.unescape(cleaned).split())
+
+
+def _load_metric_applicability(run_dir: Path) -> dict[str, Any]:
+    reg_path = run_dir / "metrics_registry.json"
+    if not reg_path.is_file():
+        return {}
+    try:
+        doc = json.loads(reg_path.read_text(encoding="utf-8"))
+        return dict(doc.get("metric_applicability") or {}) if isinstance(doc, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
 def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
-    """Scan .pptx, .docx, .md, and .pdf deliverables for fallback error phrases when backing data exists."""
+    """Scan .pptx, .docx, .md, .pdf, and .html deliverables for fallback error phrases."""
     backing_product = any(
         _has_nonempty_csv(run_dir / name)
         for name in ("product_revenue.csv", "pareto_analysis.csv")
@@ -1206,19 +1370,12 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
             run_dir / "chart_distribution.png",
         )
     )
-    if not (backing_general_csv or backing_pngs):
-        return []
-
-    summary_metric_missing = False
-    summary_path = run_dir / "analysis_summary.json"
-    if summary_path.is_file():
-        try:
-            _sum_doc = json.loads(summary_path.read_text(encoding="utf-8"))
-            if isinstance(_sum_doc, dict):
-                summary_metric_missing = ((_sum_doc.get("fields") or {}).get("metric") is None)
-        except Exception:
-            pass
-    if summary_metric_missing and not (backing_product or backing_cohort):
+    applicability = _load_metric_applicability(run_dir)
+    target_files = sorted(
+        p for p in run_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".pptx", ".docx", ".md", ".pdf", ".html"}
+    )
+    if not target_files:
         return []
 
     executive_na_targets = {
@@ -1227,6 +1384,7 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
         "executive_insight_report.pdf",
         "executive_summary.md",
         "executive_insight_report.md",
+        "interactive_dashboard.html",
         "00_readme_deliverables_index.md",
         "reconciliation_report.md",
         "assumptions_and_limitations.md",
@@ -1234,9 +1392,20 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
 
     phrase_patterns = (
         ("No verified", re.compile(r"\bNo verified\b", re.IGNORECASE)),
-        ("was unavailable", re.compile(r"\bwas unavailable\b", re.IGNORECASE)),
+        ("No ... available", re.compile(r"\bNo\s+[a-z0-9_/, -]{1,65}?\s+(?:is|are|was|were)\s+available\b", re.IGNORECASE)),
+        ("was unavailable", re.compile(r"\b(?:was|is|are|were)\s+unavailable\b", re.IGNORECASE)),
+        ("unavailable", re.compile(r"\bunavailable\b", re.IGNORECASE)),
         ("not detected", re.compile(r"\bnot detected\b", re.IGNORECASE)),
         ("N/A", re.compile(r"(?<![A-Za-z0-9_/])N/A(?![A-Za-z0-9_/])")),
+    )
+    order_status_unavailable_re = re.compile(
+        r"(?:canceled|cancelled|cancel)\s*[/&,]\s*unavailable|"
+        r"(?:canceled|cancelled)[^.\n]{0,25}\bunavailable\b|"
+        r"\bunavailable['\"\s,\)]*(?:orders?|status|statuses|state|rows?|records?)\b|"
+        r"in\s*\([^)]*unavailable[^)]*\)|"
+        r"\bnot_applicable\b|"
+        r"\bunavailable\b[^.\n]{0,30}\b(?:excluded|status|order)\b",
+        re.IGNORECASE,
     )
 
     def _extract_texts(path: Path) -> list[tuple[str, str]]:
@@ -1244,6 +1413,11 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
         chunks: list[tuple[str, str]] = []
         if suffix == ".md":
             chunks.append((path.name, path.read_text(encoding="utf-8", errors="ignore")))
+        elif suffix == ".html":
+            raw_html = path.read_text(encoding="utf-8", errors="ignore")
+            vis = _extract_html_visible_text(raw_html)
+            if vis:
+                chunks.append((path.name, vis))
         elif suffix == ".pptx":
             from pptx import Presentation
 
@@ -1256,6 +1430,13 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
                     elif getattr(shape, "has_table", False):
                         for row in shape.table.rows:
                             parts.append(" | ".join(cell.text for cell in row.cells))
+                if getattr(sl, "has_notes_slide", False):
+                    try:
+                        notes_txt = sl.notes_slide.notes_text_frame.text
+                        if notes_txt:
+                            parts.append(notes_txt)
+                    except Exception:
+                        pass
                 chunks.append((f"{path.name} slide {idx}", "\n".join(parts)))
         elif suffix == ".docx":
             try:
@@ -1273,7 +1454,10 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
                 parts = [t.text for t in root.iter() if t.tag.endswith("}t") and t.text]
                 chunks.append((path.name, " ".join(parts)))
         elif suffix == ".pdf":
-            from pypdf import PdfReader
+            try:
+                from pypdf import PdfReader
+            except ImportError:
+                from PyPDF2 import PdfReader
 
             reader = PdfReader(str(path))
             for idx, page in enumerate(reader.pages, start=1):
@@ -1282,10 +1466,6 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
                     chunks.append((f"{path.name} page {idx}", txt))
         return chunks
 
-    target_files = sorted(
-        p for p in run_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in {".pptx", ".docx", ".md", ".pdf"}
-    )
     findings: list[str] = []
     seen_keys: set[str] = set()
     for fpath in target_files:
@@ -1294,84 +1474,146 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
         except Exception as exc:
             findings.append(f"Fallback scan failed reading {fpath.name}: {exc}")
             continue
-        is_exec_na_target = fpath.suffix.lower() in {".pptx", ".docx"} or fpath.name.casefold() in executive_na_targets
+        is_exec_na_target = fpath.suffix.lower() in {".pptx", ".docx", ".html"} or fpath.name.casefold() in executive_na_targets
         for loc, text in chunks:
             for label, regex in phrase_patterns:
                 if label == "N/A" and not is_exec_na_target:
                     continue
-                m = regex.search(text)
-                if not m:
-                    continue
-                ctx_lo = max(0, m.start() - 45)
-                ctx_hi = min(len(text), m.end() + 45)
-                snippet = " ".join(text[ctx_lo:ctx_hi].split())
-                low_snip = snippet.casefold()
-                if ("product" in low_snip or "pareto" in low_snip) and not (
-                    backing_product
-                    or ((run_dir / "product_pareto.png").is_file() and (run_dir / "product_pareto.png").stat().st_size > 0)
-                    or ((run_dir / "category_pareto.png").is_file() and (run_dir / "category_pareto.png").stat().st_size > 0)
-                ):
-                    continue
-                if "cohort" in low_snip and not backing_cohort:
-                    continue
-                dedup_key = f"{loc}:{label}"
-                if dedup_key not in seen_keys:
-                    seen_keys.add(dedup_key)
-                    findings.append(
-                        f"Fallback error phrase '{label}' found in {loc} while underlying CSV/PNG exists ('...{snippet}...')"
-                    )
+                for m in regex.finditer(text):
+                    ctx_lo = max(0, m.start() - 55)
+                    ctx_hi = min(len(text), m.end() + 55)
+                    snippet = " ".join(text[ctx_lo:ctx_hi].split())
+                    low_snip = snippet.casefold()
+                    if label in {"unavailable", "was unavailable"} and order_status_unavailable_re.search(snippet):
+                        continue
+                    if label == "No ... available" and ("line-item sequence key" in low_snip or "no line-item sequence key is available" in low_snip):
+                        continue
+                    # Exempt ONLY if explicitly NOT_APPLICABLE in metrics_registry.json with missing_columns AND no backing data
+                    exempted_not_applicable = False
+                    if label not in {"No verified"}:
+                        if ("return" in low_snip or "credit" in low_snip) and (applicability.get("returns_credit_table") or {}).get("status") == "NOT_APPLICABLE" and (applicability.get("returns_credit_table") or {}).get("missing_columns") and not (run_dir / "matched_returns_audit.csv").is_file():
+                            exempted_not_applicable = True
+                        elif ("margin" in low_snip or "cost" in low_snip) and (applicability.get("profit_margin") or {}).get("status") == "NOT_APPLICABLE" and (applicability.get("profit_margin") or {}).get("missing_columns"):
+                            exempted_not_applicable = True
+                        elif ("product" in low_snip or "pareto" in low_snip) and not (
+                            backing_product
+                            or ((run_dir / "product_pareto.png").is_file() and (run_dir / "product_pareto.png").stat().st_size > 0)
+                            or ((run_dir / "category_pareto.png").is_file() and (run_dir / "category_pareto.png").stat().st_size > 0)
+                        ) and (applicability.get("product_pareto") or {}).get("status") == "NOT_APPLICABLE":
+                            exempted_not_applicable = True
+                        elif "cohort" in low_snip and not backing_cohort and (applicability.get("cohort_retention") or {}).get("status") == "NOT_APPLICABLE":
+                            exempted_not_applicable = True
+                        elif "data_dictionary" in loc.casefold() or (not backing_general_csv and not backing_pngs and not applicability and label in {"N/A"}):
+                            exempted_not_applicable = True
+                    if exempted_not_applicable:
+                        continue
+                    dedup_key = f"{loc}:{label}"
+                    if dedup_key not in seen_keys:
+                        seen_keys.add(dedup_key)
+                        findings.append(
+                            f"Fallback error phrase '{label}' found in {loc} ('...{snippet}...')"
+                        )
     return findings
 
 
 def _check_narrative(run_dir: Path) -> list[str]:
-    """Scan reports for placeholder text."""
+    """Scan all reports, slides, PDFs, and HTML deliverables for placeholder text or blank containers."""
     issues = []
 
-    # Placeholder patterns to detect
-    # More specific patterns that avoid false positives in code (e.g., df[DATE], monthly["partial"])
     placeholders = [
         r"\bTBC\b", r"\bTODO\b", r"\bFIXME\b", r"\bXXX\b",
         r"\blorem\s+ipsum\b", r"\bplaceholder\b", r"\bcoming\s+soon\b",
         r"\binsert\s+text\b", r"\badd\s+content\b", r"\bwrite\s+here\b",
-        r"(?-i:\[\s*[A-Z_]+\s*\])",  # [PLACEHOLDER] style; case-sensitive to allow dtype units such as [us]
-        r"(?-i:\{\s*[A-Z_]+\s*\})",  # {PLACEHOLDER} style - uppercase/underscore words in braces
-        r"(?-i:__[A-Z_]+__)",        # __PLACEHOLDER__ style - uppercase/underscore with double underscore
+        r"(?-i:\[\s*[A-Z_]+\s*\])",
+        r"(?-i:\{\s*[A-Z_]+\s*\})",
+        r"(?-i:__[A-Z_]+__)",
     ]
 
-    # Files to check - exclude notebook since it contains code with variable names
     report_files = [
         "executive_insight_report.md",
         "business_report.docx",
         "assumptions_and_limitations.md",
         "00_README_deliverables_index.md",
         "analysis_summary.json",
+        "executive_presentation.pptx",
+        "executive_insight_report.pdf",
+        "quality_report.pdf",
+        "interactive_dashboard.html",
     ]
-
-    # Also check all markdown files
-    for md_file in run_dir.glob("*.md"):
-        report_files.append(md_file.name)
+    for ext in ("*.md", "*.pptx", "*.pdf", "*.html"):
+        for f in run_dir.glob(ext):
+            if f.name not in report_files:
+                report_files.append(f.name)
 
     seen = set()
     for fname in report_files:
         fpath = run_dir / fname
-        if not fpath.exists():
+        if not fpath.is_file():
             continue
 
         try:
+            content = ""
             if fname.endswith(".docx"):
                 import zipfile
                 with zipfile.ZipFile(fpath) as z:
-                    content = z.read("word/document.xml").decode("utf-8")
+                    content = z.read("word/document.xml").decode("utf-8", errors="ignore")
             elif fname.endswith(".json"):
-                with open(fpath) as f:
+                with open(fpath, encoding="utf-8") as f:
                     content = json.dumps(json.load(f))
+            elif fname.endswith(".pptx"):
+                from pptx import Presentation
+                prs = Presentation(str(fpath))
+                slide_texts: list[str] = []
+                for s_idx, slide_obj in enumerate(prs.slides, start=1):
+                    s_parts: list[str] = []
+                    for shape in slide_obj.shapes:
+                        if getattr(shape, "has_text_frame", False):
+                            s_parts.append(shape.text_frame.text)
+                        if getattr(shape, "has_table", False):
+                            rows = list(shape.table.rows)
+                            if len(rows) <= 1 or all(
+                                not str(cell.text or "").strip()
+                                for r in rows[1:] for cell in r.cells
+                            ):
+                                issues.append(f"{fname} slide {s_idx}: Empty or blank data table detected.")
+                            for r in rows:
+                                s_parts.append(" | ".join(cell.text for cell in r.cells))
+                    if getattr(slide_obj, "has_notes_slide", False):
+                        try:
+                            ntxt = slide_obj.notes_slide.notes_text_frame.text
+                            if ntxt:
+                                s_parts.append(ntxt)
+                        except Exception:
+                            pass
+                    slide_texts.append("\n".join(s_parts))
+                content = "\n".join(slide_texts)
+            elif fname.endswith(".pdf"):
+                try:
+                    from pypdf import PdfReader
+                except ImportError:
+                    from PyPDF2 import PdfReader
+                reader = PdfReader(str(fpath))
+                content = "\n".join(page.extract_text() or "" for page in reader.pages)
+            elif fname.endswith(".html"):
+                raw_html = fpath.read_text(encoding="utf-8", errors="ignore")
+                content = _extract_html_visible_text(raw_html)
+                m_dp = re.search(r"<script[^>]*id=['\"]dashboard-payload['\"][^>]*>(.*?)</script>", raw_html, re.S | re.I)
+                if m_dp:
+                    try:
+                        dp_obj = json.loads(m_dp.group(1))
+                        charts_list = dp_obj.get("charts") if isinstance(dp_obj, dict) else None
+                        if isinstance(charts_list, list):
+                            for ch in charts_list:
+                                if isinstance(ch, dict) and not (ch.get("values") or []):
+                                    issues.append(f"{fname}: chart '{ch.get('key')}' has empty backing values.")
+                    except (ValueError, TypeError):
+                        issues.append(f"{fname}: malformed dashboard-payload JSON.")
             else:
                 content = fpath.read_text(encoding="utf-8", errors="ignore")
 
             for pattern in placeholders:
                 matches = list(re.finditer(pattern, content, re.IGNORECASE))
                 for match in matches:
-                    # Get context
                     start = max(0, match.start() - 50)
                     end = min(len(content), match.end() + 50)
                     context = content[start:end].replace("\n", " ")
@@ -1382,7 +1624,8 @@ def _check_narrative(run_dir: Path) -> list[str]:
         except Exception as e:
             issues.append(f"Error scanning {fname}: {e}")
 
-    return issues
+    issues.extend(_scan_deliverable_fallback_phrases(run_dir))
+    return list(dict.fromkeys(issues))
 
 
 def _check_forecast_ci_integrity(run_dir: Path) -> list[str]:

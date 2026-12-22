@@ -606,11 +606,11 @@ def _segments(wb: Workbook, ctx: PackageContext, used: set[str]) -> list[str]:
     f = ctx.analysis.fields
     for s in ctx.analysis.segments:
         from .metrics_registry import metrics_registry_for
-        country_shares = metrics_registry_for(ctx).get("country_shares") or {}
-        is_country_registry = country_shares.get("dimension") == s.get("dim") and bool(country_shares.get("values"))
+        _geo_reg = metrics_registry_for(ctx).get("geo_shares") or metrics_registry_for(ctx).get("country_shares") or {}
+        is_country_registry = _geo_reg.get("dimension") == s.get("dim") and bool(_geo_reg.get("values"))
         if is_country_registry:
             current = s["table"].copy()
-            registered = [item for item in country_shares["values"] if item.get("label") in current.index][:20]
+            registered = [item for item in _geo_reg["values"] if item.get("label") in current.index][:20]
             if registered:
                 current = current.loc[[item["label"] for item in registered]].copy()
                 current["value"] = [float(item.get("value") or 0) for item in registered]
@@ -1404,17 +1404,18 @@ def _metrics_registry_sheet(wb: Workbook, ctx: PackageContext) -> None:
         "Running total": None,
         "Note": f"Source column: {canonical.get('source_column') or 'n/a'}; aggregation: {canonical.get('aggregation') or 'n/a'}.",
     })
-    country = registry.get("country_shares") or {}
+    country = registry.get("geo_shares") or registry.get("country_shares") or {}
+    share_title = str(country.get("share_label") or "Geographic share")
     for item in country.get("values") or []:
         rows.append({
-            "Metric": f"Country share ({country.get('dimension') or 'country'})",
+            "Metric": f"{share_title} ({country.get('dimension') or 'segment'})",
             "Label / period": item.get("label"), "Value": item.get("value"),
             "Share %": item.get("share_pct"), "Status": "Full-population denominator",
             "Running total": None, "Note": f"Denominator: {country.get('denominator')}.",
         })
     for item in country.get("reconciliation_adjustments") or []:
         rows.append({
-            "Metric": "Country share reconciliation adjustment",
+            "Metric": f"{share_title} reconciliation adjustment",
             "Label / period": item.get("label"), "Value": item.get("value"),
             "Share %": None, "Status": "Unattributed bridge adjustment",
             "Running total": country.get("reconciled_total"), "Note": item.get("reason"),
@@ -1432,6 +1433,23 @@ def _metrics_registry_sheet(wb: Workbook, ctx: PackageContext) -> None:
             "Metric": "Revenue bridge", "Label / period": item.get("label"),
             "Value": item.get("amount"), "Share %": None, "Status": item.get("kind"),
             "Running total": item.get("running_total"), "Note": item.get("note"),
+        })
+    for part in registry.get("currency_partitions") or []:
+        if not isinstance(part, dict):
+            continue
+        rows.append({
+            "Metric": f"Currency partition ({part.get('currency_code', 'UNSPECIFIED')})",
+            "Label / period": str(part.get("metric") or canonical.get("label") or "Primary Metric"),
+            "Value": part.get("eligible_total"),
+            "Share %": None,
+            "Status": "Conserved" if part.get("conserves", True) else "Conservation FAIL",
+            "Running total": part.get("raw_total"),
+            "Note": (
+                f"raw={float(part.get('raw_total') or 0.0):,.2f}, "
+                f"exact_dup_removed={float(part.get('exact_duplicate_removed') or 0.0):,.2f}, "
+                f"conflict_quarantined={float(part.get('conflict_quarantined') or 0.0):,.2f}, "
+                f"business_rule_removed={float(part.get('business_rule_removed') or 0.0):,.2f}"
+            ),
         })
     frame = pd.DataFrame(rows, columns=["Metric", "Label / period", "Value", "Share %", "Status", "Running total", "Note"])
     first, last = _write_df(ws, frame, r, pct_cols={"Share %"}, wrap_cols={"Note", "Label / period"}, max_width=55)

@@ -263,6 +263,22 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     s = slide("Headline numbers", "Definitions are in kpi_definitions.csv")
     tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "freight_to_revenue", "repeat_rate", "customers", "top_share")][:8]
     canonical_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    mixed_currency_lines: list[str] = []
+    if isinstance(canonical_totals, dict) and canonical_totals.get("mixed_currency") and not canonical_totals.get("fx_converted"):
+        mixed_currency_lines.append(
+            f"Mixed currencies detected ({', '.join(canonical_totals.get('currencies') or [])}); "
+            "all monetary metrics are partitioned by currency without cross-currency aggregation."
+        )
+        for part in canonical_totals.get("currency_partitions") or []:
+            if isinstance(part, dict) and part.get("eligible_total") is not None:
+                code = str(part.get("currency_code") or "UNSPECIFIED")
+                mixed_currency_lines.append(
+                    f"Currency partition {code}: eligible={float(part['eligible_total']):,.2f} "
+                    f"(raw={float(part.get('raw_total') or 0.0):,.2f}, "
+                    f"exact_dup_removed={float(part.get('exact_duplicate_removed') or 0.0):,.2f}, "
+                    f"conflict_quarantined={float(part.get('conflict_quarantined') or 0.0):,.2f}, "
+                    f"business_rule_removed={float(part.get('business_rule_removed') or 0.0):,.2f})."
+                )
     if canonical_revenue.get("value") is not None:
         from ..currency import money_text
         canonical_label = str(canonical_revenue.get("label") or "Primary Metric")
@@ -275,6 +291,8 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             "definition": "Canonical full-dataset reconciliation control total.", "unit": "amount",
         })
         tiles = tiles[:8]
+    elif canonical_totals.get("mixed_currency") and not canonical_totals.get("fx_converted"):
+        tiles = [k for k in a.kpis if str(k.get("key") or "").startswith("partition_total_") or k.get("key") in ("records", "customers", "repeat_rate")][:8]
     for i, k in enumerate(tiles):
         x, yy = 0.6 + (i % 4) * 3.1, 2.0 + (i // 4) * 2.3
         box = s.shapes.add_shape(1, Inches(x), Inches(yy), Inches(2.9), Inches(2.0))
@@ -285,6 +303,8 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         value_text = presentation_kpi_display(k)
         value_size = 26 if len(value_text) <= 11 else 20 if len(value_text) <= 15 else 15 if len(value_text) <= 20 else 12
         tb(s, x + 0.08, yy + 0.8, 2.74, 0.9, value_text, size=value_size, bold=True, color=NAVY, wrap=False)
+    if mixed_currency_lines:
+        tb(s, 0.6, 6.45, 12.1, 0.55, "\n".join(mixed_currency_lines[:4]), size=9.0, color=MUTED)
     _rec_rev = canonical_totals.get("recognized_delivered_revenue")
     _inf_gmv = canonical_totals.get("in_flight_pending_gmv")
     _ppf_rev = canonical_totals.get("product_plus_freight_revenue")
@@ -349,7 +369,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         tb(s, 0.8, 4.4, 11.8, 2.4, note, size=13)
 
     # 4 trend (skip completely when no complete periods exist — never render empty "Trend unavailable" slides)
-    if ts.get("available"):
+    if ts.get("available") and not (metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted")):
         ser = ts["series"]
         if "partial" in ser.columns:
             ser = ser.loc[~ser["partial"].astype(bool)]
@@ -538,7 +558,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         if not iss.empty:
             lines.append(f"{int((iss['severity'] == 'High').sum())} high / {int((iss['severity'] == 'Medium').sum())} medium / {int((iss['severity'] == 'Low').sum())} low open issues")
             lines += [f"• {r.category}: {r.description[:110]}" for r in iss.head(4).itertuples()]
-        tb(s, 8.3, 2.1, 4.6, 4.7, lines or ["No issues detected."], size=13)
+        tb(s, 8.3, 2.1, 4.6, 4.7, lines or ["Zero open data-quality issues logged."], size=13)
 
     def _fit_picture(slide_obj, img_path: Path, x: float, y: float, max_w: float, max_h: float):
         from PIL import Image
@@ -783,8 +803,11 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         benchmarks = retention.get("benchmarks") or {} if isinstance(retention, dict) else {}
         adjusted = (benchmarks.get("month_1_excluding_opening_cohort") or {}).get("retention_pct") if isinstance(benchmarks, dict) else None
         raw_m1 = (benchmarks.get("month_1") or {}).get("retention_pct") if isinstance(benchmarks, dict) else None
+        reg_cohort = metrics_registry.get("cohort_retention") or {}
         if adjusted is not None and raw_m1 is not None:
             footnote += f"Month-1 retention: {float(raw_m1):.2f}% raw, {float(adjusted):.2f}% excluding the opening cohort. "
+        elif reg_cohort.get("month_1_pct") is not None:
+            footnote += f"Canonical Month-1 cohort retention ({reg_cohort.get('method') or 'cohort-size-weighted'}): {float(reg_cohort['month_1_pct']):.2f}%. "
         else:
             _m1_vals = [float((r.get("retention_pct") or {})["M1"]) for r in cohort_rows if isinstance((r.get("retention_pct") or {}).get("M1"), (int, float))]
             if _m1_vals:

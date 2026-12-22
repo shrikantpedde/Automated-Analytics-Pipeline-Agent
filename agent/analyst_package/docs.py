@@ -120,26 +120,50 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
     grain_counts = row_counts.get("grain_counts") or {}
     if grain_counts:
         add("Order-grain master rows = source orders", grain_counts.get("total_source_orders"), grain_counts.get("order_mart_rows"),
-            "The exported Olist master is one row per source order; item-grain counts are reconciled separately.", tol=0.0)
+            "The exported order-grain master is one row per source order; item-grain counts are reconciled separately.", tol=0.0)
         add("Eligible item-grain rows = eligible source items", grain_counts.get("eligible_source_items"), grain_counts.get("eligible_item_rows"),
             "Both sides count order-item rows after applying the same eligible-order status rule.", tol=0.0)
     if row_counts:
         raw_rows = int(row_counts.get("raw_ingested_rows", 0) or 0)
         duplicates = int(row_counts.get("duplicate_rows_removed", 0) or 0)
+        conflicting_rows = int(row_counts.get("conflicting_key_rows", 0) or 0)
         after_dedup = int(row_counts.get("rows_after_deduplication", 0) or 0)
         quarantined = int(row_counts.get("business_rule_quarantined_rows", 0) or 0)
         eligible_rows = int(row_counts.get("eligible_rows", 0) or 0)
         add("Explicit-key / cross-sheet overlap rows removed", float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0) + float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0), float(duplicates),
-            "Only explicit row-key duplicates and exact cross-sheet overlaps are removed; unkeyed repeated rows within a source are preserved.", tol=0.0, info=True)
+            "Only explicit row-key exact duplicates and cross-sheet overlaps are removed; unkeyed repeated rows within a source are preserved.", tol=0.0, info=True)
+        if conflicting_rows > 0:
+            add("Conflicting duplicate primary-key rows quarantined", float(conflicting_rows), float(conflicting_rows),
+                "Rows sharing an explicit primary key with conflicting non-key values were isolated to duplicate_key_conflicts.csv instead of dropped silently.", tol=0.0, info=True)
         add("Cross-sheet duplicate rows removed", float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0), float(row_counts.get("cross_sheet_duplicate_rows_removed", 0) or 0),
             "Exact row signatures shared by additional workbook sheets; only excess occurrences from another sheet are removed.", tol=0.0, info=True)
         add("Within-source explicit-key duplicate rows removed", float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0), float(row_counts.get("within_sheet_duplicate_rows_removed", 0) or 0),
             "Repeated non-null primary-key rows removed within their source; unkeyed event repeats remain.", tol=0.0, info=True)
-        add("Post-dedup row reconciliation", float(raw_rows - duplicates - int(row_counts.get("blank_rows_removed", 0) or 0) - int(row_counts.get("sparse_rows_removed", 0) or 0)), float(after_dedup),
-            "Raw ingested rows less exact duplicate, blank, and sparse rows.", tol=0.0)
+        add("Post-dedup row reconciliation", float(raw_rows - duplicates - conflicting_rows - int(row_counts.get("blank_rows_removed", 0) or 0) - int(row_counts.get("sparse_rows_removed", 0) or 0)), float(after_dedup),
+            "Raw ingested rows less exact duplicate, conflicting-PK quarantine, blank, and sparse rows.", tol=0.0)
         add("Eligible row reconciliation", float(after_dedup - quarantined), float(eligible_rows),
             "Post-dedup rows less unique business-rule quarantines.", tol=0.0)
     metric_totals = dataset_reconciliation.get("metric_totals") or {}
+    if metric_totals.get("mixed_currency") and not metric_totals.get("fx_converted"):
+        for part in metric_totals.get("currency_partitions") or []:
+            if not isinstance(part, dict):
+                continue
+            code = str(part.get("currency_code") or "UNSPECIFIED")
+            expected_part = (
+                float(part.get("raw_total") or 0.0)
+                - float(part.get("blank_sparse_removed") or 0.0)
+                - float(part.get("exact_duplicate_removed") or 0.0)
+                - float(part.get("conflict_quarantined") or 0.0)
+                - float(part.get("business_rule_removed") or 0.0)
+            )
+            actual_part = float(part.get("eligible_total") or 0.0)
+            add(
+                f"Currency conservation ({code}): raw - removed = eligible",
+                expected_part,
+                actual_part,
+                f"Currency-partitioned conservation check for {code} (unconverted multi-currency dataset).",
+                tol=0.01,
+            )
     if metric_totals.get("raw_normalized_total") is not None:
         add("Gross source metric before deduplication / eligibility", float(metric_totals["raw_normalized_total"]), float(metric_totals["raw_normalized_total"]),
             "Primary metric over normalized source rows before exact deduplication and business-rule quarantine.", info=True)
@@ -214,7 +238,7 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             target = f"{join.get('dimension_table') or join.get('toTable') or '(target)'}.{join.get('dimension_column') or join.get('toColumn') or '?'}"
             reason = join.get("block_reason") or join.get("reason") or "Join failed cardinality or reconciliation checks."
             out.append({"check": f"BLOCKED JOIN — {source} -> {target}", "expected": None, "actual": None, "difference": None, "status": "INFO", "note": str(reason)})
-    if f.metric:
+    if f.metric and not (metric_totals.get("mixed_currency") and not metric_totals.get("fx_converted")):
         total = float(df[f.metric].sum())
         canonical_reg = (ctx.metrics_registry or {}).get("canonical_revenue") or {}
         canonical_reg_val = canonical_reg.get("value")
@@ -230,22 +254,26 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             add("Trend series total = grand total", series_expected, in_series + undated, f"Series {fmt_num(in_series)} + rows with no date {fmt_num(undated)}.", tol=series_tol)
         for s in a.segments:
             if f.metric_agg == "sum":
-                country_shares = (ctx.metrics_registry or {}).get("country_shares") or {}
-                if s["dim"] == country_shares.get("dimension") and country_shares.get("grouped_total") is not None:
+                geo_shares = (ctx.metrics_registry or {}).get("geo_shares") or (ctx.metrics_registry or {}).get("country_shares") or {}
+                if s["dim"] == geo_shares.get("dimension") and geo_shares.get("grouped_total") is not None:
+                    geo_lbl = str(
+                        geo_shares.get("geo_label")
+                        or ("country" if str(geo_shares.get("dimension") or "").casefold() == "country" else str(geo_shares.get("dimension") or "geographic"))
+                    ).casefold()
                     add(
-                        f"Segments by {s['dim']} sum to full-population country total",
-                        float(country_shares["grouped_total"]), float(s["full"]["value"].sum()),
-                        "The complete country breakdown is reconciled against full-population registry totals; unmatched credits remain unallocated.",
+                        f"Segments by {s['dim']} sum to full-population {geo_lbl} total",
+                        float(geo_shares["grouped_total"]), float(s["full"]["value"].sum()),
+                        f"The complete {geo_lbl} breakdown is reconciled against full-population registry totals; unmatched credits remain unallocated.",
                     )
                     canonical = (ctx.metrics_registry or {}).get("canonical_revenue") or {}
-                    reconciled_total = country_shares.get("reconciled_total")
-                    canonical_value = canonical.get("value", country_shares.get("denominator"))
+                    reconciled_total = geo_shares.get("reconciled_total")
+                    canonical_value = canonical.get("value", geo_shares.get("denominator"))
                     if canonical_value is not None and reconciled_total is not None:
-                        country_tol = max(0.02, len(country_shares.get("values") or []) * 0.005)
+                        country_tol = max(0.02, len(geo_shares.get("values") or []) * 0.005)
                         add(
-                            "Country contributions and registry adjustments reconcile to canonical revenue",
+                            f"{geo_lbl.title()} contributions and registry adjustments reconcile to canonical revenue",
                             float(canonical_value), float(reconciled_total),
-                            "Country totals and explicit unallocated adjustments must reconcile to the canonical full-population measure.",
+                            f"{geo_lbl.title()} totals and explicit unallocated adjustments must reconcile to the canonical full-population measure.",
                             tol=country_tol,
                         )
                 else:
@@ -265,9 +293,20 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
                 tol=1e-9)
         cu = a.customers
         if cu.get("available"):
-            cust_total = float(cu["scores"]["monetary"].sum())
-            nocust = float(df.loc[df[f.entity].isna() | df[f.date].isna(), f.metric].sum())
-            add("Customer value + unattributed = grand total", total, cust_total + nocust, f"Unattributed (no customer or date): {fmt_num(nocust)}.")
+            scores_df = cu.get("scores")
+            if isinstance(scores_df, pd.DataFrame) and "monetary" in scores_df.columns:
+                cust_total = float(scores_df["monetary"].sum())
+                nocust = float(df.loc[df[f.entity].isna() | df[f.date].isna(), f.metric].sum())
+                add("Customer value + unattributed = grand total", total, cust_total + nocust, f"Unattributed (no customer or date): {fmt_num(nocust)}.")
+            elif isinstance(cu.get("segments"), pd.DataFrame) and "revenue" in cu["segments"].columns:
+                cust_total = float(cu["segments"]["revenue"].sum())
+                nocust = float(cu.get("missing_entity_metric") or 0.0)
+                add(
+                    "Customer value + unattributed = grand total",
+                    full_pop_total,
+                    cust_total + nocust,
+                    f"Full-table RFM segments ({fmt_num(cust_total)}) + unattributed missing-entity revenue ({fmt_num(nocust)}).",
+                )
     if fact_clean_rows is not None and fact_clean_rows != n:
         if getattr(a, "sampled", False):
             add(
@@ -283,7 +322,7 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
                 "Eligible order rows in analysis = eligible source orders",
                 grain_counts.get("eligible_orders"),
                 n,
-                "The Olist analysis frame includes only eligible order-grain records; raw master order rows and item-grain rows are reconciled separately.",
+                "The eligible analysis frame includes only eligible order-grain records; raw master order rows and item-grain rows are reconciled separately.",
                 tol=0.0,
             )
         else:
@@ -788,7 +827,8 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ][::-1]
             vals_rev = t["value"].to_numpy()[::-1]
             shares_rev = t["share"].to_numpy()[::-1]
-            registry_country = (ctx.metrics_registry.get("country_shares") or {}).get("dimension") == seg.get("dim")
+            _geo_reg = ctx.metrics_registry.get("geo_shares") or ctx.metrics_registry.get("country_shares") or {}
+            registry_country = _geo_reg.get("dimension") == seg.get("dim")
             share_digits = 2 if registry_country else 1
             ax.barh(short_labels, vals_rev, color=BLUE, height=0.62)
             for yv, v, sh in zip(range(len(t)), vals_rev, shares_rev):

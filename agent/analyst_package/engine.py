@@ -1088,17 +1088,28 @@ def correlations(df: pd.DataFrame, f: Fields, max_cols: int = 10) -> dict[str, A
         return {"available": False}
     pear = sub.corr(method="pearson", min_periods=30)
     spear = sub.corr(method="spearman", min_periods=30)
+    arr = sub.to_numpy(dtype=float, copy=False)
+    finite_mask = np.isfinite(arr)
+    col_idx = {c: idx for idx, c in enumerate(cols)}
     pairs = []
     for i, a in enumerate(cols):
+        ia = col_idx[a]
+        ma = finite_mask[:, ia]
         for b in cols[i + 1:]:
+            ib = col_idx[b]
             r, rs = pear.loc[a, b], spear.loc[a, b]
-            n = int(sub[[a, b]].dropna().shape[0])
+            n = int(np.count_nonzero(ma & finite_mask[:, ib]))
             if not np.isfinite(r) or n < 30:
                 continue
             p = None
-            if sps is not None:
+            if sps is not None and n >= 3:
                 try:
-                    p = float(sps.pearsonr(*sub[[a, b]].dropna().to_numpy().T).pvalue)
+                    r_f = float(r)
+                    if abs(r_f) >= 1.0 - 1e-15:
+                        p = 0.0
+                    else:
+                        t_stat = abs(r_f) * math.sqrt((n - 2) / (1.0 - r_f * r_f))
+                        p = float(2.0 * sps.t.sf(t_stat, df=n - 2))
                 except Exception:
                     p = None
             strength = "very strong" if abs(r) >= 0.9 else "strong" if abs(r) >= 0.7 else "moderate" if abs(r) >= 0.4 else "weak"
@@ -2553,7 +2564,13 @@ def build_insights(a: Analysis) -> list[dict[str, Any]]:
         out.append({"category": category, "title": title, "finding": finding, "so_what": so_what,
                     "evidence": evidence, "priority": priority, "confidence": confidence})
 
-    total = a.totals.get("metric_total")
+    headline_totals = getattr(a, "totals", {}) or {}
+    if getattr(a, "mixed_currency", False):
+        add("Data caveat", "Mixed unconverted currencies partitioned",
+            "Source dataset contains multiple currencies without verified FX rates; headline metric sums are reported strictly per currency and never combined.",
+            "Compare currency partitions separately or supply verified FX conversion rates.",
+            "KPI_Summary", 99)
+    total = None if getattr(a, "mixed_currency", False) else headline_totals.get("metric_total")
     if total is not None and f.metric:
         word = "totals" if f.metric_agg == "sum" else "averages"
         span = f" between {ts['first']:%d %b %Y} and {ts['last']:%d %b %Y}" if ts.get("available") else ""
