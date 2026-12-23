@@ -12,9 +12,87 @@ import pandas as pd
 from .context import PackageContext
 from .engine import entity_label, fmt_num, fmt_p, label
 from .presentation_format import source_currency_text
-from ..report_styling import build_executive_presentation, clean_display, protect_headings
+from ..report_styling import build_executive_presentation, clean_display, protect_headings, register_pdf_unicode_fonts
 
 log = logging.getLogger(__name__)
+_RAW_HASH_PROSE_RE = re.compile(r"\b[0-9a-fA-F]{24,}\b")
+
+
+def _clean_prose(text: Any) -> str:
+    return _RAW_HASH_PROSE_RE.sub("[redacted-id]", str(text or "")).strip()
+
+
+def _bluf_structure_sections(ctx: PackageContext) -> dict[str, list[str]]:
+    """Separate Observed Facts, Hypotheses / Possible Drivers, Data Gaps, and Assumptions."""
+    a = ctx.analysis
+    ts = getattr(a, "timeseries", None) or {}
+    from .metrics_registry import metrics_registry_for
+    reg = metrics_registry_for(ctx)
+    reg_periods = reg.get("periods") or {}
+
+    observed: list[str] = []
+    vb = ts.get("variance_bridge")
+    if isinstance(vb, dict):
+        observed.append(
+            f"Observed Variance Bridge ({vb.get('prior_period')} -> {vb.get('latest_period')}): "
+            f"net change {fmt_num(vb.get('total_delta'))} decomposed deterministically into "
+            f"Volume Effect = {fmt_num(vb.get('volume_effect'))} "
+            f"({vb.get('prior_records'):,} -> {vb.get('latest_records'):,} records) and "
+            f"Price/Rate/Mix Effect = {fmt_num(vb.get('rate_mix_effect'))}."
+        )
+    if reg_periods.get("fiscal_calendar") and int(reg_periods.get("fiscal_year_start_month") or 1) != 1:
+        fy_bits = [f"{item.get('fiscal_year')}: {fmt_num(item.get('value'))} ({int(item.get('records') or 0):,} rows)" for item in (reg_periods.get("fiscal_summary") or [])[:4]]
+        observed.append(
+            f"Observed Fiscal Period Performance ({reg_periods['fiscal_calendar']}): "
+            + ("; ".join(fy_bits) if fy_bits else str(reg_periods.get("ytd_lfl_definition") or "FY aligned."))
+        )
+    for ins in (getattr(a, "insights", None) or [])[:3]:
+        if ins.get("category") != "Data caveat" and ins.get("finding"):
+            observed.append(_clean_prose(ins["finding"]))
+
+    hypotheses: list[str] = []
+    drv_block = getattr(a, "target_drivers", None) or getattr(a, "feature_importance", None) or {}
+    if isinstance(drv_block, dict) and drv_block.get("available") and not drv_block.get("suppressed"):
+        feats = [f"{f_.get('feature')} ({float(f_.get('importance') or 0):.3f})" for f_ in (drv_block.get("features") or [])[:4]]
+        if feats:
+            hypotheses.append(
+                f"Hypothesis / Predictive Association (non-causal until A/B tested; subject to confounding and sample mix): "
+                f"top model predictors for {label(str(drv_block.get('metric') or a.fields.metric or 'target'))} are {', '.join(feats)}."
+            )
+    corr_pairs = (getattr(a, "corr", None) or {}).get("pairs") or []
+    for p in corr_pairs[:2]:
+        if isinstance(p, dict) and p.get("eligible_for_test"):
+            hypotheses.append(
+                f"Hypothesis / Observational Correlation (n={int(p.get('n') or len(ctx.frame)):,}, confounding not controlled): "
+                f"{label(str(p.get('x')))} vs {label(str(p.get('y')))} shows r={float(p.get('pearson') or 0):+.2f} — requires segment holdout validation before causal attribution."
+            )
+    for ins in (ctx.strategic_insights or [])[:2]:
+        obs_txt = ins.get("observation") or ins.get("executive_headline")
+        if obs_txt:
+            hypotheses.append(f"Hypothesis / Operational Lever: {_clean_prose(obs_txt)} (validate confounding factors with segment owners).")
+
+    data_gaps: list[str] = []
+    traps = (ctx.audit or {}).get("enterprise_traps") or {}
+    if traps.get("ambiguous_dates"):
+        data_gaps.append("Data Gap [AMBIGUOUS_DATE_FORMAT]: Ambiguous DD/MM vs MM/DD dates detected without values > 12; supply DMY/MDY override to confirm.")
+    if traps.get("uncached_excel_formulas"):
+        data_gaps.append("Data Gap [UNCACHED_EXCEL_FORMULAS]: Workbook contains formula cells with None cached values (not coerced to zero); recalculate in Excel.")
+    if traps.get("unmapped_cryptic_columns"):
+        data_gaps.append("Data Gap [UNMAPPED_CRYPTIC_SCHEMA]: Unmapped cryptic columns classified conservatively as unclassified_numeric / Requires Data Dictionary.")
+    for item in (ctx.audit_lines() or [])[:3]:
+        if any(tok in item.casefold() for tok in ("excluded", "missing", "quarantined", "scd type 2")):
+            data_gaps.append(_clean_prose(item))
+    if not data_gaps:
+        data_gaps.append("No critical unresolved structural traps detected; monitor ongoing completeness at source refresh.")
+
+    from ..business_definitions import assumptions_and_definitions_lines
+    assumptions_defs = assumptions_and_definitions_lines((ctx.audit or {}).get("business_definitions"))
+    return {
+        "observed_facts": observed[:5],
+        "hypotheses_and_drivers": hypotheses[:4],
+        "data_gaps": list(dict.fromkeys(data_gaps))[:5],
+        "assumptions_and_definitions": assumptions_defs,
+    }
 
 
 def _unique_insights(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -69,18 +147,51 @@ def _headline(ctx: PackageContext) -> str:
         full_customers = a.customers.get("total_unique") if isinstance(a.customers, dict) else None
 
     from ..currency import money_text
+    from ..semantic_profile import is_cryptic_column_name
     metric_col = getattr(f, "metric", None)
+    effective_metric_col = metric_col or canonical_revenue.get("source_column") or (
+        canonical_revenue.get("label")
+        if canonical_revenue.get("label") not in {None, "", "Primary Metric", "primary metric"}
+        else None
+    )
     order_col = getattr(f, "order", None)
     entity_col = getattr(f, "entity", None)
-    metric_name_lower = str(metric_col or "").lower()
-    is_commerce_metric = not metric_col or any(tok in metric_name_lower for tok in ("revenue", "sales", "gmv", "turnover"))
-    if canonical_revenue.get("value") is not None:
-        raw_lbl = str(canonical_revenue.get("label") or (label(f.metric) if f.metric else "Primary Metric"))
-        metric_phrase = label(f.metric) if (raw_lbl in {"Primary Metric", "primary metric"} and f.metric) else raw_lbl
+    metric_name_lower = str(effective_metric_col or "").lower()
+    sem_cols: dict[str, dict[str, Any]] = {}
+    for c in ((ctx.audit or {}).get("semantic_profile") or {}).get("columns", []):
+        if isinstance(c, dict) and c.get("name"):
+            cname = str(c["name"])
+            sem_cols[cname] = c
+            sem_cols.setdefault(cname.casefold(), c)
+    _metric_sem = (
+        sem_cols.get(str(effective_metric_col))
+        or (sem_cols.get(str(effective_metric_col).casefold()) if effective_metric_col else None)
+        or {}
+    )
+    _dict_label = _metric_sem.get("dictionary_label") or _metric_sem.get("display_label")
+    _has_dict_label = bool(_dict_label)
+    is_cryptic_metric = bool(
+        effective_metric_col
+        and not _has_dict_label
+        and (_metric_sem.get("requires_data_dictionary") or is_cryptic_column_name(str(effective_metric_col)))
+    )
+    is_commerce_metric = bool(
+        effective_metric_col and not is_cryptic_metric
+        and any(tok in metric_name_lower for tok in ("revenue", "sales", "gmv", "turnover"))
+    )
+    if _has_dict_label:
+        metric_phrase = str(_dict_label)
+    elif is_cryptic_metric:
+        metric_phrase = f"unclassified numeric measure ({effective_metric_col}; Requires Data Dictionary)"
+    elif not effective_metric_col:
+        metric_phrase = "records"
+    elif canonical_revenue.get("value") is not None:
+        raw_lbl = str(canonical_revenue.get("label") or (label(effective_metric_col) if effective_metric_col else "Primary Metric"))
+        metric_phrase = label(effective_metric_col) if (raw_lbl in {"Primary Metric", "primary metric"} and effective_metric_col) else raw_lbl
     elif is_commerce_metric:
         metric_phrase = "revenue"
     else:
-        metric_phrase = label(metric_col).lower()
+        metric_phrase = label(effective_metric_col).lower()
     order_phrase = str(canonical_orders.get("label") or (entity_label(order_col) if order_col else "records")).lower()
     entity_phrase = "customers" if "customer" in str(canonical_customers.get("source_column") or "").casefold() else (
         entity_label(entity_col).lower() if entity_col else "entities"
@@ -229,17 +340,26 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     a, o = ctx.analysis, ctx.overall_dq
     navy, blue, slate = colors.HexColor("#1B365D"), colors.HexColor("#2A78D6"), colors.HexColor("#4A5568")
     ss = getSampleStyleSheet()
+    bluf_sections = _bluf_structure_sections(ctx)
+    sample_corpus = " ".join([
+        _headline(ctx),
+        *(str(k.get("name", "")) for k in a.kpis[:10]),
+        *ctx.frame.columns.astype(str).tolist(),
+        *bluf_sections["observed_facts"],
+        *bluf_sections["assumptions_and_definitions"],
+    ])
+    pdf_base_font, pdf_bold_font = register_pdf_unicode_fonts(sample_corpus)
 
     # Page break protection via keepWithNext=True
-    H1 = ParagraphStyle("H1", parent=ss["Title"], fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=navy, alignment=0, spaceAfter=8, keepWithNext=True)
-    H2 = ParagraphStyle("H2", parent=ss["Heading2"], fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=navy, spaceBefore=14, spaceAfter=6, keepWithNext=True)
-    H3 = ParagraphStyle("H3", parent=ss["Heading3"], fontName="Helvetica-Bold", fontSize=10.5, leading=13, textColor=colors.HexColor("#1A202C"), spaceBefore=8, spaceAfter=4, keepWithNext=True)
-    B = ParagraphStyle("B", parent=ss["BodyText"], fontName="Helvetica", fontSize=9, leading=12, spaceAfter=4)
+    H1 = ParagraphStyle("H1", parent=ss["Title"], fontName=pdf_bold_font, fontSize=20, leading=24, textColor=navy, alignment=0, spaceAfter=8, keepWithNext=True)
+    H2 = ParagraphStyle("H2", parent=ss["Heading2"], fontName=pdf_bold_font, fontSize=13, leading=16, textColor=navy, spaceBefore=14, spaceAfter=6, keepWithNext=True)
+    H3 = ParagraphStyle("H3", parent=ss["Heading3"], fontName=pdf_bold_font, fontSize=10.5, leading=13, textColor=colors.HexColor("#1A202C"), spaceBefore=8, spaceAfter=4, keepWithNext=True)
+    B = ParagraphStyle("B", parent=ss["BodyText"], fontName=pdf_base_font, fontSize=9, leading=12, spaceAfter=4)
     SM = ParagraphStyle("SM", parent=B, fontSize=8, textColor=slate, leading=10)
     CELL = ParagraphStyle("CELL", parent=B, fontSize=8, leading=10, spaceAfter=0)
-    CELLB = ParagraphStyle("CELLB", parent=CELL, fontName="Helvetica-Bold", textColor=colors.white)
+    CELLB = ParagraphStyle("CELLB", parent=CELL, fontName=pdf_bold_font, textColor=colors.white)
 
-    esc = lambda t: html.escape(clean_display(source_currency_text(t)))
+    esc = lambda t: html.escape(clean_display(source_currency_text(_clean_prose(t))))
 
     def table(rows: list[list[str]], widths: list[float]) -> Table:
         data = [[Paragraph(esc(c), CELLB if r == 0 else CELL) for c in row] for r, row in enumerate(rows)]
@@ -272,6 +392,21 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     ]))
     story.append(callout)
     story.append(Spacer(1, 8))
+
+    # BLUF Evidence Separation & Assumptions Block
+    story.append(Paragraph("Analytical Evidence Summary (BLUF: Facts vs. Hypotheses vs. Data Gaps)", H2))
+    for item in bluf_sections["observed_facts"]:
+        story.append(Paragraph(f"<b>• Observed Fact:</b> {esc(item)}", B))
+    for item in bluf_sections["hypotheses_and_drivers"]:
+        story.append(Paragraph(f"<b>• {esc(item)}</b>" if item.startswith("Hypothesis") else f"<b>• Hypothesis / Driver:</b> {esc(item)}", B))
+    for item in bluf_sections["data_gaps"]:
+        story.append(Paragraph(f"<b>• Data Gap / Risk:</b> {esc(item)}", SM))
+    story.append(Spacer(1, 6))
+
+    story.append(Paragraph("Assumptions & Definitions Applied", H2))
+    for ad_line in bluf_sections["assumptions_and_definitions"]:
+        story.append(Paragraph(f"• {esc(ad_line)}", SM))
+    story.append(Spacer(1, 6))
 
     impact_label = _impact_field_label(ctx)
     # Grounded Strategic Insights Section with Bulleted Bold Lead-Ins
@@ -494,8 +629,8 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
             ]))
 
     story.append(Paragraph("Actionable Recommendations", H2))
-    rrows = [["#", "Action", "Impact", "Effort", "KPI to Track"]] + [
-        [str(r["priority"]), f"{r['title']}: {r['action']}", r["impact"], r["effort"], r["kpi_to_track"]]
+    rrows = [["#", "Action (Owner / Impact / Effort / KPI)", "Impact", "Effort", "KPI to Track"]] + [
+        [str(r["priority"]), _clean_prose(f"{r['title']}: {r['action']} [Owner: {r.get('owner', 'Data/Ops Owner')}]"), r["impact"], r["effort"], r["kpi_to_track"]]
         for r in ctx.recommendations[:6]
     ]
     story.append(table(rrows, [W * 0.06, W * 0.48, W * 0.14, W * 0.14, W * 0.18]))
@@ -512,7 +647,7 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
 
     def footer(canvas, doc):
         canvas.saveState()
-        canvas.setFont("Helvetica", 7.5)
+        canvas.setFont(pdf_base_font, 7.5)
         canvas.setFillColor(slate)
         canvas.drawString(2 * cm, 1.1 * cm, f"DataPilot AI - Production Report | Run: {ctx.run_id}")
         canvas.drawRightString(A4[0] - 2 * cm, 1.1 * cm, f"Page {doc.page}")
@@ -556,10 +691,19 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     )
     _rc = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("row_counts") or {}
     _src_rows = int(_rc.get("raw_ingested_rows") or ctx.source_row_count or a.n_rows)
+    bluf_md = _bluf_structure_sections(ctx)
     lines = [
         "# Executive Insight Report\n",
         _sec("Executive Summary"),
-        f"{_headline(ctx)}\n",
+        f"{_clean_prose(_headline(ctx))}\n",
+        "### Evidence Separation (Observed Fact vs. Hypothesis vs. Data Gap)",
+        *[f"- **Observed Fact:** {x}" for x in bluf_md["observed_facts"]],
+        *[f"- **{x}**" if x.startswith("Hypothesis") else f"- **Hypothesis / Possible Driver:** {x}" for x in bluf_md["hypotheses_and_drivers"]],
+        *[f"- **Data Gap:** {x}" for x in bluf_md["data_gaps"]],
+        "",
+        "### Assumptions & Definitions Applied",
+        *[f"- {x}" for x in bluf_md["assumptions_and_definitions"]],
+        "",
         _sec("Scope, period and coverage"),
         f"Period: {_period}. Source rows ingested: {_src_rows:,}. Rows analysed: {int(a.n_rows):,}. "
         "Growth reports compare complete periods only; single-period YoY is the latest complete period versus the same period one year earlier. "
@@ -822,7 +966,19 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
 
     from ..report_styling import docx_report
     _t_docx0 = time.perf_counter()
-    docx_lines = ["## Executive Summary", _headline(ctx)]
+    bluf_docx = _bluf_structure_sections(ctx)
+    docx_lines = [
+        "## Executive Summary",
+        _clean_prose(_headline(ctx)),
+        "### Observed Facts, Hypotheses & Data Gaps",
+        *[f"- **Observed Fact:** {x}" for x in bluf_docx["observed_facts"]],
+        *[f"- {x}" for x in bluf_docx["hypotheses_and_drivers"]],
+        *[f"- **Data Gap:** {x}" for x in bluf_docx["data_gaps"]],
+        "",
+        "## Assumptions & Definitions Applied",
+        *[f"- {x}" for x in bluf_docx["assumptions_and_definitions"]],
+        "",
+    ]
     audit_lines = ctx.audit_lines()
     if audit_lines:
         docx_lines.extend(["", "## Metric verification & row eligibility", *[f"- {line}" for line in audit_lines], ""])

@@ -20,6 +20,14 @@ logger = logging.getLogger(__name__)
 CONSTRAINED_MEMORY_LIMIT_BYTES = 600 * 1024 * 1024
 CONSTRAINED_DUCKDB_MEMORY_LIMIT = "256MB"
 DEFAULT_LAPTOP_DUCKDB_CAP_MB = 1024
+# Local Ollama models (e.g. qwen2.5:3b) occupy ~1.93 GB weights (~2.2-2.3 GB incl. KV/runtime).
+OLLAMA_RESIDENT_RESERVE_MB = 2250.0
+MIN_HEADROOM_AFTER_OLLAMA_MB = 1024.0
+# Empirically verified multi-table input ceiling on a 15.27 GB Windows laptop:
+# ~500 MB (524.81 MB synthetic run peaked at 2,835.57 MB RSS / 422.41 MB DuckDB spill
+# across prepare_master_analytics_for_eda + PyArrow/Parquet export handoff), NOT 2 GB.
+PROVEN_SAFE_LAPTOP_DATASET_CEILING_MB = 500
+PROVEN_500MB_TRANSIENT_EXPORT_PEAK_MB = 2835.57
 _OLLAMA_PS_CACHE_LOCK = threading.Lock()
 _OLLAMA_PS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
@@ -143,31 +151,89 @@ def default_duckdb_memory_limit() -> str:
     return f"{max(256, mebibytes)}MB"
 
 
+def assess_duckdb_ollama_headroom(
+    requested: str | None = None,
+    *,
+    total_memory_bytes: int | None = None,
+    ollama_base_url: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate live free RAM and realistic ~2.2 GB Ollama reserve before opening heavy DuckDB."""
+    base_limit = effective_duckdb_memory_limit(requested, total_memory_bytes=total_memory_bytes)
+    requested_mb = max(1, int(_parse_memory_limit_bytes(base_limit) / (1024**2)))
+    if is_constrained_container(total_memory_bytes):
+        return {
+            "duckdb_limit": base_limit,
+            "available_mb": None,
+            "reserve_mb": 0.0,
+            "headroom_after_reserve_mb": None,
+            "ollama_resident": False,
+            "co_residency_safe": False,
+            "warning": "Constrained container detected; DuckDB capped at container limit.",
+            "proven_safe_dataset_ceiling_mb": PROVEN_SAFE_LAPTOP_DATASET_CEILING_MB,
+        }
+    live_avail = live_available_memory_bytes()
+    if live_avail is None or live_avail <= 0:
+        return {
+            "duckdb_limit": base_limit,
+            "available_mb": None,
+            "reserve_mb": 0.0,
+            "headroom_after_reserve_mb": None,
+            "ollama_resident": False,
+            "co_residency_safe": True,
+            "warning": None,
+            "proven_safe_dataset_ceiling_mb": PROVEN_SAFE_LAPTOP_DATASET_CEILING_MB,
+        }
+    avail_mb = live_avail / (1024**2)
+    ollama_disabled = str(os.getenv("LLM_PROVIDER", "") or "").strip().casefold() in {"disabled", "rules", "off", "none"}
+    base_url_env = ollama_base_url if ollama_base_url is not None else (os.getenv("OLLAMA_BASE_URL") or os.getenv("OLLAMA_CHAT_BASE_URL") or "")
+    ollama_possible = (not ollama_disabled) and (bool(base_url_env.strip()) or not os.getenv("GROQ_API_KEY"))
+    reserve_mb = 0.0
+    resident: list[dict[str, Any]] = []
+    warning: str | None = None
+    co_residency_safe = True
+    if ollama_possible:
+        resident = ollama_resident_models(base_url_env or "http://127.0.0.1:11434")
+        if not resident and avail_mb < 7168.0:
+            # Keep realistic 2.2 GB headroom if an on-demand local model could still be loaded.
+            reserve_mb = OLLAMA_RESIDENT_RESERVE_MB
+            headroom_after_reserve = avail_mb - reserve_mb
+            if headroom_after_reserve < MIN_HEADROOM_AFTER_OLLAMA_MB:
+                co_residency_safe = False
+                warning = (
+                    f"Low live free RAM ({avail_mb:.0f} MB available) cannot safely co-host heavy DuckDB "
+                    f"and on-demand Ollama (~{OLLAMA_RESIDENT_RESERVE_MB:.0f} MB incl. KV); "
+                    f"lowering DuckDB cap and keeping Ollama warmup lazy."
+                )
+    headroom_mb = max(0.0, avail_mb - reserve_mb)
+    safe_cap_mb = max(256, min(DEFAULT_LAPTOP_DUCKDB_CAP_MB, int(headroom_mb * 0.30)))
+    resolved_limit = f"{min(requested_mb, safe_cap_mb)}MB"
+    return {
+        "duckdb_limit": resolved_limit,
+        "available_mb": round(avail_mb, 2),
+        "reserve_mb": reserve_mb,
+        "headroom_after_reserve_mb": round(headroom_mb, 2),
+        "ollama_resident": bool(resident),
+        "co_residency_safe": co_residency_safe,
+        "warning": warning,
+        "proven_safe_dataset_ceiling_mb": PROVEN_SAFE_LAPTOP_DATASET_CEILING_MB,
+    }
+
+
 def heavy_duckdb_memory_limit(
     requested: str | None = None,
     *,
     total_memory_bytes: int | None = None,
     ollama_base_url: str | None = None,
 ) -> str:
-    """Re-check live free RAM and Ollama residency before opening a heavy DuckDB connection."""
-    base_limit = effective_duckdb_memory_limit(requested, total_memory_bytes=total_memory_bytes)
-    if is_constrained_container(total_memory_bytes):
-        return base_limit
-    live_avail = live_available_memory_bytes()
-    if live_avail is None or live_avail <= 0:
-        return base_limit
-    avail_mb = live_avail / (1024**2)
-    ollama_disabled = str(os.getenv("LLM_PROVIDER", "") or "").strip().casefold() in {"disabled", "rules", "off", "none"}
-    base_url_env = ollama_base_url if ollama_base_url is not None else (os.getenv("OLLAMA_BASE_URL") or os.getenv("OLLAMA_CHAT_BASE_URL") or "")
-    reserve_mb = 0.0
-    if not ollama_disabled and (base_url_env.strip() or not os.getenv("GROQ_API_KEY")):
-        resident = ollama_resident_models(base_url_env or "http://127.0.0.1:11434")
-        if not resident and avail_mb < 6144.0:
-            # Keep extra headroom if a local model could still be loaded on demand.
-            reserve_mb = 512.0
-    safe_cap_mb = max(256, min(DEFAULT_LAPTOP_DUCKDB_CAP_MB, int(max(0.0, avail_mb - reserve_mb) * 0.30)))
-    requested_mb = max(1, int(_parse_memory_limit_bytes(base_limit) / (1024**2)))
-    return f"{min(requested_mb, safe_cap_mb)}MB"
+    """Re-check live free RAM and realistic Ollama residency before opening a heavy DuckDB connection."""
+    info = assess_duckdb_ollama_headroom(
+        requested,
+        total_memory_bytes=total_memory_bytes,
+        ollama_base_url=ollama_base_url,
+    )
+    if info.get("warning") and not is_constrained_container(total_memory_bytes):
+        logger.warning("%s (duckdb_limit=%s)", info["warning"], info["duckdb_limit"])
+    return str(info["duckdb_limit"])
 
 
 def duckdb_threads(requested: int | None = None) -> int:

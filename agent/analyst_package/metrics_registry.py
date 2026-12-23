@@ -477,6 +477,15 @@ def _geo_shares(ctx: Any, canonical_value: float | None) -> dict[str, Any]:
 
 
 def _periods(ctx: Any) -> dict[str, Any]:
+    from ..yoy import (
+        fiscal_month_index,
+        fiscal_quarter_label,
+        fiscal_year_label,
+        fiscal_year_number,
+        month_span_label,
+    )
+    from ..business_definitions import fiscal_calendar_description
+
     candidate = getattr(ctx.analysis, "timeseries", {})
     timeseries = candidate if isinstance(candidate, dict) else {}
     series = timeseries.get("series")
@@ -486,6 +495,20 @@ def _periods(ctx: Any) -> dict[str, Any]:
     metric = getattr(ctx.analysis.fields, "metric", None)
     grain = str(timeseries.get("grain") or "M")
     aggregation = str(getattr(ctx.analysis.fields, "metric_agg", "sum") or "sum").casefold()
+    biz_defs = ((getattr(ctx, "audit", {}) or {}).get("business_definitions") or {}).get("definitions") or {}
+    fiscal_start_month = int(biz_defs.get("fiscal_year_start_month") or 1)
+    if fiscal_start_month == 1 and isinstance(getattr(ctx.analysis, "hints", None), dict):
+        fiscal_start_month = int((ctx.analysis.hints or {}).get("fiscal_year_start_month") or 1)
+    if fiscal_start_month == 1 and getattr(ctx, "run_dir", None):
+        bd_path = Path(ctx.run_dir) / "business_definitions.json"
+        if bd_path.is_file():
+            try:
+                bd_doc = json.loads(bd_path.read_text(encoding="utf-8"))
+                fiscal_start_month = int(((bd_doc.get("definitions") or bd_doc) if isinstance(bd_doc, dict) else {}).get("fiscal_year_start_month") or 1)
+            except (OSError, ValueError, TypeError):
+                pass
+    fiscal_start_month = max(1, min(12, int(fiscal_start_month or 1)))
+    fiscal_calendar = fiscal_calendar_description(fiscal_start_month)
     if _is_mixed_unconverted(ctx) and aggregation == "sum":
         obs_start = None
         obs_end = None
@@ -501,6 +524,8 @@ def _periods(ctx: Any) -> dict[str, Any]:
                 obs_end = mx.isoformat() if hasattr(mx, "isoformat") else (str(mx) if mx is not None else None)
         return {
             "grain": str(timeseries.get("grain_name") or timeseries.get("grain") or ""),
+            "fiscal_year_start_month": fiscal_start_month,
+            "fiscal_calendar": fiscal_calendar,
             "values": [],
             "latest_period": None,
             "latest_period_label": None,
@@ -628,10 +653,23 @@ def _periods(ctx: Any) -> dict[str, Any]:
                 item["yoy_growth_pct"] = None
                 continue
             period = pd.Period(item["period"], freq=grain)
+            if grain.upper() in {"M", "Q"}:
+                p_month = period.month if grain.upper() == "M" else ((period.quarter - 1) * 3 + 1)
+                item["fiscal_year"] = fiscal_year_label(period.year, p_month, fiscal_start_month, short=True)
+                item["fiscal_quarter"] = fiscal_quarter_label(period.year, p_month, fiscal_start_month)
             previous = next((row for row in rows if row["period"] == str(period - 1) and row["status"] == "complete"), None)
             year_ago = next((row for row in rows if row["period"] == str(period - {"M": 12, "W": 52, "D": 365, "Q": 4, "Y": 1, "A": 1}.get(grain.upper(), 0)) and row["status"] == "complete"), None)
             item["mom_growth_pct"] = round((item["value"] / previous["value"] - 1) * 100, 4) if previous and previous.get("value") not in (None, 0) and item.get("value") is not None else None
             item["yoy_growth_pct"] = round((item["value"] / year_ago["value"] - 1) * 100, 4) if year_ago and year_ago.get("value") not in (None, 0) and item.get("value") is not None else None
+        for item in rows:
+            if "fiscal_year" not in item and grain.upper() in {"M", "Q"}:
+                try:
+                    period = pd.Period(item["period"], freq=grain)
+                    p_month = period.month if grain.upper() == "M" else ((period.quarter - 1) * 3 + 1)
+                    item["fiscal_year"] = fiscal_year_label(period.year, p_month, fiscal_start_month, short=True)
+                    item["fiscal_quarter"] = fiscal_quarter_label(period.year, p_month, fiscal_start_month)
+                except Exception:
+                    pass
         latest_observed = rows[-1] if rows else None
         latest = next((item for item in reversed(rows) if item["status"] == "complete"), None)
         mom = None
@@ -655,24 +693,42 @@ def _periods(ctx: Any) -> dict[str, Any]:
         ytd_lfl_yoy = None
         ytd_lfl_label = None
         if grain.upper() == "M":
-            complete_ym = {
-                (pd.Period(item["period"], freq="M").year, pd.Period(item["period"], freq="M").month): float(item["value"])
-                for item in rows
-                if item.get("status") == "complete" and item.get("value") is not None
-            }
-            years_available = sorted({y for y, _ in complete_ym})
-            if len(years_available) >= 2 and years_available[-1] - years_available[-2] == 1:
-                ly, py = years_available[-1], years_available[-2]
-                common_m = sorted({m for (y, m) in complete_ym if y == ly} & {m for (y, m) in complete_ym if y == py})
-                if common_m:
-                    ly_tot = sum(complete_ym[(ly, m)] for m in common_m)
-                    py_tot = sum(complete_ym[(py, m)] for m in common_m)
+            complete_fy_ym: dict[tuple[int, int], tuple[int, float]] = {}
+            for item in rows:
+                if item.get("status") == "complete" and item.get("value") is not None:
+                    per = pd.Period(item["period"], freq="M")
+                    fy_num = fiscal_year_number(per.year, per.month, fiscal_start_month)
+                    fm_idx = fiscal_month_index(per.month, fiscal_start_month)
+                    complete_fy_ym[(fy_num, fm_idx)] = (per.month, float(item["value"]))
+            fyears_available = sorted({fy for fy, _ in complete_fy_ym})
+            if len(fyears_available) >= 2 and fyears_available[-1] - fyears_available[-2] == 1:
+                ly, py = fyears_available[-1], fyears_available[-2]
+                common_fms = sorted({fm for (fy, fm) in complete_fy_ym if fy == ly} & {fm for (fy, fm) in complete_fy_ym if fy == py})
+                if common_fms:
+                    common_cal_months = [complete_fy_ym[(ly, fm)][0] for fm in common_fms]
+                    ly_tot = sum(complete_fy_ym[(ly, fm)][1] for fm in common_fms)
+                    py_tot = sum(complete_fy_ym[(py, fm)][1] for fm in common_fms)
                     if py_tot:
-                        from agent.yoy import month_span_label
                         ytd_lfl_yoy = round((ly_tot / py_tot - 1) * 100, 4)
-                        ytd_lfl_label = f"{month_span_label(common_m)} {py} vs {month_span_label(common_m)} {ly}"
+                        span_txt = month_span_label(common_cal_months, fiscal_start_month)
+                        py_lbl = fiscal_year_label(py, None, fiscal_start_month, short=True) if fiscal_start_month != 1 else str(py)
+                        ly_lbl = fiscal_year_label(ly, None, fiscal_start_month, short=True) if fiscal_start_month != 1 else str(ly)
+                        ytd_lfl_label = f"{span_txt} {py_lbl} vs {span_txt} {ly_lbl}"
+        fiscal_buckets: dict[str, dict[str, Any]] = {}
+        for item in rows:
+            fy_lbl = item.get("fiscal_year")
+            if fy_lbl and item.get("status") == "complete":
+                bkt = fiscal_buckets.setdefault(fy_lbl, {"fiscal_year": fy_lbl, "value": 0.0, "records": 0, "months": 0})
+                if item.get("value") is not None:
+                    bkt["value"] = round(float(bkt["value"]) + float(item["value"]), 2)
+                bkt["records"] += int(item.get("records") or 0)
+                bkt["months"] += 1
+        fiscal_summary = list(fiscal_buckets.values())
         return {
             "grain": str(timeseries.get("grain_name") or timeseries.get("grain") or ""),
+            "fiscal_year_start_month": fiscal_start_month,
+            "fiscal_calendar": fiscal_calendar,
+            "fiscal_summary": fiscal_summary,
             "values": rows,
             "latest_period": latest,
             "latest_period_label": latest["label"] if latest else None,
@@ -686,13 +742,15 @@ def _periods(ctx: Any) -> dict[str, Any]:
             "yoy_comparison_period": yoy_period,
             "yoy_definition": (
                 f"Latest-Complete-Month YoY ({latest['period']} vs {yoy_period})"
+                + (f" [{latest.get('fiscal_year')}]" if fiscal_start_month != 1 and latest.get("fiscal_year") else "")
                 if yoy is not None and latest else None
             ),
             "ytd_lfl_yoy_growth_pct": ytd_lfl_yoy,
             "ytd_lfl_comparison": ytd_lfl_label,
             "ytd_lfl_definition": (
-                f"YTD Like-for-Like YoY ({ytd_lfl_label})"
-                if ytd_lfl_label else None
+                f"FY YTD Like-for-Like YoY ({ytd_lfl_label})"
+                if fiscal_start_month != 1 and ytd_lfl_label
+                else (f"YTD Like-for-Like YoY ({ytd_lfl_label})" if ytd_lfl_label else None)
             ),
             "undated_value": undated_value,
             "undated_records": undated_records,

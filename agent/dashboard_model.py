@@ -57,6 +57,9 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
                 "order_label": {"type": "string"},
                 "source_rows": {"type": "integer", "minimum": 0},
                 "mixed_currency": {"type": "boolean"},
+                "fiscal_calendar": {"type": ["string", "null"]},
+                "fiscal_year_start_month": {"type": "integer", "minimum": 1, "maximum": 12},
+                "fiscal_summary": {"type": "array", "items": {"type": "object", "additionalProperties": True}},
             },
         },
         "cube": {
@@ -69,6 +72,9 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
             "properties": {
                 "periods": {"type": "array", "items": {"type": "string"}},
                 "period_labels": {"type": "array", "items": {"type": "string"}},
+                "fiscal_years": {"type": "array", "items": {"type": "string"}},
+                "fiscal_calendar": {"type": ["string", "null"]},
+                "fiscal_year_start_month": {"type": "integer", "minimum": 1, "maximum": 12},
                 "partial": {"type": "array", "items": {"type": "boolean"}},
                 "dims": {
                     "type": "array",

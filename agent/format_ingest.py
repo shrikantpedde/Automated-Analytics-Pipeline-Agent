@@ -117,7 +117,12 @@ def _excel_header(rows: list[tuple[Any, ...]], max_columns: int) -> tuple[int, l
         header_values = [_cell_text(value) for value in header]
         nonempty_parent = sum(bool(value) for value in parent_values)
         nonempty_header = sum(bool(value) for value in header_values)
-        if 2 <= nonempty_parent < nonempty_header and len(parent_values) >= len(header_values):
+        distinct_parent = len({value.casefold() for value in parent_values if value})
+        distinct_header = len({value.casefold() for value in header_values if value})
+        if (
+            ((2 <= nonempty_parent < nonempty_header) or (2 <= distinct_parent < distinct_header))
+            and len(parent_values) >= len(header_values)
+        ):
             active_parent = ""
             combined: list[Any] = []
             for parent_value, child_value in zip(parent_values, header_values):
@@ -137,12 +142,122 @@ def _excel_header(rows: list[tuple[Any, ...]], max_columns: int) -> tuple[int, l
     return header_index, unique_headers(padded), observed_width
 
 
-_EXCEL_FOOTER = re.compile(r"^(?:(?:grand\s+)?total|sub\s*total)s?\s*:?\s*$", re.I)
+_EXCEL_FOOTER = re.compile(r"^(?:(?:grand\s+)?total|sub[- ]?total)s?\s*:?\s*$", re.I)
+_EXCEL_INLINE_SUBTOTAL = re.compile(
+    r"^(?:(?:grand\s+)?total|sub[- ]?total)s?\s*(?:[:\-\(\[]|$)"
+    r"|^(?:sub[- ]?total\b.*)"
+    r"|(?:sub[- ]?total|grand\s+total|(?:region|category|department|branch|section|group|row|page|overall|summary|net)\s+total)s?\s*:?\s*$",
+    re.I,
+)
+_LOOKS_NUMERIC_CELL = re.compile(r"^[\s£$€₹¥\(\)\-\+,.\d%]+$")
+
+
+def _classify_excel_summary_row(row: Iterable[Any], *, total_columns: int | None = None) -> tuple[bool, str, str]:
+    """Detect trailing footers and inline Subtotal/Grand Total rows inside detail tables.
+
+    Preserves legitimate two-column or clinical label rows like 'Total Cholesterol'.
+    Returns (is_summary_row, label_text, reason).
+    """
+    cells = [_cell_text(value) for value in row]
+    nonempty = [(idx, txt) for idx, txt in enumerate(cells) if txt]
+    if not nonempty:
+        return False, "", ""
+    first_idx, first = nonempty[0]
+    if _EXCEL_FOOTER.search(first):
+        return True, first, "footer_or_grand_total"
+    if _EXCEL_INLINE_SUBTOTAL.search(first):
+        return True, first, "inline_subtotal_or_total"
+    # Inline summary rows in multi-column tables: e.g. ['Total - EMEA', '', 12500] or ['Total', '', 10, 500]
+    # where one label cell contains 'total' and all other non-empty cells are purely numeric.
+    ncols = total_columns or len(cells)
+    if ncols >= 3:
+        for idx, txt in nonempty:
+            if re.search(r"(?:^|\b)(?:grand\s+total|sub[- ]?total)\b|\btotal\s*[-:\(\[]", txt, re.I) or (
+                re.fullmatch(r".+\s+total", txt, re.I)
+            ):
+                others_numeric_only = all(
+                    bool(_LOOKS_NUMERIC_CELL.fullmatch(other_txt)) and any(ch.isdigit() for ch in other_txt)
+                    for o_idx, other_txt in nonempty
+                    if o_idx != idx
+                )
+                if others_numeric_only:
+                    return True, txt, "inline_subtotal_or_total"
+    return False, "", ""
 
 
 def _is_excel_footer(row: Iterable[Any]) -> bool:
-    first = next((_cell_text(value) for value in row if _cell_text(value)), "")
-    return bool(_EXCEL_FOOTER.search(first))
+    return _classify_excel_summary_row(row)[0]
+
+
+def _col_letters_to_index(col_ref: str) -> int:
+    idx = 0
+    for ch in col_ref.upper():
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx
+
+
+def _parse_cell_coord(ref: str) -> tuple[int, int] | None:
+    m = re.fullmatch(r"([A-Z]+)(\d+)", str(ref or "").strip().upper())
+    if not m:
+        return None
+    return int(m.group(2)), _col_letters_to_index(m.group(1))
+
+
+def _xlsx_xml_structure_hints(path: Path, sheet_titles: list[str]) -> dict[str, dict[str, Any]]:
+    """Lightweight ZIP XML scan for merged ranges and PivotTable markers in visible sheets."""
+    import xml.etree.ElementTree as ET
+
+    hints: dict[str, dict[str, Any]] = {}
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = set(zf.namelist())
+            has_pivots = any(name.startswith("xl/pivotTables/") for name in names)
+            wb_xml = zf.read("xl/workbook.xml") if "xl/workbook.xml" in names else b""
+            rels_xml = zf.read("xl/_rels/workbook.xml.rels") if "xl/_rels/workbook.xml.rels" in names else b""
+            rel_targets: dict[str, str] = {}
+            if rels_xml:
+                rroot = ET.fromstring(rels_xml)
+                for rel in rroot:
+                    rid = rel.attrib.get("Id")
+                    target = rel.attrib.get("Target")
+                    if rid and target:
+                        target_clean = target.lstrip("/")
+                        if not target_clean.startswith("xl/"):
+                            target_clean = f"xl/{target_clean}"
+                        rel_targets[rid] = target_clean
+            sheet_paths: dict[str, str] = {}
+            if wb_xml:
+                wroot = ET.fromstring(wb_xml)
+                for elem in wroot.iter():
+                    if elem.tag.endswith("sheet"):
+                        sname = elem.attrib.get("name")
+                        rid = next((v for k, v in elem.attrib.items() if k.endswith("id")), None)
+                        if sname and rid and rid in rel_targets:
+                            sheet_paths[sname] = rel_targets[rid]
+            for idx, title in enumerate(sheet_titles, start=1):
+                sp = sheet_paths.get(title) or f"xl/worksheets/sheet{idx}.xml"
+                merged_spans: list[tuple[int, int, int, int]] = []
+                sheet_has_pivot = False
+                if sp in names:
+                    sroot = ET.fromstring(zf.read(sp))
+                    for mc in sroot.iter():
+                        if mc.tag.endswith("mergeCell") and "ref" in mc.attrib and ":" in mc.attrib["ref"]:
+                            left, right = mc.attrib["ref"].split(":", 1)
+                            p1, p2 = _parse_cell_coord(left), _parse_cell_coord(right)
+                            if p1 and p2:
+                                merged_spans.append((p1[0], p1[1], p2[0], p2[1]))
+                srels = sp.replace("xl/worksheets/", "xl/worksheets/_rels/") + ".rels"
+                if srels in names:
+                    sr_bytes = zf.read(srels).decode("utf-8", errors="ignore")
+                    sheet_has_pivot = "pivotTable" in sr_bytes
+                hints[title] = {
+                    "merged_spans": merged_spans,
+                    "has_pivot_part": sheet_has_pivot or (has_pivots and "pivot" in title.casefold()),
+                }
+    except Exception:
+        pass
+    return hints
 
 
 def csv_identifier_type_overrides(
@@ -162,19 +277,35 @@ def csv_identifier_type_overrides(
             sample_lines.append(line)
         header_offset = _find_csv_header_offset(sample_lines, delimiter)
         headers: list[str] = []
+        sample_rows: list[list[str]] = []
         if sample_lines:
             tail = "".join(sample_lines[header_offset:])
-            headers = next(csv.reader(io.StringIO(tail, newline=""), delimiter=delimiter, quotechar='"'), [])
+            parsed_sample = list(csv.reader(io.StringIO(tail, newline=""), delimiter=delimiter, quotechar='"'))
+            if parsed_sample:
+                headers = parsed_sample[0]
+                sample_rows = parsed_sample[1:]
 
     overrides: dict[str, str] = {}
+    non_iso_date_re = re.compile(r"^\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$")
     preserved_tokens = {"zip", "postal", "postcode", "pincode", "code", "account", "phone", "mobile", "sku", "invoice", "hash", "uuid", "guid"}
     sequential_tokens = {"sequential", "seq", "installments"}
     compact_identifiers = {
         "zipcode", "postalcode", "pincode", "ssn", "ein", "iban", "upc",
     }
     entity_id_prefixes = ("customer", "order", "product", "user", "employee", "vendor", "record", "transaction", "invoice", "seller", "review")
-    for header in headers:
+    for idx, header in enumerate(headers):
         name = str(header).strip()
+        if not name:
+            continue
+        col_samples = [
+            str(r[idx]).strip()
+            for r in sample_rows
+            if idx < len(r) and str(r[idx]).strip()
+        ]
+        if col_samples and any(non_iso_date_re.match(v) for v in col_samples):
+            # Keep non-ISO DD/MM vs MM/DD date strings as VARCHAR so DuckDB never silently coerces US MM/DD.
+            overrides[name] = "VARCHAR"
+            continue
         words = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).casefold()))
         normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
         is_sequential_id = bool(words.intersection(sequential_tokens)) or normalized.endswith(("itemid", "sequential", "seq")) or (
@@ -196,10 +327,14 @@ def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fa
         formula_workbook = load_workbook(path, read_only=True, data_only=False)
     results: list[tuple[str, Path]] = []
     try:
+        sheet_titles = [s.title for s in workbook.worksheets]
+        xml_hints = _xlsx_xml_structure_hints(path, sheet_titles)
         for index, sheet in enumerate(workbook.worksheets, start=1):
             if getattr(sheet, "sheet_state", "visible") != "visible":
                 log.warning("Skipping hidden worksheet %r in %s.", sheet.title, path.name)
                 continue
+            sheet_hint = xml_hints.get(sheet.title) or {}
+            merged_spans = list(sheet_hint.get("merged_spans") or [])
             formula_sheet = formula_workbook[sheet.title]
             for worksheet in (sheet, formula_sheet):
                 try:
@@ -211,11 +346,35 @@ def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fa
             preview = list(itertools.islice(rows, 50))
             if not preview:
                 continue
+            # Expand merged header/banner cells across merged horizontal/vertical spans in preview rows.
+            if merged_spans:
+                preview_mut = [list(r) for r in preview]
+                for r1, c1, r2, c2 in merged_spans:
+                    if r1 <= len(preview_mut) and c1 >= 1:
+                        src_row = preview_mut[r1 - 1]
+                        val = src_row[c1 - 1] if c1 - 1 < len(src_row) else None
+                        if _cell_text(val):
+                            for rr in range(r1, min(r2, len(preview_mut)) + 1):
+                                row_list = preview_mut[rr - 1]
+                                if len(row_list) < c2:
+                                    row_list.extend([None] * (c2 - len(row_list)))
+                                for cc in range(c1, c2 + 1):
+                                    if rr == r1 and cc == c1:
+                                        continue
+                                    if not _cell_text(row_list[cc - 1]):
+                                        row_list[cc - 1] = val
+                preview = [tuple(r) for r in preview_mut]
+
             observed_preview_width = max((len(row) for row in preview), default=0)
             header_width = max(int(sheet.max_column or 0), observed_preview_width)
             header_index, headers, width = _excel_header(preview, header_width)
             if not headers or not any(str(value).strip() for value in headers):
                 continue
+            lower_headers = {str(h).strip().casefold() for h in headers}
+            is_pivot_summary = bool(sheet_hint.get("has_pivot_part")) or (
+                bool(lower_headers & {"row labels", "column labels"})
+                and any(_is_excel_footer(r) for r in preview[header_index + 1 :])
+            )
             target = staging / f"{safe_name(path.stem)}_{_staging_token(path)}_{index}.csv"
             header_signature = tuple(re.sub(r"\W+", "", str(value).casefold()) for value in headers)
             formula_rows = formula_sheet.iter_rows(values_only=True)
@@ -223,7 +382,12 @@ def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fa
                 next(formula_rows, None)
             body_rows = itertools.chain(preview[header_index + 1 :], rows)
             uncached_formula_cells = 0
+            uncached_by_column: dict[str, int] = {}
+            uncached_sample_formulas: dict[str, str] = {}
             footers_skipped = 0
+            subtotal_rows_excluded = 0
+            subtotal_samples: list[str] = []
+            body_data_rows = 0
             row_buffer: list[list[Any]] = []
             with target.open("w", encoding="utf-8-sig", newline="") as stream:
                 writer = csv.writer(stream)
@@ -233,17 +397,25 @@ def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fa
                     formula_row = next(formula_rows, ())
                     if not any(_cell_text(value) for value in values):
                         continue
-                    if _is_excel_footer(values):
+                    is_summary, sum_lbl, sum_reason = _classify_excel_summary_row(values, total_columns=width)
+                    if is_summary:
                         footers_skipped += 1
+                        if sum_reason.startswith("inline_subtotal"):
+                            subtotal_rows_excluded += 1
+                        if sum_lbl and len(subtotal_samples) < 10:
+                            subtotal_samples.append(sum_lbl)
                         continue
                     row_signature = tuple(re.sub(r"\W+", "", _cell_text(value).casefold()) for value in values)
                     if row_signature == header_signature:
                         continue
+                    body_data_rows += 1
                     cached_row = values
-                    uncached_formula_cells += sum(
-                        1 for formula, cached in zip(formula_row, cached_row)
-                        if isinstance(formula, str) and formula.startswith("=") and cached is None
-                    )
+                    for col_idx, (formula, cached) in enumerate(zip(formula_row, cached_row)):
+                        if isinstance(formula, str) and formula.startswith("=") and cached is None:
+                            uncached_formula_cells += 1
+                            cname = headers[col_idx] if col_idx < len(headers) else f"column_{col_idx + 1}"
+                            uncached_by_column[cname] = uncached_by_column.get(cname, 0) + 1
+                            uncached_sample_formulas.setdefault(cname, formula)
                     row_buffer.append(values)
                     if len(row_buffer) >= 50_000:
                         writer.writerows(row_buffer)
@@ -251,13 +423,41 @@ def _excel_xlsx_to_csv(path: Path, staging: Path, *, include_metadata: bool = Fa
                 if row_buffer:
                     writer.writerows(row_buffer)
             record = (safe_name(f"{path.stem}_{sheet.title}"), target)
-            metadata = {"source_file": str(path), "sheet_name": sheet.title, "source_kind": "excel"}
+            metadata = {
+                "source_file": str(path),
+                "sheet_name": sheet.title,
+                "source_kind": "excel",
+                "merged_header_ranges": [f"R{r1}C{c1}:R{r2}C{c2}" for r1, c1, r2, c2 in merged_spans[:25]],
+                "is_pivot_summary_sheet": is_pivot_summary,
+                "body_row_count": body_data_rows,
+            }
             warnings = []
             if uncached_formula_cells:
-                warnings.append(f"{uncached_formula_cells} formula cell(s) have no cached result and were imported as blank.")
+                col_summary = ", ".join(f"{k} ({v})" for k, v in list(uncached_by_column.items())[:6])
+                warn_msg = (
+                    f"UNCACHED_EXCEL_FORMULAS: {uncached_formula_cells} formula cell(s) have no cached result "
+                    f"(data_only=True returned None; affected column(s): {col_summary}). "
+                    "Recalculate and save the workbook in Excel instead of treating uncached blanks as 0."
+                )
+                warnings.append(warn_msg)
+                log.warning("%s [file=%s sheet=%s]", warn_msg, path.name, sheet.title)
             if footers_skipped:
-                warnings.append(f"{footers_skipped} trailing summary or footnote row(s) were skipped.")
-            metadata.update({"uncached_formula_cells": uncached_formula_cells, "footer_rows_skipped": footers_skipped, "warnings": warnings})
+                warnings.append(
+                    f"{footers_skipped} trailing footer or inline subtotal/grand-total row(s) were excluded "
+                    f"to prevent double-counting ({', '.join(subtotal_samples[:5])})."
+                    if subtotal_samples else f"{footers_skipped} trailing summary or footnote row(s) were skipped."
+                )
+            if is_pivot_summary:
+                warnings.append(f"Worksheet '{sheet.title}' appears to be an Excel Pivot/Summary layout rather than atomic transaction rows.")
+            metadata.update({
+                "uncached_formula_cells": uncached_formula_cells,
+                "uncached_formula_columns": uncached_by_column,
+                "uncached_sample_formulas": uncached_sample_formulas,
+                "footer_rows_skipped": footers_skipped,
+                "subtotal_rows_excluded": subtotal_rows_excluded,
+                "subtotal_samples": subtotal_samples,
+                "warnings": warnings,
+            })
             results.append((*record, metadata) if include_metadata else record)
     finally:
         workbook.close()

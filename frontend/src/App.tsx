@@ -106,6 +106,12 @@ type Run = {
   exports_status?: "pending" | "running" | "completed" | "failed" | "building" | "ready" | "partial";
   llm_calls?: number | null;
   domain_analysis?: { detected?: boolean; warnings?: string[] };
+  business_definitions?: {
+    fiscal_calendar?: string;
+    assumptions_and_definitions_applied?: string[];
+    detected_traps?: string[];
+  } | null;
+  enterprise_traps?: Record<string, unknown> | null;
 };
 
 function exportsArePending(status?: string | null): boolean {
@@ -733,6 +739,13 @@ export default function App() {
   const [offline, setOffline] = useState(false);
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [showDefinitions, setShowDefinitions] = useState(false);
+  const [fyStartMonth, setFyStartMonth] = useState<number>(1);
+  const [accountingBasis, setAccountingBasis] = useState<"auto" | "accrual" | "cash">("auto");
+  const [dateOrder, setDateOrder] = useState<"fail_closed" | "DMY" | "MDY">("fail_closed");
+  const [currencyOverride, setCurrencyOverride] = useState("");
+  const [scd2Mode, setScd2Mode] = useState<"current_only" | "disabled">("current_only");
+  const [dictJsonText, setDictJsonText] = useState("");
   const [readingFolder, setReadingFolder] = useState(false);
   const [activeFileIndex, setActiveFileIndex] = useState(0);
   const [drag, setDrag] = useState(false);
@@ -985,6 +998,29 @@ export default function App() {
     files.forEach((file) => form.append("files", file, localPath(file)));
     form.append("memory_limit", "2GB");
     form.append("use_ai", "true");
+    let parsedMappings: Record<string, unknown> = {};
+    if (dictJsonText.trim()) {
+      try {
+        const candidate = JSON.parse(dictJsonText);
+        if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+          parsedMappings = candidate as Record<string, unknown>;
+        }
+      } catch {
+        setError("Column Alias / Data Dictionary must be valid JSON (e.g. {\"Z_AMT_04\": {\"label\": \"Net Revenue\", \"role\": \"metric\", \"unit\": \"currency:INR\", \"aggregation\": \"sum\"}}).");
+        setBusy(false);
+        setUploading(false);
+        return;
+      }
+    }
+    const defsPayload: Record<string, unknown> = {
+      fiscal_year_start_month: fyStartMonth,
+      accounting_basis: accountingBasis,
+      ambiguous_date_order: dateOrder,
+      scd2_mode: scd2Mode,
+      ...(currencyOverride.trim() ? { currency_override: currencyOverride.trim().toUpperCase() } : {}),
+      ...(Object.keys(parsedMappings).length ? { column_mappings: parsedMappings } : {}),
+    };
+    form.append("business_definitions", JSON.stringify(defsPayload));
 
     let publishedRunId: string | null = null;
     const publishRun = (result: Run, exportState: string) => {
@@ -1656,6 +1692,66 @@ export default function App() {
                   <div className="queue-foot">{files.length} files · {size(totalBytes)} total <span>200 MB per file · 1 GB per run</span></div>
                 </div>
               )}
+
+              <div className="business-defs-box" style={{ marginBottom: 12, padding: "10px 12px", borderRadius: 10, border: "1px solid var(--border, #2e3440)" }}>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setShowDefinitions((prev) => !prev)}
+                  style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}
+                >
+                  {showDefinitions ? "Hide Business Definitions & Data Dictionary" : "Configure Business Definitions & Data Dictionary (Optional)"}
+                </button>
+                {showDefinitions && (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, marginTop: 10 }}>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                      <span>Fiscal Year Start</span>
+                      <select value={fyStartMonth} onChange={(e) => setFyStartMonth(Number(e.target.value))}>
+                        <option value={1}>January (Calendar Year)</option>
+                        <option value={4}>April (India / UK / JP FY)</option>
+                        <option value={7}>July</option>
+                        <option value={10}>October</option>
+                      </select>
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                      <span>Accounting Basis</span>
+                      <select value={accountingBasis} onChange={(e) => setAccountingBasis(e.target.value as "auto" | "accrual" | "cash")}>
+                        <option value="auto">Auto (Event date)</option>
+                        <option value="accrual">Accrual (Order / Invoice)</option>
+                        <option value="cash">Cash (Settlement / Payment)</option>
+                      </select>
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                      <span>Ambiguous Dates (03/04)</span>
+                      <select value={dateOrder} onChange={(e) => setDateOrder(e.target.value as "fail_closed" | "DMY" | "MDY")}>
+                        <option value="fail_closed">Fail-Closed (Flag tie)</option>
+                        <option value="DMY">DD/MM/YYYY (Day-first)</option>
+                        <option value="MDY">MM/DD/YYYY (Month-first)</option>
+                      </select>
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                      <span>Currency Override</span>
+                      <input type="text" maxLength={3} placeholder="Auto (e.g. INR, USD)" value={currencyOverride} onChange={(e) => setCurrencyOverride(e.target.value)} />
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                      <span>SCD Type 2 History</span>
+                      <select value={scd2Mode} onChange={(e) => setScd2Mode(e.target.value as "current_only" | "disabled")}>
+                        <option value="current_only">Active / Current only</option>
+                        <option value="disabled">Include historical versions</option>
+                      </select>
+                    </label>
+                    <label style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                      <span>Column Alias / Data Dictionary JSON (for cryptic ERP fields like Z_AMT_04, KUNNR)</span>
+                      <textarea
+                        rows={2}
+                        placeholder='{"Z_AMT_04": {"label": "Net Revenue", "role": "metric", "unit": "currency:INR", "aggregation": "sum"}}'
+                        value={dictJsonText}
+                        onChange={(e) => setDictJsonText(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
 
               <div className="run-row">
                 <span><ShieldCheck size={14} /> Local-first DuckDB processing <i /> Multi-table automated star-schema</span>

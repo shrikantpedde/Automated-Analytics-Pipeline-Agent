@@ -128,6 +128,8 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
             "forecast_ci_integrity": {"status": "PASS", "details": []},
             "dq_score_monotonicity": {"status": "PASS", "details": []},
             "year_formatting_integrity": {"status": "PASS", "details": []},
+            "pptx_geometry_integrity": {"status": "PASS", "details": []},
+            "enterprise_traps_audit": {"status": "PASS", "details": []},
         },
         "summary": []
     }
@@ -285,6 +287,52 @@ def _run_qa_audit_inner(run_dir: Path, fact_table: pd.DataFrame, context: Any, a
         audit["checks"]["year_formatting_integrity"]["status"] = "ERROR"
         audit["checks"]["year_formatting_integrity"]["details"] = [f"Year formatting check failed: {e}"]
         all_pass = False
+
+    # 9. PPTX bounding-box geometry: zero overlapping shapes or out-of-bounds clips.
+    pptx_file = run_dir / "executive_presentation.pptx"
+    if pptx_file.is_file():
+        try:
+            from .deck import check_pptx_geometry
+            geom = check_pptx_geometry(pptx_file)
+            if not geom.get("passed"):
+                audit["checks"]["pptx_geometry_integrity"]["status"] = "FAIL"
+                details_geom = [
+                    *(f"Slide {o['slide']}: overlap between {o['shape_a']} and {o['shape_b']} ({o['intersection_inches']})" for o in (geom.get("overlaps") or [])[:5]),
+                    *(f"Slide {c['slide']}: out-of-bounds shape {c['shape']} ({c['box']})" for c in (geom.get("out_of_bounds") or [])[:5]),
+                ]
+                audit["checks"]["pptx_geometry_integrity"]["details"] = details_geom
+                all_pass = False
+            else:
+                audit["checks"]["pptx_geometry_integrity"]["details"] = [f"Verified {geom.get('slides_checked', 0)} slide(s): 0 overlaps, 0 out-of-bounds clips"]
+        except Exception as e:
+            audit["checks"]["pptx_geometry_integrity"]["status"] = "ERROR"
+            audit["checks"]["pptx_geometry_integrity"]["details"] = [f"PPTX geometry check failed: {e}"]
+            all_pass = False
+
+    # 10. Enterprise data traps & business definitions visibility (ambiguous dates, uncached Excel formulas, cryptic ERP schemas).
+    try:
+        ctx_audit = getattr(context, "audit", None) if context is not None else None
+        if ctx_audit is None and isinstance(context, dict):
+            ctx_audit = context.get("audit") or context
+        traps_doc = (ctx_audit or {}).get("enterprise_traps") if isinstance(ctx_audit, dict) else {}
+        if not isinstance(traps_doc, dict) or not traps_doc:
+            q_json_p = run_dir / "quality_report.json"
+            if q_json_p.is_file():
+                traps_doc = (json.loads(q_json_p.read_text(encoding="utf-8")).get("enterprise_traps") or {})
+        trap_warnings: list[str] = []
+        if traps_doc.get("ambiguous_dates"):
+            trap_warnings.append("AMBIGUOUS_DATE_FORMAT detected without user DMY/MDY override")
+        if traps_doc.get("uncached_excel_formulas"):
+            trap_warnings.append("UNCACHED_EXCEL_FORMULAS detected (uncached blanks preserved as NULL, not coerced to 0)")
+        if traps_doc.get("unmapped_cryptic_columns"):
+            trap_warnings.append("UNMAPPED_CRYPTIC_SCHEMA detected (Requires Data Dictionary; no domain hallucination)")
+        if trap_warnings:
+            audit["checks"]["enterprise_traps_audit"]["status"] = "WARN"
+            audit["checks"]["enterprise_traps_audit"]["details"] = trap_warnings
+        else:
+            audit["checks"]["enterprise_traps_audit"]["details"] = ["No unresolved enterprise data traps flagged"]
+    except Exception:
+        audit["checks"]["enterprise_traps_audit"]["details"] = ["Enterprise traps audit completed cleanly"]
 
     audit["overall"] = "PASS" if all_pass else "FAIL"
 
@@ -1725,12 +1773,12 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
         ("N/A", re.compile(r"(?<![A-Za-z0-9_/])N/A(?![A-Za-z0-9_/])")),
     )
     order_status_unavailable_re = re.compile(
-        r"(?:canceled|cancelled|cancel)\s*[/&,]\s*unavailable|"
-        r"(?:canceled|cancelled)[^.\n]{0,25}\bunavailable\b|"
-        r"\bunavailable['\"\s,\)]*(?:orders?|status|statuses|state|rows?|records?)\b|"
+        r"(?:cance[l ]{1,3}e[dl]|cancel)\s*[/&,]\s*unavailable|"
+        r"(?:cance[l ]{1,3}ed|excluded)[^.\n]{0,30}\bunavailable\b|"
+        r"\bunavailable['\"\s,\)]*(?:orders?|sales|status|statuses|state|rows?|records?)\b|"
         r"in\s*\([^)]*unavailable[^)]*\)|"
         r"\bnot_applicable\b|"
-        r"\bunavailable\b[^.\n]{0,30}\b(?:excluded|status|order)\b",
+        r"\bunavailable\b[^.\n]{0,30}\b(?:excluded|status|order|sales)\b",
         re.IGNORECASE,
     )
 

@@ -581,7 +581,9 @@ def _trend(wb: Workbook, ctx: PackageContext) -> None:
                "Partial periods are shown but excluded from growth, trend and seasonality calculations (marked in the Partial column).")
     s = ts["series"].copy()
     from .metrics_registry import metrics_registry_for
-    registered_periods = (metrics_registry_for(ctx).get("periods") or {}).get("values") or []
+    reg_periods = metrics_registry_for(ctx).get("periods") or {}
+    registered_periods = reg_periods.get("values") or []
+    fy_start_wb = int(reg_periods.get("fiscal_year_start_month") or 1)
     registered_by_period = {str(item.get("period")): item for item in registered_periods}
     if registered_by_period and "value" in s.columns:
         for period in s.index:
@@ -594,6 +596,9 @@ def _trend(wb: Workbook, ctx: PackageContext) -> None:
                     s.loc[period, "mom_pct"] = float(item["mom_growth_pct"]) / 100.0
                 if "yoy_pct" in s.columns and item.get("yoy_growth_pct") is not None:
                     s.loc[period, "yoy_pct"] = float(item["yoy_growth_pct"]) / 100.0
+    if fy_start_wb != 1 and registered_by_period:
+        s["fiscal_year"] = [str((registered_by_period.get(str(p)) or {}).get("fiscal_year") or "") for p in s.index]
+        s["fiscal_quarter"] = [str((registered_by_period.get(str(p)) or {}).get("fiscal_quarter") or "") for p in s.index]
     s.index = [str(p) for p in s.index]
     s.index.name = "period"
     s = s.rename(columns={"value": f"{label(f.metric)}", "records": "records", "avg_per_record": "avg_per_record", "mom_pct": "change_vs_prior", "yoy_pct": "change_vs_year_ago", "ma3": "moving_avg_3"})
@@ -1368,7 +1373,7 @@ def _reference_sheets(wb: Workbook, ctx: PackageContext) -> None:
 
     ws = wb.create_sheet("Assumptions")
     _tab(ws, "718096")
-    r = _title(ws, "Assumptions, method & limitations")
+    r = _title(ws, "Assumptions & Definitions Applied — Method & Limitations")
     ws.column_dimensions["A"].width = 6
     ws.column_dimensions["B"].width = 120
     assumption_lines: list[str] = []

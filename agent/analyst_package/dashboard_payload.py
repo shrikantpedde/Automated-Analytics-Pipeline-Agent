@@ -121,6 +121,9 @@ PAYLOAD_SCHEMA: dict[str, Any] = {
             "properties": {
                 "periods": {"type": "array", "items": {"type": "string"}},
                 "period_labels": {"type": "array", "items": {"type": "string"}},
+                "fiscal_years": {"type": "array", "items": {"type": "string"}},
+                "fiscal_calendar": {"type": ["string", "null"]},
+                "fiscal_year_start_month": {"type": "integer", "minimum": 1, "maximum": 12},
                 "partial": {"type": "array", "items": {"type": "boolean"}},
                 "dims": {"type": "array", "items": {"type": "object", "required": ["key", "label", "values"], "additionalProperties": False,
                     "properties": {"key": {"type": "string"}, "label": {"type": "string"}, "values": {"type": "array", "items": {"type": "string"}}}}},

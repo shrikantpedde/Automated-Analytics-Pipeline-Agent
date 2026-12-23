@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
@@ -184,14 +185,14 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
 
     def slide(title: str, kicker: str = ""):
         s = prs.slides.add_slide(blank)
-        tb(s, 0.6, 0.35, 12.1, 1.0, title, size=26, bold=True, color=NAVY)
-        if kicker:
-            tb(s, 0.6, 1.25, 12.1, 0.5, kicker, size=14, color=MUTED)
-        ln = s.shapes.add_shape(1, Inches(0.6), Inches(1.2), Inches(1.2), Emu(38100))
+        tb(s, 0.6, 0.28, 12.1, 0.72, title, size=24, bold=True, color=NAVY)
+        ln = s.shapes.add_shape(1, Inches(0.6), Inches(1.04), Inches(1.2), Emu(38100))
         ln.fill.solid()
         ln.fill.fore_color.rgb = rgb(BLUE)
         ln.line.fill.background()
-        tb(s, 0.6, 7.0, 9, 0.3, f"DataPilot AI · run {ctx.run_id}", size=10, color=MUTED)
+        if kicker:
+            tb(s, 0.6, 1.14, 12.1, 0.44, kicker, size=13, color=MUTED)
+        tb(s, 0.6, 7.05, 9, 0.3, f"DataPilot AI · run {ctx.run_id}", size=10, color=MUTED)
         return s
 
     def style_chart(ch, legend=False):
@@ -226,7 +227,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     order_count = canonical_orders.get("value")
     ord_name = str(canonical_orders.get("label") or "eligible records").lower()
     population = f"{int(order_count):,} {ord_name}" if order_count is not None else f"{a.n_rows:,} records"
-    tb(s, 0.9, 3.8, 11.5, 1.0, f"{span}{population} · prepared {ctx.generated_at}", size=18, color=(200, 214, 235))
+    tb(s, 0.9, 3.8, 11.5, 0.90, f"{span}{population} · prepared {ctx.generated_at}", size=18, color=(200, 214, 235))
     latest_complete = (metrics_registry.get("periods") or {}).get("latest_period") or {}
     if latest_complete.get("label") and latest_complete.get("value") is not None:
         from ..currency import money_text
@@ -234,20 +235,20 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             f"Latest complete period: {latest_complete['label']} = "
             f"{money_text(float(latest_complete['value']), ctx.currency, decimals=2)}"
         )
-        tb(s, 0.9, 4.75, 11.5, 0.65, latest_text, size=16, color=(255, 255, 255))
+        tb(s, 0.9, 4.82, 11.5, 0.65, latest_text, size=16, color=(255, 255, 255))
     tb(s, 0.9, 6.6, 11.5, 0.5, f"Run {ctx.run_id}", size=12, color=(160, 180, 210))
 
     # 2 executive summary
-    s = slide("Executive summary", "What the data says, in order of importance")
+    s = slide("Executive summary", "BLUF headline answer, key drivers, and operational implications")
     top = [i for i in ctx.insights if i["category"] not in ("Data caveat",)][:4]
-    y = 1.9
+    y = 1.78
     for ins in top:
-        tb(s, 0.6, y, 0.3, 0.5, "■", size=14, color=BLUE)
-        tb(s, 1.0, y - 0.05, 11.6, 1.1, [ins["title"], ins["so_what"]], size=15)
+        tb(s, 0.6, y, 0.3, 0.45, "■", size=14, color=BLUE)
+        tb(s, 1.0, y, 11.6, 1.05, [ins["title"][:120], ins["so_what"][:190]], size=14)
         s.shapes[-1].text_frame.paragraphs[0].font.bold = True
-        s.shapes[-1].text_frame.paragraphs[1].font.size = Pt(13)
+        s.shapes[-1].text_frame.paragraphs[1].font.size = Pt(12)
         s.shapes[-1].text_frame.paragraphs[1].font.color.rgb = rgb(MUTED)
-        y += 1.25
+        y += 1.22
 
     audit_lines = ctx.audit_lines()
     caveats = [str(item.get("finding") or "") for item in ctx.insights
@@ -308,22 +309,22 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     elif is_mixed_unconverted:
         tiles = [k for k in a.kpis if str(k.get("key") or "").startswith("partition_total_") or k.get("key") in ("records", "customers", "repeat_rate")][:8]
     for i, k in enumerate(tiles):
-        x, yy = 0.6 + (i % 4) * 3.1, 2.0 + (i // 4) * 2.3
-        box = s.shapes.add_shape(1, Inches(x), Inches(yy), Inches(2.9), Inches(2.0))
+        x, yy = 0.6 + (i % 4) * 3.1, 1.84 + (i // 4) * 2.08
+        box = s.shapes.add_shape(1, Inches(x), Inches(yy), Inches(2.9), Inches(1.90))
         box.fill.solid()
         box.fill.fore_color.rgb = rgb((0xEF, 0xF6, 0xFF))
         box.line.color.rgb = rgb((0xD9, 0xDE, 0xE5))
-        tb(s, x + 0.15, yy + 0.2, 2.6, 0.5, k["name"], size=12, color=MUTED)
+        tb(s, x + 0.15, yy + 0.16, 2.6, 0.45, k["name"], size=11.5, color=MUTED)
         value_text = presentation_kpi_display(k)
-        value_size = 26 if len(value_text) <= 11 else 20 if len(value_text) <= 15 else 15 if len(value_text) <= 20 else 12
-        tb(s, x + 0.08, yy + 0.8, 2.74, 0.9, value_text, size=value_size, bold=True, color=NAVY, wrap=False)
+        value_size = 24 if len(value_text) <= 11 else 19 if len(value_text) <= 15 else 14 if len(value_text) <= 20 else 11.5
+        tb(s, x + 0.08, yy + 0.70, 2.74, 0.90, value_text, size=value_size, bold=True, color=NAVY, wrap=False)
     if mixed_currency_lines:
-        tb(s, 0.6, 6.32, 12.1, 0.72, "\n".join(mixed_currency_lines), size=8.5, color=MUTED)
+        tb(s, 0.6, 6.04, 12.1, 0.84, "\n".join(mixed_currency_lines[:4]), size=8.5, color=MUTED)
     _rec_rev = canonical_totals.get("recognized_delivered_revenue")
     _inf_gmv = canonical_totals.get("in_flight_pending_gmv")
     _ppf_rev = canonical_totals.get("product_plus_freight_revenue")
     _pay_tot = canonical_totals.get("eligible_payment_total")
-    if _rec_rev is not None and _inf_gmv is not None:
+    if _rec_rev is not None and _inf_gmv is not None and not mixed_currency_lines:
         from ..currency import money_text
         _rec_ord = int(canonical_totals.get("recognized_delivered_orders") or 0)
         _inf_ord = int(canonical_totals.get("in_flight_pending_orders") or 0)
@@ -334,7 +335,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         if _ppf_rev is not None and _pay_tot is not None:
             _diff = float(canonical_totals.get("price_plus_freight_vs_payment_diff") or (float(_pay_tot) - float(_ppf_rev)))
             _rec_note += f" Price + Freight = {money_text(float(_ppf_rev), ctx.currency, decimals=2)} vs SUM(payment_value) = {money_text(float(_pay_tot), ctx.currency, decimals=2)} ({_diff:+,.2f})."
-        tb(s, 0.6, 6.52, 12.1, 0.42, _rec_note, size=9.5, color=MUTED)
+        tb(s, 0.6, 6.12, 12.1, 0.72, _rec_note, size=9.5, color=MUTED)
 
     # 3b revenue bridge (only when cancellations/returns were matched or revenue split exists)
     _mt = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
@@ -362,14 +363,14 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         for i, (name, val) in enumerate(bridge):
             x = 0.45 + i * (12.45 / max(len(bridge), 1))
             width = 12.0 / max(len(bridge), 1)
-            box = s.shapes.add_shape(1, Inches(x), Inches(2.0), Inches(width - 0.12), Inches(2.0))
+            box = s.shapes.add_shape(1, Inches(x), Inches(1.88), Inches(width - 0.12), Inches(1.95))
             box.fill.solid()
             box.fill.fore_color.rgb = rgb((0xE8, 0xF2, 0xFF) if i == len(bridge) - 1 else (0xF7, 0xF8, 0xFA))
             box.line.color.rgb = rgb((0xD9, 0xDE, 0xE5))
-            tb(s, x + 0.08, 2.2, width - 0.28, 0.6, name, size=10, bold=True, color=MUTED)
+            tb(s, x + 0.08, 2.02, width - 0.28, 0.55, name, size=10, bold=True, color=MUTED)
             amount_text = money_text(float(val), ctx.currency, decimals=2).replace(" -", " \u2212").replace(" ", "\u00a0")   # no wrap between code and number
             amount_size = (19 if len(amount_text) <= 12 else 15 if len(amount_text) <= 17 else 12) if len(bridge) <= 5 else (13 if len(amount_text) <= 12 else 10 if len(amount_text) > 16 else 11)
-            tb(s, x + 0.08, 2.9, width - 0.28, 0.8, amount_text, size=amount_size, bold=True, color=NAVY)
+            tb(s, x + 0.08, 2.72, width - 0.28, 0.80, amount_text, size=amount_size, bold=True, color=NAVY)
         note = [f"\u2022 {unit_statement(ctx.currency)}"]
         if _steps:
             registry_bridge = metrics_registry.get("revenue_bridge") or {}
@@ -380,7 +381,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             note.append(f"\u2022 {nm_label} (separate): {money_text(float(fees), ctx.currency, decimals=2)}")
         for item in (_mt.get("largest_reversals") or [])[:3]:
             note.append(f"\u2022 Reversed: {item.get('sku')} (invoice {item.get('invoice') or 'n/a'}) \u2013 {float(item.get('units') or 0):,.0f} units, {money_text(float(item.get('value') or 0), ctx.currency, decimals=0)}")
-        tb(s, 0.8, 4.4, 11.8, 2.4, note, size=13)
+        tb(s, 0.8, 4.05, 11.8, 2.70, note, size=12.5)
 
     # 4 trend (skip completely when no complete periods exist — never render empty "Trend unavailable" slides)
     if ts.get("available") and not (metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted")):
@@ -432,7 +433,16 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
                 bullets.append("Unusual periods: " + ", ".join(x["period"] for x in ts["anomalies"][:3]))
             if ts.get("regime_note"):
                 bullets.append(str(ts["regime_note"]))
-            tb(s, 9.5, 2.1, 3.4, 4.5, bullets or [""], size=14)
+            vb = ts.get("variance_bridge")
+            if isinstance(vb, dict):
+                bullets.append(
+                    f"Drivers ({vb.get('prior_period')} -> {vb.get('latest_period')}): "
+                    f"Volume={fmt_num(vb.get('volume_effect'))}, Rate/Mix={fmt_num(vb.get('rate_mix_effect'))}"
+                )
+            reg_per = metrics_registry.get("periods") or {}
+            if int(reg_per.get("fiscal_year_start_month") or 1) != 1 and reg_per.get("ytd_lfl_definition"):
+                bullets.append(str(reg_per["ytd_lfl_definition"]))
+            tb(s, 9.5, 2.0, 3.4, 4.6, bullets[:6] or [""], size=12.5)
 
     # 5 segments
     if a.segments:
@@ -879,14 +889,15 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
                         _cell.vertical_anchor = MSO_ANCHOR.MIDDLE
         elif cohort_rows:
             headers = ["Cohort", "Size"] + [f"M{age}" for age in ages]
-            half = (len(cohort_rows) + 1) // 2
-            blocks = [cohort_rows[:half], cohort_rows[half:]]
+            capped_rows = cohort_rows[:24]
+            half = (len(capped_rows) + 1) // 2
+            blocks = [capped_rows[:half], capped_rows[half:]]
             for block_index, block in enumerate(blocks):
                 if not block:
                     continue
                 left = 0.6 + block_index * 6.15
-                row_h = 0.3
-                table = s.shapes.add_table(len(block) + 1, len(headers), Inches(left), Inches(1.9), Inches(5.95), Inches(row_h * (len(block) + 1))).table
+                row_h = min(0.30, 4.20 / max(len(block) + 1, 2))
+                table = s.shapes.add_table(len(block) + 1, len(headers), Inches(left), Inches(1.86), Inches(5.95), Inches(row_h * (len(block) + 1))).table
                 for j, header in enumerate(headers):
                     table.cell(0, j).text = header
                     table.cell(0, j).text_frame.paragraphs[0].font.size = Pt(9)
@@ -990,21 +1001,126 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
                 c.text_frame.paragraphs[0].font.size = Pt(11)
                 c.vertical_anchor = MSO_ANCHOR.MIDDLE
 
-    # 10 caveats
+    # 10 Assumptions & Definitions Applied
+    from ..business_definitions import assumptions_and_definitions_lines
+    bd_lines = assumptions_and_definitions_lines((ctx.audit or {}).get("business_definitions"))
+    s_bd = slide("Assumptions & Definitions Applied", "Governance contract, fiscal calendar, and evidence classification")
+    tb(s_bd, 0.6, 1.80, 6.2, 0.40, "Business definitions & applied defaults", size=14, bold=True, color=NAVY)
+    y_bd = 2.24
+    for bdl in bd_lines[:5]:
+        txt_clean = str(bdl)[:155] + ("…" if len(str(bdl)) > 155 else "")
+        tb(s_bd, 0.65, y_bd, 6.1, 0.80, f"• {txt_clean}", size=10.5)
+        y_bd += 0.86
+    tb(s_bd, 7.0, 1.80, 5.7, 0.40, "Fact vs. Hypothesis vs. Data Gap", size=14, bold=True, color=NAVY)
+    reg_p = metrics_registry.get("periods") or {}
+    fy_note = f"Fiscal Calendar: {reg_p.get('fiscal_calendar') or 'Jan-Dec Calendar Year'}"
+    ev_lines = [
+        f"• Observed Fact: All KPIs computed deterministically in DuckDB SQL; {fy_note}.",
+        "• Hypothesis / Driver: Correlations & feature drivers require controlled holdouts (observational confounders apply).",
+        "• Data Gap Guardrail: Ambiguous DD/MM vs MM/DD dates, uncached Excel formulas, and cryptic ERP fields fail closed rather than guessing.",
+    ]
+    y_ev = 2.24
+    for evl in ev_lines:
+        tb(s_bd, 7.05, y_ev, 5.6, 1.25, evl, size=11)
+        y_ev += 1.38
+
+    # 11 caveats
     s = slide("Caveats and next steps", "What to keep in mind when using these numbers")
     cav = [str(i["finding"]) for i in ctx.insights if i["category"] == "Data caveat"]
     cav += [str(x) for x in ctx.assumptions]
     cav = [text[:165] + ("…" if len(text) > 165 else "") for text in cav[:5]]
-    tb(s, 0.6, 1.9, 5.9, 0.4, "Top caveats", size=15, bold=True, color=NAVY)
+    tb(s, 0.6, 1.82, 5.9, 0.4, "Top caveats", size=15, bold=True, color=NAVY)
     for i, caveat in enumerate(cav):
-        tb(s, 0.75, 2.4 + i * 0.8, 5.7, 0.68, f"• {caveat}", size=11)
-    tb(s, 7.0, 1.9, 5.7, 0.4, "Next steps", size=15, bold=True, color=NAVY)
+        tb(s, 0.75, 2.30 + i * 0.85, 5.7, 0.72, f"• {caveat}", size=11)
+    tb(s, 7.0, 1.82, 5.7, 0.4, "Next steps", size=15, bold=True, color=NAVY)
     next_steps = ["Validate KPI definitions with owners", "Confirm owners and timelines for priority actions",
                   "Resolve high-severity source issues", "Schedule a repeatable refresh"]
     for i, step in enumerate(next_steps):
-        tb(s, 7.1, 2.4 + i * 0.9, 5.5, 0.72, f"• {step}", size=13)
+        tb(s, 7.1, 2.30 + i * 0.90, 5.5, 0.72, f"• {step}", size=13)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     _write_speaker_notes(prs, ctx)
     prs.save(path)
     return path
+
+
+def check_pptx_geometry(pptx_path: str | Path) -> dict[str, Any]:
+    """Programmatically verify every PPTX slide for bounding-box overlaps and out-of-canvas clipping."""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    p = Path(pptx_path)
+    if not p.is_file():
+        return {"passed": False, "slides_checked": 0, "overlaps": [], "out_of_bounds": ["PPTX file missing"]}
+    prs = Presentation(p)
+    sw = prs.slide_width / 914400.0
+    sh = prs.slide_height / 914400.0
+    tol = 0.02
+    overlaps: list[dict[str, Any]] = []
+    out_of_bounds: list[dict[str, Any]] = []
+
+    def _box(shape) -> tuple[float, float, float, float]:
+        x1 = shape.left / 914400.0
+        y1 = shape.top / 914400.0
+        x2 = x1 + shape.width / 914400.0
+        y2 = y1 + shape.height / 914400.0
+        return (x1, y1, x2, y2)
+
+    def _is_bg(box: tuple[float, float, float, float], shape) -> bool:
+        x1, y1, x2, y2 = box
+        txt = shape.text_frame.text.strip() if getattr(shape, "has_text_frame", False) else ""
+        return (
+            not txt
+            and shape.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE
+            and abs(x1) < 0.05 and abs(y1) < 0.05
+            and abs(x2 - sw) < 0.05 and abs(y2 - sh) < 0.05
+        )
+
+    def _is_empty_container(shape) -> bool:
+        if shape.shape_type != MSO_SHAPE_TYPE.AUTO_SHAPE:
+            return False
+        if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
+            return False
+        return not (getattr(shape, "has_chart", False) or getattr(shape, "has_table", False))
+
+    for idx, slide_obj in enumerate(prs.slides, start=1):
+        items: list[tuple[int, str, tuple[float, float, float, float], bool]] = []
+        for si, shp in enumerate(slide_obj.shapes):
+            box = _box(shp)
+            if _is_bg(box, shp):
+                continue
+            x1, y1, x2, y2 = box
+            sname = str(getattr(shp, "name", f"shape_{si}"))
+            if x1 < -tol or y1 < -tol or x2 > sw + tol or y2 > sh + tol:
+                out_of_bounds.append({"slide": idx, "shape": sname, "box": [round(v, 3) for v in box], "canvas": [round(sw, 3), round(sh, 3)]})
+            items.append((si, sname, box, _is_empty_container(shp)))
+
+        for a_i in range(len(items)):
+            _, name_a, box_a, cont_a = items[a_i]
+            for b_i in range(a_i + 1, len(items)):
+                _, name_b, box_b, cont_b = items[b_i]
+                # Decorative container card behind child textboxes inside that card is intentional;
+                # still prohibit card-vs-card overlaps and non-child overlaps outside card bounds.
+                ax1, ay1, ax2, ay2 = box_a
+                bx1, by1, bx2, by2 = box_b
+                ix = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+                iy = max(0.0, min(ay2, by2) - max(ay1, by1))
+                if ix <= 0.03 or iy <= 0.03:
+                    continue
+                if cont_a and not cont_b and (ax1 - 0.02 <= bx1 and ay1 - 0.02 <= by1 and ax2 + 0.02 >= bx2 and ay2 + 0.02 >= by2):
+                    continue
+                if cont_b and not cont_a and (bx1 - 0.02 <= ax1 and by1 - 0.02 <= ay1 and bx2 + 0.02 >= ax2 and by2 + 0.02 >= ay2):
+                    continue
+                overlaps.append({
+                    "slide": idx,
+                    "shape_a": name_a,
+                    "shape_b": name_b,
+                    "intersection_inches": [round(ix, 3), round(iy, 3)],
+                })
+
+    return {
+        "passed": (not overlaps and not out_of_bounds),
+        "slides_checked": len(prs.slides),
+        "overlaps": overlaps,
+        "out_of_bounds": out_of_bounds,
+    }

@@ -224,6 +224,14 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
         return {
             "periods": labels_full,
             "period_labels": period_labels,
+            "fiscal_years": [
+                str(period_rows[index].get("fiscal_year") or "")
+                if index < len(period_rows) and isinstance(period_rows[index], dict)
+                else ""
+                for index in range(len(labels_full))
+            ],
+            "fiscal_calendar": (metrics_registry.get("periods") or {}).get("fiscal_calendar"),
+            "fiscal_year_start_month": int((metrics_registry.get("periods") or {}).get("fiscal_year_start_month") or 1),
             "partial": partial,
             "dims": dim_meta,
             "rows": rows,
@@ -998,6 +1006,9 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     meta = {
         "title": f"{metric_label} Dashboard - {ctx.run_id}", "metric": metric_label, "agg": f.metric_agg if f.metric else "sum",
         "mixed_currency": is_mixed_unconverted,
+        "fiscal_calendar": (metrics_registry.get("periods") or {}).get("fiscal_calendar"),
+        "fiscal_year_start_month": int((metrics_registry.get("periods") or {}).get("fiscal_year_start_month") or 1),
+        "fiscal_summary": (metrics_registry.get("periods") or {}).get("fiscal_summary") or [],
         "all_time_value": (
             _clean_num(float(all_time_value))
             if all_time_value is not None and np.isfinite(all_time_value)
@@ -1035,9 +1046,11 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         "<button type='button' id='export-png'>Export Dashboard / Chart PNG</button>"
         "<button type='button' onclick='window.print()'>Print / Save PDF</button></div></header>",
         ("<section class='audit-callout' aria-labelledby='audit-title'>"
-         "<h2 id='audit-title'>Data Model / Audit</h2><h3>Metric verification &amp; row eligibility</h3>"
-         + _collapsible_list_html([*ctx.audit_lines(), *(ctx.technical_lineage_lines() if hasattr(ctx, "technical_lineage_lines") else [])], "Show all metric verification & eligibility caveats") + "</section>"
-         if (ctx.audit_lines() or (hasattr(ctx, "technical_lineage_lines") and ctx.technical_lineage_lines())) else ""),
+         "<h2 id='audit-title'>Assumptions &amp; Definitions Applied / Audit</h2><h3>Metric verification &amp; row eligibility · Business definitions</h3>"
+         + (f"<p class='muted'><strong>Fiscal Calendar:</strong> {html.escape(str(meta.get('fiscal_calendar') or 'Jan-Dec Calendar Year'))}"
+            + (" · " + ", ".join(f"{html.escape(str(x.get('fiscal_year')))}: {float(x.get('value') or 0):,.2f}" for x in (meta.get("fiscal_summary") or [])[:5]) if meta.get("fiscal_summary") else "")
+            + "</p>")
+         + _collapsible_list_html([*ctx.audit_lines(), *(ctx.assumptions[:6]), *(ctx.technical_lineage_lines() if hasattr(ctx, "technical_lineage_lines") else [])], "Show all assumptions, definitions & eligibility caveats") + "</section>"),
         _bluf_html(ctx),
         _executive_decisions_html(ctx),
         "<div class='filters' id='filters' role='group' aria-label='Global dashboard filters'><div class='scope'><strong>Filters · KPIs &amp; Core Trends</strong><span class='muted'>Global filters synchronize all interactive totals, charts and drill-down rows.</span></div></div>",

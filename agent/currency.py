@@ -218,7 +218,12 @@ def _profile_mixed_currencies(semantic_profiles: dict[str, Any] | None) -> list[
 
 
 def detect_currency(
-    parquet_path: Path | None, domain_id: str | None, semantic_profiles: dict[str, Any] | None, input_files: list[Path] | None,
+    parquet_path: Path | None,
+    domain_id: str | None,
+    semantic_profiles: dict[str, Any] | None,
+    input_files: list[Path] | None,
+    *,
+    currency_override: str | None = None,
 ) -> dict[str, Any] | None:
     from .relational_analytics import infer_currency_metadata
     from .sql_utils import extract_currency_symbol
@@ -236,6 +241,15 @@ def detect_currency(
             "mixed": True,
             "currencies": [c for c in mixed_codes if c != "MIXED"],
             "source": f"mixed currencies detected in source values ({', '.join(c for c in mixed_codes if c != 'MIXED') or 'multiple'})",
+            "confidence": "high",
+        }
+    override_code = str(currency_override or "").strip().upper()
+    if override_code in KNOWN_CODES:
+        return {
+            "code": override_code,
+            "locale": KNOWN_CODES[override_code],
+            "symbol": CODE_SYMBOLS.get(override_code, override_code),
+            "source": "declared via business_definitions.currency_override",
             "confidence": "high",
         }
     found = infer_currency_metadata(parquet_path, domain_id) if parquet_path else None

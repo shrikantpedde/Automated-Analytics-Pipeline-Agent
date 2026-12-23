@@ -15,19 +15,36 @@ The engine answers the questions a senior analyst asks of an unfamiliar dataset:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 import math
 import re
 from itertools import combinations
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 import pandas as pd
 from src.analytics_guardrails import classify_column_role, compute_weighted_cohort_retention, detect_boundary_cutoffs, is_derived_pair, is_internal_column, verified_primary_metric
-from ..semantic_profile import is_non_cogs_charge_column, is_order_eligibility_applicable, is_true_cost_column
+from ..semantic_profile import is_cryptic_column_name, is_non_cogs_charge_column, is_order_eligibility_applicable, is_true_cost_column
 from .presentation import is_high_cardinality
+
+_COLUMN_LABELS: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar("_COLUMN_LABELS", default={})
+
+
+@contextmanager
+def column_label_scope(mapping: dict[str, str] | None) -> Iterator[None]:
+    """Temporarily map source column names to human business labels during package rendering."""
+    cleaned = {str(k): str(v) for k, v in (mapping or {}).items() if k and v}
+    lowered = {k.casefold(): v for k, v in cleaned.items()}
+    merged = {**_COLUMN_LABELS.get(), **cleaned, **lowered}
+    token = _COLUMN_LABELS.set(merged)
+    try:
+        yield
+    finally:
+        _COLUMN_LABELS.reset(token)
 
 try:  # scipy is a declared dependency, but never let a stats failure kill the package
     from scipy import stats as sps
@@ -83,8 +100,19 @@ _SCHEMA_WORD_TYPOS = {
 
 def label(name: str) -> str:
     text = str(name)
+    col_map = _COLUMN_LABELS.get() or {}
+    if text in col_map:
+        return col_map[text]
+    if text.casefold() in col_map:
+        return col_map[text.casefold()]
     if "__" in text:  # dimension__column from the master join
         text = text.split("__", 1)[1]
+        if text in col_map:
+            return col_map[text]
+        if text.casefold() in col_map:
+            return col_map[text.casefold()]
+    if is_cryptic_column_name(text):
+        return text
     words = re.sub(r"\s+", " ", text.replace("_", " ")).strip().split(" ")
     normalized_words = [_SCHEMA_WORD_TYPOS.get(word.casefold(), word) for word in words if word]
     # Title-case, but keep identifiers and numerals readable: "customer id" -> "Customer ID", "retail ii" -> "Retail II".
@@ -98,8 +126,17 @@ def phrase_label(name: str | None) -> str:
     text = str(name or "").strip()
     if not text:
         return "records"
+    col_map = _COLUMN_LABELS.get() or {}
+    mapped = col_map.get(text) or col_map.get(text.casefold())
+    if mapped:
+        return mapped
     if "__" in text:
         text = text.split("__", 1)[1]
+        mapped = col_map.get(text) or col_map.get(text.casefold())
+        if mapped:
+            return mapped
+    if is_cryptic_column_name(text):
+        return text
     words = re.sub(r"\s+", " ", text.replace("_", " ")).strip().split(" ")
     normalized_words = [_SCHEMA_WORD_TYPOS.get(word.casefold(), word) for word in words if word]
     return " ".join(
@@ -404,9 +441,6 @@ def detect_fields(
     ), None)
     semantic_entity = next((c for c in profile_entities if re.search(r"customer|client|account|member|patient|subscriber|user|employee|vendor", snake(c))), None)
     f.entity = explicit_entity or semantic_entity or next((c for c in df.columns if _ENTITY_RE.search(snake(c))), None)
-    if f.entity:  # prefer the de-duplicated customer key when both exist
-        unique_pref = next((c for c in df.columns if "unique" in snake(c) and _ENTITY_RE.search(snake(c))), None)
-        f.entity = unique_pref or f.entity
     order_non_key_suffix = re.compile(r"(?:^|_)(?:status|state|type|category|flag|reason|method|channel|stage|phase|mode|source|tier|date|time|at|amount|total|price|value)$")
     f.order = next(
         (c for c in profile_entities if _ORDER_RE.search(snake(c))),
@@ -421,6 +455,11 @@ def detect_fields(
         None,
     )
     f.order = f.order or next((c for c in df.columns if _ORDER_RE.search(snake(c))), None)
+    if f.entity is None and profile_entities:
+        f.entity = next((c for c in profile_entities if c != f.order and not _ORDER_RE.search(snake(c))), None)
+    if f.entity:  # prefer the de-duplicated customer key when both exist
+        unique_pref = next((c for c in df.columns if "unique" in snake(c) and _ENTITY_RE.search(snake(c))), None)
+        f.entity = unique_pref or f.entity
 
     # ---- measures -------------------------------------------------------------------
     metric_selection = verified_primary_metric(semantic_profile, metric_verification, available_columns=df.columns)
@@ -678,12 +717,36 @@ def build_timeseries(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
     out.update(available=True, grain=grain, grain_name=gname, series=ts, first=lo, last=hi,
                n_periods=len(ts), n_complete=len(complete))
 
-    # growth on the last two COMPLETE periods
+    # growth on the last two COMPLETE periods + exact Volume vs Price/Rate Variance Bridge
     if len(complete) >= 2 and complete["value"].iloc[-2] not in (0, np.nan):
         out["latest_period"] = str(complete.index[-1])
         out["latest_value"] = float(complete["value"].iloc[-1])
         prev = float(complete["value"].iloc[-2])
         out["mom"] = (out["latest_value"] / prev - 1) if prev else None
+        v0 = float(complete["records"].iloc[-2] or 0.0)
+        v1 = float(complete["records"].iloc[-1] or 0.0)
+        val0 = float(complete["value"].iloc[-2] or 0.0)
+        val1 = float(complete["value"].iloc[-1] or 0.0)
+        if v0 > 0 and v1 > 0:
+            r0 = val0 / v0
+            r1 = val1 / v1
+            vol_eff = (v1 - v0) * r0
+            rate_eff = (r1 - r0) * v1
+            total_delta = val1 - val0
+            out["variance_bridge"] = {
+                "basis": "MoM",
+                "prior_period": str(complete.index[-2]),
+                "latest_period": str(complete.index[-1]),
+                "prior_value": round(val0, 2),
+                "latest_value": round(val1, 2),
+                "total_delta": round(total_delta, 2),
+                "volume_effect": round(vol_eff, 2),
+                "rate_mix_effect": round(rate_eff, 2),
+                "prior_records": int(round(v0)),
+                "latest_records": int(round(v1)),
+                "prior_rate": round(r0, 4),
+                "latest_rate": round(r1, 4),
+            }
     if grain == "M" and len(complete) > 12:
         cur = complete["value"].iloc[-1]
         yo = complete["value"].iloc[-13]
@@ -1811,11 +1874,15 @@ def customer_analysis(df: pd.DataFrame, f: Fields) -> dict[str, Any]:
             identified_entities=identified_entities, missing_entity_metric=missing_entity_metric,
             missing_entity_metric_rate=missing_entity_metric_rate)
         return out
-    cols = [f.entity, f.date, f.metric] + ([f.order] if f.order else [])
+    cols = list(dict.fromkeys([f.entity, f.date, f.metric] + ([f.order] if f.order else [])))
     d = df[cols].dropna(subset=[f.entity, f.date])
     if d[f.entity].nunique() < 30:
         return out
-    freq_src = (d.groupby(f.entity)[f.order].nunique() if f.order else d.groupby(f.entity).size())
+    freq_src = (
+        d.groupby(f.entity)[f.order].nunique()
+        if (f.order and f.order != f.entity)
+        else d.groupby(f.entity).size()
+    )
     snap = d[f.date].max() + pd.Timedelta(days=1)
     c = pd.DataFrame({
         "recency_days": (snap - d.groupby(f.entity)[f.date].max()).dt.days,
@@ -2250,6 +2317,7 @@ class Analysis:
     target_drivers: dict[str, Any] = field(default_factory=dict)
     forecast: dict[str, Any] = field(default_factory=dict)
     analyzed_frame: pd.DataFrame = field(default_factory=pd.DataFrame)
+    hints: dict[str, Any] = field(default_factory=dict)
 
 
 def _kpi(key: str, name: str, value: Any, display: str, definition: str, formula: str, source: str, unit: str = "", grain: str = "") -> dict[str, Any]:
@@ -2268,6 +2336,12 @@ def analyze(
     skip_customer_rfm: bool = False,
 ) -> Analysis:
     f, df = detect_fields(df, hints, semantic_profile=semantic_profile, metric_verification=metric_verification)
+    profile_columns: dict[str, dict[str, Any]] = {}
+    for col in (semantic_profile or {}).get("columns", []):
+        if isinstance(col, dict) and col.get("name"):
+            cname = str(col["name"])
+            profile_columns[cname] = col
+            profile_columns.setdefault(cname.casefold(), col)
     n = len(df)
     notes = list(f.notes)
     if sampled:
@@ -2411,6 +2485,13 @@ def analyze(
             kpis.append(_kpi("avg_per_record", f"Average {ml} per {entity_label(f.order, False) if f.order else 'Record'}", avg,
                              fmt_num(avg), "Mean over non-missing records.", f"AVG({f.metric})",
                              f.metric, _metric_unit))
+        if f.metric and (profile_columns.get(f.metric) or profile_columns.get(str(f.metric).casefold()) or {}).get("requires_data_dictionary"):
+            kpis[-1]["definition"] = f"Mean of unclassified numeric column '{f.metric}' (Requires Data Dictionary mapping; no revenue/currency label assumed)."
+            for kpi_item in kpis:
+                if kpi_item.get("key") in {"metric_total", "total_gmv"}:
+                    kpi_item["name"] = f"Unclassified Numeric ({f.metric})"
+                    kpi_item["unit"] = "unclassified_numeric"
+                    kpi_item["definition"] = f"Unclassified numeric sum of '{f.metric}' (Requires Data Dictionary mapping; no domain or currency label assumed)."
         kpis.append(_kpi("median", f"Median {ml}", float(s.median()), fmt_num(s.median()),
                          "Middle row-level value; robust to outliers.", f"MEDIAN({f.metric})", f.metric, _metric_unit))
         kpis.append(_kpi("p90", f"90th Percentile {ml}", float(s.quantile(0.9)), fmt_num(s.quantile(0.9)),
@@ -2668,6 +2749,7 @@ def analyze(
         target_drivers=target_drivers_result,
         forecast=forecast_result,
         analyzed_frame=df,
+        hints=dict(hints or {}),
     )
     analysis.insights = build_insights(analysis)
     analysis.recommendations = build_recommendations(analysis)

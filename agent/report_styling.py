@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
+if TYPE_CHECKING:
+    from .analyst_package.context import PackageContext
 from xml.sax.saxutils import escape
 
 # C-Suite Executive Color Palette
@@ -144,6 +146,59 @@ def sanitize_text(text: str, target: str = "both") -> str:
     return text
 
 
+_UNICODE_PDF_FONT_CACHE: dict[str, tuple[str, str]] = {}
+
+
+def register_pdf_unicode_fonts(sample_text: str = "") -> tuple[str, str]:
+    """Register Unicode TrueType fonts for ReportLab PDF generation (Indic/Latin-Extended safe)."""
+    needs_indic = any("\u0900" <= ch <= "\u0dff" for ch in str(sample_text or ""))
+    cache_key = "indic" if needs_indic else "latin_ext"
+    if cache_key in _UNICODE_PDF_FONT_CACHE:
+        return _UNICODE_PDF_FONT_CACHE[cache_key]
+
+    try:
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        import os
+    except Exception:
+        return ("Helvetica", "Helvetica-Bold")
+
+    if needs_indic:
+        nirmala_ttc = Path(r"C:\Windows\Fonts\Nirmala.ttc")
+        if nirmala_ttc.is_file():
+            try:
+                if "DPNirmala" not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont("DPNirmala", str(nirmala_ttc), subfontIndex=0))
+                if "DPNirmalaBold" not in pdfmetrics.getRegisteredFontNames():
+                    try:
+                        pdfmetrics.registerFont(TTFont("DPNirmalaBold", str(nirmala_ttc), subfontIndex=1))
+                    except Exception:
+                        pdfmetrics.registerFont(TTFont("DPNirmalaBold", str(nirmala_ttc), subfontIndex=0))
+                pair = ("DPNirmala", "DPNirmalaBold")
+                _UNICODE_PDF_FONT_CACHE[cache_key] = pair
+                return pair
+            except Exception:
+                pass
+
+    try:
+        import matplotlib
+        ttf_dir = Path(os.path.dirname(matplotlib.__file__)) / "mpl-data" / "fonts" / "ttf"
+        reg_ttf = ttf_dir / "DejaVuSans.ttf"
+        bold_ttf = ttf_dir / "DejaVuSans-Bold.ttf"
+        if reg_ttf.is_file() and bold_ttf.is_file():
+            if "DPDejaVu" not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont("DPDejaVu", str(reg_ttf)))
+            if "DPDejaVuBold" not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont("DPDejaVuBold", str(bold_ttf)))
+            pair = ("DPDejaVu", "DPDejaVuBold")
+            _UNICODE_PDF_FONT_CACHE[cache_key] = pair
+            return pair
+    except Exception:
+        pass
+
+    return ("Helvetica", "Helvetica-Bold")
+
+
 def _kpi_parts(line: str) -> tuple[str, str] | None:
     if not line.startswith("KPI |"):
         return None
@@ -194,19 +249,21 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
     header_bg = colors.HexColor(HEADER_BG)
     header_text = colors.HexColor(HEADER_TEXT)
 
+    line_list = list(lines)
+    base_font, bold_font = register_pdf_unicode_fonts("\n".join([str(title), *(str(x) for x in line_list[:80])]))
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="DPTitle", parent=styles["Title"], fontName="Helvetica-Bold",
+    styles.add(ParagraphStyle(name="DPTitle", parent=styles["Title"], fontName=bold_font,
         fontSize=24, leading=32, textColor=navy, alignment=TA_LEFT, spaceAfter=20))
-    styles.add(ParagraphStyle(name="DPH1", parent=styles["Heading1"], fontName="Helvetica-Bold",
+    styles.add(ParagraphStyle(name="DPH1", parent=styles["Heading1"], fontName=bold_font,
         fontSize=18, leading=25, textColor=navy, spaceBefore=18, spaceAfter=10, keepWithNext=True))
-    styles.add(ParagraphStyle(name="DPH2", parent=styles["Heading2"], fontName="Helvetica-Bold",
+    styles.add(ParagraphStyle(name="DPH2", parent=styles["Heading2"], fontName=bold_font,
         fontSize=14, leading=20, textColor=slate, spaceBefore=12, spaceAfter=8, keepWithNext=True))
-    styles.add(ParagraphStyle(name="DPBody", parent=styles["BodyText"], fontName="Helvetica",
+    styles.add(ParagraphStyle(name="DPBody", parent=styles["BodyText"], fontName=base_font,
         fontSize=11, leading=15, textColor=charcoal, spaceAfter=6))
-    styles.add(ParagraphStyle(name="DPSmall", parent=styles["BodyText"], fontName="Helvetica", fontSize=9, leading=12))
+    styles.add(ParagraphStyle(name="DPSmall", parent=styles["BodyText"], fontName=base_font, fontSize=9, leading=12))
     styles.add(ParagraphStyle(name="DPCode", parent=styles["BodyText"], fontName="Courier", fontSize=9,
         leading=12, leftIndent=8, rightIndent=8, backColor=soft_gray, borderPadding=6, spaceBefore=3, spaceAfter=6))
-    styles.add(ParagraphStyle(name="DPBullet", parent=styles["BodyText"], fontName="Helvetica",
+    styles.add(ParagraphStyle(name="DPBullet", parent=styles["BodyText"], fontName=base_font,
         fontSize=11, leading=15, textColor=charcoal, leftIndent=20, bulletIndent=10, spaceAfter=4))
 
     image_paths = [Path(item) for item in images]
@@ -295,7 +352,7 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
         table_rows.clear()
         table_headers.clear()
 
-    for raw in lines:
+    for raw in line_list:
         line = str(raw).rstrip()
 
         if line.startswith("CHART |"):
@@ -384,7 +441,7 @@ def pdf_report(path: str | Path, title: str, lines: Iterable[str], images: Itera
 
     def page(canvas, document) -> None:
         canvas.saveState()
-        canvas.setFont("Helvetica", 9)
+        canvas.setFont(base_font, 9)
         canvas.setFillColor(colors.HexColor(SLATE))
         canvas.drawString(15 * mm, 10 * mm, "DataPilot AI | Analytics")
         canvas.drawRightString(A4[0] - 15 * mm, 10 * mm, f"Page {document.page}")

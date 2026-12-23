@@ -497,6 +497,90 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
         e = int(q.get("empty_rows_removed", 0) or 0)
         if e:
             add("Low", "Completeness", t, "(row)", f"{e:,} fully blank rows.", e, e / raw, "Removed.", "None.", "Trim blank lines at export.", "Data engineering", "Mitigated")
+        for c in q.get("timestamp_checks", []):
+            if c.get("ambiguous_date_format"):
+                add(
+                    "High",
+                    "AMBIGUOUS_DATE_FORMAT",
+                    t,
+                    str(c.get("column") or ""),
+                    f"AMBIGUOUS_DATE_FORMAT: {t}.{c.get('column')} contains no day > 12 to disambiguate DD/MM vs MM/DD; refusing silent US MM/DD assumption (supply business_definitions.ambiguous_date_order = 'DMY' or 'MDY').",
+                    int(c.get("nonempty_values") or raw),
+                    1.0,
+                    "Flagged AMBIGUOUS_DATE_FORMAT; provisional DMY parsing noted with caveat until user confirms.",
+                    "Half the year's dates (day <= 12) can invert months and days if DMY vs MM/DD is wrong.",
+                    "Specify 'DMY' or 'MDY' in business_definitions.json.",
+                    "Data owner",
+                    "Open - confirmation required",
+                )
+        smeta = q.get("source_metadata") if isinstance(q.get("source_metadata"), dict) else {}
+        if int(smeta.get("uncached_formula_cells") or 0) > 0:
+            uc_cnt = int(smeta["uncached_formula_cells"])
+            uc_cols = smeta.get("uncached_formula_columns") or {}
+            add(
+                "High",
+                "UNCACHED_EXCEL_FORMULAS",
+                t,
+                ", ".join(list(uc_cols)[:5]) or "(formula)",
+                f"UNCACHED_EXCEL_FORMULAS: {uc_cnt:,} Excel formula cell(s) have no cached result (data_only=True returned None) and were NOT silently treated as 0.",
+                uc_cnt,
+                min(1.0, uc_cnt / raw),
+                "Left uncached formula results blank/NULL and raised fail-closed warning instead of coercing to zero.",
+                "Sums/metrics over uncached formula cells will be incomplete or unavailable until workbook recalculation.",
+                "Open and save the workbook in Microsoft Excel (or LibreOffice Calc) to persist cached formula values.",
+                "Source workbook author",
+                "Open - action required",
+            )
+        sub_cnt = int(smeta.get("subtotal_rows_excluded") or 0)
+        if sub_cnt > 0:
+            samples = ", ".join((smeta.get("subtotal_samples") or [])[:5])
+            add(
+                "Medium",
+                "Excel subtotal exclusion",
+                t,
+                "(row)",
+                f"Excluded {sub_cnt:,} inline Excel Subtotal/Grand Total row(s) ({samples or 'summary rows'}) to prevent double-counting.",
+                sub_cnt,
+                min(1.0, sub_cnt / raw),
+                "Filtered inline subtotal/grand-total summary rows during Excel ingestion.",
+                "Low once excluded cleanly from detail rows.",
+                "Export flat detail tables without inline summary rows when automating feeds.",
+                "Data engineering",
+                "Mitigated in cleaned copy",
+            )
+        scd2_info = q.get("scd2") if isinstance(q.get("scd2"), dict) else {}
+        if scd2_info.get("detected") and scd2_info.get("applied") and int(scd2_info.get("superseded_rows") or 0) > 0:
+            sup_cnt = int(scd2_info["superseded_rows"])
+            add(
+                "Medium",
+                "SCD Type 2 history filter",
+                t,
+                str(scd2_info.get("current_col") or scd2_info.get("end_col") or "(effective_range)"),
+                str(scd2_info.get("description") or f"Filtered {sup_cnt:,} historical SCD2 version(s) to retain current snapshot only."),
+                sup_cnt,
+                min(1.0, sup_cnt / raw),
+                "Retained active/current (or as-of) snapshot records only in canonical metrics to prevent historical double-counting.",
+                "Historical versions are preserved in quarantined_rows.csv for auditability.",
+                "Confirm snapshot as-of date or active filter if point-in-time historical replay is needed.",
+                "Analytics / Data owner",
+                "Mitigated",
+            )
+        cryptic_cols = list(q.get("cryptic_unmapped_columns") or [])
+        if cryptic_cols:
+            add(
+                "High",
+                "UNMAPPED_CRYPTIC_SCHEMA",
+                t,
+                ", ".join(cryptic_cols[:6]),
+                f"UNMAPPED_CRYPTIC_SCHEMA: cryptic column(s) ({', '.join(cryptic_cols[:6])}) lack business definitions; labeled honestly as unclassified_numeric / Requires Data Dictionary without guessing domain or currency labels.",
+                raw,
+                1.0,
+                "Ran generic profiling/DQ/IQR anomalies cleanly while withholding domain & currency assumptions.",
+                "Stakeholders cannot verify units, currency, or business semantics until mapped.",
+                "Upload a Data Dictionary or column_mappings in business_definitions.json.",
+                "Business / ERP owner",
+                "Open - Data Dictionary required",
+            )
         for c in q.get("timestamp_checks", []) + q.get("numeric_cast_checks", []):
             inv, ne = int(c.get("invalid_values", 0) or 0), max(1, int(c.get("nonempty_values", 0) or 0))
             if c.get("attempted") and inv:

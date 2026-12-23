@@ -4261,6 +4261,12 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
 
         "key_insights": _sanitize_public_payload(eda.get("key_insights", [])),
 
+        "domain_analysis": _sanitize_public_payload(eda.get("domain_analysis")),
+
+        "business_definitions": _sanitize_public_payload(quality.get("business_definitions")),
+
+        "enterprise_traps": _sanitize_public_payload(quality.get("enterprise_traps")),
+
         "quality": _sanitize_public_payload(quality),
 
         "files": files,
@@ -4293,7 +4299,11 @@ async def _reject_client_pickle_override(request: Request) -> None:
 
 def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai: bool,
 
-                      memory_limit: str | None) -> None:
+                      memory_limit: str | None,
+
+                      business_definitions: dict[str, Any] | str | None = None,
+
+                      data_dictionary: Path | None = None) -> None:
 
     global _active_job_id
 
@@ -4350,6 +4360,10 @@ def _run_pipeline_job(job_id: str, input_dir: Path, min_retention: float, use_ai
             memory_limit=memory_limit,
 
             on_core_ready=publish_core_ready,
+
+            business_definitions=business_definitions,
+
+            data_dictionary=data_dictionary,
 
         )
 
@@ -4624,6 +4638,10 @@ async def start_run(
 
     memory_limit: str | None = Form(None),
 
+    business_definitions: str | None = Form(default=None),
+
+    data_dictionary: UploadFile | None = File(default=None),
+
 ) -> dict[str, str]:
 
     global _active_job_id
@@ -4637,6 +4655,24 @@ async def start_run(
     if memory_limit not in {None, "1GB", "2GB", "4GB", "8GB"}:
 
         raise HTTPException(status_code=422, detail="Choose a supported memory limit: 1GB, 2GB, 4GB, or 8GB.")
+
+    parsed_business_definitions: dict[str, Any] | None = None
+
+    if business_definitions and business_definitions.strip():
+
+        try:
+
+            raw_bd = json.loads(business_definitions)
+
+            if not isinstance(raw_bd, dict):
+
+                raise ValueError("business_definitions must be a JSON object.")
+
+            parsed_business_definitions = raw_bd
+
+        except (ValueError, TypeError) as exc:
+
+            raise HTTPException(status_code=422, detail=f"Invalid business_definitions JSON: {exc}") from exc
 
     effective_memory_limit = effective_duckdb_memory_limit(memory_limit)
 
@@ -4879,6 +4915,24 @@ async def start_run(
 
         _validate_constrained_dataset(input_dir)
 
+        saved_dict_path: Path | None = None
+
+        if data_dictionary is not None and (data_dictionary.filename or "").strip():
+
+            dict_suffix = Path(data_dictionary.filename).suffix.lower()
+
+            if dict_suffix not in {".json", ".csv"}:
+
+                raise HTTPException(status_code=422, detail="Data dictionary must be a .json or .csv file.")
+
+            saved_dict_path = input_dir / f".datapilot_data_dictionary{dict_suffix}"
+
+            with saved_dict_path.open("wb") as dict_out:
+
+                dict_out.write(await data_dictionary.read(5 * 1024 * 1024))
+
+            await data_dictionary.close()
+
         with _jobs_lock:
 
             _jobs[job_id] = {
@@ -4905,7 +4959,7 @@ async def start_run(
 
             target=_run_pipeline_job,
 
-            args=(job_id, input_dir, min_retention, use_ai, effective_memory_limit),
+            args=(job_id, input_dir, min_retention, use_ai, effective_memory_limit, parsed_business_definitions, saved_dict_path),
 
             name=f"datapilot-{job_id[:8]}",
 

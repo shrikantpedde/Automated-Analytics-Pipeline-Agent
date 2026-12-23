@@ -322,6 +322,8 @@ def _build_audit_context(
     profile_doc = _read_json(run_dir / "profile.json")
     semantic_doc = _read_json(run_dir / "semantic_profile.json")
     metric_doc = _read_json(run_dir / "metric_verification.json")
+    biz_defs_doc = _read_json(run_dir / "business_definitions.json")
+    qreport_doc = _read_json(run_dir / "quality_report.json")
 
     source_profile = semantic_doc if semantic_doc.get("columns") else {}
     semantic_profiles = profile_doc.get("semantic_profiles") or {}
@@ -329,7 +331,7 @@ def _build_audit_context(
         source_profile = semantic_profiles.get(fact_table) or next(iter(semantic_profiles.values()), {})
     # Profile the analysis grain itself to ensure a derived column added by a
     # validated join/formula is visible to downstream selectors.
-    semantic = profile_dataset(frame).to_dict()
+    semantic = profile_dataset(frame, business_definitions=biz_defs_doc or None).to_dict()
     if source_profile:
         semantic["domain"] = source_profile.get("domain", semantic.get("domain", "unknown"))
         semantic["domain_confidence"] = source_profile.get("domain_confidence", semantic.get("domain_confidence", 0.0))
@@ -449,6 +451,8 @@ def _build_audit_context(
         "eligibility": eligibility,
         "dataset_reconciliation": dataset_reconciliation,
         "blocked_joins": metric_doc.get("blocked_joins") or [],
+        "business_definitions": biz_defs_doc if isinstance(biz_defs_doc, dict) and biz_defs_doc else None,
+        "enterprise_traps": (qreport_doc.get("enterprise_traps") if isinstance(qreport_doc, dict) else None),
     }
     return semantic, audit
 
@@ -1257,6 +1261,8 @@ def build_analyst_package(
     if not src.exists():
         status.update(status="skipped", run_id=run_id, warnings=[f"{analysis_csv} not found; analyst package skipped."])
         return ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
+    from contextlib import ExitStack
+    _pkg_label_stack = ExitStack()
     try:
         # Load sampled data for visualizations; _drop_analysis_diagnostics creates a new frame
         # without mutating in place, so avoid duplicating the raw table in RAM.
@@ -1333,6 +1339,23 @@ def build_analyst_package(
         df.attrs["sampled"] = sampled
 
         semantic_profile, audit_context = _build_audit_context(run_dir, df, quality, fact_table)
+        if not audit_context.get("business_definitions") and isinstance(hints, dict) and isinstance(hints.get("business_definitions"), dict):
+            audit_context["business_definitions"] = hints["business_definitions"]
+        _biz_defs_inner = ((audit_context.get("business_definitions") or {}).get("definitions") or {}) if isinstance(audit_context.get("business_definitions"), dict) else {}
+        _col_label_map = {
+            **{
+                k: str(v.get("label"))
+                for k, v in (_biz_defs_inner.get("column_mappings") or {}).items()
+                if isinstance(v, dict) and v.get("label")
+            },
+            **{
+                str(k): str(v)
+                for k, v in ((hints or {}).get("column_labels") or {}).items()
+                if k and v
+            },
+        }
+        from .engine import column_label_scope
+        _pkg_label_stack.enter_context(column_label_scope(_col_label_map))
         try:  # currency detected by the pipeline (relational_analysis.json); absent -> currency-neutral units
             _rel = json.loads((Path(run_dir) / "relational_analysis.json").read_text(encoding="utf-8"))
             audit_context["currency"] = _rel.get("currency") if isinstance(_rel, dict) else None
@@ -1421,6 +1444,7 @@ def build_analyst_package(
         if rfm_caveats:
             audit_context["rfm_caveats"] = list(dict.fromkeys(rfm_caveats))
     except Exception as exc:  # the analysis itself failed: nothing else can be built
+        _pkg_label_stack.close()
         log.exception("analyst package: analysis failed")
         status.update(status="failed", run_id=run_id, warnings=[f"Analysis failed: {type(exc).__name__}: {exc}"])
         normalized_fail = ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
@@ -1430,6 +1454,7 @@ def build_analyst_package(
             (run_dir / "analyst_package_status.json").write_text(json.dumps(as_jsonable(normalized_fail), indent=2, allow_nan=False), encoding="utf-8")
         return normalized_fail
     if frame is None or frame.empty:
+        _pkg_label_stack.close()
         status.update(status="skipped", run_id=run_id, warnings=["Analysis table is empty."])
         return ensure_status_contract(status, run_dir=run_dir, run_id=run_id, elapsed_seconds=time.time() - started)
 
@@ -2024,8 +2049,10 @@ def build_analyst_package(
     # Enforce strict pydantic schema + deterministic sync check
     try:
         validated = enforce_deterministic_sync(run_dir, final_status, generated_at=generated_at)
+        _pkg_label_stack.close()
         return validated.model_dump()
     except ValueError as exc:
+        _pkg_label_stack.close()
         # Schema or sync validation failed - log with stack trace and return failed status
         log.exception("analyst package: strict validation or sync check failed: %s", exc)
         failed_status = {**final_status, "status": "failed", "warnings": final_status["warnings"] + [f"Strict validation failed: {exc}"]}
@@ -2036,7 +2063,7 @@ def build_analyst_package(
             log.exception("Could not persist failed analyst-package status after strict validation error")
         return failed_status
     except Exception as exc:  # pragma: no cover
-        log.exception("analyst package: final verification status could not be persisted")
+        _pkg_label_stack.close()
         failed_status = {**final_status, "status": "failed", "warnings": final_status["warnings"] + [f"Final package status could not be persisted ({type(exc).__name__}: {exc})."]}
         try:
             validate_and_write_status(run_dir, failed_status, generated_at=generated_at)

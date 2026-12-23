@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from typing import Any
 
 from src.analytics_guardrails import classify_column_role, is_internal_column
@@ -41,7 +42,14 @@ def _normalized(value: str) -> str:
 
 
 def _snake(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", str(value).casefold()).strip("_") or "field"
+    text = str(value).casefold()
+    if text.isascii():
+        return re.sub(r"[^a-z0-9]+", "_", text).strip("_") or "field"
+    chars = [
+        ch if (ch.isalnum() or ch == "_" or unicodedata.category(ch).startswith(("L", "M", "N"))) else "_"
+        for ch in text
+    ]
+    return re.sub(r"_+", "_", "".join(chars)).strip("_") or "field"
 
 
 def _numeric_type(dtype: str) -> bool:

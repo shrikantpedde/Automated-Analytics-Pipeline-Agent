@@ -420,6 +420,39 @@ def test_constrained_container_caps_duckdb_and_configures_disk_spill(tmp_path: P
     }
 
 
+def test_heavy_duckdb_memory_limit_uses_realistic_ollama_reserve_and_warns_when_low(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    from agent import config
+
+    monkeypatch.setattr(config, "available_memory_bytes", lambda: 16 * 1024**3)
+    monkeypatch.setattr(config, "ollama_resident_models", lambda *_a, **_kw: [])
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+
+    # With 4500 MB free and ~2250 MB reserved for on-demand Ollama, headroom is 2250 MB -> 675 MB DuckDB cap.
+    monkeypatch.setattr(config, "live_available_memory_bytes", lambda: int(4500 * 1024**2))
+    info_mid = config.assess_duckdb_ollama_headroom("2GB")
+    assert info_mid["reserve_mb"] == config.OLLAMA_RESIDENT_RESERVE_MB
+    assert info_mid["co_residency_safe"] is True
+    assert info_mid["duckdb_limit"] == "675MB"
+    assert info_mid["proven_safe_dataset_ceiling_mb"] == 500
+
+    # With 3000 MB free, reserving 2250 MB leaves < 1024 MB -> warns explicitly and caps DuckDB at 256MB.
+    monkeypatch.setattr(config, "live_available_memory_bytes", lambda: int(3000 * 1024**2))
+    with caplog.at_level("WARNING", logger="agent.config"):
+        limit_low = config.heavy_duckdb_memory_limit("2GB")
+    assert limit_low == "256MB"
+    assert any("cannot safely co-host heavy DuckDB and on-demand Ollama" in rec.message for rec in caplog.records)
+
+    # When Ollama is already resident, its memory is already accounted for in OS available RAM -> reserve is 0.
+    monkeypatch.setattr(config, "ollama_resident_models", lambda *_a, **_kw: [{"name": "qwen2.5:3b"}])
+    monkeypatch.setattr(config, "live_available_memory_bytes", lambda: int(4000 * 1024**2))
+    assert config.heavy_duckdb_memory_limit("2GB") == "1024MB"
+
+
 def test_constrained_row_preflight_counts_multiline_csv_and_returns_actionable_413(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

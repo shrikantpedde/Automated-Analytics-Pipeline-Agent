@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -392,6 +393,7 @@ def _generic_joined_dataset(
     preferred_metric: str | None = None,
     preferred_agg: str = "sum",
     clean_tables: dict[str, str] | None = None,
+    business_definitions: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Summarize the actual exported master join without loading it into Python memory."""
     names = [str(column.get("name", "")) for column in table_columns]
@@ -491,6 +493,7 @@ def _generic_joined_dataset(
         metric_semantics = profile_dataset(
             con.execute(f"SELECT * FROM ({master_sql}) AS metric_sample LIMIT 5000").fetchdf(),
             source_name=fact_name,
+            business_definitions=business_definitions,
         )
         metric_column_profile = next((item for item in metric_semantics.columns if item.name == metric_name), None)
         derived = (metric_definition or {}).get("status") == "proposed" and metric_name == (metric_definition or {}).get("metric_name", "revenue")
@@ -572,14 +575,22 @@ def _generic_joined_dataset(
             total = None
     if metric_name:
         kpis["total_revenue_or_amount"] = json_safe(total)
-        metric_label = next((label for term, label in (
-            ("revenue", "Total revenue"), ("gmv", "Gross merchandise value"),
-            ("sales", "Total sales"), ("amount", "Total amount"),
-            ("payment_value", "Total payment value"), ("price", "Total price"),
-            ("freight_value", "Total freight"), ("profit", "Total profit"),
-            ("cost", "Total cost"),
-        ) if term in metric_name.casefold()), "Total " + metric_name.replace("_", " ").title())
-        cards.append({"key": "metric_total", "label": metric_label, "display": _display_number(total, 2), "note": f"SUM({metric_name}) from the final joined rows"})
+        from .business_definitions import lookup_column_mapping as _lookup_col_map
+        _mapped_metric_info = _lookup_col_map(business_definitions, metric_name)
+        _is_cryptic_unmapped = bool(metric_column_profile and getattr(metric_column_profile, "requires_data_dictionary", False))
+        if _mapped_metric_info and _mapped_metric_info.get("label"):
+            metric_label = f"Total {_mapped_metric_info['label']}" if agg_sql == "SUM" else f"Average {_mapped_metric_info['label']}"
+        elif _is_cryptic_unmapped:
+            metric_label = f"Unclassified Numeric ({metric_name}; Requires Data Dictionary)"
+        else:
+            metric_label = next((label for term, label in (
+                ("revenue", "Total revenue"), ("gmv", "Gross merchandise value"),
+                ("sales", "Total sales"), ("amount", "Total amount"),
+                ("payment_value", "Total payment value"), ("price", "Total price"),
+                ("freight_value", "Total freight"), ("profit", "Total profit"),
+                ("cost", "Total cost"),
+            ) if term in metric_name.casefold()), "Total " + metric_name.replace("_", " ").title())
+        cards.append({"key": "metric_total", "label": metric_label, "display": _display_number(total, 2), "note": f"{agg_sql}({metric_name}) from the final joined rows"})
         if order_count:
             average = float(total) / order_count if total is not None else None
             kpis["average_order_value"] = average
@@ -616,6 +627,8 @@ def analyze_joined_business_metrics(
     preferred_agg: str = "sum",
     domain: str = "unknown",
     mixed_currency: bool = False,
+    fiscal_year_start_month: int = 1,
+    business_definitions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Calculate only metrics supported by fields in the final fact-grain join."""
     columns = [
@@ -677,7 +690,23 @@ def analyze_joined_business_metrics(
             "fee", "fees", "discount", "duty", "tariff", "postage", "carriage", "handling",
         ),
     )
-    order_date = pick(dates, ("orderdate", "orderdatetime", "purchasedate", "purchasetimestamp", "transactiondate", "saledate", "createdat", "createddate", "date"))
+    defs_inner = (
+        (business_definitions.get("definitions") if isinstance(business_definitions, dict) and isinstance(business_definitions.get("definitions"), dict) else business_definitions)
+        or {}
+    )
+    fy_start = max(1, min(12, int(fiscal_year_start_month or defs_inner.get("fiscal_year_start_month") or 1)))
+    accounting_basis = str(defs_inner.get("accounting_basis") or "auto").strip().casefold()
+    explicit_primary_date = str(defs_inner.get("primary_date_column") or "").strip() or None
+    order_date = None
+    if explicit_primary_date:
+        order_date = next((d for d in dates if str(d.get("name") or "").casefold() == explicit_primary_date.casefold()), None)
+    if order_date is None:
+        date_priorities = (
+            ("settlementdate", "paymentdate", "cashdate", "returndate", "refunddate", "orderdate", "purchasedate", "transactiondate", "createdat", "date")
+            if accounting_basis == "cash"
+            else ("orderdate", "orderdatetime", "purchasedate", "purchasetimestamp", "invoicedate", "bookingdate", "transactiondate", "saledate", "createdat", "createddate", "date")
+        )
+        order_date = pick(dates, date_priorities)
     ship_date = pick(dates, ("shipdate", "shippedat", "shippingdate", "dispatchdate", "dispatchtime"))
     region = pick(categorical, ("region", "state", "province", "country", "market", "territory", "city"))
     category = pick(
@@ -782,9 +811,18 @@ def analyze_joined_business_metrics(
                 f"WHERE COALESCE(NULLIF(UPPER(TRIM(CAST({st_q} AS VARCHAR))), ''), 'UNKNOWN') NOT IN ('CANCELED', 'CANCELLED', 'UNAVAILABLE')"
             )
             ts_table_ref = qi(ts_view)
+        fy_expr = (
+            f"EXTRACT(YEAR FROM {date_expr})::INTEGER"
+            if fy_start == 1
+            else (
+                f"(CASE WHEN EXTRACT(MONTH FROM {date_expr})::INTEGER >= {fy_start} "
+                f"THEN EXTRACT(YEAR FROM {date_expr})::INTEGER "
+                f"ELSE EXTRACT(YEAR FROM {date_expr})::INTEGER - 1 END)"
+            )
+        )
         try:
             years = con.execute(
-                f"SELECT EXTRACT(YEAR FROM {date_expr})::INTEGER AS year, "
+                f"SELECT {fy_expr} AS year, "
                 f"{agg_fn}(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {ts_table_ref} "
                 f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1 DESC LIMIT 2"
@@ -796,32 +834,46 @@ def analyze_joined_business_metrics(
             if len(years) >= 2 and years[1][1] not in (None, 0):
                 latest_year, latest_total = int(years[0][0]), float(years[0][1])
                 prior_year, prior_total = int(years[1][0]), float(years[1][1])
+                from .yoy import fiscal_year_label as _fy_lbl_fn
+                latest_fy_lbl = _fy_lbl_fn(latest_year, None, fy_start, short=True) if fy_start != 1 else str(latest_year)
+                prior_fy_lbl = _fy_lbl_fn(prior_year, None, fy_start, short=True) if fy_start != 1 else str(prior_year)
                 lfl = None
                 if latest_year - prior_year == 1:
-                    # Like-for-like: never compare a full year with a partial one (Jan-Nov vs Jan-Nov instead).
-                    lfl = like_for_like_from_duckdb(con, ts_table_ref, date_expr, f"CAST({revenue_col} AS DOUBLE)")
+                    # Like-for-like: never compare a full year with a partial one (Jan-Nov vs Jan-Nov or Apr-Sep vs Apr-Sep).
+                    lfl = like_for_like_from_duckdb(
+                        con, ts_table_ref, date_expr, f"CAST({revenue_col} AS DOUBLE)",
+                        fiscal_year_start_month=fy_start,
+                    )
                     growth = lfl["growth"] if lfl and lfl.get("status") == "ok" else latest_total / prior_total - 1
                 else:
                     growth = None
                     warnings.append(
-                        f"YoY growth was not calculated: latest available calendar years "
-                        f"({latest_year} and {prior_year}) are not consecutive."
+                        f"YoY growth was not calculated: latest available {'fiscal' if fy_start != 1 else 'calendar'} years "
+                        f"({latest_fy_lbl} and {prior_fy_lbl}) are not consecutive."
                     )
                 if growth is not None and math.isfinite(growth):
                     kpis["yoy_growth_pct"] = growth
                     kpis["yoy_latest_year"] = latest_year
                     kpis["yoy_prior_year"] = prior_year
+                    kpis["yoy_latest_fy_label"] = latest_fy_lbl
+                    kpis["yoy_prior_fy_label"] = prior_fy_lbl
+                    kpis["fiscal_year_start_month"] = fy_start
                     from .analyst_package.engine import label as _humanize_label
-                    label = _humanize_label(str(revenue['name']))
+                    from .business_definitions import lookup_column_mapping as _lookup_col_map2
+                    _mapped_m2 = _lookup_col_map2(business_definitions, str(revenue['name']))
+                    label = str(_mapped_m2["label"]) if (_mapped_m2 and _mapped_m2.get("label")) else _humanize_label(str(revenue['name']))
                     if lfl and lfl.get("status") == "ok" and lfl["basis"] == "like_for_like":
                         kpis["yoy_basis"], kpis["yoy_months"] = "like_for_like", lfl["months_label"]
-                        why = f"{latest_year} data ends {lfl['latest_data_ends']}" + (f"; the partial month {lfl['dropped_partial_month']} is excluded" if lfl.get("dropped_partial_month") else "")
-                        findings.append(f"YTD like-for-like YoY: {label} changed {growth:+.1%}, {lfl['months_label']} {prior_year} vs {lfl['months_label']} {latest_year} ({why}).")
+                        why = f"{latest_fy_lbl} data ends {lfl['latest_data_ends']}" + (f"; the partial month {lfl['dropped_partial_month']} is excluded" if lfl.get("dropped_partial_month") else "")
+                        prefix = "FY YTD like-for-like YoY" if fy_start != 1 else "YTD like-for-like YoY"
+                        findings.append(f"{prefix}: {label} changed {growth:+.1%}, {lfl['months_label']} {prior_fy_lbl} vs {lfl['months_label']} {latest_fy_lbl} ({why}).")
                     else:
                         kpis["yoy_basis"] = "full_year"
-                        findings.append(f"Full-Year YoY: {label} changed {growth:+.1%} from {prior_year} to {latest_year} (two complete calendar years).")
+                        prefix = "Full-Fiscal-Year YoY" if fy_start != 1 else "Full-Year YoY"
+                        cal_desc = "fiscal years" if fy_start != 1 else "calendar years"
+                        findings.append(f"{prefix}: {label} changed {growth:+.1%} from {prior_fy_lbl} to {latest_fy_lbl} (two complete {cal_desc}).")
                     if growth < 0:
-                        recommendations.append(f"Investigate the {abs(growth):.1%} decline between {prior_year} and {latest_year}" + (" (like-for-like months)" if kpis.get("yoy_basis") == "like_for_like" else "") + "; compare the same product and region mix before changing targets.")
+                        recommendations.append(f"Investigate the {abs(growth):.1%} decline between {prior_fy_lbl} and {latest_fy_lbl}" + (" (like-for-like months)" if kpis.get("yoy_basis") == "like_for_like" else "") + "; compare the same product and region mix before changing targets.")
 
         try:
             values = con.execute(
@@ -865,7 +917,7 @@ def analyze_joined_business_metrics(
             kpis["seasonality_peak_month"] = int(peak_m)
             if max_years > 1:
                 findings.append(
-                    f"Across multi-year calendar months normalized by years observed, {peak_name} averages the highest {metric_label_or_default if 'metric_label_or_default' in locals() else 'monthly'} total at {_display_number(peak_avg, 2)}/year ({_display_number(peak_tot, 2)} cumulative across {peak_yc} observed year(s))."
+                    f"Across multi-year calendar months normalized by years observed, {peak_name} averages the highest monthly total at {_display_number(peak_avg, 2)}/year ({_display_number(peak_tot, 2)} cumulative across {peak_yc} observed year(s))."
                 )
             else:
                 findings.append(
@@ -1127,6 +1179,8 @@ def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
 
 
 def discover_inputs(input_dir: Path) -> list[Path]:
+    from .business_definitions import is_business_definition_config_file
+
     if not input_dir.exists():
         raise ValueError(f"Input path does not exist: {input_dir}")
     if input_dir.is_file():
@@ -1134,7 +1188,7 @@ def discover_inputs(input_dir: Path) -> list[Path]:
             return [input_dir]
         raise ValueError(f"Unsupported file format: {input_dir}")
 
-    return sorted(
+    all_paths = sorted(
         path
         for path in input_dir.rglob("*")
         if path.is_file()
@@ -1144,6 +1198,8 @@ def discover_inputs(input_dir: Path) -> list[Path]:
             for part in path.relative_to(input_dir).parts
         )
     )
+    data_paths = [p for p in all_paths if not is_business_definition_config_file(p)]
+    return data_paths or all_paths
 
 
 def register_sources(
@@ -1489,15 +1545,29 @@ def classify_excel_sheets(con: Any, sheets: list[dict[str, Any]]) -> dict[str, A
     return {"source_file": sheets[0]["metadata"].get("source_file"), "action": "union", "partition_kind": "temporal" if temporal else "regional", "reason": f"Column schemas match {schema_overlap:.1%}; sheet names establish {('temporal' if temporal else 'regional')} partitions. Cross-sheet duplicate records will be reconciled after stacking.", "schema_match": schema_overlap, "key_overlap": overlap, "sheets": [_sheet_decision_view(item) for item in inspected]}
 
 
-def _event_date_column(columns: list[dict[str, Any]]) -> str | None:
-    """Prefer business-event timestamps over metadata timestamps such as created_at."""
+def _event_date_column(
+    columns: list[dict[str, Any]],
+    *,
+    accounting_basis: str = "auto",
+    primary_date_column: str | None = None,
+) -> str | None:
+    """Prefer explicit date column, accounting basis, then business-event timestamps over metadata timestamps."""
+    if primary_date_column:
+        matched = next((str(c["name"]) for c in columns if str(c["name"]).casefold() == str(primary_date_column).strip().casefold()), None)
+        if matched:
+            return matched
     candidates = []
+    basis = str(accounting_basis or "auto").strip().casefold()
     for column in columns:
         name = str(column["name"])
         norm = re.sub(r"[^a-z0-9]", "", name.casefold())
         if not any(token in norm for token in ("date", "datetime", "timestamp", "time")):
             continue
-        if any(token in norm for token in ("updated", "modified", "loaded", "created", "ingested")):
+        if basis == "cash" and any(token in norm for token in ("settlement", "settled", "payment", "paid", "cash", "return", "refund", "clearing")):
+            priority = -1
+        elif basis == "accrual" and any(token in norm for token in ("order", "invoice", "booking", "booked", "purchase", "accrual", "sale")):
+            priority = -1
+        elif any(token in norm for token in ("updated", "modified", "loaded", "created", "ingested")):
             priority = 3
         elif any(token in norm for token in ("order", "invoice", "purchase", "transaction", "event", "sale", "occurred")):
             priority = 0
@@ -1912,7 +1982,13 @@ def impute_missing_values(
 from .date_parsing import DATE_FORMATS as _DATE_FORMATS  # single source of truth for SQL and pandas parsing
 
 
-def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, list[str], bool]:
+def _date_parse_plan(
+    con: Any,
+    raw_table: str,
+    source_col: str,
+    *,
+    preferred_order: str | None = None,
+) -> tuple[str, list[str], bool]:
     """Build one SQL expression that parses a text date column holding mixed formats.
 
     Real columns mix ``03.01.2024``, ``5 May 2024`` and ``03.22.2024`` (month-first, the only
@@ -1954,10 +2030,10 @@ def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, li
     orders = {day_month_order(fmt) for fmt in best_formats}
     ambiguous = "day-first" in orders and "month-first" in orders
     if ambiguous:
-        # An ambiguous value must be parsed using the documented day-first
-        # policy before DuckDB's locale-dependent native cast is attempted.
-        day_first = [item for item in chosen if day_month_order(item[0]) == "day-first"]
-        chosen = day_first + [item for item in chosen if item not in day_first]
+        pref = str(preferred_order or "").strip().upper()
+        target_order = "month-first" if pref == "MDY" else "day-first"
+        prioritized = [item for item in chosen if day_month_order(item[0]) == target_order]
+        chosen = prioritized + [item for item in chosen if item not in prioritized]
     inner_expr = chosen[0][1] if len(chosen) == 1 else "COALESCE(" + ", ".join(e for _, e in chosen) + ")"
     expression = f"list_transform([{text}], {dt_var} -> {inner_expr})[1]"
     return expression, [name for name, _ in chosen], ambiguous
@@ -2198,6 +2274,8 @@ def make_clean_table(
     con: Any,
     raw_table: str,
     clean_table: str,
+    *,
+    business_definitions: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     columns = columns_for(con, raw_table)
     if not columns:
@@ -2211,10 +2289,21 @@ def make_clean_table(
         profile_sample = con.execute(
             f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(raw_table)} LIMIT 1000"
         ).fetchdf()
-        _raw_profile = profile_dataset(profile_sample, source_name=raw_table)
+        _raw_profile = profile_dataset(
+            profile_sample,
+            source_name=raw_table,
+            business_definitions=business_definitions,
+        )
         domain = _raw_profile.domain
     except Exception:
         domain = "unknown"
+
+    _defs_inner = (
+        business_definitions.get("definitions")
+        if isinstance(business_definitions, Mapping) and isinstance(business_definitions.get("definitions"), Mapping)
+        else (business_definitions or {})
+    )
+    _pref_date_order = str(_defs_inner.get("ambiguous_date_order") or "fail_closed").strip()
 
     _raw_col_map: dict[str, Any] = {}
     if _raw_profile is not None:
@@ -2274,7 +2363,14 @@ def make_clean_table(
             })
             expressions.append(f"{parse_expr} AS {source_col}" if converted else f"{source_col} AS {source_col}")
         elif is_date_varchar:
-            parse_expr, date_formats, date_order_ambiguous = _date_parse_plan(con, raw_table, source_col)
+            parse_expr, date_formats, date_order_ambiguous = _date_parse_plan(
+                con,
+                raw_table,
+                source_col,
+                preferred_order=_pref_date_order if _pref_date_order in {"DMY", "MDY"} else None,
+            )
+            _ambiguous_unresolved = bool(date_order_ambiguous and _pref_date_order not in {"DMY", "MDY"})
+            _ambiguous_override = _pref_date_order if (date_order_ambiguous and _pref_date_order in {"DMY", "MDY"}) else None
             cleaned_date_text = _clean_sentinel_text_sql(source_col, include_symbolic=True)
             nonempty, parsed = con.execute(
                 f"SELECT COUNT(*) FILTER (WHERE {cleaned_date_text} IS NOT NULL), "
@@ -2285,14 +2381,23 @@ def make_clean_table(
             parse_ratio = parsed / nonempty if nonempty else 0.0
             converted = bool(nonempty and parse_ratio >= 0.80)
             invalid = nonempty - parsed
+            _ambig_note = (
+                f"; AMBIGUOUS_DATE_FORMAT (no value > 12 disambiguates DD/MM vs MM/DD; fallback DMY used pending user confirmation)"
+                if _ambiguous_unresolved
+                else (f"; DD/MM vs MM/DD tie resolved by user override ({_ambiguous_override})" if _ambiguous_override else "")
+            )
             timestamp_checks.append({
                 "column": name, "attempted": bool(nonempty), "converted": converted,
                 "nonempty_values": nonempty, "parsed_values": parsed,
                 "invalid_values": invalid, "parse_ratio": round(parse_ratio, 5),
+                "ambiguous_date_format": _ambiguous_unresolved,
+                "ambiguous_date_raw_tie": bool(date_order_ambiguous),
+                "ambiguous_date_override": _ambiguous_override,
+                "flag_code": "AMBIGUOUS_DATE_FORMAT" if _ambiguous_unresolved else None,
                 "action": (
                     "parsed to TIMESTAMP using "
                     + ", ".join(date_formats or ["native"])
-                    + ("; day/month order ambiguous, day-first assumed" if date_order_ambiguous else "")
+                    + _ambig_note
                     + "; unparseable values become NULL"
                 ) if converted else "kept as text; parse rate below 80%",
                 "formats": date_formats,
@@ -2851,6 +2956,10 @@ def make_clean_table(
         "detected_currencies": detected_currencies,
         "metric_definition": metric_definition,
         "metric_reconciliation": metric_reconciliation,
+        "cryptic_unmapped_columns": [
+            str(cp.name) for cp in (_raw_profile.columns if _raw_profile is not None else ())
+            if getattr(cp, "requires_data_dictionary", False)
+        ],
     }
 
 
@@ -4762,6 +4871,13 @@ def _retention_gate_exemption(name: str, item: dict[str, Any]) -> str | None:
     cleaned_rows = int(item.get("cleaned_rows", 0) or 0)
     duplicates = int(item.get("duplicate_rows_removed", 0) or 0)
     blank_rows = int(item.get("empty_rows_removed", 0) or 0)
+    scd2_info = item.get("scd2") if isinstance(item.get("scd2"), dict) else {}
+    if scd2_info.get("applied") and int(scd2_info.get("superseded_rows") or 0) > 0:
+        return (
+            f"SCD Type 2 history table: {int(scd2_info['superseded_rows']):,} superseded historical version(s) "
+            f"were filtered to keep {int(scd2_info.get('active_rows') or cleaned_rows):,} active snapshot records "
+            "without double-counting."
+        )
     if (
         has_geo_lookup_cols
         and duplicates > 0
@@ -5622,6 +5738,8 @@ def run_pipeline(
     use_ai: bool = True,
     allow_pickle: bool = False,
     on_core_ready: Callable[[dict[str, Any]], None] | None = None,
+    business_definitions: Mapping[str, Any] | str | Path | None = None,
+    data_dictionary: str | Path | None = None,
 ) -> dict[str, Any]:
     global LLM_CALLS
     LLM_CALLS = 0
@@ -5675,6 +5793,23 @@ def run_pipeline(
     if not files:
         raise ValueError(f"No supported data files found in {input_dir}")
 
+    from .business_definitions import (
+        assumptions_and_definitions_lines,
+        load_business_definitions,
+    )
+    biz_defs_doc = load_business_definitions(
+        input_dir,
+        explicit=business_definitions,
+        data_dictionary=data_dictionary,
+    )
+    biz_defs = biz_defs_doc["definitions"]
+    fy_start_month = int(biz_defs.get("fiscal_year_start_month") or 1)
+    accounting_basis = str(biz_defs.get("accounting_basis") or "auto")
+    explicit_primary_date = biz_defs.get("primary_date_column")
+    scd2_mode = str(biz_defs.get("scd2_mode") or "current_only")
+    scd2_as_of = biz_defs.get("scd2_as_of_date")
+    currency_override = biz_defs.get("currency_override")
+
     output_root = Path(output_dir)
     output_root.mkdir(parents=True, exist_ok=True)
     for _attempt in range(5):
@@ -5697,6 +5832,10 @@ def run_pipeline(
         import hashlib as _hashlib
         _ws_scope["workspace_token_sha256"] = _hashlib.sha256(_ws_tok.encode("utf-8")).hexdigest()
     write_json(run_dir / ".workspace_scope.json", _ws_scope)
+    write_json(run_dir / "business_definitions.json", {
+        **biz_defs_doc,
+        "assumptions_and_definitions_applied": assumptions_and_definitions_lines(biz_defs_doc),
+    })
     # A run directory must remain discoverable even when setup fails before the
     # analyst-package phase. The completed package replaces this partial status.
     write_json(run_dir / "analyst_package_status.json", {
@@ -5729,6 +5868,16 @@ def run_pipeline(
     # then disable insertion-order preservation for out-of-core cleaning, joins, and aggregations.
     _configure_duckdb_pragmas(con, spill_dir, memory_limit, preserve_insertion_order=True)
 
+    import contextlib as _contextlib
+    from .analyst_package.engine import column_label_scope as _column_label_scope
+    _pipeline_col_labels = {
+        str(k): str(v.get("label"))
+        for k, v in (biz_defs.get("column_mappings") or {}).items()
+        if isinstance(v, dict) and v.get("label")
+    }
+    _pipeline_label_stack = _contextlib.ExitStack()
+    _pipeline_label_stack.enter_context(_column_label_scope(_pipeline_col_labels))
+
     try:
         _t_ing0 = time.perf_counter()
         registry, source_metadata, sheet_classifications = register_sources(
@@ -5756,7 +5905,12 @@ def run_pipeline(
 
         for name, raw_table in registry.items():
             clean_table = f"clean_{name}"
-            quality[name] = make_clean_table(con, raw_table, clean_table)
+            quality[name] = make_clean_table(
+                con,
+                raw_table,
+                clean_table,
+                business_definitions=biz_defs_doc,
+            )
             sparse_rows_observed_by_table[name] = int(quality[name].pop("_sparse_rows_observed", 0) or 0)
             clean_tables[name] = clean_table
             # Match cancellations/returns to the sales they reverse BEFORE the reversal rows are quarantined.
@@ -5773,6 +5927,56 @@ def run_pipeline(
                 currency_column=quality[name].get("currency_column"),
             )
             quality[name]["business_rule_metric_impact"] = quarantine_result.get("metric_impact") or {}
+            # SCD Type 2 history detection & active/as-of snapshot filtering (prevents double-counting versions).
+            from .scd2 import evaluate_scd2_table as _evaluate_scd2_table
+            _scd2 = _evaluate_scd2_table(
+                con,
+                clean_table,
+                quality[name]["columns"],
+                mode=scd2_mode,
+                as_of_date=scd2_as_of,
+            )
+            quality[name]["scd2"] = _scd2
+            if _scd2.get("detected") and _scd2.get("applied") and int(_scd2.get("superseded_rows") or 0) > 0:
+                _scd2_where = _scd2.get("filter_sql")
+                _scd2_qualify = _scd2.get("qualify_sql")
+                con.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _datapilot_business_quarantine ("
+                    "source_table VARCHAR, source_row_number BIGINT, quarantine_reason VARCHAR, source_values_json JSON)"
+                )
+                _scd2_cols = [c["name"] for c in quality[name]["columns"]]
+                _json_args_scd2 = ", ".join(f"{ql(str(cn))}, {qi(str(cn))}" for cn in _scd2_cols)
+                _scd2_reason = f"SCD Type 2 superseded historical version ({_scd2.get('mode')})"
+                _scd2_repl = f"{clean_table}_scd2_active"
+                if _scd2_where:
+                    con.execute(
+                        f"INSERT INTO _datapilot_business_quarantine "
+                        f"SELECT ?, CAST({qi('__agent_source_row__')} AS BIGINT), ?, json_object({_json_args_scd2}) "
+                        f"FROM {qi(clean_table)} WHERE NOT COALESCE(({_scd2_where}), FALSE)",
+                        [name, _scd2_reason],
+                    )
+                    con.execute(
+                        f"CREATE TABLE {qi(_scd2_repl)} AS SELECT * FROM {qi(clean_table)} WHERE COALESCE(({_scd2_where}), FALSE)"
+                    )
+                elif _scd2_qualify:
+                    _json_args_scd2_c = ", ".join(f"{ql(str(cn))}, c.{qi(str(cn))}" for cn in _scd2_cols)
+                    con.execute(
+                        f"CREATE TABLE {qi(_scd2_repl)} AS SELECT * FROM {qi(clean_table)} QUALIFY {_scd2_qualify}"
+                    )
+                    con.execute(
+                        f"INSERT INTO _datapilot_business_quarantine "
+                        f"SELECT ?, CAST(c.{qi('__agent_source_row__')} AS BIGINT), ?, json_object({_json_args_scd2_c}) "
+                        f"FROM {qi(clean_table)} c WHERE NOT EXISTS ("
+                        f"SELECT 1 FROM {qi(_scd2_repl)} a WHERE a.{qi('__agent_source_row__')} = c.{qi('__agent_source_row__')})",
+                        [name, _scd2_reason],
+                    )
+                con.execute(f"DROP TABLE {qi(clean_table)}")
+                con.execute(f"ALTER TABLE {qi(_scd2_repl)} RENAME TO {qi(clean_table)}")
+                quarantine_result["rows"] = int(quarantine_result.get("rows") or 0) + int(_scd2["superseded_rows"])
+                quarantine_result["rules"] = list(quarantine_result.get("rules") or []) + [
+                    {"rule": _scd2["description"], "rows": int(_scd2["superseded_rows"])}
+                ]
+                audit_records.append(f"{name}: {_scd2['description']}")
             if return_plan is not None:
                 try:
                     netting, netting_audit = apply_return_netting(con, clean_table, name, quality[name]["columns"], return_plan)
@@ -5844,7 +6048,11 @@ def run_pipeline(
             semantic_frame = con.execute(
                 f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(clean_table)} LIMIT 1500"
             ).fetchdf()
-            semantic_profile = profile_dataset(semantic_frame, source_name=name)
+            semantic_profile = profile_dataset(
+                semantic_frame,
+                source_name=name,
+                business_definitions=biz_defs_doc,
+            )
             _timings["semantic_profile"] += time.perf_counter() - _sp_t0
             metric_definition = quality[name].get("metric_definition", {})
             metric_name = (
@@ -6594,7 +6802,11 @@ def run_pipeline(
                 if "__agent_source_row__" in _contract_col_names
                 else f"SELECT * FROM {qi(analysis_table)} LIMIT 1500"
             ).fetchdf()
-            _analysis_sem_doc = profile_dataset(_analysis_sem_df, source_name=analysis_table).to_dict()
+            _analysis_sem_doc = profile_dataset(
+                _analysis_sem_df,
+                source_name=analysis_table,
+                business_definitions=biz_defs_doc,
+            ).to_dict()
             _timings["semantic_profile"] += time.perf_counter() - _sp_t0
             if not _analysis_sem_doc.get("domain") or _analysis_sem_doc.get("domain") == "unknown":
                 if _fact_semantic_doc.get("domain"):
@@ -6609,6 +6821,7 @@ def run_pipeline(
             _contract_cols,
             metric_verification=quality[fact_name].get("metric_verification"),
             domain=_contract_domain,
+            business_definitions=biz_defs_doc,
         )
         from .config import Settings, dotenv_disabled, load_settings
         from .semantic_plan import generate_and_execute_semantic_plan, launch_semantic_plan_llm_future
@@ -6664,6 +6877,7 @@ def run_pipeline(
                 preferred_metric=semantic_contract.get("metric"),
                 preferred_agg=str(semantic_contract.get("metric_agg") or "sum"),
                 clean_tables=clean_tables,
+                business_definitions=biz_defs_doc,
             )
             kpis.update(joined_kpis)
 
@@ -6767,6 +6981,7 @@ def run_pipeline(
             domain_plugin.domain_id if domain_plugin else None,
             semantic_profiles,
             files,
+            currency_override=currency_override,
         )
         try:
             from .config import heavy_duckdb_memory_limit as _heavy_duck_limit
@@ -6987,6 +7202,8 @@ def run_pipeline(
             preferred_agg=str(semantic_contract.get("metric_agg") or "sum"),
             domain=str(semantic_contract.get("domain") or "unknown"),
             mixed_currency=bool(semantic_plan.get("mixed_currency_warnings") or any(q.get("mixed_currency_detected") for q in quality.values())),
+            fiscal_year_start_month=fy_start_month,
+            business_definitions=biz_defs_doc,
         )
         kpis.update(business_analysis.get("kpis", {}))
         kpis.update(domain_analysis.get("kpis", {}))
@@ -7089,7 +7306,11 @@ def run_pipeline(
         cohort_rfm_payload: dict[str, Any] = {"module": "cohort_rfm", "status": "skipped", "reason": "Customer, event date, or verified monetary fields were not available."}
         _t_st0 = time.perf_counter()
         rfm_columns = columns_for(con, clean_tables[fact_name])
-        rfm_date = _event_date_column(rfm_columns)
+        rfm_date = _event_date_column(
+            rfm_columns,
+            accounting_basis=accounting_basis,
+            primary_date_column=explicit_primary_date,
+        )
         rfm_customer = dataset_reconciliation["customer_column"]
         rfm_order = dataset_reconciliation["order_column"]
         rfm_metric = dataset_reconciliation["metric_column"]
@@ -7240,6 +7461,114 @@ def run_pipeline(
             quality_warnings.append(f"Future date values flagged: {date_validation['future_date_values']}.")
         if drift:
             quality_warnings.append(f"{len(drift)} possible schema drift warning(s) recorded.")
+
+        # Phase B Enterprise Traps Summary (fail-closed flags & audit visibility).
+        enterprise_traps: dict[str, Any] = {
+            "ambiguous_dates": [],
+            "scd2_tables": [],
+            "uncached_excel_formulas": [],
+            "excel_subtotals_excluded": [],
+            "excel_pivot_sheets": [],
+            "unmapped_cryptic_columns": [],
+        }
+        detected_trap_notices: list[str] = []
+        pending_confirmations: list[dict[str, Any]] = []
+        for tbl_name, q_info in quality.items():
+            for tchk in (q_info.get("timestamp_checks") or []):
+                if tchk.get("ambiguous_date_format"):
+                    enterprise_traps["ambiguous_dates"].append({
+                        "table": tbl_name,
+                        "column": tchk["column"],
+                        "code": "AMBIGUOUS_DATE_FORMAT",
+                    })
+                    msg = (
+                        f"AMBIGUOUS_DATE_FORMAT: {tbl_name}.{tchk['column']} has no day > 12 to disambiguate DD/MM vs MM/DD; "
+                        "set business_definitions.ambiguous_date_order ('DMY' or 'MDY') instead of assuming US MM/DD."
+                    )
+                    quality_warnings.append(msg)
+                    detected_trap_notices.append(msg)
+                    pending_confirmations.append({
+                        "field": "ambiguous_date_order",
+                        "table": tbl_name,
+                        "column": tchk["column"],
+                        "options": ["DMY", "MDY"],
+                        "reason": msg,
+                    })
+            scd2_tbl = q_info.get("scd2") or {}
+            if scd2_tbl.get("detected"):
+                enterprise_traps["scd2_tables"].append({
+                    "table": tbl_name,
+                    "mode": scd2_tbl.get("mode"),
+                    "total_rows": scd2_tbl.get("total_rows"),
+                    "active_rows": scd2_tbl.get("active_rows"),
+                    "superseded_rows": scd2_tbl.get("superseded_rows"),
+                    "applied": bool(scd2_tbl.get("applied")),
+                })
+                if scd2_tbl.get("description"):
+                    detected_trap_notices.append(f"{tbl_name}: {scd2_tbl['description']}")
+            smeta = q_info.get("source_metadata") or {}
+            uncached_cnt = int(smeta.get("uncached_formula_cells") or 0)
+            if uncached_cnt > 0:
+                enterprise_traps["uncached_excel_formulas"].append({
+                    "table": tbl_name,
+                    "code": "UNCACHED_EXCEL_FORMULAS",
+                    "uncached_formula_cells": uncached_cnt,
+                    "columns": smeta.get("uncached_formula_columns") or {},
+                    "sample_formulas": smeta.get("uncached_sample_formulas") or {},
+                })
+                col_desc = ", ".join(f"{k}={v}" for k, v in (smeta.get("uncached_formula_columns") or {}).items())
+                msg = (
+                    f"UNCACHED_EXCEL_FORMULAS: {tbl_name} contains {uncached_cnt} Excel formula cell(s) without cached values "
+                    f"({col_desc or 'formula cells'}); uncached blanks are NOT converted to zero. Open & save in Excel to populate cached formula results."
+                )
+                quality_warnings.append(msg)
+                detected_trap_notices.append(msg)
+                audit_records.append(msg)
+            sub_cnt = int(smeta.get("subtotal_rows_excluded") or smeta.get("footer_rows_skipped") or 0)
+            if sub_cnt > 0:
+                enterprise_traps["excel_subtotals_excluded"].append({
+                    "table": tbl_name,
+                    "rows_excluded": sub_cnt,
+                    "samples": smeta.get("subtotal_samples") or [],
+                })
+                sub_msg = (
+                    f"Excluded {sub_cnt} inline subtotal/grand-total row(s) from {tbl_name} "
+                    f"({', '.join(smeta.get('subtotal_samples') or []) or 'summary rows'}) to prevent double-counting."
+                )
+                detected_trap_notices.append(sub_msg)
+                audit_records.append(sub_msg)
+            if smeta.get("is_pivot_summary_sheet"):
+                enterprise_traps["excel_pivot_sheets"].append(tbl_name)
+                p_msg = f"Excel Pivot/Summary sheet detected ({tbl_name}); verify source is not pre-aggregated before summing."
+                quality_warnings.append(p_msg)
+                detected_trap_notices.append(p_msg)
+            cryptic_cols = list(q_info.get("cryptic_unmapped_columns") or [])
+            if cryptic_cols:
+                enterprise_traps["unmapped_cryptic_columns"].append({
+                    "table": tbl_name,
+                    "code": "UNMAPPED_CRYPTIC_SCHEMA",
+                    "columns": cryptic_cols,
+                })
+                c_msg = (
+                    f"UNMAPPED_CRYPTIC_SCHEMA: {tbl_name} contains unmapped cryptic columns ({', '.join(cryptic_cols[:8])}); "
+                    "labeled honestly as unclassified_numeric / Requires Data Dictionary without guessing domain or currency labels."
+                )
+                quality_warnings.append(c_msg)
+                detected_trap_notices.append(c_msg)
+                pending_confirmations.append({
+                    "field": "column_mappings",
+                    "table": tbl_name,
+                    "columns": cryptic_cols,
+                    "suggested_template": {c: {"label": "", "role": "metric|dimension|identifier|timestamp", "unit": "", "aggregation": "sum|avg|snapshot"} for c in cryptic_cols},
+                    "reason": c_msg,
+                })
+
+        biz_defs_doc["detected_traps"] = list(dict.fromkeys(detected_trap_notices))
+        biz_defs_doc["pending_confirmations"] = pending_confirmations
+        biz_defs_doc["assumptions_and_definitions_applied"] = assumptions_and_definitions_lines(biz_defs_doc)
+        write_json(run_dir / "business_definitions.json", biz_defs_doc)
+
+        quality_warnings = list(dict.fromkeys(quality_warnings))
         quality_check_status = "WARN" if quality_warnings else "PASS"
         analysis_status = "PASS" if quality_check_status == "PASS" else "REVIEW"
 
@@ -7455,6 +7784,8 @@ def run_pipeline(
                 "detected": domain_analysis.get("detected", False),
                 "warnings": domain_analysis.get("warnings", []),
             },
+            "business_definitions": biz_defs_doc,
+            "enterprise_traps": enterprise_traps,
         }
 
         profile_json = {
@@ -7813,6 +8144,12 @@ def run_pipeline(
                     "metric": semantic_contract.get("metric"),
                     "metric_agg": semantic_contract.get("metric_agg"),
                     "order_date": semantic_contract.get("date_col"),
+                    "fiscal_year_start_month": fy_start_month,
+                    "business_definitions": biz_defs_doc,
+                    "column_labels": {
+                        k: v.get("label") for k, v in (biz_defs.get("column_mappings") or {}).items()
+                        if isinstance(v, dict) and v.get("label")
+                    },
                 },
                 extra_insights=[str(x).strip() for x in [*business_analysis.get("findings", []), *domain_analysis.get("insights", [])] if str(x or "").strip()],
                 strategic_insights=business_analysis.get("strategic_insights", []),
@@ -8167,7 +8504,12 @@ def run_pipeline(
                 f"BLOCKED JOIN — {blocked.get('fact_table')}.{blocked.get('fact_column')} -> "
                 f"{blocked.get('dimension_table')}.{blocked.get('dimension_column')}: {blocked.get('block_reason')}"
             )
-        methodology_md = []
+        methodology_md = [
+            "## Assumptions & Definitions Applied",
+            "",
+            *[f"- {line}" for line in assumptions_and_definitions_lines(biz_defs_doc)],
+            "",
+        ]
         for line in methodology_lines:
             if line.startswith("### "):
                 methodology_md.extend(["", "## " + line[4:], ""])
@@ -8786,7 +9128,7 @@ def run_pipeline(
                             f"{_d_det:,} | {_d_rem:,} | {_dq_b} | {_dq_a} | {_sr.get('rag_after', '')}"
                         )
         except Exception as _dq_exc:
-            logger.debug("Overall DQ summary in quality_report.pdf skipped: %s", _dq_exc)
+            log.debug("Overall DQ summary in quality_report.pdf skipped: %s", _dq_exc)
 
         quality_lines = [
             "## 1. Data Quality Gate & Cleaning Audit",
@@ -9053,6 +9395,7 @@ def run_pipeline(
             "metrics_registry": metrics_registry,
         }
     finally:
+        _pipeline_label_stack.close()
         if con is not None:
             con.close()
         shutil.rmtree(temp_root, ignore_errors=True)

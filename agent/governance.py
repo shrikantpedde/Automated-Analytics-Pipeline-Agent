@@ -10,9 +10,10 @@ import os
 import re
 import shutil
 import tempfile
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import pandas as pd
 from src.analytics_guardrails import is_internal_column
@@ -74,7 +75,16 @@ def sha256_file(path: Path) -> str:
 
 def snake_case(name: object) -> str:
     text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(name))
-    text = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    if text.isascii():
+        text = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    else:
+        # Preserve non-ASCII letters and combining marks (e.g. Hindi/Spanish/German headers)
+        # while normalizing punctuation/whitespace to underscores.
+        chars = [
+            ch if (ch.isalnum() or ch == "_" or unicodedata.category(ch).startswith(("L", "M", "N"))) else "_"
+            for ch in text.casefold()
+        ]
+        text = re.sub(r"_+", "_", "".join(chars)).strip("_")
     return text or "column"
 
 

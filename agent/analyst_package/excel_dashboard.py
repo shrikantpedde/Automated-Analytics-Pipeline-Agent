@@ -1072,8 +1072,21 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     executive_ws.merge_range(chart_row + 1, 1, chart_row + 2, 12,
                              f"Use Clean_Data to inspect {export_rows:,} exported rows out of {total_clean_rows:,}. "
                              "Executive_Dashboard filters and formulas use the exported table preview.", note_fmt)
-    executive_ws.merge_range(chart_row + 4, 1, chart_row + 4, 12, "GOVERNANCE & RECONCILIATION", section_fmt)
+    executive_ws.merge_range(chart_row + 4, 1, chart_row + 4, 12, "Assumptions & Definitions Applied · Governance & Reconciliation", section_fmt)
+    from .metrics_registry import metrics_registry_for
+
+    reg_periods_xl = (metrics_registry_for(ctx).get("periods") or {})
+    fy_parts_xl = [
+        f"{x.get('fiscal_year')}: {float(x.get('value') or 0):,.2f}"
+        for x in (reg_periods_xl.get("fiscal_summary") or [])[:4]
+        if isinstance(x, dict)
+    ]
+    fy_line_xl = (
+        f"Fiscal Calendar: {reg_periods_xl.get('fiscal_calendar') or 'Jan-Dec Calendar Year'}"
+        + (f" | Fiscal Summary: {', '.join(fy_parts_xl)}" if fy_parts_xl else "")
+    )
     footer = [
+        fy_line_xl,
         f"Last refresh (UTC): {ctx.generated_at}",
         f"Data source: {', '.join(Path(name).name for name in ctx.input_files) or 'Uploaded dataset'}",
         f"Sample size: n = {len(ctx.frame):,} cleaned rows; {int(ctx.source_row_count or len(ctx.frame)):,} raw rows.",
@@ -1095,9 +1108,10 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     audit_ws.write_row("A2", ["Dataset", str(ctx.input_files), "Source metadata"], f_td)
     audit_ws.write_row("A3", ["Rows", f"raw={int(ctx.source_row_count or len(ctx.frame))}; clean={len(ctx.frame)}", "Reconciliation"], f_td)
     audit_ws.write_row("A4", ["Primary KPI", f"{ml}: {'sum' if is_sum else 'average'} of {f.metric or 'records'}", "Formula"], f_td)
-    for index, (header, source) in enumerate(source_for_header.items(), start=5):
+    audit_ws.write_row("A5", ["Fiscal Calendar", str((metrics_registry_for(ctx).get("periods") or {}).get("fiscal_calendar") or "Jan-Dec Calendar Year"), "Business Definitions"], f_td)
+    for index, (header, source) in enumerate(source_for_header.items(), start=6):
         audit_ws.write_row(index - 1, 0, [header, f"Source column: {source or 'count-only dataset'}", "Included" if source else "Safe fallback"], f_td)
-    audit_row = 5 + len(source_for_header)
+    audit_row = 6 + len(source_for_header)
     for index, line in enumerate([*ctx.audit_lines(), *ctx.assumptions], start=audit_row):
         audit_ws.write_row(index - 1, 0, ["Governance", line, "Review"], f_td)
     audit_ws.write_row(audit_row + len(ctx.audit_lines()) + len(ctx.assumptions) - 1, 0,

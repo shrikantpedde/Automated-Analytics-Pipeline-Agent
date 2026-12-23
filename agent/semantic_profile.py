@@ -209,6 +209,9 @@ class ColumnProfile:
     evidence: tuple[str, ...] = ()
     distribution: Mapping[str, float | int | None] = field(default_factory=dict)
     semantic_role: str = "dimension_categorical"
+    display_label: str | None = None
+    semantic_classification: str | None = None
+    requires_data_dictionary: bool = False
 
 
 @dataclass(frozen=True)
@@ -617,11 +620,44 @@ def _timestamp_kind(tokens: tuple[str, ...]) -> tuple[str, list[str], float]:
     return "ambiguous", ["timestamp_parseable_name_or_values"], 0.7
 
 
+_CRYPTIC_COLUMN_RE = re.compile(
+    r"^(?:[zy]_[a-z0-9_]+|fld_[a-z0-9_]+|col_?\d+|field_?\d+|attr_?\d+|dim_?\d+|val_?\d+|amt_?\d+|f_?\d+|[a-z]\d+)$",
+    re.I,
+)
+_SAP_TECHNICAL_CODES = {
+    "kunnr", "bukrs", "belnr", "vbeln", "gjahr", "matnr", "lifnr", "vkorg",
+    "vtweg", "spart", "mandt", "blart", "shkzg", "dmbtr", "wrbtr", "werks",
+    "lgort", "kostl", "prctr", "aufnr", "waers", "budat", "bldat", "hkont",
+    "bseg", "bkpf", "ekko", "ekpo", "vbak", "vbap",
+}
+_READABLE_BUSINESS_TOKENS = (
+    _METRIC_TOKENS | _DATE_NAME_TOKENS | _ENTITY_TOKENS | _EVENT_TOKENS
+    | {"category", "region", "country", "state", "city", "segment", "channel", "status", "type", "department", "tier", "currency"}
+)
+
+
+def is_cryptic_column_name(name: str) -> bool:
+    """Return True for unmapped cryptic ERP/table headers (never flag non-ASCII human words)."""
+    text = str(name or "").strip()
+    if not text or not text.isascii():
+        return False
+    compact = re.sub(r"[^a-z0-9]", "", text.casefold())
+    tokens = set(_tokens(text))
+    if tokens & _READABLE_BUSINESS_TOKENS:
+        return False
+    if compact in _SAP_TECHNICAL_CODES:
+        return True
+    if _CRYPTIC_COLUMN_RE.fullmatch(text):
+        return True
+    return False
+
+
 def profile_dataset(
     frame: pd.DataFrame,
     *,
     source_name: str | None = None,
     sample_size: int = DEFAULT_SAMPLE_SIZE,
+    business_definitions: Mapping[str, Any] | None = None,
 ) -> SemanticProfile:
     """Profile one table using schema, full-column counts, distributions, and samples.
 
@@ -630,6 +666,8 @@ def profile_dataset(
     distributions use the full in-memory column where the values are numeric.
     No source values are returned or logged.
     """
+    from .business_definitions import lookup_column_mapping
+
     if not isinstance(frame, pd.DataFrame):
         raise TypeError("profile_dataset expects a pandas DataFrame")
     if sample_size < 1:
@@ -646,17 +684,38 @@ def profile_dataset(
     timestamps: list[TimestampCandidate] = []
     metric_ranks: list[tuple[float, str]] = []
     domain_value_tokens: set[str] = set()
+    domain_header_names: list[str] = []
+    cryptic_unmapped_cols: list[str] = []
+    defs_inner = (
+        business_definitions.get("definitions")
+        if isinstance(business_definitions, Mapping) and isinstance(business_definitions.get("definitions"), Mapping)
+        else (business_definitions or {})
+    )
+    currency_override = str(defs_inner.get("currency_override") or "").strip().upper() or None
+    accounting_basis = str(defs_inner.get("accounting_basis") or "auto").strip().casefold()
+    explicit_primary_date = str(defs_inner.get("primary_date_column") or "").strip() or None
 
     for column_index, name_value in enumerate(frame.columns):
         name = str(name_value)
+        mapping = lookup_column_mapping(business_definitions, name)
+        mapped_label = str(mapping.get("label") or "").strip() if mapping else None
+        effective_semantic_name = mapped_label or name
+        if not is_internal_column(name):
+            domain_header_names.append(effective_semantic_name)
+        is_cryptic_unmapped = (mapping is None) and is_cryptic_column_name(name)
+        if is_cryptic_unmapped:
+            cryptic_unmapped_cols.append(name)
         # Positional access keeps duplicate/dirty spreadsheet headers from
         # returning a DataFrame where a Series is expected.
         series = frame.iloc[:, column_index]
-        tokens = _tokens(name)
+        tokens = _tokens(effective_semantic_name)
         non_null = int(series.notna().sum())
         null_count = int(len(series) - non_null)
         coverage = non_null / len(series) if len(series) else 0.0
-        distinct = int(series.nunique(dropna=True))
+        try:
+            distinct = int(series.nunique(dropna=True))
+        except TypeError:
+            distinct = int(series.dropna().map(str).nunique())
         sample = _sample(series, sample_size)
         patterns = set(_value_patterns(sample))
         numeric_parse_rate: float | None = None
@@ -696,7 +755,20 @@ def profile_dataset(
             evidence.append("accounting_negative_values_observed")
         evidence.extend(id_evidence)
 
-        if is_internal_column(name):
+        if mapping and mapping.get("role") == "ignore":
+            role, confidence = "internal_metadata", 0.99
+        elif mapping and mapping.get("role") == "identifier":
+            role, confidence = "identifier", 0.99
+            entity_ids.append(name)
+        elif mapping and mapping.get("role") == "timestamp":
+            role, confidence = "timestamp", max(0.95, float(date_rate or 0.95))
+            kind, time_signals, name_rank = _timestamp_kind(tokens)
+            timestamps.append(TimestampCandidate(name, round(date_rate or 1.0, 4), "event", round(name_rank + 1.5, 4), tuple([*time_signals, "data_dictionary_mapped"])))
+        elif mapping and mapping.get("role") == "dimension":
+            role, confidence = "dimension", 0.99
+        elif mapping and mapping.get("role") == "text":
+            role, confidence = "text", 0.99
+        elif is_internal_column(name):
             role, confidence = "internal_metadata", 0.99
         elif set(tokens) & _COORDINATE_TOKENS:
             role, confidence = "coordinate", 0.98
@@ -712,13 +784,14 @@ def profile_dataset(
             timestamps.append(TimestampCandidate(name, round(date_rate, 4), kind, round(rank, 4), tuple(time_signals)))
         elif _is_boolean_flag(name, series, sample):
             role, confidence = "dimension", 0.94
-        elif (numeric_parse_rate or 0.0) >= MIN_METRIC_PARSE_RATE and distinct > 1:
+        elif (mapping and mapping.get("role") == "metric") or ((numeric_parse_rate or 0.0) >= MIN_METRIC_PARSE_RATE and distinct > 1):
             descriptor_tokens = {"terms", "term", "method", "mode", "status", "tier", "type", "channel", "code", "label", "category"}
             is_categorical_descriptor = (
-                not pd.api.types.is_numeric_dtype(series.dtype)
+                (not mapping or mapping.get("role") != "metric")
+                and not pd.api.types.is_numeric_dtype(series.dtype)
                 and bool(set(tokens) & descriptor_tokens)
             )
-            low_cardinality_numeric = distinct <= 5 and not (set(tokens) & _METRIC_TOKENS) and unit is None
+            low_cardinality_numeric = (not mapping or mapping.get("role") != "metric") and distinct <= 5 and not (set(tokens) & _METRIC_TOKENS) and unit is None
             if low_cardinality_numeric or is_categorical_descriptor:
                 role, confidence = "dimension", 0.76
             else:
@@ -732,9 +805,16 @@ def profile_dataset(
                 is_topline_metric = bool(token_set & _TOPLINE_METRIC_TOKENS) and not is_cost_metric and not is_unit_price
                 is_secondary_price = ("price" in token_set) and not is_cost_metric and not is_unit_price
                 confidence = min(0.99, 0.50 + 0.18 * token_signal + 0.17 * (numeric_parse_rate or 0.0) + 0.14 * coverage)
+                if mapping and mapping.get("unit"):
+                    unit = str(mapping["unit"])
+                elif is_cryptic_unmapped and not any(str(p).startswith("currency_symbol:") for p in patterns):
+                    unit = None
+                elif currency_override and (unit is None or unit in {"currency", "monetary_unspecified"}):
+                    unit = f"currency:{currency_override}"
                 unit_str = str(unit or "")
                 metric_kind = (
-                    "currency" if (unit_str == "currency" or unit_str.startswith("currency:"))
+                    "unclassified_numeric" if (is_cryptic_unmapped and not unit_str)
+                    else "currency" if (unit_str == "currency" or unit_str.startswith("currency:"))
                     else "monetary_unspecified" if unit_str == "monetary_unspecified"
                     else "percentage" if unit_str == "percent"
                     else "ratio" if unit_str == "ratio"
@@ -747,23 +827,33 @@ def profile_dataset(
                 )
                 from agent.unit_semantics import recommended_aggregation
 
-                aggregation = recommended_aggregation(name, unit=unit)
+                mapped_agg = str(mapping.get("aggregation") or "").casefold() if mapping else ""
+                if mapped_agg in {"avg", "mean", "snapshot", "ratio"}:
+                    aggregation = "mean"
+                elif mapped_agg in {"sum", "count"}:
+                    aggregation = mapped_agg
+                else:
+                    aggregation = recommended_aggregation(effective_semantic_name, unit=unit)
                 metric_evidence = list(evidence)
                 metric_evidence.append("numeric_distribution")
+                if mapping:
+                    metric_evidence.append("data_dictionary_mapped")
+                    confidence = max(confidence, 0.96)
+                if is_cryptic_unmapped:
+                    metric_evidence.extend(("unclassified_numeric", "requires_data_dictionary"))
                 if is_cost_metric:
                     metric_evidence.append("cost_or_expense_polarity")
-                if is_non_cogs_charge_column(name):
+                if is_non_cogs_charge_column(effective_semantic_name):
                     metric_evidence.append("non_cogs_charge_polarity")
                 if token_signal:
                     metric_evidence.append("metric_semantics_in_name")
-                metrics.append(MetricCandidate(name, metric_kind, unit, round(confidence, 4), aggregation, tuple(metric_evidence)))
-                # Rank true top-line/value metrics cleanly above unit prices and expense metrics,
-                # falling back to unit/expense measures only when no additive primary measure exists.
+                metrics.append(MetricCandidate(name, metric_kind, unit, round(confidence, 4), aggregation, tuple(dict.fromkeys(metric_evidence))))
                 rank_bonus = (
-                    0.45 if is_topline_metric
+                    0.55 if (mapping and mapping.get("role") == "metric")
+                    else 0.45 if is_topline_metric
                     else 0.25 if is_secondary_price
                     else 0.05 if is_unit_price
-                    else (-0.35 if is_cost_metric else 0.0)
+                    else (-0.35 if is_cost_metric else (-0.25 if is_cryptic_unmapped else 0.0))
                 )
                 rank_score = confidence + rank_bonus
                 metric_ranks.append((rank_score, name))
@@ -779,11 +869,24 @@ def profile_dataset(
         # field remains an identifier even if some values happen to resemble dates.
         if is_temporal and role == "timestamp":
             kind, time_signals, name_rank = _timestamp_kind(tokens)
+            if accounting_basis == "cash" and set(tokens) & {"settlement", "settled", "payment", "paid", "cash", "return", "refund", "clearing", "disbursement"}:
+                name_rank += 1.5
+            elif accounting_basis == "accrual" and set(tokens) & {"order", "booking", "booked", "invoice", "invoiced", "accrual", "sale", "purchase"}:
+                name_rank += 1.5
+            if explicit_primary_date and name.casefold() == explicit_primary_date.casefold():
+                name_rank += 10.0
             rank = name_rank + date_rate + coverage * 0.2
             if not any(item.column == name for item in timestamps):
                 timestamps.append(TimestampCandidate(name, round(date_rate, 4), kind, round(rank, 4), tuple(time_signals)))
 
-        semantic_role = _semantic_role(name, role, unit, series, sample)
+        semantic_role = _semantic_role(effective_semantic_name, role, unit, series, sample)
+        if is_cryptic_unmapped and role == "metric":
+            semantic_role = "unclassified_numeric"
+        semantic_classification = (
+            "unclassified_numeric" if (is_cryptic_unmapped and role == "metric")
+            else "Requires Data Dictionary" if is_cryptic_unmapped
+            else semantic_role
+        )
         distribution: dict[str, float | int | None] = {}
         if role == "metric":
             # For native numerics use the complete source column; for dirty text,
@@ -808,9 +911,12 @@ def profile_dataset(
             timestamp_parse_rate=round(float(timestamp_parse_rate), 4) if timestamp_parse_rate is not None else None,
             unit=unit,
             sample_patterns=tuple(sorted(patterns)),
-            evidence=tuple(dict.fromkeys(evidence)),
+            evidence=tuple(dict.fromkeys([*evidence, *(["data_dictionary_mapped"] if mapping else []), *(["requires_data_dictionary"] if is_cryptic_unmapped else [])])),
             distribution=distribution,
             semantic_role=semantic_role,
+            display_label=mapped_label,
+            semantic_classification=semantic_classification,
+            requires_data_dictionary=is_cryptic_unmapped,
         ))
         if role == "dimension":
             dimensions.append(name)
@@ -827,11 +933,14 @@ def profile_dataset(
                     domain_value_tokens.update(_tokens(value))
 
     domain, domain_confidence, domain_scores = _domain_profile(
-        [str(column) for column in frame.columns if not is_internal_column(str(column))], source_name, domain_value_tokens
+        domain_header_names, source_name, domain_value_tokens
     )
     primary_metric = max(metric_ranks, default=(0.0, ""), key=lambda item: item[0])[1] or None
     event_candidates = [item for item in timestamps if item.kind == "event" and item.parse_rate >= MIN_TIMESTAMP_PARSE_RATE]
     primary_event_timestamp = max(event_candidates, default=None, key=lambda item: item.rank)
+    if explicit_primary_date and any(t.column.casefold() == explicit_primary_date.casefold() for t in timestamps):
+        explicit_cand = next(t for t in timestamps if t.column.casefold() == explicit_primary_date.casefold())
+        primary_event_timestamp = explicit_cand
     _ts_candidates = (
         [primary_event_timestamp.column]
         if primary_event_timestamp
@@ -864,6 +973,11 @@ def profile_dataset(
         warnings.append("No high-confidence event timestamp was found; metadata or ambiguous timestamps were not promoted.")
     if domain == "unknown":
         warnings.append("Domain classification confidence was insufficient; no domain-specific interpretation is proposed.")
+    if cryptic_unmapped_cols:
+        warnings.append(
+            f"UNMAPPED_CRYPTIC_SCHEMA: {len(cryptic_unmapped_cols)} column(s) require a Data Dictionary mapping "
+            f"({', '.join(cryptic_unmapped_cols[:8])}); no domain labels or currency assumptions were hallucinated."
+        )
 
     return SemanticProfile(
         domain=domain,
@@ -894,7 +1008,7 @@ def profile_tables(
 
 __all__ = [
     "ColumnProfile", "MetricCandidate", "SemanticProfile", "TimestampCandidate",
-    "is_non_cogs_charge_column", "is_order_eligibility_applicable",
+    "is_cryptic_column_name", "is_non_cogs_charge_column", "is_order_eligibility_applicable",
     "is_true_cost_column", "profile_dataset", "profile_tables",
     "resolve_semantic_contract",
 ]
@@ -939,8 +1053,11 @@ def resolve_semantic_contract(
     *,
     metric_verification: Mapping[str, Any] | None = None,
     domain: str = "",
+    business_definitions: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve one authoritative (metric, metric_agg, date_col, order_col, entity_col, domain) tuple."""
+    from .business_definitions import lookup_column_mapping
+
     profile_dict = semantic_profile.to_dict() if hasattr(semantic_profile, "to_dict") else dict(semantic_profile or {})
     col_names = [
         str(c["name"] if isinstance(c, dict) else c)
@@ -952,6 +1069,15 @@ def resolve_semantic_contract(
         (metric_verification or {}).get("metric_name")
         or profile_dict.get("primary_metric")
     )
+    mapped_primary_metric = next(
+        (
+            col_name for col_name in col_names
+            if (m := lookup_column_mapping(business_definitions, col_name)) and m.get("role") == "metric"
+        ),
+        None,
+    )
+    if mapped_primary_metric and not (metric_verification or {}).get("metric_name"):
+        candidate_metric = mapped_primary_metric
     if candidate_metric and str(candidate_metric) not in col_names:
         norm_map = {re.sub(r"[^a-z0-9]", "", name.casefold()): name for name in col_names}
         candidate_metric = norm_map.get(re.sub(r"[^a-z0-9]", "", str(candidate_metric).casefold()))
@@ -961,7 +1087,11 @@ def resolve_semantic_contract(
         if isinstance(item, dict) and item.get("column") == candidate_metric:
             metric_agg = str(item.get("aggregation") or "sum").casefold()
             break
-    if candidate_metric:
+    mapped_cm = lookup_column_mapping(business_definitions, str(candidate_metric or "")) if candidate_metric else None
+    if mapped_cm and mapped_cm.get("aggregation"):
+        ma = str(mapped_cm["aggregation"]).casefold()
+        metric_agg = "mean" if ma in {"avg", "mean", "snapshot", "ratio"} else ma
+    elif candidate_metric:
         from agent.unit_semantics import recommended_aggregation
 
         cm_unit = next(
@@ -981,6 +1111,18 @@ def resolve_semantic_contract(
         if rec_agg == "mean":
             metric_agg = "mean"
 
+    defs_inner = (
+        business_definitions.get("definitions")
+        if isinstance(business_definitions, Mapping) and isinstance(business_definitions.get("definitions"), Mapping)
+        else (business_definitions or {})
+    )
+    explicit_primary_date = str(defs_inner.get("primary_date_column") or "").strip() or None
+    date_col = profile_dict.get("primary_event_timestamp") if profile_dict.get("primary_event_timestamp") in col_names else None
+    if explicit_primary_date:
+        matched_date = next((c for c in col_names if c.casefold() == explicit_primary_date.casefold()), None)
+        if matched_date:
+            date_col = matched_date
+
     norm_cols = {re.sub(r"[^a-z0-9]", "", n.casefold()): n for n in col_names}
     order_col = next(
         (norm_cols[k] for k in ("orderid", "invoice", "invoiceno", "transactionid", "shipmentid", "bookingid", "recordid") if k in norm_cols),
@@ -994,12 +1136,26 @@ def resolve_semantic_contract(
         ),
         None,
     )
+    if entity_col is None:
+        entity_col = next(
+            (
+                col_name for col_name in col_names
+                if (m := lookup_column_mapping(business_definitions, col_name))
+                and m.get("role") == "identifier"
+            ),
+            None,
+        )
 
-    return {
+    contract: dict[str, Any] = {
         "domain": resolved_domain,
         "metric": str(candidate_metric) if candidate_metric else None,
         "metric_agg": metric_agg if metric_agg in {"sum", "mean", "count"} else "sum",
-        "date_col": profile_dict.get("primary_event_timestamp") if profile_dict.get("primary_event_timestamp") in col_names else None,
+        "date_col": date_col,
         "order_col": order_col,
         "entity_col": entity_col,
     }
+    if mapped_cm:
+        contract["metric_label"] = mapped_cm.get("label")
+        if mapped_cm.get("unit"):
+            contract["unit"] = mapped_cm.get("unit")
+    return contract

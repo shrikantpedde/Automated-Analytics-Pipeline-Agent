@@ -31,7 +31,13 @@ def build_dictionary(
     f = a.fields
     semantic_profile = semantic_profile or {}
     metric_definition = metric_definition or {}
-    semantic_columns = {str(item.get("name")): item for item in semantic_profile.get("columns", []) if isinstance(item, dict)}
+    semantic_columns: dict[str, Any] = {}
+    for item in semantic_profile.get("columns", []):
+        if isinstance(item, dict) and item.get("name"):
+            cname = str(item["name"])
+            semantic_columns[cname] = item
+            semantic_columns.setdefault(cname.casefold(), item)
+            semantic_columns.setdefault(snake(cname), item)
     rows = []
     for t, prof in profiles.items():
         n = max(1, int(prof.get("rows", 0) or 0))
@@ -40,8 +46,22 @@ def build_dictionary(
             distinct = int(c.get("distinct_count", 0) or 0)
             up = typ.upper()
             nm = snake(name)
-            semantic_column = semantic_columns.get(name, {})
-            if name == f.metric:
+            semantic_column = (
+                semantic_columns.get(name)
+                or semantic_columns.get(name.casefold())
+                or semantic_columns.get(nm)
+                or {}
+            )
+            _dict_label = semantic_column.get("dictionary_label") or semantic_column.get("display_label")
+            if _dict_label:
+                role = f"{str(semantic_column.get('role') or 'mapped').title()} ({_dict_label})"
+                desc = f"Data dictionary label: '{_dict_label}'. Role: {semantic_column.get('role')}."
+                if semantic_column.get("unit"):
+                    desc += f" Unit: {semantic_column['unit']}."
+            elif semantic_column.get("requires_data_dictionary"):
+                role = "Requires Data Dictionary (unclassified_numeric)" if semantic_column.get("semantic_classification") == "unclassified_numeric" else "Requires Data Dictionary"
+                desc = f"Cryptic source header '{name}' has no Data Dictionary mapping; classified conservatively without domain or currency assumptions."
+            elif name == f.metric:
                 role, desc = "Measure (verified primary)", f"Primary measure selected from the semantic profile and verification audit ({'summed' if f.metric_agg == 'sum' else 'averaged'})."
                 if semantic_column.get("unit"):
                     desc += f" Unit: {semantic_column['unit']}."
@@ -416,7 +436,10 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
     from .metrics_registry import metrics_registry_for
     registry = metrics_registry_for(ctx)
     period_registry = registry.get("periods") or {}
+    from ..business_definitions import assumptions_and_definitions_lines
+
     out = [
+        *assumptions_and_definitions_lines((ctx.audit or {}).get("business_definitions")),
         f"Scope: analysis runs on the cleaned analysis table ({a.n_rows:,} rows, {a.n_cols} columns). Source files are never modified; every cleaning step is in cleaning_log.csv.",
         (f"Primary measure: '{f.metric}' ({'summed' if f.metric_agg == 'sum' else 'averaged'}), selected from the semantic profile and metric verification metadata."
          if f.metric else "No primary measure column was identified; metric-dependent outputs are omitted and record counts remain active."),
@@ -660,6 +683,26 @@ def analysis_sql(ctx: PackageContext, csv_name: str = "eligible_analytics_datase
               "       CASE WHEN eligible AND prior_eligible THEN value / NULLIF(prior_value, 0) - 1 END AS mom_growth,",
               "       CASE WHEN eligible AND year_ago_eligible THEN value / NULLIF(year_ago_value, 0) - 1 END AS yoy_growth",
               "FROM history ORDER BY period;", ""]
+        fy_start = int((((getattr(ctx, "audit", {}) or {}).get("business_definitions") or {}).get("definitions") or {}).get("fiscal_year_start_month") or 1)
+        if fy_start != 1:
+            from ..yoy import fiscal_year_duckdb_sql
+            from .metrics_registry import metrics_registry_for
+            ts_col = f"TRY_CAST({d} AS TIMESTAMP)"
+            fy_expr_sql = fiscal_year_duckdb_sql(ts_col, fy_start)
+            reg_periods = (metrics_registry_for(ctx).get("periods") or {})
+            fy_summary_comment = ", ".join(
+                f"{item.get('fiscal_year')}={float(item.get('value') or 0):,.2f}"
+                for item in (reg_periods.get("fiscal_summary") or [])[:6]
+                if isinstance(item, dict) and item.get("fiscal_year")
+            )
+            L += [
+                f"-- 2b. Fiscal Year aggregation ({reg_periods.get('fiscal_calendar') or f'fiscal_year_start_month={fy_start}'})",
+                *( [f"-- Reconciled Fiscal Summary: {fy_summary_comment}"] if fy_summary_comment else [] ),
+                f"SELECT {fy_expr_sql} AS fiscal_year,",
+                f"       COUNT(*) AS records, {agg}({m}) AS fiscal_year_total",
+                f"FROM analysis WHERE {ts_col} IS NOT NULL GROUP BY 1 ORDER BY 1;",
+                "",
+            ]
     for i, s in enumerate(a.segments, start=3):
         dim = _q(s["dim"])
         L += [f"-- {i}. {label(s['dim'])} breakdown with share and cumulative share (Pareto)",
@@ -719,7 +762,7 @@ def _mpl():
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    plt.rcParams.update({"font.family": "DejaVu Sans", "axes.unicode_minus": False, "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#c3c2b7",
+    plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["DejaVu Sans", "Nirmala UI", "Arial"], "axes.unicode_minus": False, "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#c3c2b7",
                          "axes.labelcolor": "#52514e", "xtick.color": "#52514e", "ytick.color": "#52514e", "axes.grid": True, "grid.color": GRID,
                          "grid.linewidth": 0.8, "figure.facecolor": "white", "axes.facecolor": "white"})
     return plt

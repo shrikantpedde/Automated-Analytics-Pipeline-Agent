@@ -19,6 +19,7 @@ Exit codes: 0 success, 1 pipeline/validation failure, 2 usage error.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 import shutil
@@ -345,13 +346,26 @@ def _run_olist_legacy(input_dir: Path, output_dir: Path, do_package: bool = True
     return summary
 
 
-def run(input_dir: Path, output_dir: Path, do_package: bool = True) -> dict[str, Any]:
+def run(
+    input_dir: Path,
+    output_dir: Path,
+    do_package: bool = True,
+    *,
+    business_definitions: dict[str, Any] | str | Path | None = None,
+    data_dictionary: str | Path | None = None,
+) -> dict[str, Any]:
     """Run the schema-driven generic pipeline used by the default CLI."""
     from agent.multi_pipeline import run_pipeline
 
     out = Path(output_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
-    result = run_pipeline(input_dir=input_dir, output_dir=out, use_ai=False)
+    result = run_pipeline(
+        input_dir=input_dir,
+        output_dir=out,
+        use_ai=False,
+        business_definitions=business_definitions,
+        data_dictionary=data_dictionary,
+    )
     run_dir = Path(result["output_dir"])
     summary: dict[str, Any] = {
         "output_dir": str(run_dir),
@@ -601,6 +615,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--output-dir", type=Path, default=Path("outputs"))
     ap.add_argument("--no-package", action="store_true", help="stop before building deliverables.zip")
     ap.add_argument("--self-test", action="store_true", help="run on synthetic data with a pandas oracle and exit")
+    ap.add_argument("--fiscal-year-start", type=str, default=None, help="fiscal year start month (1-12 or Jan/Apr/Jul/Oct)")
+    ap.add_argument("--accounting-basis", choices=["auto", "accrual", "cash"], default=None, help="accounting basis for primary date selection")
+    ap.add_argument("--primary-date-col", type=str, default=None, help="explicit primary date column override")
+    ap.add_argument("--date-order", choices=["fail_closed", "DMY", "MDY"], default=None, help="ambiguous date order (DD/MM vs MM/DD)")
+    ap.add_argument("--currency", type=str, default=None, help="currency override (e.g. USD, INR, EUR) when unspecified")
+    ap.add_argument("--business-definitions", type=Path, default=None, help="optional business_definitions.json path")
+    ap.add_argument("--data-dictionary", type=Path, default=None, help="optional data_dictionary JSON or CSV column mapping")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
@@ -611,7 +632,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.input_dir is None:
             print("error: --input-dir is required (or use --self-test)", file=sys.stderr)
             return 2
-        summary = run(args.input_dir, args.output_dir, do_package=not args.no_package)
+        cli_defs: dict[str, Any] = {}
+        if args.business_definitions and args.business_definitions.is_file():
+            cli_defs.update(json.loads(args.business_definitions.read_text(encoding="utf-8-sig")))
+        if args.fiscal_year_start is not None:
+            cli_defs["fiscal_year_start_month"] = args.fiscal_year_start
+        if args.accounting_basis is not None:
+            cli_defs["accounting_basis"] = args.accounting_basis
+        if args.primary_date_col is not None:
+            cli_defs["primary_date_column"] = args.primary_date_col
+        if args.date_order is not None:
+            cli_defs["ambiguous_date_order"] = args.date_order
+        if args.currency is not None:
+            cli_defs["currency_override"] = args.currency
+        summary = run(
+            args.input_dir,
+            args.output_dir,
+            do_package=not args.no_package,
+            business_definitions=cli_defs or None,
+            data_dictionary=args.data_dictionary,
+        )
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
     except KeyboardInterrupt:
