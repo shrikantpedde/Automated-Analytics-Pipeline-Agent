@@ -70,6 +70,11 @@ def _bluf_structure_sections(ctx: PackageContext) -> dict[str, list[str]]:
         obs_txt = ins.get("observation") or ins.get("executive_headline")
         if obs_txt:
             hypotheses.append(f"Hypothesis / Operational Lever: {_clean_prose(obs_txt)} (validate confounding factors with segment owners).")
+    if not hypotheses:
+        hypotheses.append(
+            "Hypothesis / Possible Driver (associative only; uncontrolled confounders): "
+            "observed period and segment variance requires controlled comparison across price, volume, and mix before attributing causal drivers."
+        )
 
     data_gaps: list[str] = []
     traps = (ctx.audit or {}).get("enterprise_traps") or {}
@@ -501,11 +506,11 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
             story.append(Paragraph(esc(line), B))
 
     segments = getattr(a, "segments", []) or []
-    if segments:
-        segment = segments[0]
+    for segment in segments[:2]:
         top_segments = segment["table"].head(10)
         if not top_segments.empty:
-            _geo_reg = ctx.metrics_registry.get("geo_shares") or ctx.metrics_registry.get("country_shares") or {}
+            from ..domains.legacy_olist_adapter import geo_shares_from_registry
+            _geo_reg = geo_shares_from_registry(ctx.metrics_registry)
             registry_country = _geo_reg.get("dimension") == segment.get("dim")
             share_digits = 2 if registry_country else 1
             dim_title = label(segment["dim"])
@@ -747,10 +752,10 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     if cohort_lines:
         lines.extend([_sec(cohort_lines[0]), *[f"- {line}" for line in cohort_lines[1:]], ""])
 
-    if segments:
-        segment = segments[0]
+    for segment in segments[:2]:
+        from ..domains.legacy_olist_adapter import geo_shares_from_registry
         dim_title = label(segment["dim"])
-        _geo_reg = ctx.metrics_registry.get("geo_shares") or ctx.metrics_registry.get("country_shares") or {}
+        _geo_reg = geo_shares_from_registry(ctx.metrics_registry)
         registry_country = _geo_reg.get("dimension") == segment.get("dim")
         share_digits = 2 if registry_country else 1
         metric_col_title = label(a.fields.metric) if a.fields.metric else "Records"
@@ -931,7 +936,13 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         lines.append("")
     lines.append(_sec("Recommendations"))
     for r in ctx.recommendations[:6]:
-        lines.append(f"{r['priority']}. **{r['title']}**: {r['action']} — Impact: {r['impact']}, Effort: {r['effort']}, KPI: {r['kpi_to_track']}")
+        owner_str = str(r.get("owner") or "Data & Operations Lead")
+        lines.append(
+            _clean_prose(
+                f"{r['priority']}. **{r['title']}** — Owner: {owner_str} | Action: {r['action']} "
+                f"| Impact: {r['impact']} | Effort: {r['effort']} | Success Metric: {r['kpi_to_track']}"
+            )
+        )
     lines.append("")
     lines.append(_sec("How much to trust these numbers"))
     lines.append("Metrics are computed deterministically from the cleaned dataset (SQL/pandas); no LLM-generated figures or confidence scores are used. "
@@ -1104,8 +1115,7 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             docx_lines.append(f"- {guardrail}")
         docx_lines.append("")
 
-    if segments:
-        segment = segments[0]
+    for segment in segments[:2]:
         docx_lines.append(f"## Top segments by {label(segment['dim'])}")
         for value, row in segment["table"].head(10).iterrows():
             docx_lines.append(

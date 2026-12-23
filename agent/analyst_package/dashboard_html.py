@@ -45,7 +45,8 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
     dashboard_frame = getattr(ctx, "dashboard_frame", None)
     df = dashboard_frame if dashboard_frame is not None else ctx.frame
     ts = a.timeseries if isinstance(a.timeseries, dict) else {}
-    country = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    country = geo_shares_from_registry(metrics_registry)
     period_rows = (metrics_registry.get("periods") or {}).get("values") or []
     country_dimension = country.get("dimension")
     dims = dashboard_dimensions(
@@ -273,7 +274,8 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
     dashboard_frame = getattr(ctx, "dashboard_frame", None)
     df = dashboard_frame if dashboard_frame is not None else ctx.frame
     ts = a.timeseries
-    country_dimension = (metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}).get("dimension")
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    country_dimension = geo_shares_from_registry(metrics_registry).get("dimension")
     dims = dashboard_dimensions(
         df,
         ([country_dimension] if country_dimension in df.columns else []) + list(f.dims),
@@ -303,9 +305,9 @@ def _build_cube_uncached(ctx: PackageContext) -> dict[str, Any]:
         values_by_row = df[d].astype("string").fillna("(missing)")
         weight = df[f.metric].abs().fillna(0) if f.metric else pd.Series(1.0, index=df.index)
         order = weight.groupby(values_by_row).sum().sort_values(ascending=False)
-        country_shares = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
-        if country_shares.get("dimension") == d and country_shares.get("values"):
-            registered_names = [str(item.get("label")) for item in country_shares["values"]]
+        geo_shares = geo_shares_from_registry(metrics_registry)
+        if geo_shares.get("dimension") == d and geo_shares.get("values"):
+            registered_names = [str(item.get("label")) for item in geo_shares["values"]]
             keep = [name for name in registered_names if name in order.index][:TOP_VALUES]
         else:
             keep = list(order.index[:TOP_VALUES])
@@ -784,7 +786,8 @@ const val=(sum,nn)=>M.agg==='sum'?sum:(nn?sum/nn:null);
 function series(rows){const n=C.periods.length;const s=new Array(n).fill(0),c=new Array(n).fill(0),k=new Array(n).fill(0);for(const r of rows){s[r[0]]+=V(r);c[r[0]]+=N(r);k[r[0]]+=NN(r);}const registered=R.periods?.values||[],useRegistry=st.range==='all'&&st.sel.every(i=>i<0)&&registered.length===n;const out=[];for(let i=st.from;i<=st.to;i++){const value=useRegistry?registered[i].value:val(s[i],k[i]);const status=registered[i]?.status;out.push({i,label:C.period_labels?.[i]||C.periods[i],v:value,n:c[i],partial:useRegistry?status==='partial'||status==='incomplete':C.partial[i]});}return out;}
 function byDim(d){const m=new Map();for(const r of slice(d)){const k=r[1+d],o=m.get(k)||[0,0,0];o[0]+=V(r);o[1]+=N(r);o[2]+=NN(r);m.set(k,o);}
 for(const r of undatedSlice(d)){const k=r[d],o=m.get(k)||[0,0,0];o[0]+=r[ND];o[1]+=r[ND+1];o[2]+=r[ND+2];m.set(k,o);}
-const result=[...m.entries()].map(([k,o])=>({k,name:C.dims[d].values[k],v:val(o[0],o[2]),n:o[1]})).sort((a,b)=>b.v-a.v);if(st.range==='all'&&st.sel.every(i=>i<0)&&R.country_shares?.dimension===C.dims[d].key){return (R.country_shares.values||[]).map(item=>{const k=C.dims[d].values.indexOf(item.label),existing=result.find(row=>row.name===item.label);return {k,name:item.label,v:Number(item.value)||0,n:existing?.n||0,share_pct:item.share_pct};}).filter(item=>item.k>=0);}return result;}
+const GEO=R.geo_shares||R.country_shares;
+const result=[...m.entries()].map(([k,o])=>({k,name:C.dims[d].values[k],v:val(o[0],o[2]),n:o[1]})).sort((a,b)=>b.v-a.v);if(st.range==='all'&&st.sel.every(i=>i<0)&&GEO?.dimension===C.dims[d].key){return (GEO.values||[]).map(item=>{const k=C.dims[d].values.indexOf(item.label),existing=result.find(row=>row.name===item.label);return {k,name:item.label,v:Number(item.value)||0,n:existing?.n||0,share_pct:item.share_pct};}).filter(item=>item.k>=0);}return result;}
 // ---------- charts ----------
 function niceMax(x){if(!(x>0))return 1;const e=Math.pow(10,Math.floor(Math.log10(x)));const f=x/e;return (f<=1?1:f<=2?2:f<=2.5?2.5:f<=5?5:10)*e;}
 function lineChart(host,pts){host.replaceChildren();const W=host.clientWidth||600,H=270,m={l:56,r:16,t:22,b:34};
@@ -811,7 +814,7 @@ hit.addEventListener('pointermove',e=>{const r=hit.getBoundingClientRect();const
 hit.addEventListener('pointerleave',()=>{cross.setAttribute('visibility','hidden');dot.setAttribute('visibility','hidden');hideTT();});
 let ki=pts.length-1;hit.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')ki=Math.max(0,ki-1);else if(e.key==='ArrowRight')ki=Math.min(pts.length-1,ki+1);else return;e.preventDefault();at(ki);});hit.addEventListener('blur',()=>{hideTT();});
 host.appendChild(svg);}
-function barChart(host,items,d){host.replaceChildren();const top=items.slice(0,10);if(!top.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));return;}const canonicalCountry=R.country_shares?.dimension===C.dims[d].key&&st.range==='all'&&st.sel.every(i=>i<0);
+function barChart(host,items,d){host.replaceChildren();const top=items.slice(0,10);if(!top.length){host.appendChild(el('p',{class:'muted'},'No data available for selected filters'));return;}const canonicalCountry=(R.geo_shares||GEO)?.dimension===C.dims[d].key&&st.range==='all'&&st.sel.every(i=>i<0);
 const selectedTotal=items.reduce((sum,item)=>sum+(Number(item.v)||0),0),selectedAverage=items.length?selectedTotal/items.length:0;
 const W=host.clientWidth||420,rowH=28,m={l:Math.min(170,Math.max(88,Math.max(...top.map(t=>t.name.length))*6.4)),r:82,t:18,b:18},H=top.length*rowH+m.t+m.b;
 const hi=niceMax(Math.max(...top.map(t=>t.v),0)),svg=sv('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':`${M.metric} by ${C.dims[d].label}`});const x=v=>m.l+Math.max(0,v)/hi*(W-m.l-m.r);
@@ -948,9 +951,10 @@ def _executive_decisions_html(ctx: PackageContext) -> str:
 
 def _dimension_title(ctx: PackageContext, dimension: str, metric: str) -> str:
     from .metrics_registry import metrics_registry_for
-    country_shares = metrics_registry_for(ctx).get("geo_shares") or metrics_registry_for(ctx).get("country_shares") or {}
-    if country_shares.get("dimension") == dimension and country_shares.get("values"):
-        lead = country_shares["values"][0]
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    geo_shares = geo_shares_from_registry(metrics_registry_for(ctx))
+    if geo_shares.get("dimension") == dimension and geo_shares.get("values"):
+        lead = geo_shares["values"][0]
         if lead.get("share_pct") is not None:
             return f"Protect {metric}: {lead['label']} contributes {float(lead['share_pct']):.2f}% of canonical revenue."
     title = (ctx.chart_titles.get("dimensions") or {}).get(dimension)

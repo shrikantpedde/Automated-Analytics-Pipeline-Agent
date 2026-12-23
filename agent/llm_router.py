@@ -3362,45 +3362,11 @@ def deterministic_local_answer(question: str, context_json: str) -> str | None:
             )
 
     # 4. Domain breakdowns (Delivery Reviews, Categories, Payment Methods, States)
-    if (words & {"review", "reviews", "rating", "score", "scores"}) and (
-        words & {"deliver", "delivered", "delivery", "deliveries", "late", "delayed", "time"}
-    ):
-        delivery_item = next(
-            (
-                item for item in evidence
-                if isinstance(item.get("facts"), dict)
-                and (
-                    "olist_on_time_delivery_review_average" in item["facts"]
-                    or "delivery_review_rows" in item["facts"]
-                )
-            ),
-            None,
-        )
-        if delivery_item:
-            df_facts = delivery_item["facts"]
-            on_time = _format_metric(df_facts.get("olist_on_time_delivery_review_average"))
-            late = _format_metric(df_facts.get("olist_late_delivery_review_average"))
-            if on_time and late:
-                gap = _format_metric(df_facts.get("olist_late_delivery_review_score_gap"))
-                reviewed = _format_metric(df_facts.get("olist_reviewed_delivery_order_count"))
-                extra = f" (a {gap}-point difference across {reviewed} reviewed orders)" if gap and reviewed else ""
-                return (
-                    f"On-time deliveries average a review score of {on_time} compared to {late} "
-                    f"for late deliveries{extra} [{delivery_item['id']}]."
-                )
-            dr_rows = df_facts.get("delivery_review_rows")
-            if isinstance(dr_rows, list) and dr_rows:
-                rendered = []
-                for row in dr_rows:
-                    if not isinstance(row, dict):
-                        continue
-                    status = str(row.get("delivery_status") or "").strip()
-                    avg_score = _format_metric(row.get("average_review_score"))
-                    cnt = _format_metric(row.get("orders"))
-                    if status and avg_score:
-                        rendered.append(f"{status}: {avg_score} avg score" + (f" ({cnt} orders)" if cnt else ""))
-                if rendered:
-                    return f"Review score comparison by delivery status: {'; '.join(rendered)} [{delivery_item['id']}]."
+    from .domains.legacy_olist_adapter import legacy_llm_delivery_or_gmv_answer
+
+    domain_ev_ans = legacy_llm_delivery_or_gmv_answer(evidence, words, _format_metric)
+    if domain_ev_ans:
+        return domain_ev_ans
 
     if ("category" in words or "categories" in words) and not (words & {"profit", "margin", "discount"}):
         cat_struct_item = next(
@@ -3490,26 +3456,7 @@ def deterministic_local_answer(question: str, context_json: str) -> str | None:
             if entries:
                 return f"Top customer states by GMV: {'; '.join(entries)} [{state_item['id']}]."
 
-    olist_item = next(
-        (
-            item for item in evidence
-            if isinstance(item.get("facts"), dict)
-            and "olist_gross_merchandise_value" in item["facts"]
-            and "olist_eligible_orders" in item["facts"]
-        ),
-        None,
-    )
-    asks_gmv_and_orders = bool(words & {"gmv", "revenue", "sales"}) and bool(words & {"order", "orders"})
-    if olist_item and asks_gmv_and_orders:
-        of = olist_item["facts"]
-        gmv_disp = _format_metric(of.get("olist_gross_merchandise_value"))
-        elig_disp = _format_metric(of.get("olist_eligible_orders"))
-        tot_disp = _format_metric(of.get("olist_total_orders"))
-        if gmv_disp and elig_disp and tot_disp:
-            return (
-                f"Total GMV is {gmv_disp} across {elig_disp} eligible orders "
-                f"(and {tot_disp} full-population orders) [{olist_item['id']}]."
-            )
+    # (GMV+orders handled cleanly above by legacy_llm_delivery_or_gmv_answer)
 
     size_item = next((item for item in evidence if "row_count" in item["facts"] or "distinct_orders" in item["facts"]), None)
     size_facts = size_item["facts"] if size_item else {}

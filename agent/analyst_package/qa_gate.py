@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import io
 import json
+import math
 import posixpath
 import re
 import xml.etree.ElementTree as ET
@@ -45,22 +46,38 @@ def _cached_pptx_slides(path: Path) -> list[dict[str, Any]]:
     slides: list[dict[str, Any]] = []
     for sl in prs.slides:
         parts: list[str] = []
+        visible_parts: list[str] = []
         blank_table = False
         for sh in sl.shapes:
             if getattr(sh, "has_text_frame", False):
                 parts.append(sh.text_frame.text)
+                visible_parts.append(sh.text_frame.text)
             if getattr(sh, "has_table", False):
                 rows = list(sh.table.rows)
                 if len(rows) <= 1 or all(not str(c.text or "").strip() for r in rows[1:] for c in r.cells):
                     blank_table = True
                 for r in rows:
-                    parts.append(" | ".join(c.text for c in r.cells))
+                    row_line = " | ".join(c.text for c in r.cells)
+                    parts.append(row_line)
+                    visible_parts.append(row_line)
+            if getattr(sh, "has_chart", False):
+                with contextlib.suppress(Exception):
+                    ch = sh.chart
+                    if ch.has_title and ch.chart_title.has_text_frame:
+                        t_txt = ch.chart_title.text_frame.text
+                        parts.append(t_txt)
+                        visible_parts.append(t_txt)
+                    for plot in ch.plots:
+                        for cat in plot.categories:
+                            cat_txt = str(cat)
+                            parts.append(cat_txt)
+                            visible_parts.append(cat_txt)
         if getattr(sl, "has_notes_slide", False):
             with contextlib.suppress(Exception):
                 notes_txt = sl.notes_slide.notes_text_frame.text
                 if notes_txt:
                     parts.append(notes_txt)
-        slides.append({"text": "\n".join(parts), "blank_table": blank_table})
+        slides.append({"text": "\n".join(parts), "visible_text": "\n".join(visible_parts), "blank_table": blank_table})
     if cache is not None:
         cache[key] = slides
     return slides
@@ -299,11 +316,12 @@ def _run_qa_audit_inner(run_dir: Path, fact_table: pd.DataFrame, context: Any, a
                 details_geom = [
                     *(f"Slide {o['slide']}: overlap between {o['shape_a']} and {o['shape_b']} ({o['intersection_inches']})" for o in (geom.get("overlaps") or [])[:5]),
                     *(f"Slide {c['slide']}: out-of-bounds shape {c['shape']} ({c['box']})" for c in (geom.get("out_of_bounds") or [])[:5]),
+                    *(f"Slide {t['slide']}: internal text overflow in {t['shape']} (est={t['estimated_height_in']}in > box={t['box_height_in']}in)" for t in (geom.get("text_overflows") or [])[:5]),
                 ]
                 audit["checks"]["pptx_geometry_integrity"]["details"] = details_geom
                 all_pass = False
             else:
-                audit["checks"]["pptx_geometry_integrity"]["details"] = [f"Verified {geom.get('slides_checked', 0)} slide(s): 0 overlaps, 0 out-of-bounds clips"]
+                audit["checks"]["pptx_geometry_integrity"]["details"] = [f"Verified {geom.get('slides_checked', 0)} slide(s): 0 overlaps, 0 out-of-bounds clips, 0 text overflows"]
         except Exception as e:
             audit["checks"]["pptx_geometry_integrity"]["status"] = "ERROR"
             audit["checks"]["pptx_geometry_integrity"]["details"] = [f"PPTX geometry check failed: {e}"]
@@ -547,8 +565,11 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
     except Exception as exc:
         issues.append(f"{docx.name}: required report missing or unreadable ({type(exc).__name__}).")
     pptx = run_dir / "executive_presentation.pptx"
+    pptx_notes_corpus: str | None = None
     try:
-        text_sources[pptx.name] = "\n".join(sl["text"] for sl in _cached_pptx_slides(pptx))
+        slides_cached = _cached_pptx_slides(pptx)
+        text_sources[pptx.name] = "\n".join(sl.get("visible_text", sl["text"]) for sl in slides_cached)
+        pptx_notes_corpus = "\n".join(sl["text"] for sl in slides_cached)
     except Exception as exc:
         issues.append(f"{pptx.name}: required presentation missing or unreadable ({type(exc).__name__}).")
     for filename in ("executive_insight_report.pdf",):
@@ -588,7 +609,8 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                 break
         if not matched:
             issues.append(f"{filename}: canonical label/value {expected_label}={expected_value:.2f} not found together.")
-        _check_text_registry_facts(filename, content, registry, issues)
+        anchor_content = pptx_notes_corpus if (filename == "executive_presentation.pptx" and pptx_notes_corpus is not None) else content
+        _check_text_registry_facts(filename, anchor_content, registry, issues)
 
     workbook = run_dir / "analysis_workbook.xlsx"
     try:
@@ -659,7 +681,8 @@ def _text_has_number_near(content: str, label: str, expected: Any) -> bool:
 
 
 def _check_text_registry_facts(name: str, content: str, registry: dict[str, Any], issues: list[str]) -> None:
-    country = registry.get("country_shares") or {}
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    country = geo_shares_from_registry(registry)
     countries = country.get("values") or []
     if countries:
         top = countries[0]
@@ -781,7 +804,7 @@ def _check_mixed_currency_deliverables(
     pptx_path = run_dir / "executive_presentation.pptx"
     if pptx_path.is_file():
         try:
-            text_deliverables[pptx_path.name] = "\n".join(sl["text"] for sl in _cached_pptx_slides(pptx_path))
+            text_deliverables[pptx_path.name] = "\n".join(sl.get("visible_text", sl["text"]) for sl in _cached_pptx_slides(pptx_path))
         except Exception as exc:
             issues.append(f"{pptx_path.name}: unreadable ({type(exc).__name__}).")
     else:
@@ -885,17 +908,58 @@ def _check_mixed_currency_deliverables(
     else:
         issues.append(f"{xlsx_path.name}: required workbook missing under mixed-currency QA.")
 
+    # Cross-check kpi_definitions.csv and metrics_registry.json["custom_kpis"] against mixed-currency partitions
+    part_map = {code: val for code, val in expected_parts}
+    iso_codes_present = set(part_map)
+    for kpi_src_name, rows_list in (
+        ("kpi_definitions.csv", pd.read_csv(run_dir / "kpi_definitions.csv", encoding="utf-8-sig").to_dict(orient="records") if (run_dir / "kpi_definitions.csv").is_file() else []),
+        ("metrics_registry.json custom_kpis", list(registry.get("custom_kpis") or [])),
+    ):
+        for item in rows_list:
+            if not isinstance(item, dict):
+                continue
+            kkey = str(item.get("key") or "").strip().casefold()
+            kname = str(item.get("name") or item.get("label") or "").strip()
+            kunit = str(item.get("unit") or "").strip()
+            kval = item.get("value")
+            if check_combined_sum and kkey in {"metric_total", "total_gmv", "primary_metric"} and pd.notna(kval):
+                try:
+                    if abs(float(kval) - combined_eligible) < 0.01:
+                        issues.append(f"{kpi_src_name}: {kkey} leaked un-partitioned cross-currency sum {combined_eligible:,.2f}.")
+                except (TypeError, ValueError):
+                    pass
+            # If a KPI entry declares a currency partition unit/code (e.g. currency:INR or "(INR)"), verify value & code
+            unit_code = kunit.split(":", 1)[1].strip().upper() if ":" in kunit else None
+            label_code = None
+            m_code = re.search(r"\b(" + "|".join(re.escape(c) for c in iso_codes_present) + r")\b", kname) if iso_codes_present else None
+            if m_code:
+                label_code = m_code.group(1).upper()
+            if unit_code and label_code and unit_code != label_code:
+                issues.append(f"{kpi_src_name}: KPI '{kname}' declares conflicting unit '{kunit}' for currency '{label_code}'.")
+            part_code = unit_code or label_code
+            if part_code and part_code in part_map and pd.notna(kval) and ("partition" in kkey or label_code is not None):
+                try:
+                    if abs(float(kval) - part_map[part_code]) >= 0.01:
+                        issues.append(f"{kpi_src_name}: partition {part_code}={float(kval):,.2f} disagrees with metrics_registry.json ({part_map[part_code]:,.2f}).")
+                except (TypeError, ValueError):
+                    pass
+
     return issues
 
 
 def _check_unit_semantics(run_dir: Path, context: Any) -> list[str]:
-    """Fail QA whenever KPI definitions or registry custom_kpis contain contradictory/impossible units."""
+    """Fail QA whenever KPI definitions, custom_kpis, or workbook KPIs have contradictory units or values."""
     records: list[dict[str, Any]] = []
+    kpi_csv_rows: list[dict[str, Any]] = []
+    summary_kpis: list[dict[str, Any]] = []
+    custom_kpis: list[dict[str, Any]] = []
+
     kpi_csv = run_dir / "kpi_definitions.csv"
     if kpi_csv.is_file():
         try:
             df_kpi = pd.read_csv(kpi_csv, encoding="utf-8-sig")
-            records.extend(df_kpi.to_dict(orient="records"))
+            kpi_csv_rows = df_kpi.to_dict(orient="records")
+            records.extend(kpi_csv_rows)
         except Exception:
             pass
     summary_path = run_dir / "analysis_summary.json"
@@ -904,6 +968,7 @@ def _check_unit_semantics(run_dir: Path, context: Any) -> list[str]:
             sdoc = json.loads(summary_path.read_text(encoding="utf-8"))
             for item in (sdoc.get("kpis") or []):
                 if isinstance(item, dict):
+                    summary_kpis.append(item)
                     records.append(item)
         except (OSError, ValueError):
             pass
@@ -918,8 +983,57 @@ def _check_unit_semantics(run_dir: Path, context: Any) -> list[str]:
     if isinstance(reg, dict):
         for item in (reg.get("custom_kpis") or []):
             if isinstance(item, dict):
+                custom_kpis.append(item)
                 records.append(item)
-    return validate_unit_semantics(records)
+
+    issues = validate_unit_semantics(records)
+
+    # Cross-artifact value & unit parity between kpi_definitions.csv and metrics_registry.json custom_kpis
+    def _kpi_index(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for item in items:
+            k = str(item.get("key") or item.get("name") or item.get("label") or "").strip().casefold()
+            if k:
+                out[k] = item
+        return out
+
+    csv_idx = _kpi_index(kpi_csv_rows)
+    cust_idx = _kpi_index(custom_kpis)
+    for k, cust_item in cust_idx.items():
+        if k not in csv_idx:
+            continue
+        csv_item = csv_idx[k]
+        u_cust = str(cust_item.get("unit") or "").strip().casefold()
+        u_csv = str(csv_item.get("unit") or "").strip().casefold()
+        if u_cust and u_csv and u_cust != u_csv:
+            # Allow generic "amount" / "monetary" alias ONLY if neither pins a distinct ISO currency code
+            c1 = u_cust.split(":", 1)[1] if u_cust.startswith("currency:") else None
+            c2 = u_csv.split(":", 1)[1] if u_csv.startswith("currency:") else None
+            if c1 != c2 or not ({u_cust, u_csv} <= {"amount", "monetary", "monetary_unspecified", u_cust, u_csv} and (c1 or c2) is None):
+                issues.append(f"Cross-artifact unit mismatch on KPI '{k}': kpi_definitions.csv='{u_csv}' vs custom_kpis='{u_cust}'.")
+        try:
+            v1 = float(csv_item.get("value")) if pd.notna(csv_item.get("value")) else None
+            v2 = float(cust_item.get("value")) if pd.notna(cust_item.get("value")) else None
+            if v1 is not None and v2 is not None and math.isfinite(v1) and math.isfinite(v2):
+                if abs(v1 - v2) > max(0.01, abs(v1) * 0.001):
+                    issues.append(f"Cross-artifact value mismatch on KPI '{k}': kpi_definitions.csv={v1} vs custom_kpis={v2}.")
+        except (TypeError, ValueError):
+            pass
+
+    # Cross-check declared currency code on non-mixed primary KPI across custom_kpis & kpi_definitions.csv
+    if isinstance(reg, dict) and not (reg.get("mixed_currency") and not reg.get("fx_converted")):
+        canon_cur = str(((reg.get("canonical_revenue") or {}).get("currency_code") or "")).strip().upper()
+        if canon_cur:
+            for src_label, item_list in (("kpi_definitions.csv", kpi_csv_rows), ("metrics_registry.json custom_kpis", custom_kpis)):
+                for item in item_list:
+                    kk = str(item.get("key") or "").strip().casefold()
+                    uu = str(item.get("unit") or "").strip().upper()
+                    if kk in {"metric_total", "total_gmv", "primary_metric"} and uu.startswith("CURRENCY:"):
+                        declared_iso = uu.split(":", 1)[1].strip()
+                        if declared_iso and declared_iso != canon_cur:
+                            issues.append(f"{src_label}: primary KPI currency '{declared_iso}' contradicts canonical_revenue currency '{canon_cur}'.")
+
+    return issues
 
 
 def validate_executive_summary_registry(run_dir: Path, registry: dict[str, Any]) -> list[str]:
@@ -963,7 +1077,8 @@ def _check_workbook_registry(rows: list[tuple[Any, ...]], registry: dict[str, An
     if not any(row[metric_i] == "Canonical revenue" and row[label_i] == canonical.get("label")
                and _same_number(row[value_i], canonical.get("value")) for row in data):
         issues.append("analysis_workbook.xlsx: canonical revenue disagrees with metrics_registry.json.")
-    country = registry.get("geo_shares") or registry.get("country_shares") or {}
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    country = geo_shares_from_registry(registry)
     share_title = str(country.get("share_label") or "Country share")
     share_prefixes = (share_title.casefold(), "country share")
     adj_labels = {f"{share_title} reconciliation adjustment".casefold(), "country share reconciliation adjustment"}
@@ -996,8 +1111,9 @@ def _compare_registry_sections(name: str, expected: dict[str, Any], actual: dict
             or not _same_number(expected_primary.get("value"), actual_primary.get("value"))):
         issues.append(f"{name}: canonical revenue disagrees with metrics_registry.json.")
 
-    expected_country = expected.get("country_shares") or {}
-    actual_country = actual.get("country_shares") or {}
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    expected_country = geo_shares_from_registry(expected)
+    actual_country = geo_shares_from_registry(actual)
     if expected_country.get("dimension") != actual_country.get("dimension"):
         issues.append(f"{name}: country share dimension disagrees with metrics_registry.json.")
     if not _same_number(expected_country.get("denominator"), actual_country.get("denominator")):
@@ -1078,7 +1194,8 @@ def _compare_registry_sections(name: str, expected: dict[str, Any], actual: dict
 
 
 def _check_dashboard_registry_artifacts(payload: dict[str, Any], registry: dict[str, Any], issues: list[str]) -> None:
-    country = registry.get("country_shares") or {}
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    country = geo_shares_from_registry(registry)
     dimension = re.sub(r"[^a-zA-Z0-9]+", "_", str(country.get("dimension") or "")).strip("_").lower()
     primary = registry.get("canonical_revenue") or {}
     agg_mode = str(primary.get("aggregation") or "sum").casefold()

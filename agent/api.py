@@ -696,10 +696,12 @@ def _read_json(path: Path, default: Any = None) -> Any:
 
 
 def _metadata_fingerprint(run_dir: Path) -> str:
+    from .domains.legacy_olist_adapter import LEGACY_DOMAIN_ANALYSIS_FILENAME
+
     names = (
         "analysis_summary.json", "relational_analysis.json", "model_schema.json", "profile.json",
         "metric_verification.json", "metrics_registry.json", "cohort_rfm.json", "quality_report.json",
-        "data_quality_scorecard.csv", "olist_analysis.json", "delivery_driver_analysis.json", "insights.csv",
+        "data_quality_scorecard.csv", LEGACY_DOMAIN_ANALYSIS_FILENAME, "delivery_driver_analysis.json", "insights.csv",
     )
     identity = []
     for name in names:
@@ -2169,54 +2171,16 @@ def _persisted_artifact_query_result(
         "profit", "margin", "discount", "churn", "attrition", "salary", "salaries", "wages",
     }):
         return None
+    from .domains.legacy_olist_adapter import legacy_domain_registry_kpis, legacy_commerce_artifact_query
+
     q_lower = str(question or "").casefold()
-    olist_analysis = _read_json(run_dir / "olist_analysis.json", {})
     registry = _read_json(run_dir / "metrics_registry.json", {})
     delivery_analysis = _read_json(run_dir / "delivery_driver_analysis.json", {})
 
-    # 1. Delivery SLA breach rate and on-time vs late delivery review scores
-    olist_kpis = olist_analysis.get("kpis", {}) if isinstance(olist_analysis, dict) else {}
-    sla_reg = registry.get("delivery_sla") if isinstance(registry.get("delivery_sla"), dict) else {}
-    canonical_sla_rate = _finite_number(
-        olist_kpis.get("delivery_sla_breach_rate", olist_kpis.get("olist_delivery_sla_breach_rate"))
-    )
-    if canonical_sla_rate is None and sla_reg.get("late_delivery_rate_pct") is not None:
-        canonical_sla_rate = _finite_number(sla_reg.get("late_delivery_rate_pct"))
-        if canonical_sla_rate is not None:
-            canonical_sla_rate = canonical_sla_rate / 100.0
-    if (
-        (q_words & {"late", "delayed", "sla", "breach"})
-        and (q_words & {"deliver", "delivered", "delivery", "deliveries", "rate", "percent", "percentage", "share"})
-        and not (q_words & {"review", "reviews", "rating", "score", "scores"})
-        and not re.search(r"\b(?:by|per)\s+(?:month|week|day|year|quarter|state|category)\b", q_lower)
-        and canonical_sla_rate is not None
-    ):
-        sla_row: dict[str, Any] = {
-            "scope": "All delivered eligible orders with valid delivery and estimated calendar dates",
-            "delivery_sla_breach_rate_pct": round(canonical_sla_rate * 100.0, 2),
-        }
-        eligible_delivered = _finite_number(
-            olist_kpis.get("sla_eligible_delivered_orders", olist_kpis.get("olist_sla_eligible_delivered_orders", sla_reg.get("delivered_orders")))
-        )
-        late_count = _finite_number(
-            olist_kpis.get("late_delivery_count", olist_kpis.get("olist_late_delivery_count", sla_reg.get("late_delivery_count")))
-        )
-        if eligible_delivered is not None:
-            sla_row["delivered_eligible_orders"] = int(eligible_delivered)
-        if late_count is not None:
-            sla_row["late_orders"] = int(late_count)
-        return {
-            "status": "ok",
-            "columns": list(sla_row.keys()),
-            "rows": [sla_row],
-            "truncated": False,
-            "plan": {
-                "intent": "delivery_sla_summary",
-                "title": "Canonical Delivery SLA Breach Rate",
-                "unit_hint": "percent",
-                "primary_metric_column": "delivery_sla_breach_rate_pct",
-            },
-        }
+    # 1. Delivery SLA breach rate
+    sla_early = legacy_commerce_artifact_query(question, run_dir, q_words, q_lower, registry)
+    if sla_early and sla_early.get("plan", {}).get("intent") == "delivery_sla_summary":
+        return sla_early
 
     is_review_driver_question = bool(
         (q_words & {"review", "reviews", "rating", "ratings", "score", "scores"})
@@ -2248,8 +2212,8 @@ def _persisted_artifact_query_result(
                                 "orders": int(cnt_val) if cnt_val is not None else 0,
                                 "average_review_score": round(avg_val, 4),
                             }
-                            if canonical_sla_rate is not None:
-                                row_entry["canonical_sla_breach_rate_pct"] = round(canonical_sla_rate * 100.0, 2)
+                            if isinstance(sla_early, dict) and isinstance(sla_early.get("rows"), list) and sla_early["rows"] and sla_early["rows"][0].get("delivery_sla_breach_rate_pct") is not None:
+                                row_entry["canonical_sla_breach_rate_pct"] = sla_early["rows"][0]["delivery_sla_breach_rate_pct"]
                             rows.append(row_entry)
             except Exception:
                 rows = []
@@ -2337,20 +2301,10 @@ def _persisted_artifact_query_result(
                     pay_rows.append(entry)
             except Exception:
                 pay_rows = []
-        if not pay_rows and isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("payment_methods"), list):
-            raw_list = [r for r in olist_analysis["payment_methods"] if isinstance(r, dict) and r.get("payment_type") != "not_defined"]
-            total_val = sum(_finite_number(r.get("payment_value")) or 0.0 for r in raw_list)
-            for r in raw_list:
-                ptype = str(r.get("payment_type") or "").strip()
-                orders_cnt = _finite_number(r.get("orders"))
-                pay_val = _finite_number(r.get("payment_value"))
-                if ptype and orders_cnt is not None and pay_val is not None:
-                    pay_rows.append({
-                        "payment_type": ptype,
-                        "orders": int(orders_cnt),
-                        "payment_value": round(pay_val, 2),
-                        "share_pct": round(pay_val * 100.0 / total_val, 2) if total_val > 0 else 0.0,
-                    })
+        if not pay_rows:
+            legacy_pay = legacy_commerce_artifact_query(question, run_dir, q_words, q_lower, registry)
+            if legacy_pay and legacy_pay.get("plan", {}).get("intent") == "payment_method_breakdown":
+                return legacy_pay
         if pay_rows:
             return {
                 "status": "ok",
@@ -2438,7 +2392,7 @@ def _persisted_artifact_query_result(
                         else slug_by_humanized.get(
                             cname_raw.casefold(),
                             re.sub(r"\s+", "_", cname_raw.casefold())
-                            if (isinstance(olist_analysis, dict) and olist_analysis and "_" not in cname_raw and " " in cname_raw and cname_raw.casefold() != "uncategorized")
+                            if ((run_dir / "metrics_registry.json").is_file() and "_" not in cname_raw and " " in cname_raw and cname_raw.casefold() != "uncategorized")
                             else cname_raw,
                         )
                     )
@@ -2464,21 +2418,10 @@ def _persisted_artifact_query_result(
             except Exception:
                 cat_rows = []
 
-        if not cat_rows and isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("top_categories"), list):
-            for entry in olist_analysis["top_categories"][:10]:
-                if not isinstance(entry, dict):
-                    continue
-                cname = str(entry.get("category_english") or entry.get("category") or "").strip()
-                gmv = _finite_number(entry.get("total_item_revenue", entry.get("gmv")))
-                units = _finite_number(entry.get("units_sold", entry.get("order_items")))
-                if cname and gmv is not None:
-                    cat_rows.append({
-                        "product_category": cname,
-                        "gmv": round(gmv, 2),
-                        "units_sold": int(units) if units is not None else 0,
-                    })
-            if cat_rows:
-                total_cat_gmv = _finite_number((registry.get("canonical_revenue") or {}).get("value") if isinstance(registry, dict) else None) or 0.0
+        if not cat_rows:
+            legacy_cat = legacy_commerce_artifact_query(question, run_dir, q_words, q_lower, registry)
+            if legacy_cat and legacy_cat.get("plan", {}).get("intent") == "category_breakdown":
+                return legacy_cat
         if cat_rows:
             return {
                 "status": "ok",
@@ -2504,73 +2447,15 @@ def _persisted_artifact_query_result(
                 },
             }
 
-    # 4. Top customer states
-    if (q_words & {"state", "states"}) and not (q_words & {"bottom", "worst", "lowest", "least"}):
-        state_rows: list[dict[str, Any]] = []
-        if isinstance(olist_analysis, dict) and isinstance(olist_analysis.get("top_states"), list):
-            for entry in olist_analysis["top_states"][:10]:
-                if not isinstance(entry, dict):
-                    continue
-                st = str(entry.get("customer_state") or entry.get("state") or "").strip()
-                gmv = _finite_number(entry.get("gmv", entry.get("product_revenue")))
-                share = _finite_number(entry.get("share_pct"))
-                if st and gmv is not None:
-                    state_rows.append({
-                        "customer_state": st,
-                        "gmv": round(gmv, 2),
-                        "share_pct": round(share, 2) if share is not None else None,
-                    })
-        if state_rows:
-            return {
-                "status": "ok",
-                "columns": ["customer_state", "gmv", "share_pct"],
-                "rows": state_rows,
-                "truncated": False,
-                "plan": {
-                    "intent": "top_n",
-                    "dimension": "customer_state",
-                    "title": "Top Customer States by GMV",
-                    "unit_hint": "currency",
-                    "primary_metric_column": "gmv",
-                },
-            }
-
-    # 5. Total GMV and order counts
-    has_gmv_ask = bool(q_words & {"gmv", "revenue", "sales"})
-    has_orders_ask = bool(q_words & {"order", "orders"})
-    has_breakdown_ask = bool(q_words & {"category", "categories", "state", "states", "payment", "month", "monthly", "delivery", "late", "review"})
-    if (has_gmv_ask and has_orders_ask) and not has_breakdown_ask and not re.search(r"\b(?:by|per)\b", q_lower):
-        row_data: dict[str, Any] = {}
-        if isinstance(olist_analysis, dict):
-            gmv_val = _finite_number(olist_analysis.get("gross_merchandise_value", olist_analysis.get("delivered_gmv", olist_analysis.get("total_gmv"))))
-            elig_val = _finite_number(olist_analysis.get("eligible_orders"))
-            tot_val = _finite_number(olist_analysis.get("total_orders"))
-            if gmv_val is not None:
-                row_data["total_gmv"] = round(gmv_val, 2)
-            if elig_val is not None:
-                row_data["eligible_orders"] = int(elig_val)
-            if tot_val is not None:
-                row_data["full_population_orders"] = int(tot_val)
-        if not row_data and isinstance(registry, dict):
-            rev = _finite_number((registry.get("canonical_revenue") or {}).get("value") if isinstance(registry.get("canonical_revenue"), dict) else None)
-            ords = _finite_number((registry.get("canonical_orders") or {}).get("value") if isinstance(registry.get("canonical_orders"), dict) else None)
-            if rev is not None:
-                row_data["total_gmv"] = round(rev, 2)
-            if ords is not None:
-                row_data["eligible_orders"] = int(ords)
-        if row_data:
-            return {
-                "status": "ok",
-                "columns": list(row_data.keys()),
-                "rows": [row_data],
-                "truncated": False,
-                "plan": {
-                    "intent": "kpi_summary",
-                    "title": "Total GMV and Orders",
-                    "unit_hint": "currency",
-                    "primary_metric_column": "total_gmv" if "total_gmv" in row_data else list(row_data.keys())[0],
-                },
-            }
+    # 4 & 5. Top states and headline GMV + order counts via centralized legacy adapter
+    legacy_tail = legacy_commerce_artifact_query(question, run_dir, q_words, q_lower, registry)
+    if legacy_tail:
+        if legacy_tail.get("plan", {}).get("intent") == "headline_summary":
+            legacy_tail["plan"]["intent"] = "kpi_summary"
+            legacy_tail["plan"]["title"] = "Total GMV and Orders"
+            if "total_gmv" not in (legacy_tail.get("columns") or []) and legacy_tail.get("columns"):
+                legacy_tail["plan"]["primary_metric_column"] = legacy_tail["columns"][0]
+        return legacy_tail
 
     # 6. Precomputed short-horizon forecast, ML driver importance, and hypothesis tests
     summary_doc = _read_json(run_dir / "analysis_summary.json", {})
@@ -2926,10 +2811,7 @@ def _ask_live_query(
         run_dir
         and (
             (run_dir / "category_breakdown.csv").is_file()
-            or (
-                (run_dir / "olist_analysis.json").is_file()
-                and any((run_dir / name).is_file() for name in ("category_revenue.csv", "category_performance.csv"))
-            )
+            or any((run_dir / name).is_file() for name in ("category_revenue.csv", "category_performance.csv"))
         )
     )
     if (
@@ -4135,27 +4017,15 @@ def _summary(run_dir: Path, quality: dict[str, Any] | None = None) -> dict[str, 
 
     total_row_analytical_retention = (eligible_rows_kept / rows_in) if rows_in else 0.0
 
+    from .domains.legacy_olist_adapter import legacy_population_funnel_overrides
+
     dataset_reconciliation = quality.get("dataset_reconciliation") if isinstance(quality, dict) else None
     recon_counts = (dataset_reconciliation.get("row_counts") if isinstance(dataset_reconciliation, dict) else None) or {}
-    olist_analysis = _read_json(run_dir / "olist_analysis.json", {}) or {}
-    olist_kpis = (olist_analysis.get("kpis") if isinstance(olist_analysis, dict) else None) or {}
-    olist_elig = (olist_analysis.get("eligibility") if isinstance(olist_analysis, dict) else None) or {}
-
-    raw_orders_funnel = (
-        olist_kpis.get("total_orders", olist_kpis.get("olist_total_orders"))
-        or olist_elig.get("raw_orders")
-        or recon_counts.get("raw_ingested_rows")
-    )
-    elig_orders_funnel = (
-        olist_kpis.get("eligible_orders", olist_kpis.get("olist_eligible_orders"))
-        or olist_elig.get("eligible_orders_analyzed")
-        or recon_counts.get("eligible_rows")
-    )
-    pos_gmv_orders_funnel = olist_kpis.get("positive_revenue_orders", olist_kpis.get("olist_positive_gmv_orders")) or olist_elig.get("positive_metric_orders")
-    deliv_ts_orders_funnel = (
-        olist_kpis.get("sla_eligible_delivered_orders", olist_kpis.get("olist_sla_eligible_delivered_orders"))
-        or olist_elig.get("delivered_timestamped_orders")
-    )
+    _funnel = legacy_population_funnel_overrides(run_dir, recon_counts)
+    raw_orders_funnel = _funnel["raw_orders"]
+    elig_orders_funnel = _funnel["eligible_orders"]
+    pos_gmv_orders_funnel = _funnel["positive_orders"]
+    deliv_ts_orders_funnel = _funnel["delivered_timestamped_orders"]
     analytical_retention = total_row_analytical_retention
     if raw_orders_funnel and elig_orders_funnel and int(raw_orders_funnel) > 0 and int(elig_orders_funnel) <= int(raw_orders_funnel):
         if quarantined_rows > 0 and int(elig_orders_funnel) < int(raw_orders_funnel):
@@ -5678,7 +5548,8 @@ def _extract_suggested_questions(
     registry = run_context.get("metrics_registry") if isinstance(run_context.get("metrics_registry"), dict) else {}
     canonical = registry.get("canonical_revenue") or {}
     metric_label = str(canonical.get("label") or "primary metric").strip()
-    geo_shares = registry.get("geo_shares") or registry.get("country_shares") or {}
+    from .domains.legacy_olist_adapter import geo_shares_from_registry
+    geo_shares = geo_shares_from_registry(registry)
     geo_dim = str(geo_shares.get("dimension") or "").replace("_", " ").strip()
     repeat_reg = registry.get("repeat_customer_rate") if isinstance(registry.get("repeat_customer_rate"), dict) else {}
     repeat_display = str(repeat_reg.get("display") or "").strip()

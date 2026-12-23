@@ -188,20 +188,21 @@ class PackageContext:
                     f"Canonical primary revenue: {metric_totals.get('primary_revenue_label') or 'Primary Metric'} = "
                     f"{money_text(float(metric_totals['primary_revenue_value']), cur)}."
                 )
-            country_shares = metrics_registry.get("country_shares") or {}
-            _dim_name = str(country_shares.get("dimension") or "").strip()
-            _geo_label = str(country_shares.get("geo_label") or (_dim_name.replace("_", " ").title() if _dim_name else "Geographic Segment"))
+            from ..domains.legacy_olist_adapter import geo_shares_from_registry
+            geo_shares = geo_shares_from_registry(metrics_registry)
+            _dim_name = str(geo_shares.get("dimension") or "").strip()
+            _geo_label = str(geo_shares.get("geo_label") or (_dim_name.replace("_", " ").title() if _dim_name else "Geographic Segment"))
             _share_label = str(
-                country_shares.get("share_label")
-                or ("Country Share" if str(country_shares.get("geo_level") or "") == "country" else f"{_geo_label} Share")
+                geo_shares.get("share_label")
+                or ("Country Share" if str(geo_shares.get("geo_level") or "") == "country" else f"{_geo_label} Share")
             )
-            for country in (country_shares.get("values") or [])[:10]:
-                if country.get("share_pct") is not None:
+            for item in (geo_shares.get("values") or [])[:10]:
+                if item.get("share_pct") is not None:
                     lines.append(
-                        f"{_share_label}: {country.get('label')} = {float(country['share_pct']):.2f}% "
+                        f"{_share_label}: {item.get('label')} = {float(item['share_pct']):.2f}% "
                         f"of {canonical.get('label') or 'canonical revenue'}."
                     )
-            for adjustment in country_shares.get("reconciliation_adjustments") or []:
+            for adjustment in geo_shares.get("reconciliation_adjustments") or []:
                 lines.append(
                     f"{_share_label} reconciliation adjustment: {adjustment.get('label')} = "
                     f"{money_text(float(adjustment.get('value') or 0), cur, decimals=2)}."

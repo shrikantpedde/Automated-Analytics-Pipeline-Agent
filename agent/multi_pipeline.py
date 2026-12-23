@@ -51,9 +51,11 @@ from src.cleaning import (
     write_timestamp_flags,
 )
 from src.analytics_guardrails import classify_column_role, is_free_text_column, is_internal_column, verified_primary_metric
-
-# Register Olist plugin (import triggers registration)
-from .domains import olist_plugin  # noqa: F401
+from .domains.legacy_olist_adapter import (
+    legacy_commerce_grain_reconciliation,
+    legacy_domain_joined_dataset,
+    resolve_domain_analysis_table,
+)
 from .governance import apply_governance_outputs, finalize_sidecar, is_pii_column_name, protected_output_path, redact_profile_stats
 from .yoy import like_for_like_from_duckdb
 from .returns_netting import apply_return_netting, plan_return_matches, returns_excluded_not_netted
@@ -1141,41 +1143,10 @@ def analyze_joined_business_metrics(
 
 
 def _domain_joined_dataset(domain_analysis: dict[str, Any]) -> dict[str, Any]:
-    """Use the domain plugin's joined_dataset output, with domain-neutral fallback."""
+    """Use the domain plugin's joined_dataset output, with domain-neutral adapter fallback."""
     if "joined_dataset" in domain_analysis:
         return domain_analysis["joined_dataset"]
-    kpis = domain_analysis.get("kpis", {})
-    specs = [
-        (("eligible_orders", "olist_eligible_orders"), "Eligible orders", "count", "Distinct orders excluding canceled/unavailable status"),
-        (("net_merchandise_revenue", "olist_gross_merchandise_value"), "Net merchandise revenue", "amount", "Eligible item price; freight is reported separately"),
-        (("average_order_value", "olist_average_order_value"), "Average order value", "amount", "Net merchandise revenue divided by eligible positive-value orders"),
-        (("average_delivery_days", "olist_average_delivery_days"), "Average delivery time", "days", "Purchase to customer delivery"),
-        (("delivery_sla_breach_rate", "olist_delivery_sla_breach_rate"), "Delivery SLA breach rate", "percent", "Delivered after the estimated calendar date"),
-        (("unique_customers", "olist_unique_customers"), "Unique customers", "count", "Eligible customer identities in the final joined data"),
-        (("repeat_customer_rate", "olist_repeat_customer_rate"), "Repeat customer rate", "percent", "Eligible customers with at least two orders"),
-    ]
-    cards = []
-    for keys, label, kind, note in specs:
-        key = next((k for k in keys if kpis.get(k) is not None), None)
-        if key is None:
-            continue
-        value = kpis[key]
-        if kind == "amount":
-            display = f"{float(value):,.2f}"
-        elif kind == "percent":
-            display = f"{float(value):.2%}"
-        elif kind == "days":
-            display = f"{float(value):,.1f} days"
-        else:
-            display = _display_number(value, 0)
-        cards.append({"key": keys[0], "label": label, "display": display, "note": note})
-    eligible_val = kpis.get("eligible_orders", kpis.get("olist_eligible_orders")) or 0
-    return {
-        "file": str(domain_analysis.get("master_file") or "eligible_analytics_dataset.csv"),
-        "row_count": int(eligible_val),
-        "grain": "One row per eligible order",
-        "kpi_cards": cards,
-    }
+    return legacy_domain_joined_dataset(domain_analysis, _display_number)
 
 
 def discover_inputs(input_dir: Path) -> list[Path]:
@@ -3536,7 +3507,7 @@ def _explicit_primary_key_columns(names: list[str]) -> list[str]:
     explicit = {
         "pk", "primarykey", "recordid", "rowid", "eventid", "scanid",
         "readingid", "logid", "lineid", "transactionlineid", "invoiceitemid",
-        "recordkey", "eventkey", "txnid", "txnkey", "entryid", "ledgerid",
+        "recordkey", "eventkey", "txid", "txnid", "txnkey", "entryid", "ledgerid",
         "inspectionid", "claimid", "ticketid", "visitid",
     }
     return [
@@ -5504,224 +5475,14 @@ def _dataset_reconciliation(
     return result
 
 
-def _olist_grain_reconciliation(
+def _commerce_grain_reconciliation(
     con: Any,
     clean_tables: dict[str, str],
     profiles: dict[str, Any],
     analysis_table: str,
 ) -> dict[str, Any]:
-    """Reconcile an Olist order mart against source orders and eligible item rows."""
-    normalized_profiles = {
-        table_name: {
-            re.sub(r"[^a-z0-9]", "", str(column.get("name", "")).casefold()): str(column.get("name", ""))
-            for column in (profiles.get(table_name) or {}).get("columns", [])
-        }
-        for table_name in clean_tables
-    }
-    orders_name = next((
-        name for name, columns in normalized_profiles.items()
-        if {"orderid", "orderstatus"}.issubset(columns)
-    ), None)
-    items_name = next((
-        name for name, columns in normalized_profiles.items()
-        if "orderid" in columns and any(key in columns for key in ("price", "linetotal", "salesamount", "amount"))
-    ), None)
-    counts = {
-        "total_source_orders": None,
-        "eligible_orders": None,
-        "eligible_item_rows": None,
-        "eligible_source_items": None,
-        "grain_counts_status": "FAIL",
-    }
-    totals: dict[str, Any] = {
-        "gross_sales_value": None,
-        "matched_returns_value": None,
-        "excluded_cancelled_sales_value": None,
-        "net_revenue_value": None,
-        "primary_revenue_value": None,
-        "shipping_fees_manual_adjustments": None,
-        "returns_data_present": False,
-        "returns_netted": None,
-        "returns_note": "Source return or credit-note table not present in schema (NOT_APPLICABLE); order cancellations were excluded from eligible merchandise sales.",
-    }
-    if not orders_name or not items_name:
-        counts["grain_counts_status"] = "MISSING_SOURCE_TABLES"
-        return {"row_counts": {"grain_counts": counts}, "metric_totals": totals, "entity_coverage": {}}
-
-    order_columns, item_columns = normalized_profiles[orders_name], normalized_profiles[items_name]
-    order_key, order_status = order_columns["orderid"], order_columns["orderstatus"]
-    item_key = item_columns["orderid"]
-    metric = next((item_columns[key] for key in ("price", "linetotal", "salesamount", "amount") if key in item_columns), None)
-    freight = next((item_columns[key] for key in ("freightvalue", "shippingfee", "shippingamount") if key in item_columns), None)
-    eligible_status = f"UPPER(TRIM(COALESCE(CAST(o.{qi(order_status)} AS VARCHAR), ''))) NOT IN ('CANCELED','CANCELLED','UNAVAILABLE')"
-    order_match = (
-        f"EXISTS (SELECT 1 FROM {qi(clean_tables[orders_name])} o WHERE "
-        f"CAST(o.{qi(order_key)} AS VARCHAR) = CAST(i.{qi(item_key)} AS VARCHAR) AND {eligible_status})"
-    )
-    total_orders = con.execute(
-        f"SELECT COUNT(DISTINCT NULLIF(TRIM(CAST({qi(order_key)} AS VARCHAR)), '')) FROM {qi(clean_tables[orders_name])}"
-    ).fetchone()[0]
-    eligible_orders = con.execute(
-        f"SELECT COUNT(DISTINCT NULLIF(TRIM(CAST({qi(order_key)} AS VARCHAR)), '')) FROM {qi(clean_tables[orders_name])} o WHERE {eligible_status}"
-    ).fetchone()[0]
-    analysis_columns = {
-        re.sub(r"[^a-z0-9]", "", str(column.get("name", "")).casefold()): str(column.get("name", ""))
-        for column in columns_for(con, analysis_table)
-    }
-    customer_aliases = (
-        "customeruniqueid", "hashedcustomeruniqueid", "customeruniqueidhash",
-        "customerid", "hashedcustomerid", "customeridhash", "userid", "hasheduserid",
-        "useridhash", "accountid", "hashedaccountid", "accountidhash", "clientid",
-        "hashedclientid", "clientidhash",
-    )
-    customer_column = next((analysis_columns[name] for name in customer_aliases if name in analysis_columns), None)
-    customer_expr = (
-        f"COUNT(DISTINCT NULLIF(TRIM(CAST({qi(customer_column)} AS VARCHAR)), ''))"
-        if customer_column else "0"
-    )
-    eligible_where = "TRUE"
-    if "orderstatus" in analysis_columns:
-        eligible_where = (
-            f"UPPER(TRIM(COALESCE(CAST({qi(analysis_columns['orderstatus'])} AS VARCHAR), ''))) "
-            f"NOT IN ('CANCELED','CANCELLED','UNAVAILABLE')"
-        )
-    mart_rows = con.execute(f"SELECT COUNT(*) FROM {qi(analysis_table)}").fetchone()[0]
-    customer_count = con.execute(
-        f"SELECT {customer_expr} FROM {qi(analysis_table)} WHERE {eligible_where}"
-    ).fetchone()[0]
-    eligible_item_rows = con.execute(
-        f"SELECT COUNT(*) FROM {qi(clean_tables[items_name])} i WHERE {order_match}"
-    ).fetchone()[0]
-    eligible_source_items = int(eligible_item_rows or 0)
-    counts.update({
-        "total_source_orders": int(total_orders or 0),
-        "eligible_orders": int(eligible_orders or 0),
-        "eligible_item_rows": eligible_source_items,
-        "eligible_source_items": eligible_source_items,
-        "order_mart_rows": int(mart_rows or 0),
-        "distinct_customers": int(customer_count or 0),
-        "grain_counts_status": "PASS",
-    })
-    price_ref = f"TRY_CAST(i.{qi(metric)} AS DOUBLE)" if metric else "NULL::DOUBLE"
-    price_totals = con.execute(
-        f"SELECT SUM({price_ref}), SUM({price_ref}) FILTER (WHERE {order_match}) "
-        f"FROM {qi(clean_tables[items_name])} i"
-    ).fetchone()
-    freight_value = con.execute(
-        f"SELECT SUM(TRY_CAST(i.{qi(freight)} AS DOUBLE)) FROM {qi(clean_tables[items_name])} i WHERE {order_match}"
-    ).fetchone()[0] if freight else 0.0
-    gross = json_safe(price_totals[0])
-    eligible_sales = json_safe(price_totals[1])
-    delivered_sales = None
-    in_flight_sales = None
-    delivered_orders_count = None
-    in_flight_orders_count = None
-    eligible_payment_total = None
-    product_plus_freight = json_safe(float(eligible_sales or 0.0) + float(freight_value or 0.0))
-    payment_diff = None
-    in_flight_status_breakdown: list[dict[str, Any]] = []
-    try:
-        if "orderstatus" in analysis_columns:
-            st_col = qi(analysis_columns["orderstatus"])
-            gmv_col = qi(analysis_columns["gmv"]) if "gmv" in analysis_columns else "NULL::DOUBLE"
-            fr_col = qi(analysis_columns["freightvalue"]) if "freightvalue" in analysis_columns else "0.0"
-            pay_col = qi(analysis_columns["paymentvalue"]) if "paymentvalue" in analysis_columns else "NULL::DOUBLE"
-            elig_filter = eligible_where
-            if "iseligible" in analysis_columns:
-                elig_filter = f"COALESCE({qi(analysis_columns['iseligible'])}, TRUE)"
-            split_row = con.execute(
-                f"SELECT "
-                f"COALESCE(SUM({gmv_col}) FILTER (WHERE LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) = 'delivered'), 0.0), "
-                f"COUNT(*) FILTER (WHERE LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) = 'delivered'), "
-                f"COALESCE(SUM({gmv_col}) FILTER (WHERE LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) <> 'delivered'), 0.0), "
-                f"COUNT(*) FILTER (WHERE LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) <> 'delivered'), "
-                f"SUM({pay_col}) "
-                f"FROM {qi(analysis_table)} WHERE {elig_filter}"
-            ).fetchone()
-            if split_row:
-                delivered_sales = json_safe(split_row[0])
-                delivered_orders_count = int(split_row[1] or 0)
-                in_flight_sales = json_safe(split_row[2])
-                in_flight_orders_count = int(split_row[3] or 0)
-                eligible_payment_total = json_safe(split_row[4]) if split_row[4] is not None else None
-                if eligible_payment_total is not None and product_plus_freight is not None:
-                    payment_diff = json_safe(round(float(eligible_payment_total) - float(product_plus_freight), 2))
-            bd_rows = con.execute(
-                f"SELECT LOWER(COALESCE(CAST({st_col} AS VARCHAR), 'unknown')) AS st, "
-                f"COUNT(*)::BIGINT, COALESCE(SUM({gmv_col}), 0.0) "
-                f"FROM {qi(analysis_table)} WHERE {elig_filter} "
-                f"AND LOWER(COALESCE(CAST({st_col} AS VARCHAR), '')) <> 'delivered' "
-                f"GROUP BY 1 ORDER BY 3 DESC"
-            ).fetchall()
-            in_flight_status_breakdown = [
-                {"status": str(r[0]), "orders": int(r[1] or 0), "gmv": round(float(r[2] or 0.0), 2)}
-                for r in bd_rows
-            ]
-    except Exception:
-        pass
-    totals.update({
-        "gross_sales_value": gross,
-        "matched_returns_value": 0.0,
-        "excluded_cancelled_sales_value": json_safe(float(gross or 0.0) - float(eligible_sales or 0.0)),
-        "net_revenue_value": eligible_sales,
-        "all_eligible_revenue": product_plus_freight,
-        "net_reconciled_revenue_value": product_plus_freight,
-        "net_merchandise_revenue": eligible_sales,
-        "recognized_delivered_revenue": delivered_sales,
-        "recognized_delivered_orders": delivered_orders_count,
-        "in_flight_pending_gmv": in_flight_sales,
-        "in_flight_pending_orders": in_flight_orders_count,
-        "in_flight_status_breakdown": in_flight_status_breakdown,
-        "eligible_payment_total": eligible_payment_total,
-        "product_plus_freight_revenue": product_plus_freight,
-        "price_plus_freight_vs_payment_diff": payment_diff,
-        "primary_revenue_label": "Net Merchandise Revenue",
-        "primary_revenue_value": eligible_sales,
-        "metric_column": analysis_columns.get("gmv") or metric or "gmv",
-        "shipping_fees_manual_adjustments": json_safe(freight_value or 0.0),
-        "non_merchandise_label": "Shipping / Freight Revenue",
-    })
-    try:
-        existing_q = int(con.execute(
-            "SELECT COUNT(*) FROM _datapilot_business_quarantine WHERE source_table = ?",
-            [orders_name],
-        ).fetchone()[0] or 0)
-    except duckdb.Error:
-        con.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS _datapilot_business_quarantine ("
-            "source_table VARCHAR, source_row_number BIGINT, quarantine_reason VARCHAR, source_values_json JSON)"
-        )
-        existing_q = 0
-    if existing_q == 0 and int(total_orders or 0) > int(eligible_orders or 0):
-        order_cols = columns_for(con, clean_tables[orders_name])
-        row_id_col = qi("__agent_source_row__") if any(c["name"] == "__agent_source_row__" for c in order_cols) else "rowid"
-        json_args = ", ".join(
-            f"{ql(str(c['name']))}, o.{qi(str(c['name']))}"
-            for c in order_cols
-            if not is_internal_column(str(c["name"]))
-        )
-        con.execute(
-            f"INSERT INTO _datapilot_business_quarantine "
-            f"SELECT ?, CAST(o.{row_id_col} AS BIGINT), "
-            f"'Order status canceled or unavailable (excluded from eligible revenue)', "
-            f"json_object({json_args}) "
-            f"FROM {qi(clean_tables[orders_name])} o WHERE NOT ({eligible_status})",
-            [orders_name],
-        )
-    revenue_bridge = build_revenue_bridge(totals)
-    totals["revenue_bridge"] = revenue_bridge["steps"]
-    totals["revenue_bridge_foots"] = bool(revenue_bridge["foots"])
-    totals["revenue_bridge_difference"] = revenue_bridge.get("net_difference") if revenue_bridge.get("difference") == 0.0 else revenue_bridge.get("difference")
-    return {
-        "orders_table": orders_name,
-        "row_counts": {
-            "eligible_rows": int(eligible_orders or 0),
-            "business_rule_quarantined_rows": max(0, int(total_orders or 0) - int(eligible_orders or 0)),
-            "grain_counts": counts,
-        },
-        "metric_totals": totals,
-        "entity_coverage": {"distinct_identified_entities": int(customer_count or 0), "eligible_orders": int(eligible_orders or 0)},
-    }
+    """Reconcile an order-grain commerce mart via the centralized legacy adapter."""
+    return legacy_commerce_grain_reconciliation(con, clean_tables, profiles, analysis_table, columns_for, json_safe)
 
 
 def _new_run_name(now: datetime | None = None) -> str:
@@ -7225,12 +6986,11 @@ def run_pipeline(
             domain_override=str(semantic_contract.get("domain") or ""),
         )
         if domain_plugin and getattr(domain_plugin, "owns_final_dataset", False) and domain_analysis.get("detected"):
-            _tbls_rec = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-            _audit_mart = "_olist_order_analytics" if "_olist_order_analytics" in _tbls_rec else analysis_table
-            olist_reconciliation = _olist_grain_reconciliation(con, clean_tables, profiles, _audit_mart)
-            dataset_reconciliation.setdefault("row_counts", {}).update(olist_reconciliation.get("row_counts") or {})
-            dataset_reconciliation.setdefault("metric_totals", {}).update(olist_reconciliation.get("metric_totals") or {})
-            dataset_reconciliation.setdefault("entity_coverage", {}).update(olist_reconciliation.get("entity_coverage") or {})
+            _audit_mart = resolve_domain_analysis_table(con, analysis_table)
+            domain_reconciliation = _commerce_grain_reconciliation(con, clean_tables, profiles, _audit_mart)
+            dataset_reconciliation.setdefault("row_counts", {}).update(domain_reconciliation.get("row_counts") or {})
+            dataset_reconciliation.setdefault("metric_totals", {}).update(domain_reconciliation.get("metric_totals") or {})
+            dataset_reconciliation.setdefault("entity_coverage", {}).update(domain_reconciliation.get("entity_coverage") or {})
             try:
                 updated_q_count = int(con.execute("SELECT COUNT(*) FROM _datapilot_business_quarantine").fetchone()[0] or 0)
                 if updated_q_count > quarantine_count:
@@ -7257,8 +7017,8 @@ def run_pipeline(
                     reason_text = str(q_reason or "Business-rule exclusion")
                     by_table_reasons.setdefault(tbl_name, []).append({"rule": reason_text, "rows": cnt_int})
                     reason_totals[reason_text] = reason_totals.get(reason_text, 0) + cnt_int
-                orders_tbl = str(olist_reconciliation.get("orders_table") or "")
-                excluded_val = (olist_reconciliation.get("metric_totals") or {}).get("excluded_cancelled_sales_value")
+                orders_tbl = str(domain_reconciliation.get("orders_table") or "")
+                excluded_val = (domain_reconciliation.get("metric_totals") or {}).get("excluded_cancelled_sales_value")
                 for tbl_name, rules_list in by_table_reasons.items():
                     tbl_total = sum(int(item["rows"]) for item in rules_list)
                     existing_entry = quarantine_by_table.get(tbl_name) or {"rows": 0, "rules": [], "metric_impact": {}}
@@ -8808,7 +8568,8 @@ def run_pipeline(
                     f"Canonical headline revenue: {canonical.get('label') or 'Primary Metric'} = "
                     f"{money_text(float(canonical['value']), relational_analysis.get('currency'), decimals=2)}."
                 )
-            country = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
+            from .domains.legacy_olist_adapter import geo_shares_from_registry
+            country = geo_shares_from_registry(metrics_registry)
             _reg_geo_lbl = str(country.get("geo_label") or str(country.get("dimension") or "Geographic Segment").replace("_", " ").title())
             _reg_share_lbl = str(
                 country.get("share_label")

@@ -1121,7 +1121,8 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
                     domain_analysis = dict(_sum_doc["domain_analysis"])
             except (OSError, ValueError, TypeError):
                 pass
-    domain_kpis = domain_analysis.get("kpis") or {}
+    from ..domains.legacy_olist_adapter import legacy_domain_registry_kpis
+    domain_kpis = legacy_domain_registry_kpis(domain_analysis.get("kpis") or {})
     domain_tests = list(domain_analysis.get("statistical_tests") or [])
     if not domain_tests and getattr(ctx, "run_dir", None):
         _drv_path = Path(ctx.run_dir) / "delivery_driver_analysis.json"
@@ -1133,7 +1134,7 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
             except (OSError, ValueError, TypeError):
                 pass
 
-    m1_rate = domain_kpis.get("month_1_cohort_retention", domain_kpis.get("olist_month_1_cohort_retention"))
+    m1_rate = domain_kpis.get("month_1_cohort_retention")
     if m1_rate is None:
         cu = getattr(ctx.analysis, "customers", None) or {}
         if isinstance(cu, dict):
@@ -1145,7 +1146,7 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
             "method": "cohort-size-weighted average excluding sparse/cutoff cohorts",
         }
 
-    repeat_val = domain_kpis.get("repeat_customer_rate", domain_kpis.get("olist_repeat_customer_rate"))
+    repeat_val = domain_kpis.get("repeat_customer_rate")
     if repeat_val is None:
         cu = getattr(ctx.analysis, "customers", None) or {}
         if isinstance(cu, dict):
@@ -1159,17 +1160,14 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
             "display": f"{_rr * 100:.2f}%",
         }
 
-    _cancelled = domain_kpis.get("cancelled_order_count", domain_kpis.get("olist_cancelled_orders", domain_kpis.get("olist_canceled_orders")))
+    _cancelled = domain_kpis.get("cancelled_order_count")
     if _cancelled is not None:
         registry["cancelled_order_count"] = int(_cancelled)
 
-    _late_rate = domain_kpis.get("delivery_sla_breach_rate", domain_kpis.get("olist_late_delivery_rate"))
-    _late_cnt = domain_kpis.get("late_delivery_count", domain_kpis.get("olist_late_deliveries"))
-    _deliv_cnt = domain_kpis.get("sla_eligible_delivered_orders", domain_kpis.get("delivered_orders"))
-    _reviewed_cnt = domain_kpis.get(
-        "reviewed_delivery_order_count",
-        domain_kpis.get("reviewed_delivered_orders", domain_kpis.get("olist_reviewed_delivery_order_count")),
-    )
+    _late_rate = domain_kpis.get("delivery_sla_breach_rate")
+    _late_cnt = domain_kpis.get("late_delivery_count")
+    _deliv_cnt = domain_kpis.get("sla_eligible_delivered_orders")
+    _reviewed_cnt = domain_kpis.get("reviewed_delivery_order_count")
     if _late_rate is not None or _late_cnt is not None:
         registry["delivery_sla"] = {
             "late_delivery_rate_pct": round(float(_late_rate) * 100, 2) if _late_rate is not None else None,
@@ -1335,7 +1333,8 @@ def metrics_registry_for(ctx: Any) -> dict[str, Any]:
 
 def apply_geo_shares_to_segments(analysis: Any, registry: dict[str, Any]) -> None:
     """Use registered geographic segment numerators and denominator in every segment renderer."""
-    country = registry.get("geo_shares") or registry.get("country_shares") or {}
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    country = geo_shares_from_registry(registry)
     dimension = country.get("dimension")
     values = country.get("values") or []
     if not dimension or not values:

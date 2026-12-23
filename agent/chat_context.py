@@ -2356,202 +2356,22 @@ def _plan_recent_complete_period_comparison(
     }
 
 
-def _plan_olist_payment_method(
+def _plan_commerce_payment_method(
     question: str,
     table_schemas: list[dict[str, Any]] | None,
     *,
     metrics_registry: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Plan payment-method totals only when the run catalog verifies both source columns."""
-    if not re.search(r"\bpayment(?:[_ ]method|[_ ]type|s?\s+method|s?\s+type)|how\s+.*pay\b", question, re.I):
-        return None
-    tables = [table for table in (table_schemas or []) if isinstance(table, dict) and table.get("name")]
-    candidates = []
-    for table in tables:
-        columns = {
-            str(column.get("name") or "").casefold(): str(column.get("name") or "")
-            for column in table.get("columns", []) if isinstance(column, dict) and column.get("name")
-        }
-        if "payment_type" in columns and "payment_value" in columns:
-            candidates.append((table, columns))
-    if not candidates:
-        return None
-    table, columns = next(
-        (candidate for candidate in candidates if "payment" in str(candidate[0]["name"]).casefold()),
-        candidates[0],
-    )
-    table_name = _q_ident(str(table["name"]))
-    payment_type = _q_ident(columns["payment_type"])
-    payment_value = _q_ident(columns["payment_value"])
-    order_id = columns.get("order_id")
-    wants_unfiltered = bool(re.search(
-        r"\b(?:raw|unfiltered|including\s+cancel(?:ed|led)|all\s+(?:order\s+)?statuses|before\s+exclusions)\b",
-        question,
-        re.I,
-    ))
-    canonical_orders = (metrics_registry or {}).get("canonical_orders") if isinstance(metrics_registry, dict) else None
-    has_defined_eligibility = isinstance(canonical_orders, dict) and bool(canonical_orders.get("eligibility_column")) and bool(canonical_orders.get("excluded_statuses"))
-    eligibility_join = ""
-    if order_id and not wants_unfiltered and has_defined_eligibility:
-        elig_status_col = str(canonical_orders.get("eligibility_column") or "").strip().casefold()
-        excluded_list = [str(s).strip().lower() for s in (canonical_orders.get("excluded_statuses") or []) if str(s).strip()]
-        excluded_sql = ", ".join("'" + s.replace("'", "''") + "'" for s in excluded_list)
-        for order_candidate in tables:
-            oc_cols = {
-                str(c.get("name") or "").casefold(): str(c.get("name") or "")
-                for c in order_candidate.get("columns", []) if isinstance(c, dict) and c.get("name")
-            }
-            o_name = str(order_candidate.get("name") or "")
-            if (
-                "order_id" in oc_cols
-                and (elig_status_col in oc_cols or "order_status" in oc_cols or "status" in oc_cols)
-                and "payment" not in o_name.casefold()
-                and "item" not in o_name.casefold()
-                and "review" not in o_name.casefold()
-            ):
-                status_col = oc_cols.get(elig_status_col) or oc_cols.get("order_status") or oc_cols.get("status")
-                o_table_ref = _q_ident(o_name)
-                o_id_ref = _q_ident(oc_cols["order_id"])
-                o_st_ref = _q_ident(status_col)
-                eligibility_join = (
-                    f" JOIN (SELECT DISTINCT CAST({o_id_ref} AS VARCHAR) AS _elig_oid FROM {o_table_ref} "
-                    f"WHERE COALESCE(NULLIF(LOWER(TRIM(CAST({o_st_ref} AS VARCHAR))), ''), 'unknown') "
-                    f"NOT IN ({excluded_sql})) _elig "
-                    f"ON TRIM(CAST(p.{_q_ident(order_id)} AS VARCHAR)) = TRIM(_elig._elig_oid)"
-                )
-                break
-    orders = f", COUNT(DISTINCT CAST(p.{_q_ident(order_id)} AS VARCHAR)) AS \"Order Count\"" if order_id else ""
-    sql = (
-        f"SELECT COALESCE(NULLIF(TRIM(CAST(p.{payment_type} AS VARCHAR)), ''), 'Unknown') AS \"Payment Type\", "
-        f"COUNT(*) AS \"Payment Records\"{orders}, "
-        f"ROUND(COALESCE(SUM(TRY_CAST(p.{payment_value} AS DOUBLE)), 0), 2) AS \"Total Payment Value\", "
-        f"ROUND(100.0 * COALESCE(SUM(TRY_CAST(p.{payment_value} AS DOUBLE)), 0) / "
-        f"NULLIF(SUM(COALESCE(SUM(TRY_CAST(p.{payment_value} AS DOUBLE)), 0)) OVER (), 0), 2) AS \"Share (%)\", "
-        f"ROUND(AVG(TRY_CAST(p.{payment_value} AS DOUBLE)), 2) AS \"Average Payment Value\" "
-        f"FROM {table_name} p{eligibility_join} WHERE p.{payment_type} IS NOT NULL GROUP BY 1 "
-        f"ORDER BY SUM(TRY_CAST(p.{payment_value} AS DOUBLE)) DESC NULLS LAST LIMIT 20"
-    )
-    return {
-        "intent": "payment_method_breakdown",
-        "sql": sql,
-        "title": "Payment Methods",
-        "metric": columns["payment_value"],
-        "dimension": columns["payment_type"],
-        "time_col": None,
-        "grain": None,
-        "top_n": 20,
-        "unit_hint": "",
-        "unit_hints": {"Total Payment Value": "currency", "Average Payment Value": "currency", "Share (%)": "percent"},
-        "source_columns": {"Payment Type": columns["payment_type"], "Payment Value": columns["payment_value"]},
-        "primary_metric_column": columns["payment_value"],
-    }
+    from .domains.legacy_olist_adapter import plan_commerce_payment_method
+    return plan_commerce_payment_method(question, table_schemas, q_ident=_q_ident, metrics_registry=metrics_registry)
 
 
-def _plan_olist_delivery_review(
+def _plan_commerce_delivery_review(
     question: str,
     table_schemas: list[dict[str, Any]] | None,
 ) -> dict[str, Any] | None:
-    """Compare verified review scores by delivery status using the run's order dates."""
-    if not re.search(r"\b(review|rating)\b", question, re.I) or not re.search(
-        r"\b(deliver(?:y|ies|ed)?|late|delayed|on[- ]?time)\b", question, re.I
-    ):
-        return None
-    if re.search(r"\b(?:by\s+month|monthly|by\s+week|weekly|by\s+quarter|quarterly|by\s+year|yearly|trend)\b", question, re.I):
-        return None
-    tables = [table for table in (table_schemas or []) if isinstance(table, dict) and table.get("name")]
-
-    def columns_for(table: dict[str, Any]) -> dict[str, str]:
-        return {
-            str(column.get("name") or "").casefold(): str(column.get("name") or "")
-            for column in table.get("columns", []) if isinstance(column, dict) and column.get("name")
-        }
-
-    review_candidates = [
-        (table, columns_for(table)) for table in tables
-        if {"review_score", "order_id"}.issubset(columns_for(table))
-    ]
-    order_candidates = []
-    for table in tables:
-        columns = columns_for(table)
-        delivered = next((columns[key] for key in (
-            "order_delivered_customer_date", "order_delivered_date", "delivered_at"
-        ) if key in columns), None)
-        estimated = next((columns[key] for key in (
-            "order_estimated_delivery_date", "estimated_delivery_date", "estimated_delivery_at"
-        ) if key in columns), None)
-        if "order_id" in columns and delivered and estimated:
-            order_candidates.append((table, columns, delivered, estimated))
-    if not review_candidates or not order_candidates:
-        return None
-    review_table, review_columns = next(
-        (candidate for candidate in review_candidates if "review" in str(candidate[0]["name"]).casefold()),
-        review_candidates[0],
-    )
-    order_table, order_columns, delivered_name, estimated_name = next(
-        (candidate for candidate in order_candidates if "order" in str(candidate[0]["name"]).casefold()),
-        order_candidates[0],
-    )
-    review_ref = _q_ident(str(review_table["name"]))
-    order_ref = _q_ident(str(order_table["name"]))
-    review_key = _q_ident(review_columns["order_id"])
-    order_key = _q_ident(order_columns["order_id"])
-    review_score = _q_ident(review_columns["review_score"])
-    status_col = order_columns.get("order_status") or order_columns.get("status")
-    eligible_where = ""
-    if status_col:
-        eligible_where = (
-            f" WHERE COALESCE(NULLIF(LOWER(TRIM(CAST(o.{_q_ident(status_col)} AS VARCHAR))), ''), 'unknown') "
-            f"NOT IN ('canceled', 'cancelled', 'unavailable')"
-        )
-    delivered = f"TRY_CAST(o.{_q_ident(delivered_name)} AS TIMESTAMP)"
-    estimated = f"TRY_CAST(o.{_q_ident(estimated_name)} AS TIMESTAMP)"
-    sql = (
-        f"WITH rev AS ("
-        f"SELECT TRIM(CAST({review_key} AS VARCHAR)) AS order_id, "
-        f"AVG(TRY_CAST({review_score} AS DOUBLE)) AS review_score "
-        f"FROM {review_ref} WHERE {review_key} IS NOT NULL GROUP BY 1"
-        f"), joined AS ("
-        f"SELECT CAST(o.{order_key} AS VARCHAR) AS order_id, r.review_score AS review_score, "
-        f"{delivered} AS delivered_at, {estimated} AS estimated_at "
-        f"FROM {order_ref} o "
-        f"LEFT JOIN rev r ON TRIM(CAST(o.{order_key} AS VARCHAR)) = r.order_id"
-        f"{eligible_where}"
-        f"), timestamped AS ("
-        f"SELECT * FROM joined WHERE delivered_at IS NOT NULL AND estimated_at IS NOT NULL"
-        f") SELECT "
-        f"CASE WHEN delivered_at <= estimated_at THEN 'On time' ELSE 'Late' END AS \"Delivery Status\", "
-        f"COUNT(DISTINCT order_id)::BIGINT AS \"Orders with Dates\", "
-        f"ROUND(100.0 * COUNT(DISTINCT order_id) / NULLIF((SELECT COUNT(DISTINCT order_id) FROM timestamped), 0), 2) AS \"Share of Timestamped Orders (%)\", "
-        f"COUNT(DISTINCT CASE WHEN review_score IS NOT NULL THEN order_id END)::BIGINT AS \"Reviewed Orders\", "
-        f"ROUND(AVG(review_score), 2) AS \"Average Review Score\", "
-        f"ROUND(AVG(CASE WHEN delivered_at > estimated_at "
-        f"THEN DATE_DIFF('day', CAST(estimated_at AS DATE), CAST(delivered_at AS DATE)) END), 2) AS \"Average Delay Days\" "
-        f"FROM timestamped GROUP BY 1 ORDER BY 1"
-    )
-    return {
-        "intent": "delivery_review_comparison",
-        "sql": sql,
-        "title": "Review Scores & SLA Rate by Delivery Status (Timestamped Eligible Orders)",
-        "metric": review_columns["review_score"],
-        "dimension": "Delivery Status",
-        "time_col": delivered_name,
-        "grain": "eligible orders with delivered and estimated timestamps",
-        "top_n": 2,
-        "unit_hint": "",
-        "unit_hints": {
-            "Orders with Dates": "count",
-            "Share of Timestamped Orders (%)": "percent",
-            "Reviewed Orders": "count",
-            "Average Review Score": "score",
-            "Average Delay Days": "days",
-        },
-        "source_columns": {
-            "Review Score": review_columns["review_score"],
-            "Delivered Date": delivered_name,
-            "Estimated Delivery Date": estimated_name,
-        },
-        "primary_metric_column": review_columns["review_score"],
-    }
+    from .domains.legacy_olist_adapter import plan_commerce_delivery_review
+    return plan_commerce_delivery_review(question, table_schemas, q_ident=_q_ident)
 
 
 def _plan_delivery_sla_rate(
@@ -2756,10 +2576,10 @@ def plan_deterministic_analytical_sql(
             if grain and grain not in {"m", "month", "monthly", "months"}:
                 return None
     registry_ctx = compact_context.get("metrics_registry") if isinstance(compact_context, dict) else None
-    specialized = _plan_olist_payment_method(q_clean, table_schemas, metrics_registry=registry_ctx)
+    specialized = _plan_commerce_payment_method(q_clean, table_schemas, metrics_registry=registry_ctx)
     if specialized:
         return specialized
-    specialized = _plan_olist_delivery_review(q_clean, table_schemas)
+    specialized = _plan_commerce_delivery_review(q_clean, table_schemas)
     if specialized:
         return specialized
     specialized = _plan_delivery_sla_rate(q_clean, table_schemas, metrics_registry=registry_ctx)
@@ -4405,7 +4225,7 @@ def _compact_payload(payload: dict[str, Any], *, question: str = "") -> str:
     priority_labels = {
         "Persisted canonical metrics registry",
         "Population scope and cleaning vs outlier retention",
-        "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified commerce order, customer, cancellation, and delivery KPIs",
         "Verified delivery status vs review score comparison",
         "Categorical statistical hypothesis tests (ANOVA / Kruskal-Wallis)",
         "Verified product category revenue and units sold",
@@ -4621,22 +4441,11 @@ def build_pipeline_audit_evidence(
         except Exception:
             pass
 
-    # Preserve the full-population Olist facts and period contract as explicit
-    # evidence so Ask AI does not have to reconstruct them from sampled summaries.
     if dir_path:
-        try:
-            olist = json.loads((dir_path / "olist_analysis.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            olist = {}
-        olist_kpis = olist.get("kpis") if isinstance(olist, dict) else None
-        if isinstance(olist_kpis, dict) and olist_kpis:
-            evidence_items.append({
-                "label": "Verified Olist order, customer, cancellation, and delivery KPIs",
-                "facts": {
-                    key: value for key, value in olist_kpis.items()
-                    if isinstance(value, (str, int, bool)) or (isinstance(value, float) and math.isfinite(value))
-                },
-            })
+        from .domains.legacy_olist_adapter import load_legacy_domain_evidence_item
+        _dom_ev = load_legacy_domain_evidence_item(dir_path)
+        if _dom_ev:
+            evidence_items.append(_dom_ev)
 
         try:
             delivery = json.loads((dir_path / "delivery_driver_analysis.json").read_text(encoding="utf-8"))
@@ -5214,7 +5023,7 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
         "Executive summary findings, top categories, and payment breakdowns",
         "Monthly revenue time-series with peak and trough periods",
         "Deterministic time-series forecast and projections",
-        "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified commerce order, customer, cancellation, and delivery KPIs",
         "Canonical full-population observation window and period growth",
         "Verified monthly revenue with complete-period peak and cutoff flags",
         "Verified product category revenue and units sold",
@@ -5228,7 +5037,7 @@ def context_with_question_evidence(context: dict[str, Any], evidence: dict[str, 
     high_priority_summary = {
         "Persisted canonical metrics registry",
         "Population scope and cleaning vs outlier retention",
-        "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified commerce order, customer, cancellation, and delivery KPIs",
         "Verified delivery status vs review score comparison",
         "Categorical statistical hypothesis tests (ANOVA / Kruskal-Wallis)",
         "Verified product category revenue and units sold",

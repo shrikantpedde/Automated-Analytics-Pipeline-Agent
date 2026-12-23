@@ -103,7 +103,7 @@ export interface MetricsRegistry {
     currency_code?: string | null;
     currency_symbol?: string | null;
   };
-  country_shares: {
+  geo_shares: {
     dimension: string | null;
     denominator: number | null;
     grouped_total?: number | null;
@@ -251,7 +251,7 @@ function normalizeMetricsRegistry(value: unknown): MetricsRegistry | null {
   const registry = asRecord(value);
   const canonical = asRecord(registry?.canonical_revenue);
   const canonicalOrders = asRecord(registry?.canonical_orders);
-  const country = asRecord(registry?.country_shares);
+  const country = asRecord(registry?.geo_shares ?? registry?.country_shares);
   const periods = asRecord(registry?.periods);
   const bridge = asRecord(registry?.revenue_bridge);
   const numberOrNull = (item: unknown) => item === null || finiteNumber(item) !== null;
@@ -312,7 +312,7 @@ function normalizeMetricsRegistry(value: unknown): MetricsRegistry | null {
       ...(typeof canonical.currency_code === "string" || canonical.currency_code === null ? { currency_code: canonical.currency_code as string | null } : {}),
       ...(typeof canonical.currency_symbol === "string" || canonical.currency_symbol === null ? { currency_symbol: canonical.currency_symbol as string | null } : {}),
     },
-    country_shares: {
+    geo_shares: {
       dimension: typeof country.dimension === "string" ? country.dimension : null,
       denominator: country.denominator as number | null,
       ...(numberOrNull(country.grouped_total) ? { grouped_total: country.grouped_total as number | null } : {}),

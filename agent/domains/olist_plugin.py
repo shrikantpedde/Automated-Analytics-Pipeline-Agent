@@ -175,6 +175,7 @@ class OlistPlugin:
 
     domain_id = "olist"
     domain_name = "Olist Brazilian E-commerce"
+    default_currency = "BRL"
 
     # Detection patterns: required table roles -> column name substrings
     detection_patterns = {

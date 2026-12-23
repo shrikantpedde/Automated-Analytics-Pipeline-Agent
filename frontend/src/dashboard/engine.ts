@@ -235,11 +235,11 @@ export function breakdown(m: DashboardModel, f: Filters, dim: number): Breakdown
   // When the dimension itself is filtered, keep only selected members and
   // calculate their shares against the same active slice used by the KPIs.
   const rows = selected.length ? allRows.filter((row) => selected.includes(row.idx)) : allRows;
-  const countryShares = m.metrics_registry?.country_shares;
+  const geoShares = m.metrics_registry?.geo_shares;
   const noOtherFilters = !isDateFiltered(m, f)
     && !Object.entries(f.dims).some(([key, values]) => Number(key) !== dim && values.length > 0);
-  if (!selected.length && noOtherFilters && countryShares?.dimension === def.key) {
-    return countryShares.values
+  if (!selected.length && noOtherFilters && geoShares?.dimension === def.key) {
+    return geoShares.values
       .map((item): BreakdownRow | null => {
         const idx = def.values.indexOf(item.label);
         if (idx < 0) return null;
@@ -384,7 +384,7 @@ export function buildKpis(m: DashboardModel, f: Filters, targets: Record<string,
     const rows = breakdown(m, f, 0).filter((r) => r.label !== OTHER_LABEL);
     const top = rows[0];
     if (top && top.share !== null) {
-      const shareDigits = m.metrics_registry?.country_shares.dimension === cube.dims[0].key ? 2 : 1;
+      const shareDigits = m.metrics_registry?.geo_shares.dimension === cube.dims[0].key ? 2 : 1;
       cards.push(mk({
         key: "top_segment", label: `Top ${cube.dims[0].label}: ${top.label}`, value: top.share, fmt: "pct",
         baselineLabel: "Share of selected total", baselineDisplay: null, variancePct: null,
@@ -414,7 +414,7 @@ export function bottomLine(m: DashboardModel, f: Filters, cur: string | null, cu
   if (last && last.changePct !== null) s += ` Latest complete ${cube.grain.toLowerCase()} (${last.label}) is ${fmtPct(last.changePct, 1, true)} versus the prior ${cube.grain.toLowerCase()}.`;
   if (cube.dims.length && meta.agg !== "mean") {
     const top = breakdown(m, f, 0).find((r) => r.label !== OTHER_LABEL);
-    const shareDigits = m.metrics_registry?.country_shares.dimension === cube.dims[0].key ? 2 : 1;
+    const shareDigits = m.metrics_registry?.geo_shares.dimension === cube.dims[0].key ? 2 : 1;
     if (top && top.share !== null) s += ` ${top.label} contributes ${fmtPct(top.share, shareDigits)} of ${meta.metric}.`;
   }
   return s;
@@ -437,7 +437,7 @@ export function breakdownTitle(m: DashboardModel, dim: number, rows: BreakdownRo
   const top = named[0] ?? rows[0];
   if (m.meta.agg === "mean") return `${top.label} has the highest average ${m.meta.metric} by ${label} (${fmtCompact(top.value, cur, currencySymbol)})`;
   const top3 = named.slice(0, 3).reduce((s, r) => s + (r.share ?? 0), 0);
-  const shareDigits = m.metrics_registry?.country_shares.dimension === m.cube.dims[dim]?.key ? 2 : 1;
+  const shareDigits = m.metrics_registry?.geo_shares.dimension === m.cube.dims[dim]?.key ? 2 : 1;
   return `${top.label} contributes ${fmtPct(top.share, shareDigits)} of ${m.meta.metric} by ${label}; top ${Math.min(3, named.length)} = ${fmtPct(top3, shareDigits)}`;
 }
 

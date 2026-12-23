@@ -115,8 +115,12 @@ def _parquet_files(path: Path) -> list[Path]:
 
 def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) -> dict[str, Any] | None:
     """Infer a single currency only from an explicit domain, field name, or currency-code field."""
-    if domain_id and domain_id.casefold() == "olist":
-        return {"code": "BRL", "locale": _CURRENCY_LOCALES["BRL"], "source": "Olist domain"}
+    from .domains.legacy_olist_adapter import legacy_domain_currency
+
+    domain_currency = legacy_domain_currency(domain_id)
+    if domain_currency:
+        code = domain_currency["code"]
+        return {"code": code, "locale": _CURRENCY_LOCALES.get(code, code), "source": domain_currency["source"]}
 
     files = _parquet_files(parquet_path)
     if not files:

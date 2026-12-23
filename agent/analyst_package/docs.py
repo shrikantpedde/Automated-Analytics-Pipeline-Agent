@@ -274,7 +274,8 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
             add("Trend series total = grand total", series_expected, in_series + undated, f"Series {fmt_num(in_series)} + rows with no date {fmt_num(undated)}.", tol=series_tol)
         for s in a.segments:
             if f.metric_agg == "sum":
-                geo_shares = (ctx.metrics_registry or {}).get("geo_shares") or (ctx.metrics_registry or {}).get("country_shares") or {}
+                from ..domains.legacy_olist_adapter import geo_shares_from_registry
+                geo_shares = geo_shares_from_registry(ctx.metrics_registry)
                 if s["dim"] == geo_shares.get("dimension") and geo_shares.get("grouped_total") is not None:
                     geo_lbl = str(
                         geo_shares.get("geo_label")
@@ -859,7 +860,8 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
             ][::-1]
             vals_rev = t["value"].to_numpy()[::-1]
             shares_rev = t["share"].to_numpy()[::-1]
-            _geo_reg = ctx.metrics_registry.get("geo_shares") or ctx.metrics_registry.get("country_shares") or {}
+            from ..domains.legacy_olist_adapter import geo_shares_from_registry
+            _geo_reg = geo_shares_from_registry(ctx.metrics_registry)
             registry_country = _geo_reg.get("dimension") == seg.get("dim")
             share_digits = 2 if registry_country else 1
             ax.barh(short_labels, vals_rev, color=BLUE, height=0.62)

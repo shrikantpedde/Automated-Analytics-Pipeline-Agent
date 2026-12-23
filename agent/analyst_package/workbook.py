@@ -652,7 +652,8 @@ def _segments(wb: Workbook, ctx: PackageContext, used: set[str]) -> list[str]:
     f = ctx.analysis.fields
     for s in ctx.analysis.segments:
         from .metrics_registry import metrics_registry_for
-        _geo_reg = metrics_registry_for(ctx).get("geo_shares") or metrics_registry_for(ctx).get("country_shares") or {}
+        from ..domains.legacy_olist_adapter import geo_shares_from_registry
+        _geo_reg = geo_shares_from_registry(metrics_registry_for(ctx))
         is_country_registry = _geo_reg.get("dimension") == s.get("dim") and bool(_geo_reg.get("values"))
         if is_country_registry:
             current = s["table"].copy()
@@ -1450,7 +1451,8 @@ def _metrics_registry_sheet(wb: Workbook, ctx: PackageContext) -> None:
         "Running total": None,
         "Note": f"Source column: {canonical.get('source_column') or 'n/a'}; aggregation: {canonical.get('aggregation') or 'n/a'}.",
     })
-    country = registry.get("geo_shares") or registry.get("country_shares") or {}
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
+    country = geo_shares_from_registry(registry)
     share_title = str(country.get("share_label") or "Geographic share")
     for item in country.get("values") or []:
         rows.append({

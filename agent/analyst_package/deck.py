@@ -121,7 +121,8 @@ def _write_speaker_notes(prs, ctx) -> None:
         question = next((q for key, q in _NOTE_QUESTIONS if key in title.casefold()), "What would change this conclusion? Point to the caveat that bounds the figure and to the reconciliation file that proves it.")
         parts = [f"Slide {number} — {title}.", "Say: " + (" • ".join(say) if say else "Introduce the topic and the question the data was asked."),]
         if number == 1:
-            _cs = (getattr(ctx, "metrics_registry", None) or {}).get("country_shares") or {}
+            from ..domains.legacy_olist_adapter import geo_shares_from_registry
+            _cs = geo_shares_from_registry(getattr(ctx, "metrics_registry", None))
             _geo_lbl = str(_cs.get("geo_label") or str(_cs.get("dimension") or "Geographic Segment").replace("_", " ").title())
             _share_prefix = str(
                 _cs.get("share_label")
@@ -446,10 +447,11 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
 
     # 5 segments
     if a.segments:
+        from ..domains.legacy_olist_adapter import geo_shares_from_registry
         sg = a.segments[0]
         t = sg["table"].iloc[:8]
         lead = str(t.index[0])
-        canonical_country = (metrics_registry.get("country_shares") or {}).get("dimension") == sg.get("dim")
+        canonical_country = geo_shares_from_registry(metrics_registry).get("dimension") == sg.get("dim")
         share_digits = 2 if canonical_country else 0
         s = slide(f"{lead} leads {label(sg['dim'])}" + (f" with {fmt_pct(sg['top1_share'], share_digits)} of {title_case_metric(ml).lower()}" if sg.get("top1_share") is not None else ""),
                   f"{title_case_metric(ml)} by {label(sg['dim'])}, top {len(t)} of {sg['n_segments']}")
@@ -483,6 +485,14 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         under = full[(full["record_share"] >= 0.02) & (full["index_vs_avg"] < 0.8)].head(2)
         for n_, r in under.iterrows():
             bullets.append(f"{n_}: value per record {r.index_vs_avg:.2f}x average")
+        if len(a.segments) >= 2 and len(bullets) < 4:
+            s2 = a.segments[1]
+            t2 = s2["table"]
+            if not t2.empty:
+                s2_lead = str(t2.index[0])
+                bullets.append(
+                    f"Secondary ({label(s2['dim'])}): {s2_lead} leads ({fmt_pct(s2.get('top1_share'), 1)} of {ml.lower()})"
+                )
         tb(s, 8.9, 2.1, 4.1, 4.5, bullets or [""], size=14)
 
     cohort_payload = ctx.cohort_rfm if isinstance(ctx.cohort_rfm, dict) else {}
@@ -1045,19 +1055,21 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
 
 
 def check_pptx_geometry(pptx_path: str | Path) -> dict[str, Any]:
-    """Programmatically verify every PPTX slide for bounding-box overlaps and out-of-canvas clipping."""
+    """Programmatically verify every PPTX slide for overlaps, out-of-bounds clips, and internal text overflow."""
+    import math
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
 
     p = Path(pptx_path)
     if not p.is_file():
-        return {"passed": False, "slides_checked": 0, "overlaps": [], "out_of_bounds": ["PPTX file missing"]}
+        return {"passed": False, "slides_checked": 0, "overlaps": [], "out_of_bounds": ["PPTX file missing"], "text_overflows": []}
     prs = Presentation(p)
     sw = prs.slide_width / 914400.0
     sh = prs.slide_height / 914400.0
     tol = 0.02
     overlaps: list[dict[str, Any]] = []
     out_of_bounds: list[dict[str, Any]] = []
+    text_overflows: list[dict[str, Any]] = []
 
     def _box(shape) -> tuple[float, float, float, float]:
         x1 = shape.left / 914400.0
@@ -1065,6 +1077,53 @@ def check_pptx_geometry(pptx_path: str | Path) -> dict[str, Any]:
         x2 = x1 + shape.width / 914400.0
         y2 = y1 + shape.height / 914400.0
         return (x1, y1, x2, y2)
+
+    def _estimate_text_overflow(shape, box: tuple[float, float, float, float]) -> dict[str, Any] | None:
+        if not getattr(shape, "has_text_frame", False):
+            return None
+        tf = shape.text_frame
+        raw_txt = tf.text or ""
+        if not raw_txt.strip():
+            return None
+        box_w = max(0.25, box[2] - box[0])
+        box_h = max(0.15, box[3] - box[1])
+        ml = (tf.margin_left or 0) / 914400.0 if getattr(tf, "margin_left", None) is not None else 0.08
+        mr = (tf.margin_right or 0) / 914400.0 if getattr(tf, "margin_right", None) is not None else 0.08
+        mt = (tf.margin_top or 0) / 914400.0 if getattr(tf, "margin_top", None) is not None else 0.04
+        mb = (tf.margin_bottom or 0) / 914400.0 if getattr(tf, "margin_bottom", None) is not None else 0.04
+        inner_w = max(0.20, box_w - ml - mr)
+        est_h = mt + mb
+        for para in tf.paragraphs:
+            pt = 12.0
+            if getattr(para.font, "size", None) is not None:
+                pt = para.font.size.pt
+            else:
+                for r in para.runs:
+                    if getattr(r.font, "size", None) is not None:
+                        pt = r.font.size.pt
+                        break
+            pt = max(6.0, float(pt))
+            # Slightly conservative proportional glyph width factor for Calibri/Segoe/Nirmala.
+            chars_per_line = max(4, int(math.floor((inner_w * 72.0) / (pt * 0.52))))
+            p_text = para.text or ""
+            if not p_text.strip():
+                est_h += (pt * 1.15) / 72.0
+                continue
+            wrapped_lines = 0
+            for hard_ln in p_text.splitlines():
+                wrapped_lines += max(1, math.ceil(len(hard_ln) / chars_per_line))
+            line_h = (pt * 1.22) / 72.0
+            sa = (para.space_after.pt / 72.0) if getattr(para, "space_after", None) is not None else 0.02
+            est_h += wrapped_lines * line_h + sa
+        # Flag genuine overflow beyond single-line rounding tolerance.
+        if est_h > box_h * 1.15 + 0.18:
+            return {
+                "estimated_height_in": round(est_h, 3),
+                "box_height_in": round(box_h, 3),
+                "overflow_in": round(est_h - box_h, 3),
+                "preview": " ".join(raw_txt.split())[:80],
+            }
+        return None
 
     def _is_bg(box: tuple[float, float, float, float], shape) -> bool:
         x1, y1, x2, y2 = box
@@ -1093,6 +1152,9 @@ def check_pptx_geometry(pptx_path: str | Path) -> dict[str, Any]:
             sname = str(getattr(shp, "name", f"shape_{si}"))
             if x1 < -tol or y1 < -tol or x2 > sw + tol or y2 > sh + tol:
                 out_of_bounds.append({"slide": idx, "shape": sname, "box": [round(v, 3) for v in box], "canvas": [round(sw, 3), round(sh, 3)]})
+            ov = _estimate_text_overflow(shp, box)
+            if ov is not None:
+                text_overflows.append({"slide": idx, "shape": sname, **ov})
             items.append((si, sname, box, _is_empty_container(shp)))
 
         for a_i in range(len(items)):
@@ -1119,8 +1181,9 @@ def check_pptx_geometry(pptx_path: str | Path) -> dict[str, Any]:
                 })
 
     return {
-        "passed": (not overlaps and not out_of_bounds),
+        "passed": (not overlaps and not out_of_bounds and not text_overflows),
         "slides_checked": len(prs.slides),
         "overlaps": overlaps,
         "out_of_bounds": out_of_bounds,
+        "text_overflows": text_overflows,
     }

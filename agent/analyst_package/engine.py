@@ -239,6 +239,10 @@ _ID_RE = re.compile(r"(^|_)(id|key|uuid|guid|zip|zipcode|postal|postcode|code|sk
 _REVENUE_TOKENS = (
     "revenue", "gmv", "netsales", "grosssales", "sales", "turnover", "paymentvalue", "payment",
     "amount", "totalprice", "total", "spend", "income", "value", "price",
+    "precio", "importe", "monto", "ventas", "ingresos",
+    "umsatz", "betrag", "preis", "erlos",
+    "montant", "prix", "ventes", "chiffre",
+    "receita", "faturamento", "valor",
 )
 _MEAN_NAME = re.compile(r"(rate|ratio|pct|percent|percentage|score|rating|age|avg|average|mean|median|margin|discount|temperature|temp|humidity|pressure|bpm|bmi|glucose|balance|stock|inventory|headcount|overtime|usage|days|delay|duration|lag|satisfaction|weight|height|length|unit_?price)")
 _PRIMARY_DATE_GOOD = ("order", "purchase", "transaction", "sale", "invoice", "booking", "created", "event", "posted", "date", "time")
@@ -402,6 +406,15 @@ def detect_fields(
         if df[f.date].notna().sum() < 3:
             f.date = None
 
+    metric_selection = verified_primary_metric(semantic_profile, metric_verification, available_columns=df.columns)
+    profiled_metric = metric_selection.get("metric_name")
+    profile_columns: dict[str, dict[str, Any]] = {}
+    for item in semantic_profile.get("columns", []):
+        if isinstance(item, dict) and item.get("name"):
+            cname = str(item["name"])
+            profile_columns[cname] = item
+            profile_columns.setdefault(cname.casefold(), item)
+
     # ---- identifiers ----------------------------------------------------------------
     for col in df.columns:
         if col in date_cols or is_internal_column(str(col)) or _is_analysis_diagnostic(str(col)):
@@ -411,9 +424,16 @@ def detect_fields(
         nn = int(s.notna().sum())
         if not nn:
             continue
+        _prof_role = str((profile_columns.get(str(col)) or profile_columns.get(str(col).casefold()) or {}).get("role") or "").casefold()
         if _ID_RE.search(nm):
             f.id_cols.append(col)
-        elif _is_numeric(s) and nn >= 15 and not (_semantic_name_tokens(col) & (set(_REVENUE_TOKENS) | set(_COST_TOKENS))):
+        elif (
+            _is_numeric(s)
+            and nn >= 15
+            and col != profiled_metric
+            and _prof_role != "metric"
+            and not (_semantic_name_tokens(col) & (set(_REVENUE_TOKENS) | set(_COST_TOKENS)))
+        ):
             # Dynamic statistical uniqueness & integer sequence check
             is_int = pd.api.types.is_integer_dtype(s) or (s.dropna() % 1 == 0).all()
             uniq_ratio = s.nunique(dropna=True) / nn
@@ -462,9 +482,6 @@ def detect_fields(
         f.entity = unique_pref or f.entity
 
     # ---- measures -------------------------------------------------------------------
-    metric_selection = verified_primary_metric(semantic_profile, metric_verification, available_columns=df.columns)
-    profiled_metric = metric_selection.get("metric_name")
-    profile_columns = {str(item.get("name")): item for item in semantic_profile.get("columns", []) if isinstance(item, dict)}
     profile_metric = next((item for item in semantic_profile.get("metrics", []) if item.get("column") == profiled_metric), {})
     verification = metric_verification.get("verification", metric_verification) if isinstance(metric_verification, dict) else {}
     metric_reportable = metric_selection.get("reportable", True)

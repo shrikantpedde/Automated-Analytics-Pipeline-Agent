@@ -42,7 +42,7 @@ def _normalized(value: str) -> str:
 
 
 def _snake(value: str) -> str:
-    text = str(value).casefold()
+    text = str(value).lower()
     if text.isascii():
         return re.sub(r"[^a-z0-9]+", "_", text).strip("_") or "field"
     chars = [

@@ -980,7 +980,7 @@ def test_ask_live_query_generates_live_sql_before_duckdb_execution(tmp_path: Pat
     )
 
     assert captured["labels"] >= {
-        "Verified Olist order, customer, cancellation, and delivery KPIs",
+        "Verified commerce order, customer, cancellation, and delivery KPIs",
         "Verified delivery driver statistical and feature analyses",
         "Stored full-run findings and recommendations",
         "Canonical full-population observation window and period growth",

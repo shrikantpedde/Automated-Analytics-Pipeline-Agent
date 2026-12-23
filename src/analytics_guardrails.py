@@ -170,7 +170,11 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
                     pass
 
                 # High uniqueness non-numeric string identifier
-                metric_tokens = ("revenue", "amount", "price", "cost", "total", "spend", "sales", "gmv", "val", "count", "qty", "margin")
+                metric_tokens = (
+                    "revenue", "amount", "price", "cost", "total", "spend", "sales", "gmv", "val", "count", "qty", "margin",
+                    "precio", "importe", "monto", "ventas", "ingresos", "umsatz", "betrag", "preis",
+                    "montant", "prix", "ventes", "receita", "faturamento", "valor",
+                )
                 if not any(t in normalized for t in metric_tokens) and uniqueness_ratio >= 0.98:
                     return "identifier"
 

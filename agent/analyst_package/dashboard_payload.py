@@ -273,8 +273,9 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     fields = ctx.analysis.fields
     from .metrics_registry import metrics_registry_for
     metrics_registry = metrics_registry_for(ctx)
+    from ..domains.legacy_olist_adapter import geo_shares_from_registry
     canonical_revenue = metrics_registry.get("canonical_revenue") or {}
-    country_shares = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
+    geo_shares = geo_shares_from_registry(metrics_registry)
     registered_periods = (metrics_registry.get("periods") or {}).get("values") or []
     source_columns = presentation_columns(frame, ctx.safe_columns, fields)
     required_columns = [dimension["key"] for dimension in cube_dimensions]
@@ -496,16 +497,16 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         )
         if total_value is None:
             total_value = _number(sum(value for _, value in groups)) or 0.0
-        if country_shares.get("dimension") == source and country_shares.get("values") and agg != "mean":
-            registered = country_shares["values"][:10]
+        if geo_shares.get("dimension") == source and geo_shares.get("values") and agg != "mean":
+            registered = geo_shares["values"][:10]
             labels = [str(item["label"]) for item in registered]
             values = [_number(item.get("value")) or 0.0 for item in registered]
-            total_value = _number(country_shares.get("denominator")) or total_value
+            total_value = _number(geo_shares.get("denominator")) or total_value
         if len(labels) < 2 or (all(abs(v) < 1e-12 for v in values)):
             continue
         lead_share = (
-            _number(country_shares["values"][0].get("share_pct"))
-            if country_shares.get("dimension") == source and country_shares.get("values")
+            _number(geo_shares["values"][0].get("share_pct"))
+            if geo_shares.get("dimension") == source and geo_shares.get("values")
             else values[0] / total_value * 100 if values and total_value > 0 and agg == "sum" else None
         )
         title = (f"{labels[0]} contributes {lead_share:.2f}% of {metric_label}"
@@ -610,10 +611,10 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
     if records_sampled:
         caveats.append(f"The drill-down table shows {len(records):,} bounded preview rows from {int(ctx.source_row_count or len(frame)):,} cleaned rows; "
                        "canonical metrics and dashboard rollups use the full cleaned table.")
-    for adjustment in country_shares.get("reconciliation_adjustments") or []:
-        geo_lbl = str(country_shares.get("geo_label") or "geographic segment").casefold()
+    for adjustment in geo_shares.get("reconciliation_adjustments") or []:
+        geo_lbl = str(geo_shares.get("geo_label") or "geographic segment").casefold()
         caveats.append(
-            f"{str(country_shares.get('share_label') or 'Segment share')} attribution: {adjustment.get('label')} = "
+            f"{str(geo_shares.get('share_label') or 'Segment share')} attribution: {adjustment.get('label')} = "
             f"{_number(adjustment.get('value')) or 0.0:.2f}; the source does not support assigning this bridge adjustment to a {geo_lbl}."
         )
     caveats = list(dict.fromkeys(" ".join(str(item).split()) for item in caveats if str(item).strip()))

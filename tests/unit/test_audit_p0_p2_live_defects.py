@@ -13,11 +13,11 @@ import pytest
 from agent import api
 from agent.analyst_package.engine import phrase_label, pluralize_dim
 from agent.chat_context import (
-    _plan_olist_delivery_review,
     build_pipeline_audit_evidence,
     context_with_question_evidence,
     format_deterministic_analyst_response,
 )
+from agent.domains.legacy_olist_adapter import plan_commerce_delivery_review as _plan_olist_delivery_review
 from agent.governance import apply_governance_outputs
 from agent.insights import action_chart_titles
 from agent.llm import verify_numeric_claims
