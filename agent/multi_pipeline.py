@@ -4734,14 +4734,18 @@ def make_model_schema_image(path: Path, schema: dict[str, Any]) -> None:
     ])
     cjk_font = None
     if not all_diagram_text.isascii():
-        for family in ("Yu Gothic", "Microsoft YaHei", "Noto Sans CJK JP", "Noto Sans CJK SC", "SimHei"):
-            try:
-                cjk_font = font_manager.FontProperties(
-                    fname=font_manager.findfont(family, fallback_to_default=False)
-                )
-                break
-            except ValueError:
-                continue
+        from .report_styling import has_indic_text, preferred_indic_mpl_font_properties
+        if has_indic_text(all_diagram_text):
+            cjk_font = preferred_indic_mpl_font_properties()
+        if cjk_font is None:
+            for family in ("Yu Gothic", "Microsoft YaHei", "Noto Sans CJK JP", "Noto Sans CJK SC", "SimHei"):
+                try:
+                    cjk_font = font_manager.FontProperties(
+                        fname=font_manager.findfont(family, fallback_to_default=False)
+                    )
+                    break
+                except ValueError:
+                    continue
     background = "#0b1220"
     fig.patch.set_facecolor(background)
     axis.set_facecolor(background)
@@ -7284,7 +7288,7 @@ def run_pipeline(
                 quality_warnings.append(msg)
                 detected_trap_notices.append(msg)
                 audit_records.append(msg)
-            sub_cnt = int(smeta.get("subtotal_rows_excluded") or smeta.get("footer_rows_skipped") or 0)
+            sub_cnt = int(smeta.get("footer_rows_skipped") or smeta.get("subtotal_rows_excluded") or 0)
             if sub_cnt > 0:
                 enterprise_traps["excel_subtotals_excluded"].append({
                     "table": tbl_name,

@@ -33,13 +33,21 @@ def _bluf_structure_sections(ctx: PackageContext) -> dict[str, list[str]]:
     observed: list[str] = []
     vb = ts.get("variance_bridge")
     if isinstance(vb, dict):
-        observed.append(
-            f"Observed Variance Bridge ({vb.get('prior_period')} -> {vb.get('latest_period')}): "
-            f"net change {fmt_num(vb.get('total_delta'))} decomposed deterministically into "
-            f"Volume Effect = {fmt_num(vb.get('volume_effect'))} "
-            f"({vb.get('prior_records'):,} -> {vb.get('latest_records'):,} records) and "
-            f"Price/Rate/Mix Effect = {fmt_num(vb.get('rate_mix_effect'))}."
-        )
+        delta_v = float(vb.get("total_delta") or 0.0)
+        if abs(delta_v) <= 1e-9:
+            observed.append(
+                f"Observed Variance Bridge ({vb.get('prior_period')} -> {vb.get('latest_period')}): "
+                f"flat at {fmt_num(vb.get('latest_value'))} (net change 0; steady volume "
+                f"{int(vb.get('latest_records') or 0):,} rows and unchanged rate/mix)."
+            )
+        else:
+            observed.append(
+                f"Observed Variance Bridge ({vb.get('prior_period')} -> {vb.get('latest_period')}): "
+                f"net change {fmt_num(delta_v)} decomposed deterministically into "
+                f"Volume Effect = {fmt_num(vb.get('volume_effect'))} "
+                f"({vb.get('prior_records'):,} -> {vb.get('latest_records'):,} records) and "
+                f"Price/Rate/Mix Effect = {fmt_num(vb.get('rate_mix_effect'))}."
+            )
     if reg_periods.get("fiscal_calendar") and int(reg_periods.get("fiscal_year_start_month") or 1) != 1:
         fy_bits = [f"{item.get('fiscal_year')}: {fmt_num(item.get('value'))} ({int(item.get('records') or 0):,} rows)" for item in (reg_periods.get("fiscal_summary") or [])[:4]]
         observed.append(
@@ -72,8 +80,7 @@ def _bluf_structure_sections(ctx: PackageContext) -> dict[str, list[str]]:
             hypotheses.append(f"Hypothesis / Operational Lever: {_clean_prose(obs_txt)} (validate confounding factors with segment owners).")
     if not hypotheses:
         hypotheses.append(
-            "Hypothesis / Possible Driver (associative only; uncontrolled confounders): "
-            "observed period and segment variance requires controlled comparison across price, volume, and mix before attributing causal drivers."
+            "Hypothesis / Driver Status: No cross-sectional driver or correlation tests qualified in current run (single-segment or uniform baseline)."
         )
 
     data_gaps: list[str] = []
@@ -495,6 +502,12 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         return out_kpis
 
     krows = [["Measure", "Value", "Definition"]] + [[k["name"], k["display"], k["definition"]] for k in _unique_kpis(a.kpis)]
+    if not (metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted")):
+        for _sec_col in (getattr(a.fields, "secondary", None) or [])[:3]:
+            if _sec_col in ctx.frame.columns:
+                _s_vals = pd.to_numeric(ctx.frame[_sec_col], errors="coerce").dropna()
+                if not _s_vals.empty:
+                    krows.append([f"Average {label(_sec_col)}", fmt_num(float(_s_vals.mean())), f"Mean of {_sec_col} across analysed rows."])
     if o.get("after") is not None:
         krows.append(["Data Quality Score", f"{o['after']:.1f}/100 ({o['rag']})", f"Was {o['before']:.1f} prior to cleaning."])
     story.append(table(krows, [W * 0.28, W * 0.18, W * 0.54]))
@@ -1021,6 +1034,17 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
             if len(_seen_kpis) > 10:
                 break
             docx_lines.append(f"TABLE | {item.get('name', '')} | {item.get('display', '')} | {item.get('definition', '')}")
+        _docx_reg = ctx.metrics_registry or {}
+        if not (_docx_reg.get("mixed_currency") and not _docx_reg.get("fx_converted")):
+            for _sec_col in (getattr(ctx.analysis.fields, "secondary", None) or [])[:3]:
+                if _sec_col in ctx.frame.columns:
+                    _s_vals = pd.to_numeric(ctx.frame[_sec_col], errors="coerce").dropna()
+                    if not _s_vals.empty:
+                        _sec_title = f"Average {label(_sec_col)}"
+                        _sec_disp = fmt_num(float(_s_vals.mean()))
+                        if (_sec_title, _sec_disp) not in _seen_kpis:
+                            _seen_kpis.add((_sec_title, _sec_disp))
+                            docx_lines.append(f"TABLE | {_sec_title} | {_sec_disp} | Mean of {_sec_col} across analysed rows.")
     retention_data = (ctx.cohort_rfm or {}).get("retention") if isinstance(ctx.cohort_rfm, dict) else None
     if isinstance(retention_data, dict) and retention_data.get("cohorts"):
         docx_lines.extend(["", "## Cohort Retention", "TABLE_HEADER | Cohort | Size | Month 1 active | Month 1 retention"])

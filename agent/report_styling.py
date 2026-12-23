@@ -147,11 +147,99 @@ def sanitize_text(text: str, target: str = "both") -> str:
 
 
 _UNICODE_PDF_FONT_CACHE: dict[str, tuple[str, str]] = {}
+_INDIC_CHAR_RANGE_RE = re.compile(r"[\u0900-\u0dff]")
+
+
+def has_indic_text(text: Any) -> bool:
+    return bool(_INDIC_CHAR_RANGE_RE.search(str(text or "")))
+
+
+def _find_indic_font_files() -> list[tuple[Path, Path | None, int, int]]:
+    """Return candidate ``(regular_path, bold_path, reg_subidx, bold_subidx)`` for Indic scripts."""
+    out: list[tuple[Path, Path | None, int, int]] = []
+    nirmala_ttc = Path(r"C:\Windows\Fonts\Nirmala.ttc")
+    if nirmala_ttc.is_file():
+        out.append((nirmala_ttc, nirmala_ttc, 0, 1))
+    linux_candidates = (
+        (Path("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"), Path("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf")),
+        (Path("/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.otf"), Path("/usr/share/fonts/opentype/noto/NotoSansDevanagari-Bold.otf")),
+        (Path("/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf"), None),
+        (Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf"), Path("/usr/share/fonts/truetype/freefont/FreeSansBold.ttf")),
+        (Path("/System/Library/Fonts/Kohinoor.ttc"), Path("/System/Library/Fonts/Kohinoor.ttc")),
+    )
+    for reg_p, bold_p in linux_candidates:
+        if reg_p.is_file():
+            out.append((reg_p, bold_p if (bold_p and bold_p.is_file()) else None, 0, 0))
+    if not out:
+        for base in (Path("/usr/share/fonts"), Path("/usr/local/share/fonts")):
+            if not base.is_dir():
+                continue
+            for pattern in ("*Devanagari*.ttf", "*NotoSansDevanagari*.ttf", "*Lohit-Deva*.ttf", "*FreeSans*.ttf"):
+                for match in sorted(base.rglob(pattern)):
+                    if match.is_file():
+                        out.append((match, None, 0, 0))
+                        break
+                if out:
+                    break
+            if out:
+                break
+    return out
+
+
+def preferred_indic_mpl_font_properties():
+    """Return a matplotlib FontProperties with Devanagari/Indic glyphs if available."""
+    try:
+        from matplotlib import font_manager
+
+        for reg_p, _, _, _ in _find_indic_font_files():
+            if reg_p.suffix.lower() == ".ttf":
+                return font_manager.FontProperties(fname=str(reg_p))
+        for family in ("Nirmala UI", "Lohit Devanagari", "Noto Sans Devanagari", "FreeSans"):
+            try:
+                found = font_manager.findfont(font_manager.FontProperties(family=family), fallback_to_default=False)
+                if found:
+                    return font_manager.FontProperties(fname=found)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def preferred_mpl_sans_fonts(has_indic: bool = False) -> list[str]:
+    """Return matplotlib font.sans-serif order, prioritizing an installed Indic font when needed."""
+    base = ["DejaVu Sans", "Nirmala UI", "Arial"]
+    if not has_indic:
+        return base
+    installed_indic: list[str] = []
+    try:
+        from matplotlib import font_manager
+
+        for reg_p, _, _, _ in _find_indic_font_files():
+            if reg_p.suffix.lower() == ".ttf":
+                try:
+                    font_manager.fontManager.addfont(str(reg_p))
+                    prop_name = font_manager.FontProperties(fname=str(reg_p)).get_name()
+                    if prop_name and prop_name not in installed_indic:
+                        installed_indic.append(prop_name)
+                except Exception:
+                    pass
+        for family in ("Nirmala UI", "Lohit Devanagari", "Noto Sans Devanagari", "FreeSans"):
+            if family in installed_indic:
+                continue
+            try:
+                if font_manager.findfont(font_manager.FontProperties(family=family), fallback_to_default=False):
+                    installed_indic.append(family)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return [*installed_indic, *[f for f in base if f not in installed_indic]]
 
 
 def register_pdf_unicode_fonts(sample_text: str = "") -> tuple[str, str]:
     """Register Unicode TrueType fonts for ReportLab PDF generation (Indic/Latin-Extended safe)."""
-    needs_indic = any("\u0900" <= ch <= "\u0dff" for ch in str(sample_text or ""))
+    needs_indic = has_indic_text(sample_text)
     cache_key = "indic" if needs_indic else "latin_ext"
     if cache_key in _UNICODE_PDF_FONT_CACHE:
         return _UNICODE_PDF_FONT_CACHE[cache_key]
@@ -164,21 +252,25 @@ def register_pdf_unicode_fonts(sample_text: str = "") -> tuple[str, str]:
         return ("Helvetica", "Helvetica-Bold")
 
     if needs_indic:
-        nirmala_ttc = Path(r"C:\Windows\Fonts\Nirmala.ttc")
-        if nirmala_ttc.is_file():
+        for idx, (reg_p, bold_p, reg_sub, bold_sub) in enumerate(_find_indic_font_files()):
+            reg_name = f"DPIndic_{idx}"
+            bold_name = f"DPIndicBold_{idx}"
             try:
-                if "DPNirmala" not in pdfmetrics.getRegisteredFontNames():
-                    pdfmetrics.registerFont(TTFont("DPNirmala", str(nirmala_ttc), subfontIndex=0))
-                if "DPNirmalaBold" not in pdfmetrics.getRegisteredFontNames():
+                if reg_name not in pdfmetrics.getRegisteredFontNames():
+                    kw = {"subfontIndex": reg_sub} if reg_p.suffix.lower() == ".ttc" else {}
+                    pdfmetrics.registerFont(TTFont(reg_name, str(reg_p), **kw))
+                if bold_name not in pdfmetrics.getRegisteredFontNames():
+                    target_bold = bold_p or reg_p
                     try:
-                        pdfmetrics.registerFont(TTFont("DPNirmalaBold", str(nirmala_ttc), subfontIndex=1))
+                        bkw = {"subfontIndex": bold_sub} if target_bold.suffix.lower() == ".ttc" else {}
+                        pdfmetrics.registerFont(TTFont(bold_name, str(target_bold), **bkw))
                     except Exception:
-                        pdfmetrics.registerFont(TTFont("DPNirmalaBold", str(nirmala_ttc), subfontIndex=0))
-                pair = ("DPNirmala", "DPNirmalaBold")
+                        pdfmetrics.registerFont(TTFont(bold_name, str(reg_p), **({"subfontIndex": reg_sub} if reg_p.suffix.lower() == ".ttc" else {})))
+                pair = (reg_name, bold_name)
                 _UNICODE_PDF_FONT_CACHE[cache_key] = pair
                 return pair
             except Exception:
-                pass
+                continue
 
     try:
         import matplotlib

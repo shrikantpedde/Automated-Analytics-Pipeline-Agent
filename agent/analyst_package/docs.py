@@ -759,22 +759,30 @@ def lineage_md(ctx: PackageContext, applied: list[dict[str, Any]], files_in: lis
 # ------------------------------------------------------------------------------------------------
 # Charts (PNG, for decks/emails)
 # ------------------------------------------------------------------------------------------------
-def _mpl():
+def _mpl(has_indic: bool = False):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["DejaVu Sans", "Nirmala UI", "Arial"], "axes.unicode_minus": False, "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#c3c2b7",
+    from ..report_styling import preferred_mpl_sans_fonts
+    plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": preferred_mpl_sans_fonts(has_indic), "axes.unicode_minus": False, "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#c3c2b7",
                          "axes.labelcolor": "#52514e", "xtick.color": "#52514e", "ytick.color": "#52514e", "axes.grid": True, "grid.color": GRID,
                          "grid.linewidth": 0.8, "figure.facecolor": "white", "axes.facecolor": "white"})
     return plt
 
 
 def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
-    plt = _mpl()
+    from ..report_styling import has_indic_text
+    a, f = ctx.analysis, ctx.analysis.fields
+    indic_probe = " ".join([
+        str(f.metric or ""),
+        *(str(s.get("dim") or "") for s in (getattr(a, "segments", None) or [])[:3]),
+        *(str(idx) for s in (getattr(a, "segments", None) or [])[:2] for idx in list(s["table"].index[:10])),
+    ])
+    use_indic = has_indic_text(indic_probe)
+    plt = _mpl(has_indic=use_indic)
     from matplotlib.ticker import FuncFormatter, PercentFormatter
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
-    a, f = ctx.analysis, ctx.analysis.fields
     ml = label(f.metric) if f.metric else "Records"
     fm = FuncFormatter(lambda v, _: fmt_num(v))
     files: list[Path] = []
@@ -940,7 +948,7 @@ def make_charts(ctx: PackageContext, out_dir: Path) -> list[Path]:
         ax.set_yticklabels(sc["table"], fontsize=8.5)
         ax.set_xlim(0, 106)
         ax.axvline(95, color="#0ca30c", lw=1, ls="--")
-        ax.text(95.5, len(sc) - 0.45, "green ≥ 95", fontsize=7.5, color="#006300")
+        ax.text(95.5, len(sc) - 0.45, "green ≥ 95", fontsize=7.5, color="#006300", fontfamily="DejaVu Sans")
         ax.invert_yaxis()
         ax.grid(axis="y", visible=False)
         ax.set_title("Data-quality score by table", loc="left", fontweight="bold", color=INK, pad=18)

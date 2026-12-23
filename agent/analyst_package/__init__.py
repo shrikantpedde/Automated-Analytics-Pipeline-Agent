@@ -1342,18 +1342,47 @@ def build_analyst_package(
         if not audit_context.get("business_definitions") and isinstance(hints, dict) and isinstance(hints.get("business_definitions"), dict):
             audit_context["business_definitions"] = hints["business_definitions"]
         _biz_defs_inner = ((audit_context.get("business_definitions") or {}).get("definitions") or {}) if isinstance(audit_context.get("business_definitions"), dict) else {}
-        _col_label_map = {
-            **{
-                k: str(v.get("label"))
-                for k, v in (_biz_defs_inner.get("column_mappings") or {}).items()
-                if isinstance(v, dict) and v.get("label")
-            },
-            **{
-                str(k): str(v)
-                for k, v in ((hints or {}).get("column_labels") or {}).items()
-                if k and v
-            },
-        }
+        _col_label_map: dict[str, str] = {}
+        # Preserve raw non-ASCII display headers (e.g. Straße, Umsatz_€, श्रेणी) for human deliverables
+        # when no explicit Data Dictionary alias overrides them.
+        _raw_header_candidates: list[str] = [
+            str(item.get("name"))
+            for item in (semantic_profile.get("columns") or [])
+            if isinstance(item, dict) and item.get("name")
+        ]
+        for _qtbl in (quality or {}).values():
+            if isinstance(_qtbl, dict):
+                for _qcol in (_qtbl.get("columns") or []):
+                    if isinstance(_qcol, dict) and _qcol.get("name"):
+                        _raw_header_candidates.append(str(_qcol["name"]))
+        import unicodedata as _ud
+        for _raw_h in _raw_header_candidates:
+            if _raw_h.isascii():
+                continue
+            _disp_h = " ".join(_raw_h.replace("_", " ").split())
+            if not _disp_h:
+                continue
+            _slug_low = re.sub(r"_+", "_", "".join(
+                ch if (ch.isalnum() or ch == "_" or _ud.category(ch).startswith(("L", "M", "N"))) else "_"
+                for ch in _raw_h.lower()
+            )).strip("_")
+            _slug_cf = re.sub(r"_+", "_", "".join(
+                ch if (ch.isalnum() or ch == "_" or _ud.category(ch).startswith(("L", "M", "N"))) else "_"
+                for ch in _raw_h.casefold()
+            )).strip("_")
+            for _alias_k in (_raw_h, _raw_h.casefold(), _raw_h.lower(), _slug_low, _slug_cf):
+                if _alias_k:
+                    _col_label_map.setdefault(_alias_k, _disp_h)
+        _col_label_map.update({
+            k: str(v.get("label"))
+            for k, v in (_biz_defs_inner.get("column_mappings") or {}).items()
+            if isinstance(v, dict) and v.get("label")
+        })
+        _col_label_map.update({
+            str(k): str(v)
+            for k, v in ((hints or {}).get("column_labels") or {}).items()
+            if k and v
+        })
         from .engine import column_label_scope
         _pkg_label_stack.enter_context(column_label_scope(_col_label_map))
         try:  # currency detected by the pipeline (relational_analysis.json); absent -> currency-neutral units

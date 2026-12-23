@@ -3213,9 +3213,17 @@ def build_recommendations(a: Analysis) -> list[dict[str, Any]]:
             else:
                 rationale = f"{ml} is rising ({ev})."
 
-            add(f"Reinforce what is driving growth in {mlp}",
-                "Identify which segments and periods contribute most of the growth and direct incremental budget and inventory to them.",
-                rationale, "Medium", "Low", "Commercial analytics", f"{ml} growth by segment", "Trend")
+            _has_seg_split = any(int(s.get("n_segments") or 0) >= 2 for s in (a.segments or []))
+            _vb_delta = (ts.get("variance_bridge") or {}).get("total_delta") if isinstance(ts.get("variance_bridge"), dict) else None
+            _latest_flat = (mom is not None and abs(float(mom)) <= 0.005) or (_vb_delta is not None and abs(float(_vb_delta)) <= 1e-9)
+            if _latest_flat or not _has_seg_split:
+                add(f"Monitor post-step-change plateau in {mlp}",
+                    "Latest period held flat versus prior complete period or lacks multi-segment breakdown; verify whether run-rate plateau reflects steady state or capacity cap over upcoming periods.",
+                    rationale, "Medium", "Low", "Commercial analytics", f"{ml} run-rate stability", "Trend")
+            else:
+                add(f"Reinforce what is driving growth in {mlp}",
+                    "Identify which segments and periods contribute most of the growth and direct incremental budget and inventory to them.",
+                    rationale, "Medium", "Low", "Commercial analytics", f"{ml} growth by segment", "Trend")
         if ts.get("anomalies"):
             per = ", ".join(x["period"] for x in ts["anomalies"][:3])
             add("Validate anomalous periods", f"Confirm with the business what happened in {per}; if the cause is a data issue, correct it at source.",

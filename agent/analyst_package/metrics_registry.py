@@ -1247,7 +1247,19 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
                 if sp.get("domain_context"):
                     registry["semantic_domain"] = str(sp["domain_context"])
                 if sp.get("executed_custom_kpis"):
-                    registry["custom_kpis"] = list(sp["executed_custom_kpis"])
+                    from .engine import label as _col_label
+                    cleaned_ckpis = []
+                    for _ck in sp["executed_custom_kpis"]:
+                        if isinstance(_ck, dict):
+                            _ck_copy = dict(_ck)
+                            _k = str(_ck_copy.get("key") or "")
+                            if _k.startswith("avg_"):
+                                _raw_col = _k[4:].strip("_")
+                                _disp_col = _col_label(_raw_col)
+                                if _disp_col:
+                                    _ck_copy["name"] = f"Average {_disp_col}"
+                            cleaned_ckpis.append(_ck_copy)
+                    registry["custom_kpis"] = cleaned_ckpis
     except (OSError, ValueError, TypeError):
         pass
     col_norms = {_normalized_name(c) for c in getattr(ctx.frame, "columns", [])}

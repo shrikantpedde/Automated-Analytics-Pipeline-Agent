@@ -290,12 +290,17 @@ def test_phase_c_unicode_and_cp1252_all_5_formats_readback(tmp_path: Path) -> No
 
     for fmt, txt in _extract_5(r_hi).items():
         assert all(bad not in txt for bad in ("Ã", "à¤", "\ufffd")), f"Mojibake in HI {fmt}"
-        assert "कुल" in txt and ("श्रेणी" in txt or "देश" in txt), f"Missing Hindi headers in {fmt}"
+        for tok in ("श्रेणी", "देश", "कुल"):
+            assert tok in txt, f"Missing Hindi token {tok!r} in {fmt}"
         assert any(c in txt for c in hi_cats) and any(r in txt for r in hi_regions), f"Missing Hindi segment values in {fmt}"
 
     for fmt, txt in _extract_5(r_cp).items():
         assert all(bad not in txt for bad in ("Ã", "à¤", "\ufffd")), f"Mojibake in CP1252 {fmt}"
-        assert "Precio" in txt and "País" in txt, f"Missing CP1252 headers in {fmt}"
+        for tok in ("Straße", "País", "Precio", "Umsatz"):
+            assert tok in txt, f"Missing CP1252 token {tok!r} in {fmt}"
+        if fmt in {"xlsx", "docx", "html"}:
+            # PPTX & PDF intentionally strip bare currency symbols via source_currency_text()
+            assert "€" in txt, f"Missing CP1252 token '€' in {fmt}"
         assert any(c in txt for c in countries), f"Missing CP1252 country values in {fmt}"
         assert any(s in txt for s in streets), f"Missing CP1252 ß street values in {fmt}"
 

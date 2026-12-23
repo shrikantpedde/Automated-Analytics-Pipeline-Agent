@@ -306,6 +306,21 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             "display": money_text(float(canonical_revenue["value"]), ctx.currency, decimals=2),
             "definition": "Canonical full-dataset reconciliation control total.", "unit": "amount",
         })
+        if len(tiles) < 8 and not is_mixed_unconverted:
+            for _sec_col in (getattr(f, "secondary", None) or [])[:3]:
+                if len(tiles) >= 8:
+                    break
+                if _sec_col in ctx.frame.columns:
+                    _s_vals = pd.to_numeric(ctx.frame[_sec_col], errors="coerce").dropna()
+                    if not _s_vals.empty:
+                        tiles.append({
+                            "key": f"secondary_{_sec_col}",
+                            "name": f"Average {label(_sec_col)}",
+                            "value": float(_s_vals.mean()),
+                            "display": fmt_num(float(_s_vals.mean())),
+                            "definition": f"Mean of {_sec_col}.",
+                            "unit": "number",
+                        })
         tiles = tiles[:8]
     elif is_mixed_unconverted:
         tiles = [k for k in a.kpis if str(k.get("key") or "").startswith("partition_total_") or k.get("key") in ("records", "customers", "repeat_rate")][:8]
