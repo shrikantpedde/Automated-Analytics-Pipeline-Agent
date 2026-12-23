@@ -439,6 +439,11 @@ def _build_audit_context(
         eligibility["domain_cancelled_rows"] = int(domain_eligibility.get("cancelled_or_unavailable_orders", 0) or 0)
         eligibility["domain_quarantined_rows"] = int(domain_eligibility.get("business_rule_quarantined_source_rows", 0) or 0)
         eligibility["domain_quarantined_by_reason"] = domain_eligibility.get("quarantined_by_reason") or {}
+    order_grain_suppressions = [
+        {"table": str(name), **item["order_grain_suppression"]}
+        for name, item in quality.items()
+        if isinstance(item, dict) and isinstance(item.get("order_grain_suppression"), dict)
+    ]
     audit = {
         "semantic_profile": semantic,
         "metric_definition": definition,
@@ -450,6 +455,7 @@ def _build_audit_context(
         "soft_caveats": soft_caveats,
         "eligibility": eligibility,
         "dataset_reconciliation": dataset_reconciliation,
+        "order_grain_suppressions": order_grain_suppressions,
         "blocked_joins": metric_doc.get("blocked_joins") or [],
         "business_definitions": biz_defs_doc if isinstance(biz_defs_doc, dict) and biz_defs_doc else None,
         "enterprise_traps": (qreport_doc.get("enterprise_traps") if isinstance(qreport_doc, dict) else None),

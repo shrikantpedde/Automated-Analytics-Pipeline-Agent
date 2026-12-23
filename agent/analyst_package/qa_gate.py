@@ -1958,7 +1958,7 @@ def _source_na_columns(run_dir: Path, fact_table: pd.DataFrame | None, context: 
 _KPI_NA_LABEL_RE = re.compile(
     r"\b(?:revenue|sales|gmv|mrr|arr|profit|margin|total|metric|kpi|aov|orders?|customers?|"
     r"growth|yoy|mom|qoq|headline|canonical|median|mean|average|p90|baseline|retention|"
-    r"breakdown|summary|value|amount|price|cost|spend|balance|score)\b",
+    r"breakdown|summary|value|amount|price|cost|spend|balance|score|share|rate|count|records?|volume)\b",
     re.IGNORECASE,
 )
 _TEXT_FIELD_LABEL_RE = re.compile(
@@ -1967,8 +1967,24 @@ _TEXT_FIELD_LABEL_RE = re.compile(
 )
 
 
+_KPI_CONTEXT_SEP_RE = re.compile(r"[.;!?|\n\r]|—|·")
+_NON_KPI_PREPOSITION_RE = re.compile(
+    r"\b(?:of|for|by|with|from|to|in|on|as|and|or|the|a|an|is|are|was|were|not|no|vs|equals)\s*$",
+    re.IGNORECASE,
+)
+_PROSE_AFTER_NA_RE = re.compile(
+    r"^\s+(?:contributes?|accounts?|represents?|drives?|generates?|leads?|makes?|ranks?|holds?|"
+    r"shows?|remains?|appears?|has|have|had|is|was|are|were|with|within|of|in|for|by|from|to|on|and|or|at)\b"
+)
+
+
 def _is_metric_or_kpi_na_slot(text: str, match: re.Match[str]) -> bool:
     """Return True when 'N/A' fills an unformatted metric/KPI value slot rather than source text."""
+    prev_ch = text[match.start() - 1] if match.start() > 0 else ""
+    next_ch = text[match.end()] if match.end() < len(text) else ""
+    if prev_ch in {'"', "'", "`", "“", "‘"} and next_ch in {'"', "'", "`", "”", "’"}:
+        return False
+
     line_start = text.rfind("\n", 0, match.start()) + 1
     line_end = text.find("\n", match.end())
     if line_end == -1:
@@ -1987,12 +2003,37 @@ def _is_metric_or_kpi_na_slot(text: str, match: re.Match[str]) -> bool:
             first_cell = cells[0]
             if _KPI_NA_LABEL_RE.search(first_cell) or not _TEXT_FIELD_LABEL_RE.search(first_cell):
                 return True
-    if re.search(r"(?:[:=]|is)\s*(?:\*\*|__)?\s*$", before) and re.match(r"^\s*(?:\*\*|__)?\s*$", after):
+    if re.search(r"(?:[:=]|is)\s*(?:\*\*|__)?\s*$", before) and (
+        re.match(r"^\s*(?:\*\*|__)?(?:$|[.;,|·—)\](])", after)
+    ):
         lhs = re.sub(r"[*_`#>-]", " ", before)
-        if _TEXT_FIELD_LABEL_RE.search(lhs) and not _KPI_NA_LABEL_RE.search(lhs):
+        tail_lhs = _KPI_CONTEXT_SEP_RE.split(lhs)[-1].strip()
+        if _TEXT_FIELD_LABEL_RE.search(tail_lhs) and not _KPI_NA_LABEL_RE.search(tail_lhs):
             return False
-        if _KPI_NA_LABEL_RE.search(lhs):
+        if _KPI_NA_LABEL_RE.search(tail_lhs):
             return True
+    # PPTX standalone KPI tile textbox: "Total Revenue\nN/A"
+    if re.fullmatch(r"\s*(?:\*\*|__)?N/A(?:\*\*|__)?\s*", line):
+        prev_lines = [ln.strip() for ln in text[:line_start].splitlines() if ln.strip()]
+        if prev_lines:
+            prev_line = prev_lines[-1]
+            if _TEXT_FIELD_LABEL_RE.search(prev_line) and not _KPI_NA_LABEL_RE.search(prev_line):
+                return False
+            if _KPI_NA_LABEL_RE.search(prev_line) and not _TEXT_FIELD_LABEL_RE.search(prev_line):
+                return True
+    # Collapsed HTML KPI tile text: "... Total Revenue N/A ..."
+    if not _PROSE_AFTER_NA_RE.match(after):
+        tail_chunk = _KPI_CONTEXT_SEP_RE.split(re.sub(r"[*_`#>-]", " ", before[-80:]))[-1].strip()
+        if tail_chunk and not _NON_KPI_PREPOSITION_RE.search(tail_chunk):
+            m_label = re.search(r"([A-Za-z][A-Za-z0-9_ ]{1,48})$", tail_chunk)
+            if m_label:
+                label_run = " ".join(m_label.group(1).split()[-4:])
+                if (
+                    not _NON_KPI_PREPOSITION_RE.search(label_run)
+                    and not _TEXT_FIELD_LABEL_RE.search(label_run)
+                    and _KPI_NA_LABEL_RE.search(label_run)
+                ):
+                    return True
     return False
 
 

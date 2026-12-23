@@ -632,6 +632,15 @@ def sanitize_spreadsheet_cell(value: Any) -> Any:
     return text
 
 
+def sanitize_csv_header(name: Any) -> str:
+    """Neutralize spreadsheet formula triggers on exported CSV headers without altering normal/Unicode names."""
+    text = str(name)
+    stripped = text.lstrip()
+    if stripped and (text[0] in ("\t", "\r", "\n") or stripped[0] in ("=", "+", "-", "@")):
+        return "'" + text
+    return text
+
+
 def sanitize_csv_frame(df: Any) -> Any:
     """Return a copy of DataFrame with formula-injection neutralization on text columns only."""
     import pandas as pd

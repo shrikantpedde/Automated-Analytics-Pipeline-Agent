@@ -145,7 +145,12 @@ def _outlier_query(con: Any, source_name: str, name: str, col: str, table: str) 
     skew, low, median, n = con.execute(
         f"WITH v AS ({base}) SELECT skewness(value), MIN(value), median(value), COUNT(*) FROM v").fetchone()
     skew = float(skew) if skew is not None and skew == skew else 0.0
-    head = f"{_sql_literal(source_name)} AS source_table, source_row, {_sql_literal(name)} AS column_name, value"
+    from agent.sql_utils import sql_csv_formula_escape
+
+    head = (
+        f"{sql_csv_formula_escape(_sql_literal(source_name))} AS source_table, "
+        f"source_row, {sql_csv_formula_escape(_sql_literal(name))} AS column_name, value"
+    )
     if n and skew > SKEW_LIMIT and low is not None and float(low) >= 0.0:
         stats_row = con.execute(
             f"WITH vals AS ({base}), "
@@ -230,11 +235,13 @@ def detect_iqr_outliers(
                 else:
                     lower, upper, method = 1.0, 5.0, "bounded ordinal [1, 5]"
                 col, table = _sql_identifier(name), _sql_identifier(physical_table)
+                from agent.sql_utils import sql_csv_formula_escape
+
                 query = (
                     "SELECT "
-                    f"{_sql_literal(source_name)} AS source_table, "
+                    f"{sql_csv_formula_escape(_sql_literal(source_name))} AS source_table, "
                     f"CAST(t.{_sql_identifier('__agent_source_row__')} AS BIGINT) AS source_row, "
-                    f"{_sql_literal(name)} AS column_name, TRY_CAST(t.{col} AS DOUBLE) AS value, "
+                    f"{sql_csv_formula_escape(_sql_literal(name))} AS column_name, TRY_CAST(t.{col} AS DOUBLE) AS value, "
                     f"NULL::DOUBLE AS q1, NULL::DOUBLE AS q3, NULL::DOUBLE AS iqr, "
                     f"{lower}::DOUBLE AS lower_bound, {upper}::DOUBLE AS upper_bound "
                     f"FROM {table} t WHERE t.{col} IS NOT NULL AND "
@@ -302,6 +309,8 @@ def write_timestamp_flags(
     future_output: Path,
 ) -> dict[str, Any]:
     """Write row-level invalid and future date flags without dropping rows."""
+    from agent.sql_utils import sql_csv_formula_escape
+
     qi = _sql_identifier
     ql = _sql_literal
     invalid_queries: list[str] = []
@@ -324,8 +333,8 @@ def write_timestamp_flags(
             # Same parser the cleaning step used (multi-format), so the flagged rows match the count.
             expr = item.get("parse_sql") or f"TRY_CAST(NULLIF(TRIM(CAST({col} AS VARCHAR)), '') AS TIMESTAMP)"
             query = (
-                f"SELECT {ql(name)} AS source_table, CAST({qi('__agent_source_row__')} AS BIGINT) AS source_row, "
-                f"{ql(item['column'])} AS column_name, CAST({col} AS VARCHAR) AS raw_value "
+                f"SELECT {sql_csv_formula_escape(ql(name))} AS source_table, CAST({qi('__agent_source_row__')} AS BIGINT) AS source_row, "
+                f"{sql_csv_formula_escape(ql(item['column']))} AS column_name, {sql_csv_formula_escape(f'CAST({col} AS VARCHAR)')} AS raw_value "
                 f"FROM {raw} WHERE NULLIF(TRIM(CAST({col} AS VARCHAR)), '') IS NOT NULL AND {expr} IS NULL"
             )
             invalid_queries.append(query)
@@ -341,8 +350,8 @@ def write_timestamp_flags(
             col = qi(col_name)
             table = raw
             query = (
-                f"SELECT {ql(name)} AS source_table, CAST({qi('__agent_source_row__')} AS BIGINT) AS source_row, "
-                f"{ql(col_name)} AS column_name, CAST({col} AS VARCHAR) AS future_value "
+                f"SELECT {sql_csv_formula_escape(ql(name))} AS source_table, CAST({qi('__agent_source_row__')} AS BIGINT) AS source_row, "
+                f"{sql_csv_formula_escape(ql(col_name))} AS column_name, {sql_csv_formula_escape(f'CAST({col} AS VARCHAR)')} AS future_value "
                 f"FROM {table} WHERE {parsers.get(col_name, f'TRY_CAST({col} AS TIMESTAMP)')} > CURRENT_TIMESTAMP"
             )
             count = int(con.execute(f"SELECT COUNT(*) FROM ({query}) future_rows").fetchone()[0])

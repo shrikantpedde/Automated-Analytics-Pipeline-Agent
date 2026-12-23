@@ -16,9 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import pandas as pd
-from src.analytics_guardrails import is_internal_column
-
-_CSV_FORMULA_TRIGGER_RE = re.compile(r"^[\t\r\n]|^\s*[=+\-@]")
+from src.analytics_guardrails import is_internal_column, sanitize_csv_header, sanitize_spreadsheet_cell
 
 
 def _sanitize_csv_strings_frame(frame: pd.DataFrame) -> pd.DataFrame:
@@ -32,9 +30,7 @@ def _sanitize_csv_strings_frame(frame: pd.DataFrame) -> pd.DataFrame:
             or pd.api.types.is_datetime64_any_dtype(series)
         ):
             continue
-        out[col] = series.map(
-            lambda v: ("'" + v) if isinstance(v, str) and _CSV_FORMULA_TRIGGER_RE.match(v) else v
-        )
+        out[col] = series.map(sanitize_spreadsheet_cell)
     return out
 
 log = logging.getLogger(__name__)
@@ -471,17 +467,18 @@ def _duckdb_hash_csv_in_place(
         select_parts: list[str] = []
         for col in columns:
             q = _duckdb_quote_ident(col)
+            q_safe = _duckdb_quote_ident(sanitize_csv_header(col))
             if col in pii_set:
                 select_parts.append(
                     f"CASE WHEN {q} IS NULL OR {q} = '' THEN '' "
-                    f"ELSE 'sha256:' || substr(sha256(? || {q}), 1, 16) END AS {q}"
+                    f"ELSE 'sha256:' || substr(sha256(? || {q}), 1, 16) END AS {q_safe}"
                 )
                 params.append(salt)
             else:
                 select_parts.append(
                     f"CASE WHEN {q} IS NOT NULL AND regexp_matches({q}, '^[\\t\\r\\n]|^\\s*[=+\\-@]') "
                     rf"AND NOT regexp_matches({q}, '^\s*[+-]\s*(?:\d+(?:,\d{{3}})*(?:\.\d+)?|\.\d+)\s*$') "
-                    f"THEN '''' || {q} ELSE {q} END AS {q}"
+                    f"THEN '''' || {q} ELSE {q} END AS {q_safe}"
                 )
         params.append(str(export_path))
         spill_base = export_path.parent / ".duckdb_tmp"
@@ -850,6 +847,8 @@ def apply_governance_outputs(
                 import csv as _csv_hdr
                 header_cols = next(_csv_hdr.reader(_hdr_fh), [])
             string_dtype_map = {col: "string" for col in header_cols if _is_preserved_string_code(col)}
+            safe_header_cols = [sanitize_csv_header(col) for col in header_cols]
+            header_needs_sanitize = safe_header_cols != header_cols
             sample_threshold_bytes = min(large_threshold_bytes, 256 * 1024)
             if export_path.stat().st_size > sample_threshold_bytes:
                 sample_exp = enforce_iso_formats(pd.read_csv(export_path, encoding="utf-8", nrows=2000, dtype=string_dtype_map or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES))
@@ -862,9 +861,10 @@ def apply_governance_outputs(
                         export_cols.append(col)
                         export_kind[col] = known_pii_map[col]
                 discovered.extend(export_cols)
-                if export_cols:
+                if export_cols or header_needs_sanitize:
                     if not (
-                        list(sample_exp.columns) == header_cols
+                        export_cols
+                        and list(sample_exp.columns) == header_cols
                         and _can_duckdb_hash_direct_pii(sample_exp, export_cols, export_kind, export_scrub)
                         and _duckdb_hash_csv_in_place(export_path, header_cols, export_cols, salt)
                     ):
@@ -872,7 +872,10 @@ def apply_governance_outputs(
                         wrote_exp = False
                         for exp_chunk in pd.read_csv(export_path, encoding="utf-8", chunksize=100_000, dtype=string_dtype_map or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES):
                             exp_chunk = _mask_governance_frame(enforce_iso_formats(exp_chunk), export_cols, export_kind, export_scrub, salt)
-                            _sanitize_csv_strings_frame(exp_chunk).to_csv(tmp_exp, mode="w" if not wrote_exp else "a", header=not wrote_exp, index=False, encoding="utf-8")
+                            safe_chunk = _sanitize_csv_strings_frame(exp_chunk)
+                            if safe_chunk.columns.tolist() != [sanitize_csv_header(c) for c in safe_chunk.columns]:
+                                safe_chunk.columns = [sanitize_csv_header(c) for c in safe_chunk.columns]
+                            safe_chunk.to_csv(tmp_exp, mode="w" if not wrote_exp else "a", header=not wrote_exp, index=False, encoding="utf-8")
                             wrote_exp = True
                         if wrote_exp:
                             os.replace(tmp_exp, export_path)
@@ -900,7 +903,7 @@ def apply_governance_outputs(
                 export_cols.append(col)
                 export_kind[col] = known_pii_map[col]
         discovered.extend(export_cols)
-        if export_cols or iso_changed or num_changed or list(protected.columns) != header_cols:
+        if export_cols or iso_changed or num_changed or header_needs_sanitize or list(protected.columns) != header_cols:
             if not (
                 not iso_changed
                 and not num_changed
@@ -911,7 +914,9 @@ def apply_governance_outputs(
             ):
                 protected = _mask_governance_frame(protected, export_cols, export_kind, export_scrub, salt)
                 tmp_small = export_path.with_suffix(".csv.tmp")
-                _sanitize_csv_strings_frame(protected).to_csv(tmp_small, index=False, encoding="utf-8")
+                safe_small = _sanitize_csv_strings_frame(protected)
+                safe_small.columns = [sanitize_csv_header(c) for c in safe_small.columns]
+                safe_small.to_csv(tmp_small, index=False, encoding="utf-8")
                 os.replace(tmp_small, export_path)
         del raw_sample, export, protected
         return discovered
@@ -945,7 +950,7 @@ def apply_governance_outputs(
     ]
     pii_audit = pd.DataFrame(audit_rows, columns=["column", "detection", "kind", "action", "business_rule"])
     privacy_path = run_dir / "Privacy_&_PII_Audit.csv"
-    pii_audit.to_csv(privacy_path, index=False, encoding="utf-8")
+    _sanitize_csv_strings_frame(pii_audit).to_csv(privacy_path, index=False, encoding="utf-8")
     manifest = {
         "run_id": run_id,
         "utc_timestamp": utc_now(),
@@ -1386,6 +1391,7 @@ def protect_sidecar_csv(src: Path, dest: Path, run_id: str, *, chunksize: int = 
             return stats
         name_col = next((c for c in header if c in _SIDECAR_NAME_COLUMNS), None)
         value_cols = [c for c in header if c in _SIDECAR_VALUE_COLUMNS]
+        safe_header = [sanitize_csv_header(c) for c in header]
         wrote_header = False
         for chunk in pd.read_csv(src, dtype=str, keep_default_na=False, chunksize=chunksize):
             if "source_values_json" in chunk.columns:
@@ -1404,11 +1410,14 @@ def protect_sidecar_csv(src: Path, dest: Path, run_id: str, *, chunksize: int = 
                 series = chunk[col]
                 if series.str.contains("@", regex=False).any():
                     chunk[col] = series.map(lambda v: _scrub_text(v, salt) if v else v)
-            chunk.to_csv(tmp, mode="a", header=not wrote_header, index=False, encoding="utf-8")
+            safe_chunk = _sanitize_csv_strings_frame(chunk)
+            if safe_header != list(safe_chunk.columns):
+                safe_chunk.columns = safe_header
+            safe_chunk.to_csv(tmp, mode="a", header=not wrote_header, index=False, encoding="utf-8")
             wrote_header = True
             stats["rows"] += len(chunk)
         if not wrote_header:  # header-only file
-            pd.DataFrame(columns=header).to_csv(tmp, index=False, encoding="utf-8")
+            pd.DataFrame(columns=safe_header).to_csv(tmp, index=False, encoding="utf-8")
         os.replace(tmp, dest)
         return stats
     except Exception:

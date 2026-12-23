@@ -2578,6 +2578,7 @@ def make_clean_table(
     dedup_names = [name for name in names if name != "_source_sheet"]
     dedup_cols = ", ".join(qi(name) for name in dedup_names)
     explicit_key_cols = _explicit_primary_key_columns(dedup_names)
+    order_grain_suppression = _order_grain_suppression_info(dedup_names)
     cross_sheet_duplicates = 0
     within_sheet_duplicates = 0
     duplicate_rows = 0
@@ -2902,6 +2903,7 @@ def make_clean_table(
         "conflicting_key_distinct_keys": conflicting_key_distinct_keys,
         "pk_conflict_table": pk_conflict_table,
         "explicit_key_columns": explicit_key_cols,
+        "order_grain_suppression": order_grain_suppression,
         "exact_duplicate_rows_detected": int(locals().get("exact_duplicate_rows_detected", duplicate_rows) or duplicate_rows),
         "cross_sheet_duplicate_rows_removed": cross_sheet_duplicates,
         "within_sheet_duplicate_rows_removed": within_sheet_duplicates,
@@ -3505,6 +3507,27 @@ def key_like(name: str) -> bool:
     return normalized.endswith(("id", "fk", "key", "code", "uuid", "guid", "categoryname"))
 
 
+_ORDER_GRAIN_KEYS = {
+    "orderid", "orderno", "ordernum", "ordernumber", "orderkey", "orderref", "ordercode",
+    "invoiceid", "invoiceno", "invoicenum", "invoicenumber", "invoicekey", "invoiceref",
+    "quoteid", "quoteno", "quotenum", "quotenumber",
+    "transactionid", "transactionno", "transactionnum", "transactionnumber",
+    "saleid", "salesid", "purchaseid", "dealid", "bookingid", "receiptid",
+    "billid", "voucherid", "shipmentid", "poid", "pono", "ponumber",
+}
+_LINE_ITEM_DISCRIMINATORS = {
+    "lineid", "lineno", "linenum", "linenumber", "lineseq", "linesequence",
+    "orderitemid", "orderitemno", "orderitemnum", "orderitemnumber", "orderitemseq",
+    "itemid", "itemno", "itemnum", "itemnumber", "itemseq", "itemcode",
+    "invoiceitemid", "transactionlineid", "paymentsequential", "paymentseq",
+    "installmentno", "installmentnumber", "seq", "seqno", "sequence", "sequenceno",
+    "suborderid", "splitid", "detailid",
+    "productid", "productkey", "productcode", "sku", "skuid", "skucode", "stockcode",
+    "partid", "partno", "partnumber", "variantid", "serviceid", "chargeid",
+    "upc", "ean", "asin",
+}
+
+
 def _explicit_primary_key_columns(names: list[str]) -> list[str]:
     """Return row-level or single-order-grain key fields, preserving multi-line and SCD2 tables."""
     from .scd2 import detect_scd2_columns
@@ -3515,38 +3538,37 @@ def _explicit_primary_key_columns(names: list[str]) -> list[str]:
         "recordkey", "eventkey", "txid", "txnid", "txnkey", "entryid", "ledgerid",
         "inspectionid", "claimid", "ticketid", "visitid",
     }
-    order_grain = {
-        "orderid", "orderno", "ordernum", "ordernumber", "orderkey", "orderref", "ordercode",
-        "invoiceid", "invoiceno", "invoicenum", "invoicenumber", "invoicekey", "invoiceref",
-        "quoteid", "quoteno", "quotenum", "quotenumber",
-        "transactionid", "transactionno", "transactionnum", "transactionnumber",
-        "saleid", "salesid", "purchaseid", "dealid", "bookingid", "receiptid",
-        "billid", "voucherid", "shipmentid", "poid", "pono", "ponumber",
-    }
-    line_item_discriminators = {
-        "lineid", "lineno", "linenum", "linenumber", "lineseq", "linesequence",
-        "orderitemid", "orderitemno", "orderitemnum", "orderitemnumber", "orderitemseq",
-        "itemid", "itemno", "itemnum", "itemnumber", "itemseq", "itemcode",
-        "invoiceitemid", "transactionlineid", "paymentsequential", "paymentseq",
-        "installmentno", "installmentnumber", "seq", "seqno", "sequence", "sequenceno",
-        "suborderid", "splitid", "detailid",
-        "productid", "productkey", "productcode", "sku", "skuid", "skucode", "stockcode",
-        "partid", "partno", "partnumber", "variantid", "serviceid", "chargeid",
-        "upc", "ean", "asin",
-    }
     norm_pairs = [
         (name, re.sub(r"[^a-z0-9]", "", str(name).casefold()))
         for name in names
         if not str(name).startswith("__agent_")
     ]
     keys = [name for name, norm in norm_pairs if norm in explicit]
-    has_line_discriminator = any(norm in line_item_discriminators for _, norm in norm_pairs)
+    has_line_discriminator = any(norm in _LINE_ITEM_DISCRIMINATORS for _, norm in norm_pairs)
     is_scd2_table = bool(detect_scd2_columns([str(n) for n in names]).get("has_candidate_columns"))
     if not has_line_discriminator and not is_scd2_table:
         for name, norm in norm_pairs:
-            if norm in order_grain and name not in keys:
+            if norm in _ORDER_GRAIN_KEYS and name not in keys:
                 keys.append(name)
     return keys
+
+
+def _order_grain_suppression_info(names: list[str]) -> dict[str, list[str]] | None:
+    """Record when order-level PK conflict quarantine was suppressed due to line-item discriminator columns."""
+    from .scd2 import detect_scd2_columns
+
+    norm_pairs = [
+        (str(name), re.sub(r"[^a-z0-9]", "", str(name).casefold()))
+        for name in names
+        if not str(name).startswith("__agent_")
+    ]
+    order_cols = [name for name, norm in norm_pairs if norm in _ORDER_GRAIN_KEYS]
+    disc_cols = [name for name, norm in norm_pairs if norm in _LINE_ITEM_DISCRIMINATORS]
+    if not order_cols or not disc_cols:
+        return None
+    if bool(detect_scd2_columns([str(n) for n in names]).get("has_candidate_columns")):
+        return None
+    return {"order_key_columns": order_cols, "discriminator_columns": disc_cols}
 
 
 def detect_joins(

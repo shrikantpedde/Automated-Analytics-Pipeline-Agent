@@ -431,6 +431,35 @@ def reconcile(ctx: PackageContext, fact_clean_rows: int | None) -> list[dict[str
 # ------------------------------------------------------------------------------------------------
 # Assumptions
 # ------------------------------------------------------------------------------------------------
+def _order_grain_caveats(ctx: PackageContext) -> list[str]:
+    """Emit explicit caveats when order-level conflict quarantine was suppressed due to line-item columns."""
+    suppressions = list((ctx.audit or {}).get("order_grain_suppressions") or [])
+    if not suppressions and getattr(ctx, "frame", None) is not None:
+        try:
+            from ..multi_pipeline import _order_grain_suppression_info
+
+            info = _order_grain_suppression_info([str(c) for c in ctx.frame.columns])
+            if info:
+                suppressions = [{"table": ctx.fact_table or "analysis_table", **info}]
+        except Exception:
+            suppressions = []
+    caveats: list[str] = []
+    for item in suppressions:
+        if not isinstance(item, dict):
+            continue
+        order_cols = ", ".join(str(c) for c in (item.get("order_key_columns") or []))
+        disc_cols = ", ".join(str(c) for c in (item.get("discriminator_columns") or []))
+        tbl = str(item.get("table") or ctx.fact_table or "table")
+        if order_cols and disc_cols:
+            caveats.append(
+                f"Order-grain quarantine caveat ({tbl}): order/invoice/quote ID column(s) ({order_cols}) coexist with "
+                f"line-item discriminator column(s) ({disc_cols}); order-level duplicate and primary-key conflict quarantine "
+                "was intentionally suppressed because the table appears to be line-item grain. Verify source grain if this "
+                "table is actually 1 row per order."
+            )
+    return caveats
+
+
 def build_assumptions(ctx: PackageContext) -> list[str]:
     a, f = ctx.analysis, ctx.analysis.fields
     ml = label(f.metric) if f.metric else "records"
@@ -493,6 +522,7 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
             f"Hypothesis tests run: {total_ht} statistical test(s) verified across the package "
             f"({pkg_ht} FDR-adjusted package test(s), {dom_ht} domain association test(s))."
         )
+    out.extend(_order_grain_caveats(ctx))
     out.extend(ctx.audit_lines())
     return out
 
@@ -1282,6 +1312,9 @@ def reconciliation_markdown(ctx: PackageContext) -> str:
             lines.append("")
     elif totals.get("returns_note"):
         lines += ["## Returns", "", f"{totals['returns_note']} Revenue is gross of returns.", ""]
+    grain_caveats = _order_grain_caveats(ctx)
+    if grain_caveats:
+        lines += ["## Grain & Deduplication Caveats", "", *[f"- {c}" for c in grain_caveats], ""]
     lines += [f"_{unit_statement(cur)}_", "", "## Checks", "", "| Check | Expected | Actual | Difference | Status | Note |", "| --- | ---: | ---: | ---: | --- | --- |"]
     num = lambda v: "" if v is None or (isinstance(v, float) and v != v) else f"{float(v):,.2f}"  # noqa: E731
     esc = lambda t: str(t if t is not None else "").replace("|", "\\|").replace("\n", " ")  # noqa: E731

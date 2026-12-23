@@ -366,3 +366,206 @@ def test_p1_canonical_csv_export_escapes_formula_injection_keeps_negatives_numer
     pq_df = pd.read_parquet(run_dir / "master_analytics.parquet")
     pq_by_id = pq_df.set_index("order_id")["memo"].to_dict()
     assert pq_by_id["F-001"] == "=CMD|x"
+
+
+def test_p1_sidecar_and_timestamp_csv_formula_escaping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import governance
+
+    _isolated_env(monkeypatch, tmp_path / "env")
+    payloads = ["=CMD|x", "  =CMD|x", "+1+1", "@SUM", "-cmd", "\t=1", "\r=1"]
+
+    # 1. Direct governance.protect_sidecar_csv must escape all 7 payloads while keeping numeric -12.5 raw
+    sidecar_src = tmp_path / "sidecar.csv.unmasked.tmp"
+    sidecar_dest = tmp_path / "sidecar.csv"
+    pd.DataFrame({
+        "column_name": ["memo"] * 8,
+        "invalid_value": [*payloads, "-12.5"],
+        "numeric_val": [-12.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+    }).to_csv(sidecar_src, index=False)
+    governance.protect_sidecar_csv(sidecar_src, sidecar_dest, "run_sidecar_test")
+    with sidecar_dest.open("r", encoding="utf-8", newline="") as fh:
+        sc_rows = list(csv.DictReader(fh))
+    assert [r["invalid_value"] for r in sc_rows] == [
+        "'=CMD|x", "'  =CMD|x", "'+1+1", "'@SUM", "'-cmd", "'\t=1", "'\r=1", "-12.5"
+    ]
+    assert sc_rows[0]["numeric_val"] == "-12.5"
+
+    # 2. End-to-end invalid_timestamp_flags.csv must escape =CMD|x in raw_value
+    raw_dir = tmp_path / "ts_inj_in"
+    out_root = tmp_path / "ts_inj_out"
+    raw_dir.mkdir()
+    rows = [
+        {
+            "order_id": f"T-{i:03d}",
+            "order_date": "=CMD|x" if i == 1 else f"2025-02-{(i % 20) + 1:02d}",
+            "region": "North" if i % 2 == 0 else "South",
+            "amount": -12.50 if i == 1 else (100.0 + float(i * 10)),
+        }
+        for i in range(1, 20)
+    ]
+    pd.DataFrame(rows).to_csv(raw_dir / "ts_formula.csv", index=False)
+    res = run_pipeline(raw_dir, out_root, use_ai=False)
+    run_dir = Path(res["output_dir"])
+    ts_csv = run_dir / "invalid_timestamp_flags.csv"
+    assert ts_csv.is_file()
+    with ts_csv.open("r", encoding="utf-8-sig", newline="") as fh:
+        ts_rows = list(csv.DictReader(fh))
+    assert ts_rows and ts_rows[0]["raw_value"] == "'=CMD|x"
+
+
+def test_p1_formula_trigger_csv_headers_sanitized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import duckdb
+    from agent import cleaner, governance
+
+    _isolated_env(monkeypatch, tmp_path / "env")
+
+    # 1. cleaner.clean_large_asset must neutralize formula-trigger headers while preserving normal/Unicode headers
+    src_csv = tmp_path / "large_hdr.csv"
+    pd.DataFrame({
+        "order_id": ["A-1", "A-2"],
+        "=CMD|x": ["x1", "x2"],
+        "+1+1": [10.0, 20.0],
+        "Umsatz_€": [100.0, 200.0],
+    }).to_csv(src_csv, index=False)
+    con = duckdb.connect(":memory:")
+    con.execute(f"CREATE TABLE source_data AS SELECT * FROM read_csv_auto('{src_csv.as_posix()}', header=true)")
+    asset = SimpleNamespace(large=True, connection=con, relation_name="source_data")
+    cln_out = tmp_path / "cleaned_large_hdr.csv"
+    cleaner.clean_large_asset(asset, cln_out)
+    con.close()
+    with cln_out.open("r", encoding="utf-8", newline="") as fh:
+        cln_hdr = next(csv.reader(fh))
+    assert cln_hdr == ["order_id", "'=CMD|x", "'+1+1", "Umsatz_€"]
+
+    # 2. governance._protect_single_export on cleaned_*.csv (even with no PII and no date cols) must neutralize =CMD|x header
+    gov_dir = tmp_path / "gov_hdr_dir"
+    gov_dir.mkdir()
+    raw_in = tmp_path / "raw_hdr_src.csv"
+    df_hdr = pd.DataFrame({
+        "order_id": ["G-1", "G-2"],
+        "=CMD|x": ["ok", "ok2"],
+        "Umsatz_€": [50.0, 75.0],
+    })
+    df_hdr.to_csv(raw_in, index=False)
+    df_hdr.to_csv(gov_dir / "final_analytics_dataset.csv", index=False)
+    df_hdr.to_csv(gov_dir / "cleaned_orders.csv", index=False)
+    governance.apply_governance_outputs(gov_dir, run_id="gov_hdr_test", input_files=[raw_in])
+    with (gov_dir / "cleaned_orders.csv").open("r", encoding="utf-8", newline="") as fh:
+        sec_hdr = next(csv.reader(fh))
+    assert sec_hdr == ["order_id", "'=CMD|x", "Umsatz_€"]
+
+
+def test_p1_grain_suppression_caveat_documented_without_breaking_multiline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolated_env(monkeypatch, tmp_path / "env")
+    raw_dir = tmp_path / "sku_grain_in"
+    out_root = tmp_path / "sku_grain_out"
+    raw_dir.mkdir()
+
+    rows = [
+        {
+            "order_id": "Q008" if i in (8, 9) else f"Q{i:03d}",
+            "sku": f"SKU-{i:03d}",
+            "product_id": f"P-{i:03d}",
+            "order_date": f"2025-01-{(i % 25) + 1:02d}",
+            "region": "North" if i % 2 == 0 else "South",
+            "amount": 4000.0 + float(i * 100),
+        }
+        for i in range(1, 20)
+    ]
+    pd.DataFrame(rows).to_csv(raw_dir / "flat_with_sku.csv", index=False)
+    res = run_pipeline(raw_dir, out_root, use_ai=False)
+    run_dir = Path(res["output_dir"])
+    assert not (run_dir / "duplicate_key_conflicts.csv").is_file()
+
+    assump_txt = (run_dir / "assumptions_and_limitations.md").read_text(encoding="utf-8")
+    recon_txt = (run_dir / "reconciliation_report.md").read_text(encoding="utf-8")
+    for text_doc in (assump_txt, recon_txt):
+        assert "order_id" in text_doc
+        assert "sku" in text_doc
+        assert "suppress" in text_doc.lower()
+        assert "1 row per order" in text_doc.lower()
+
+
+def test_p1_pptx_and_html_kpi_tile_na_fails_even_with_source_memo_na(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolated_env(monkeypatch, tmp_path / "env")
+    raw_dir = tmp_path / "na_tile_in"
+    out_root = tmp_path / "na_tile_out"
+    raw_dir.mkdir()
+
+    memos = ["N/A", "Approved", "Expedited", "Standard"]
+    rows = [
+        {
+            "order_id": f"N-{i:03d}",
+            "order_date": f"2025-01-{(i % 25) + 1:02d}",
+            "region": ["North", "South", "East"][i % 3],
+            "memo": memos[i % len(memos)],
+            "amount": 100.0 + float(i * 10),
+        }
+        for i in range(1, 22)
+    ]
+    pd.DataFrame(rows).to_csv(raw_dir / "memo_na.csv", index=False)
+    res = run_pipeline(raw_dir, out_root, use_ai=False)
+    seed_dir = Path(res["output_dir"])
+    assert json.loads((seed_dir / "qa_audit_report.json").read_text(encoding="utf-8"))["overall"] == "PASS"
+
+    reg = json.loads((seed_dir / "metrics_registry.json").read_text(encoding="utf-8"))
+    summary = json.loads((seed_dir / "analysis_summary.json").read_text(encoding="utf-8"))
+    fact_df = pd.read_parquet(seed_dir / "master_analytics.parquet")
+    assert (fact_df["memo"].astype(str).str.strip() == "N/A").any()
+    ctx_fields = Fields(metric="amount", metric_agg="sum", date="order_date", dims=["region"], entity=None, order="order_id")
+
+    def _run_case(case_dir: Path) -> dict:
+        ctx = SimpleNamespace(
+            metrics_registry=json.loads(json.dumps(reg)),
+            audit=json.loads(json.dumps(summary.get("audit") or {})),
+            analysis=SimpleNamespace(fields=ctx_fields, sampled=False, kpis=summary.get("kpis") or []),
+            reconciliation=summary.get("reconciliation") or [],
+            data_source_path=case_dir / "master_analytics.parquet",
+            domain="generic",
+        )
+        try:
+            return run_qa_audit(case_dir, fact_df, ctx)
+        except QAAuditError:
+            return json.loads((case_dir / "qa_audit_report.json").read_text(encoding="utf-8"))
+
+    # PPTX standalone KPI tile value = "N/A" must FAIL even when memo="N/A" is in fact_df
+    pptx_dir = tmp_path / "pptx_tile_na"
+    shutil.copytree(seed_dir, pptx_dir)
+    prs = Presentation(str(pptx_dir / "executive_presentation.pptx"))
+    hl_slide = next(
+        sl for sl in prs.slides
+        if any(getattr(sh, "has_text_frame", False) and "Headline numbers" in sh.text_frame.text for sh in sl.shapes)
+    )
+    canon_val = f"{float(reg['canonical_revenue']['value']):,.2f}"
+    replaced = False
+    for sh in hl_slide.shapes:
+        if getattr(sh, "has_text_frame", False) and canon_val in sh.text_frame.text:
+            sh.text_frame.text = "N/A"
+            replaced = True
+            break
+    assert replaced, f"Could not locate canonical KPI value {canon_val!r} on Headline numbers slide"
+    prs.save(str(pptx_dir / "executive_presentation.pptx"))
+    pptx_audit = _run_case(pptx_dir)
+    assert pptx_audit["overall"] == "FAIL", f"Expected PPTX KPI tile N/A to FAIL: {pptx_audit}"
+
+    # HTML KPI tile <div class='tile'><div class='k'>Total Revenue</div><div class='v'>N/A</div></div> must FAIL
+    html_dir = tmp_path / "html_tile_na"
+    shutil.copytree(seed_dir, html_dir)
+    html_p = html_dir / "interactive_dashboard.html"
+    html_p.write_text(
+        html_p.read_text(encoding="utf-8").replace(
+            "</body>", "<div class='tile'><div class='k'>Total Revenue</div><div class='v'>N/A</div></div></body>"
+        ),
+        encoding="utf-8",
+    )
+    html_audit = _run_case(html_dir)
+    assert html_audit["overall"] == "FAIL", f"Expected HTML KPI tile N/A to FAIL: {html_audit}"
+
