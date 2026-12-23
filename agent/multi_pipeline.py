@@ -33,7 +33,7 @@ from .excel_cache import (
     workbook_cache_directory,
     write_workbook_cache_manifest,
 )
-from .config import duckdb_connection_config
+from .config import duckdb_connection_config, open_duckdb_connection
 from .ingest import _configure_duckdb_pragmas
 from .semantic_profile import is_order_eligibility_applicable, profile_dataset, resolve_semantic_contract
 from .verification import ExclusionImpact, MetricEvidence, verify_metric
@@ -149,14 +149,16 @@ def _materialize_master_analytics_csv(run_dir: Path) -> Path:
     if source.suffix.casefold() == ".csv":
         shutil.copy2(source, target)
     else:
-        connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-        try:
+        spill_base = run_dir / ".duckdb_tmp"
+        with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False, heavy=True) as connection:
             connection.execute(
                 f"COPY (SELECT * FROM read_parquet({ql(str(source))})) "
                 f"TO {ql(str(target))} (HEADER, DELIMITER ',')"
             )
-        finally:
-            connection.close()
+        try:
+            spill_base.rmdir()
+        except OSError:
+            pass
 
     if not target.is_file() or target.stat().st_size == 0:
         raise OSError(f"Could not materialize a non-empty final_analytics_dataset.csv in {run_dir}")
@@ -2565,13 +2567,14 @@ def make_clean_table(
             pk_conflict_table = conflict_candidate_table
         else:
             con.execute(f"DROP TABLE IF EXISTS {qi(conflict_candidate_table)}")
+        order_clause = "" if raw_rows > 100_000 else f" ORDER BY n.{row_id}"
         con.execute(
             f"CREATE TABLE {qi(clean_table)} AS "
             f"SELECT n.{row_id}, {', '.join('n.' + qi(name) for name in names)} FROM {qi(normalized)} n "
             f"WHERE {keep_predicate} "
             f"AND n.{row_id} NOT IN (SELECT {row_id} FROM {qi(exact_dup_table)}) "
             f"{f'AND n.{row_id} NOT IN (SELECT __dp_source_row_number FROM {qi(conflict_candidate_table)}) ' if conflicting_key_rows > 0 else ''}"
-            f"ORDER BY n.{row_id}"
+            f"{order_clause}"
         )
     elif "_source_sheet" in names:
         # Only remove row signatures that overlap between sheets. Repeated events
@@ -4037,7 +4040,7 @@ def _materialize_grain_safe_join_source(
         score_or_rate = any(token in compact_name for token in ("score", "rate", "ratio", "percent", "pct", "delay", "days", "latitude", "longitude", "lat", "lon"))
         additive = any(token in compact_name for token in ("revenue", "sales", "amount", "amt", "price", "value", "quantity", "qty", "units", "cost", "freight", "payment", "refund", "credit", "count"))
         if key_like(name):
-            expression = f"ANY_VALUE({raw})"
+            expression = f"MIN({raw})"
         elif _numeric_type(dtype):
             if additive and not score_or_rate:
                 expression = f"SUM(TRY_CAST({raw} AS DOUBLE))"
@@ -5015,6 +5018,7 @@ def _dataset_reconciliation(
     metric_override: str | None = None,
     metric_agg: str = "sum",
     analysis_table: str | None = None,
+    domain_override: str | None = None,
 ) -> dict[str, Any]:
     """Return full-table row, metric, entity, and merchandise tie-outs."""
     columns = columns_for(con, fact_table)
@@ -5061,6 +5065,7 @@ def _dataset_reconciliation(
     merchandise_total = None
     charge_total = None
     charge_rows = 0
+    metric_table = fact_table
     if metric and metric in normalized and not mixed_currency:
         metric_ref = qi(metric)
         metric_type = next((str(column.get("type", "")).upper() for column in columns if str(column.get("name")) == metric), "")
@@ -5088,6 +5093,53 @@ def _dataset_reconciliation(
             ).fetchone()
             merchandise_total, charge_total = json_safe(splits[0]), json_safe(splits[1])
             charge_rows = int(splits[2] or 0)
+    elif analysis_table and not mixed_currency:
+        # Multi-table joined fact metrics (e.g., orders + pre-aggregated order_items__revenue)
+        # live in analysis_table rather than the pre-join orders fact table.
+        analysis_col_dicts = columns_for(con, analysis_table)
+        analysis_col_names = [str(col["name"]) for col in analysis_col_dicts]
+        analysis_norm = {name: _column_tokens(name) for name in analysis_col_names}
+        joined_metric = None
+        if metric_override and metric_override in analysis_norm:
+            joined_metric = metric_override
+        elif metric_override:
+            over_tok = _column_tokens(metric_override)
+            joined_metric = next((name for name, tok in analysis_norm.items() if tok == over_tok), None)
+        if joined_metric is None and semantic_profile.get("primary_metric") in analysis_norm:
+            joined_metric = str(semantic_profile["primary_metric"])
+        if joined_metric is None:
+            joined_metric = next(
+                (name for name in analysis_col_names if any(tok in _column_tokens(name) for tok in ("revenue", "sales", "gmv", "linetotal", "amount"))),
+                None,
+            )
+        if joined_metric and joined_metric in analysis_norm:
+            metric = joined_metric
+            metric_table = str(analysis_table)
+            m_ref = qi(joined_metric)
+            m_type = next((str(col.get("type", "")).upper() for col in analysis_col_dicts if str(col.get("name")) == joined_metric), "")
+            m_expr = f"CAST({m_ref} AS DOUBLE)" if _numeric_type(m_type) else f"TRY_CAST({m_ref} AS DOUBLE)"
+            from .semantic_profile import is_order_eligibility_applicable
+            domain_hint = str(domain_override or (semantic_profile or {}).get("domain") or table_quality.get("domain") or "")
+            status_col = (
+                next((name for name, tok in analysis_norm.items() if tok in {"orderstatus", "orderstate", "status"}), None)
+                if is_order_eligibility_applicable(analysis_col_names, domain_hint) else None
+            )
+            elig_where = (
+                f"COALESCE(NULLIF(LOWER(TRIM(CAST({qi(status_col)} AS VARCHAR))), ''), 'unknown') NOT IN ('canceled', 'cancelled', 'unavailable')"
+                if status_col else "TRUE"
+            )
+            row_stats = con.execute(
+                f"SELECT SUM({m_expr}) FILTER (WHERE {elig_where}), AVG({m_expr}) FILTER (WHERE {elig_where}), SUM({m_expr}) "
+                f"FROM {qi(analysis_table)}"
+            ).fetchone()
+            if row_stats:
+                eligible_sum = json_safe(row_stats[0])
+                eligible_avg = json_safe(row_stats[1])
+                gross_joined = json_safe(row_stats[2])
+                eligible_metric_total = None if _is_non_additive_mean else eligible_sum
+                headline_metric_value = eligible_avg if _is_non_additive_mean else eligible_sum
+                if status_col and gross_joined is not None and eligible_sum is not None and not _is_non_additive_mean:
+                    excl_val = json_safe(float(gross_joined) - float(eligible_sum))
     fact_metric_total = eligible_metric_total          # real rows in the analysis table only
     segregated = table_quality.get("non_merchandise_charges") or {}
     if segregated.get("applied"):
@@ -5111,11 +5163,13 @@ def _dataset_reconciliation(
         missing_entity_rows, distinct_entities = int(missing_entity_rows or 0), int(distinct_entities or 0)
         missing_entity_rate = missing_entity_rows / max(eligible_rows, 1)
         if metric:
-            missing_entity_metric = json_safe(con.execute(
-                f"SELECT SUM(TRY_CAST({qi(metric)} AS DOUBLE)) FROM {qi(fact_table)} WHERE {entity_ref} IS NULL"
-            ).fetchone()[0])
-            if fact_metric_total not in (None, 0):
-                missing_entity_metric_rate = float(missing_entity_metric or 0) / float(fact_metric_total)
+            metric_cols = {str(c["name"]) for c in columns_for(con, metric_table)}
+            if metric in metric_cols and entity in metric_cols:
+                missing_entity_metric = json_safe(con.execute(
+                    f"SELECT SUM(TRY_CAST({qi(metric)} AS DOUBLE)) FROM {qi(metric_table)} WHERE {entity_ref} IS NULL"
+                ).fetchone()[0])
+                if fact_metric_total not in (None, 0):
+                    missing_entity_metric_rate = float(missing_entity_metric or 0) / float(fact_metric_total)
     distinct_orders = int(con.execute(f"SELECT COUNT(DISTINCT {qi(order)}) FROM {qi(fact_table)} WHERE {qi(order)} IS NOT NULL").fetchone()[0] or 0) if order else None
     netting = table_quality.get("returns_netting") or {}
     bridge: dict[str, Any] = {}
@@ -5206,10 +5260,11 @@ def _dataset_reconciliation(
         primary_revenue_label = "Net Revenue"
         primary_revenue_value = bridge["net_revenue_value"]
     else:
+        from .analyst_package.engine import label as _metric_label
         primary_revenue_label = (
-            f"Average {metric.replace('_', ' ').title()}"
+            f"Average {_metric_label(metric)}"
             if metric and str(metric_agg or "sum").casefold() == "mean"
-            else metric.replace("_", " ").title()
+            else _metric_label(metric)
             if metric
             else "Primary Metric"
         )
@@ -5666,11 +5721,13 @@ def run_pipeline(
         raw_checksums = None
 
     temp_root = Path(tempfile.mkdtemp(prefix="analytics_agent_"))
+    spill_dir = temp_root / "duckdb_spill"
+    spill_dir.mkdir(parents=True, exist_ok=True)
     db_path = temp_root / "work.duckdb"
     con = duckdb.connect(str(db_path))
-    # Configure PRAGMA settings for memory management
-    _configure_duckdb_pragmas(con, temp_root, memory_limit)
-    con.execute("SET TimeZone = 'UTC'")
+    # Preserve source row order during raw CSV ingestion so __agent_source_row__ matches file rows,
+    # then disable insertion-order preservation for out-of-core cleaning, joins, and aggregations.
+    _configure_duckdb_pragmas(con, spill_dir, memory_limit, preserve_insertion_order=True)
 
     try:
         _t_ing0 = time.perf_counter()
@@ -5681,6 +5738,7 @@ def run_pipeline(
             allow_pickle=allow_pickle,
             return_metadata=True,
         )
+        con.execute("SET preserve_insertion_order=false")
         _timings["ingest"] = round(time.perf_counter() - _t_ing0, 3)
         if any(m not in _sys.modules for m in ("xlsxwriter", "openpyxl", "docx", "pptx")):
             _preload_thread = _threading.Thread(target=_preload_heavy_delivery_libs, daemon=True)
@@ -6024,6 +6082,14 @@ def run_pipeline(
         )
         finalize_sidecar(protected_output_path(_invalid_final), _invalid_final, run_name)
         finalize_sidecar(protected_output_path(_future_final), _future_final, run_name)
+        for _raw_tbl in raw_tables.values():
+            con.execute(f"DROP TABLE IF EXISTS {qi(_raw_tbl)}")
+        for _clean_tbl in clean_tables.values():
+            con.execute(f"DROP TABLE IF EXISTS {qi(f'normalized_{_clean_tbl}')}")
+        try:
+            con.execute("CHECKPOINT")
+        except Exception:
+            pass
         date_validation["invalid_file"], date_validation["future_file"] = _invalid_final.name, _future_final.name
         audit_records.extend([
             f"Invalid timestamp values flagged: {date_validation['invalid_timestamp_values']} (see {date_validation['invalid_file']}); no source rows deleted.",
@@ -6661,6 +6727,14 @@ def run_pipeline(
                 _protected_join_keys.add(str(_ek))
         _governance_res: dict[str, Any] = {}
         try:
+            # Release DuckDB buffer pool pressure before running secondary governance & Hive connections.
+            try:
+                con.execute("CHECKPOINT")
+                con.execute("SET memory_limit='256MB'")
+            except Exception:
+                pass
+            import gc as _gc_pre_gov
+            _gc_pre_gov.collect()
             _governance_res = apply_governance_outputs(
                 run_dir,
                 run_id=run_name,
@@ -6694,6 +6768,11 @@ def run_pipeline(
             semantic_profiles,
             files,
         )
+        try:
+            from .config import heavy_duckdb_memory_limit as _heavy_duck_limit
+            con.execute(f"SET memory_limit='{_heavy_duck_limit(memory_limit)}'")
+        except Exception:
+            pass
         write_json(run_dir / "relational_analysis.json", relational_analysis)
 
         # Phase 2: Domain-agnostic LLM-assisted Semantic Plan + Deterministic DuckDB KPIs/Deep Dives
@@ -6926,6 +7005,7 @@ def run_pipeline(
             metric_override=semantic_contract.get("metric"),
             metric_agg=str(semantic_contract.get("metric_agg") or "sum"),
             analysis_table=analysis_table,
+            domain_override=str(semantic_contract.get("domain") or ""),
         )
         if domain_plugin and getattr(domain_plugin, "owns_final_dataset", False) and domain_analysis.get("detected"):
             _tbls_rec = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
@@ -7692,13 +7772,18 @@ def run_pipeline(
 
         analyst_package_status: dict[str, Any] = {"status": "skipped", "warnings": []}
         package_qa_context: dict[str, Any] = {}
+        _plugin_dax_measures: list[dict[str, Any]] = []
+        if domain_analysis.get("detected") and domain_plugin and hasattr(domain_plugin, "get_dax_measures") and con is not None:
+            _plugin_dax_measures = list(domain_plugin.get_dax_measures(con, analysis_table))
         try:
-            # Shrink DuckDB's buffer pool before Pandas/exporters run; keep `con` open for Power BI/charts.
-            try:
-                con.execute("CHECKPOINT")
-                con.execute("SET memory_limit='256MB'")
-            except Exception:
-                pass
+            # Close the main DuckDB connection & release buffer memory before Pandas/office exporters run.
+            if con is not None:
+                try:
+                    con.execute("CHECKPOINT")
+                except Exception:
+                    pass
+                con.close()
+                con = None
             import gc as _gc
             _gc.collect()
             _materialize_master_analytics_csv(run_dir)
@@ -7907,7 +7992,7 @@ def run_pipeline(
         if not domain_analysis.get("detected"):
             selected_fields = business_analysis.get("selected_fields", {})
             joined_ref = "'master_analytics'"
-            joined_columns = {str(column["name"]): column for column in columns_for(con, analysis_table)}
+            joined_columns = {str(column["name"]): column for column in master_schema}
             joined_metric = selected_fields.get("metric")
             joined_profit = selected_fields.get("profit")
             joined_cost = selected_fields.get("cost")
@@ -7981,8 +8066,8 @@ def run_pipeline(
                     ["The current report context is preserved for numerator and denominator.", "Confirm the source field's return-status meaning before comparing across datasets."],
                 )
 
-        if domain_analysis.get("detected") and domain_plugin and hasattr(domain_plugin, "get_dax_measures"):
-            for _dm in domain_plugin.get_dax_measures(con, analysis_table):
+        if _plugin_dax_measures:
+            for _dm in _plugin_dax_measures:
                 add_dax_measure(
                     _dm["name"],
                     _dm["business_logic"],

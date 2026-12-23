@@ -245,10 +245,11 @@ async def _app_lifespan(_app: FastAPI):
     async def _delayed_ollama_probe() -> None:
         try:
             await asyncio.sleep(2.0)
-            from agent.llm_router import probe_ollama_health
+            from agent.llm_router import probe_ollama_health, warmup_ollama_model
 
             settings = load_settings(PROJECT_ROOT / ".env")
             await probe_ollama_health(settings, force=True)
+            await warmup_ollama_model(settings, ask_ai_active=False)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -3233,10 +3234,21 @@ def _ask_live_query(
         query_context = _ask_query_context(
             run_id, question, compact_context, evidence, canonical_metrics, metrics_registry,
         )
-        from agent.llm_router import MAX_ASK_AI_SQL_ROUTING_SECONDS, _ask_ai_routing_budget_seconds
+        from agent.llm_router import (
+            MAX_ASK_AI_SQL_ROUTING_SECONDS,
+            OLLAMA_LOCAL_SQL_TIMEOUT_SECONDS,
+            _ask_ai_routing_budget_seconds,
+            _ollama_explicitly_suppressed,
+            configured_provider_credentials,
+        )
 
+        sql_default_budget = (
+            OLLAMA_LOCAL_SQL_TIMEOUT_SECONDS
+            if (not configured_provider_credentials(settings) and not _ollama_explicitly_suppressed(settings))
+            else MAX_ASK_AI_SQL_ROUTING_SECONDS
+        )
         routing_deadline = routing_deadline or (
-            time.monotonic() + _ask_ai_routing_budget_seconds(settings, MAX_ASK_AI_SQL_ROUTING_SECONDS)
+            time.monotonic() + _ask_ai_routing_budget_seconds(settings, sql_default_budget)
         )
         sql_sig_params = inspect.signature(generate_readonly_sql).parameters
         supports_sql_escalation = any(
@@ -4428,7 +4440,7 @@ def health() -> dict[str, Any]:
 
     settings = load_settings(PROJECT_ROOT / ".env")
 
-    from agent.llm_router import get_provider_health_snapshot
+    from agent.llm_router import get_ollama_warmup_status, get_provider_health_snapshot
 
     configuration_error = llm_configuration_error(settings)
     active_info = active_ask_ai_provider_info(settings)
@@ -4455,6 +4467,8 @@ def health() -> dict[str, Any]:
         "llm_configuration_message": configuration_error,
 
         "provider_health": get_provider_health_snapshot(),
+
+        "ollama_warmup": get_ollama_warmup_status(),
 
     }
 
@@ -6131,11 +6145,22 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                     "label": "Observed partial-period coverage",
                     "facts": {"coverage_notes": coverage_notes},
                 })
-            from agent.llm_router import MAX_ASK_AI_ANSWER_ROUTING_SECONDS, _ask_ai_routing_budget_seconds
+            from agent.llm_router import (
+                MAX_ASK_AI_ANSWER_ROUTING_SECONDS,
+                OLLAMA_LOCAL_ANSWER_TIMEOUT_SECONDS,
+                _ask_ai_routing_budget_seconds,
+                _ollama_explicitly_suppressed,
+                configured_provider_credentials,
+            )
 
+            answer_default_budget = (
+                OLLAMA_LOCAL_ANSWER_TIMEOUT_SECONDS
+                if (not configured_provider_credentials(settings) and not _ollama_explicitly_suppressed(settings))
+                else MAX_ASK_AI_ANSWER_ROUTING_SECONDS
+            )
             routing_deadline = time.monotonic() + _ask_ai_routing_budget_seconds(
                 settings,
-                MAX_ASK_AI_ANSWER_ROUTING_SECONDS,
+                answer_default_budget,
             )
             if emit_stage:
                 await emit_stage("duckdb", "Querying DuckDB...")
@@ -6617,18 +6642,28 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                 )
 
             fallback_reason = "The configured language models were unavailable, so here is the verified run summary."
+            last_failover_reason = None
             if isinstance(last_failure_exc, asyncio.TimeoutError):
                 fallback_reason = "The model did not finish in time, so here is the verified run summary."
+                last_failover_reason = "timeout"
+            elif isinstance(last_failure_exc, ChatProviderError) and getattr(last_failure_exc, "attempts", None):
+                last_failover_reason = str(last_failure_exc.attempts[-1].get("failure_reason") or "provider_error")
             elif last_rejected_tokens:
                 fallback_reason = "The configured model returned a numerical claim that could not be verified."
+                last_failover_reason = "numeric_verification_failed"
             elif last_format_error:
                 fallback_reason = "The model response was malformed JSON and could not be formatted cleanly."
+                last_failover_reason = "malformed_response"
+            if emit_stage and last_failover_reason:
+                await emit_stage("fallback", f"Fell back to deterministic DuckDB ({last_failover_reason})")
             result = _deterministic_chat_fallback(
                 run_dir.name,
                 filter_internal_agent_columns(evidence_inner),
                 reason=fallback_reason,
                 question=resolved_question,
             )
+            if last_failover_reason:
+                result["failover_reason"] = last_failover_reason
             answer = str(result.get("answer") or "I cannot verify a numerical answer from the active run's evidence.").strip()
             cited_ids = list(dict.fromkeys(re.findall(r"\[(E\d+)\]", answer)))
 
@@ -6650,6 +6685,10 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
             "insights": [],
             "error": None,
         }
+        if result.get("failover_reason"):
+            payload["failover_reason"] = result["failover_reason"]
+        if result.get("routing_diagnostics"):
+            payload["routing_diagnostics"] = result["routing_diagnostics"]
         _remember_chat_follow_up(request.session_id, run_dir.name, question)
         CHAT_RESPONSE_CACHE.set(cache_key, payload)
         return payload

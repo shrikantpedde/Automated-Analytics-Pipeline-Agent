@@ -251,7 +251,14 @@ class OlistPlugin:
                   cast_order(delivered, "order_delivered_customer_date"),
                   cast_order(estimated, "order_estimated_delivery_date")]
 
-        ctes = ["orders_base AS (SELECT " + ", ".join(fields) + f" FROM {qi(orders[1])} o QUALIFY ROW_NUMBER() OVER (PARTITION BY CAST(o.{qi(oid)} AS VARCHAR) ORDER BY TRY_CAST(o.{qi(purchase)} AS TIMESTAMP) DESC NULLS LAST)=1)"]
+        order_cols_set = {str(c.get("name") or "") for c in (profiles.get(orders[0], {}) or {}).get("columns", [])}
+        order_tie_breaker = (
+            f", CAST(o.{qi('__agent_source_row__')} AS BIGINT) ASC"
+            if "__agent_source_row__" in order_cols_set
+            else f", CAST(o.{qi(oid)} AS VARCHAR) ASC, CAST(o.{qi(status)} AS VARCHAR) ASC" if status
+            else f", CAST(o.{qi(oid)} AS VARCHAR) ASC"
+        )
+        ctes = ["orders_base AS (SELECT " + ", ".join(fields) + f" FROM {qi(orders[1])} o QUALIFY ROW_NUMBER() OVER (PARTITION BY CAST(o.{qi(oid)} AS VARCHAR) ORDER BY TRY_CAST(o.{qi(purchase)} AS TIMESTAMP) DESC NULLS LAST{order_tie_breaker})=1)"]
 
         iorder = field(items, "order_id")
         price = field(items, "price")
@@ -355,7 +362,7 @@ class OlistPlugin:
         if customers and custkey:
             cfields = []
             for src, alias in ((unique, "customer_unique_id"), (city, "customer_city"), (cstate, "customer_state"), (zipcode, "customer_zip_code_prefix")):
-                cfields.append(f"ANY_VALUE(CAST({qi(src)} AS VARCHAR)) {alias}" if src else f"NULL::VARCHAR {alias}")
+                cfields.append(f"MIN(CAST({qi(src)} AS VARCHAR)) {alias}" if src else f"NULL::VARCHAR {alias}")
             ctes.append(f"customers_dim AS (SELECT CAST({qi(custkey)} AS VARCHAR) customer_id,{','.join(cfields)} FROM {qi(customers[1])} GROUP BY CAST({qi(custkey)} AS VARCHAR))")
         else:
             ctes.append("customers_dim AS (SELECT NULL::VARCHAR customer_id,NULL::VARCHAR customer_unique_id,NULL::VARCHAR customer_city,NULL::VARCHAR customer_state,NULL::VARCHAR customer_zip_code_prefix WHERE FALSE)")

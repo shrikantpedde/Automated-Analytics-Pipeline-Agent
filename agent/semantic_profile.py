@@ -288,6 +288,13 @@ _TEXT_MONTH_RE = re.compile(
 _TIME_COMP_RE = re.compile(r"\d\s*:\s*\d")
 
 
+_ALLOWED_CURRENCY_CODES_RE = re.compile(
+    r"\b(?:USD|EUR|GBP|INR|BRL|JPY|CAD|AUD|CHF|CNY|SGD|HKD|NZD|SEK|NOK|DKK|MXN|ZAR|AED|SAR|KRW)\b",
+    re.I,
+)
+_CURRENCY_SYMBOLS_RE = re.compile(r"(?:R\$|US\$|C\$|A\$|S\$|NZ\$|HK\$|[$€£₹¥₩₽₪₫฿₺₴₦₱₲₵₸₮%()])")
+
+
 def _parse_number(value: Any) -> float | None:
     if value is None:
         return None
@@ -304,6 +311,13 @@ def _parse_number(value: Any) -> float | None:
     negative = text.startswith("(") and text.endswith(")")
     if negative:
         text = text[1:-1].strip()
+    cleaned_guard = _CURRENCY_CODES_RE = _ALLOWED_CURRENCY_CODES_RE.sub("", text)
+    cleaned_guard = _CURRENCY_SYMBOLS_RE.sub("", cleaned_guard).strip()
+    # Reject arbitrary alphabetic/code strings (e.g. 'Net-30', 'Tier-1', 'SKU-01', 'Q1', '#12')
+    # while permitting scientific exponent markers between digits like '1.5e-4'.
+    cleaned_guard = re.sub(r"(?<=\d)[eE](?=[+-]?\d)", "", cleaned_guard)
+    if re.search(r"[A-Za-z_#/]|[^\x00-\x7f]", cleaned_guard):
+        return None
     text = _NON_NUM_RE.sub("", text)
     if not text or not _HAS_DIGIT_RE.search(text):
         return None
@@ -699,8 +713,13 @@ def profile_dataset(
         elif _is_boolean_flag(name, series, sample):
             role, confidence = "dimension", 0.94
         elif (numeric_parse_rate or 0.0) >= MIN_METRIC_PARSE_RATE and distinct > 1:
+            descriptor_tokens = {"terms", "term", "method", "mode", "status", "tier", "type", "channel", "code", "label", "category"}
+            is_categorical_descriptor = (
+                not pd.api.types.is_numeric_dtype(series.dtype)
+                and bool(set(tokens) & descriptor_tokens)
+            )
             low_cardinality_numeric = distinct <= 5 and not (set(tokens) & _METRIC_TOKENS) and unit is None
-            if low_cardinality_numeric:
+            if low_cardinality_numeric or is_categorical_descriptor:
                 role, confidence = "dimension", 0.76
             else:
                 role = "metric"

@@ -413,6 +413,7 @@ type AskResponse = {
   provider: string;
   model?: string | null;
   active_provider_model?: string;
+  failover_reason?: string | null;
   intent?: string;
   suggested_questions?: string[];
   citations: string[];
@@ -2367,7 +2368,7 @@ export function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: 
             if (currentRunIdRef.current === submittedRunId) setStreamedText((prev) => prev + delta);
           },
         },
-        { signal: controller.signal, timeoutMs: 45_000 },
+        { signal: controller.signal, timeoutMs: 48_000 },
       );
       if (currentRunIdRef.current !== submittedRunId) return;
       const safeAnswer: AskResponse = {
@@ -2379,7 +2380,7 @@ export function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: 
         insights: Array.isArray(answer?.insights) ? answer.insights.filter((item): item is string => typeof item === "string") : [],
       };
       answerCache.current.set(key, safeAnswer);
-      const nonLlmProviders = new Set(["local-deterministic-sql", "schema-validation", "statistical-guard", "configured provider", "fast-greeting"]);
+      const nonLlmProviders = new Set(["local-deterministic", "local-deterministic-sql", "schema-validation", "statistical-guard", "configured provider", "fast-greeting"]);
       if (safeAnswer.provider && !nonLlmProviders.has(safeAnswer.provider)) {
         onProviderActive?.(safeAnswer.provider, safeAnswer.model ?? null);
       }
@@ -2486,7 +2487,7 @@ export function AskAiDrawer({ open, onClose, runId, schema, onProviderActive }: 
               )}
               {response && (
                 <article className="ask-ai-answer">
-                  <div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}</small></div>
+                  <div className="ask-ai-answer-meta"><span>Answer</span><small>{response.provider}{response.failover_reason ? ` · fallback: ${response.failover_reason}` : ""}</small></div>
                   <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={safeMarkdownUrl} components={markdownComponents(runId)}>{response.answer}</ReactMarkdown></div>
                   {response.suggested_questions && response.suggested_questions.length > 0 && (
                     <div className="ask-ai-starters" style={{ marginTop: 12 }}>

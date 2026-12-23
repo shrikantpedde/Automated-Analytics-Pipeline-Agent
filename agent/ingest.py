@@ -4,6 +4,7 @@ import codecs
 import csv
 import gc
 import os
+import shutil
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +12,13 @@ from typing import Any
 
 import pandas as pd
 
-from .config import Settings, duckdb_memory_limit_is_explicit, effective_duckdb_memory_limit
+from .config import (
+    Settings,
+    create_per_connection_spill_dir,
+    duckdb_memory_limit_is_explicit,
+    duckdb_threads,
+    heavy_duckdb_memory_limit,
+)
 from .excel_cache import EXCEL_CACHE_LOCK, pandas_sheet_cache_path, publish_cached_file, temporary_parquet_path
 from .excel_warnings import suppress_openpyxl_extension_warnings
 from .semantic_profile import profile_dataset
@@ -25,21 +32,29 @@ PANDAS_ENCODINGS = {
 }
 
 # Default DuckDB SET settings for memory management and performance
-# memory_limit: at most 60% of effective container/system RAM unless overridden
-# threads: 2 (limit parallelism to prevent OOM)
-# preserve_insertion_order: true (source ordering is part of the output contract)
-# temp_directory: per-run temp directory for spill-to-disk
-def _configure_duckdb_pragmas(conn: Any, temp_dir: Path, memory_limit: str | None = None) -> None:
+# memory_limit: dynamically bounded from live available RAM unless constrained/overridden
+# threads: configured via DATAPILOT_DUCKDB_THREADS (default 2)
+# preserve_insertion_order: false by default to minimize out-of-core buffer pressure
+# temp_directory: per-run / per-connection UUID temp directory for spill-to-disk
+def _configure_duckdb_pragmas(
+    conn: Any,
+    temp_dir: Path,
+    memory_limit: str | None = None,
+    *,
+    preserve_insertion_order: bool = False,
+    threads: int | None = None,
+) -> None:
     """Configure memory, ordering, and disk spill for a DuckDB connection."""
     if memory_limit is not None and not duckdb_memory_limit_is_explicit(memory_limit):
         raise ValueError("DuckDB memory limit must be a size such as 512MB or 4GB")
-    memory_limit = effective_duckdb_memory_limit(memory_limit)
+    resolved_limit = heavy_duckdb_memory_limit(memory_limit)
+    resolved_temp = str(Path(temp_dir).resolve()).replace("'", "''")
 
-    conn.execute(f"SET memory_limit='{memory_limit}'")
-    conn.execute("SET threads=2")
-    conn.execute("SET preserve_insertion_order=true")
+    conn.execute(f"SET memory_limit='{resolved_limit}'")
+    conn.execute(f"SET threads={duckdb_threads(threads)}")
+    conn.execute(f"SET preserve_insertion_order={'true' if preserve_insertion_order else 'false'}")
     conn.execute("SET TimeZone = 'UTC'")
-    conn.execute(f"SET temp_directory='{temp_dir}'")
+    conn.execute(f"SET temp_directory='{resolved_temp}'")
 
 
 def _canonical_codec(name: str) -> str | None:
@@ -217,6 +232,7 @@ class DataAsset:
     source_path: Path | None = None
     connection: Any = None
     relation_name: str | None = None
+    spill_dir: Path | None = None
     def close(self) -> None:
         if self.connection is not None:
             try:
@@ -226,6 +242,9 @@ class DataAsset:
             finally:
                 self.connection = None
                 gc.collect()
+        if self.spill_dir is not None:
+            shutil.rmtree(self.spill_dir, ignore_errors=True)
+            self.spill_dir = None
 
 def _read_csv(path: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
     if path.stat().st_size == 0:
@@ -281,18 +300,18 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
             import duckdb
         except ImportError as exc:
             raise RuntimeError("Large-file mode requires DuckDB. Install the project requirements, then retry.") from exc
-        temp_dir = Path(settings.duckdb_temp_directory).resolve()
-        temp_dir.mkdir(parents=True, exist_ok=True)
+        spill_dir = create_per_connection_spill_dir(settings.duckdb_temp_directory)
+        mem_limit = heavy_duckdb_memory_limit(settings.duckdb_memory_limit)
         conn = duckdb.connect(
             database=":memory:",
             config={
-                "memory_limit": settings.duckdb_memory_limit,
-                "temp_directory": str(temp_dir),
+                "memory_limit": mem_limit,
+                "temp_directory": str(spill_dir),
                 "TimeZone": "UTC",
             },
         )
-        # Configure PRAGMA settings for memory management
-        _configure_duckdb_pragmas(conn, temp_dir, settings.duckdb_memory_limit)
+        # Configure PRAGMA settings for out-of-core memory management
+        _configure_duckdb_pragmas(conn, spill_dir, mem_limit, preserve_insertion_order=False)
         reader = {".parquet": "read_parquet", ".json": "read_json_auto"}.get(ext, "read_csv_auto")
         source_literal = "'" + str(path).replace("'", "''") + "'"
         conn.execute(f"CREATE VIEW raw_source AS SELECT * FROM {reader}({source_literal})")
@@ -306,7 +325,7 @@ def load_dataset(source: str | Path, settings: Settings | None = None, sheet: st
         metadata.update({"rows": row_count, "columns": len(normalized), "engine": "duckdb", "sample_rows": len(sample),
                          "streaming": True, "validation": validation, "source_columns": original_columns,
                          "semantic_profile": profile_dataset(sample, source_name=path.name).to_dict()})
-        return DataAsset(sample, metadata, True, path, conn, "source_data")
+        return DataAsset(sample, metadata, True, path, conn, "source_data", spill_dir)
     extra: dict[str, Any] = {}
     if ext in {".csv", ".tsv", ".txt"}:
         frame, extra = _read_csv(path)

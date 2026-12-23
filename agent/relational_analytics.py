@@ -10,7 +10,7 @@ from typing import Any
 
 import duckdb
 
-from .config import duckdb_connection_config
+from .config import duckdb_connection_config, open_duckdb_connection
 
 
 _NUMERIC_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL", "REAL")
@@ -122,8 +122,8 @@ def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) ->
     if not files:
         return None
     reader_sql = "read_parquet([" + ", ".join(_ql(path.as_posix()) for path in files) + "], hive_partitioning = true, union_by_name = true)"
-    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-    try:
+    spill_base = (parquet_path.parent if parquet_path.is_file() else parquet_path) / ".duckdb_tmp"
+    with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False) as connection:
         connection.execute(f"CREATE VIEW _currency_source AS SELECT * FROM {reader_sql}")
         columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in connection.execute("DESCRIBE SELECT * FROM _currency_source").fetchall()]
         currency_field = next((column["name"] for column in columns if re.sub(r"[^a-z0-9]", "", column["name"].casefold()) in {"currency", "currencycode", "transactioncurrency", "ccy", "curr"}), None)
@@ -152,8 +152,6 @@ def infer_currency_metadata(parquet_path: Path, domain_id: str | None = None) ->
         if named and named in _CURRENCY_LOCALES:
             return {"code": named, "locale": _CURRENCY_LOCALES[named], "source": "currency field name", "confidence": "high"}
         return None
-    finally:
-        connection.close()
 
 
 def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]:
@@ -177,9 +175,8 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
         str(question or ""),
         re.I,
     ))
-    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     evidence: list[dict[str, Any]] = []
-    try:
+    with open_duckdb_connection(temp_directory=run_dir / ".duckdb_tmp", preserve_insertion_order=False) as connection:
         connection.execute(f"CREATE VIEW _qa_fact_raw AS SELECT * FROM {reader_sql}")
         raw_schema_rows = connection.execute("DESCRIBE SELECT * FROM _qa_fact_raw").fetchall()
         raw_col_map = {str(row[0]).casefold(): str(row[0]) for row in raw_schema_rows}
@@ -633,8 +630,6 @@ def build_question_evidence(parquet_path: Path, question: str) -> dict[str, Any]
             evidence.append({"id": f"E{len(evidence) + 1}", "label": "Missing-value counts", "facts": facts})
 
         return {"row_count": row_count, "columns": columns, "evidence": evidence, "source": "DuckDB aggregates over this run's generated Parquet data"}
-    finally:
-        connection.close()
 
 
 def run_hive_analytics(
@@ -653,20 +648,19 @@ def run_hive_analytics(
 
     file_list = ", ".join(_ql(file.as_posix()) for file in parquet_files)
     reader_sql = f"read_parquet([{file_list}], hive_partitioning = true, union_by_name = true)"
-    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
     queries: list[dict[str, Any]] = []
     query_sql: list[str] = []
 
-    def execute(query_id: str, title: str, sql: str, limit: int = 20) -> list[dict[str, Any]]:
-        cursor = connection.execute(sql)
-        names = [str(description[0]) for description in (cursor.description or [])]
-        raw_rows = cursor.fetchmany(limit)
-        rows = [{name: _safe(value) for name, value in zip(names, row)} for row in raw_rows]
-        queries.append({"id": query_id, "title": title, "sql": sql, "columns": names, "rows": rows})
-        query_sql.append(f"-- {title}\n{sql.rstrip(';')};")
-        return rows
+    with open_duckdb_connection(temp_directory=output_dir / ".duckdb_tmp", preserve_insertion_order=False, heavy=True) as connection:
+        def execute(query_id: str, title: str, sql: str, limit: int = 20) -> list[dict[str, Any]]:
+            cursor = connection.execute(sql)
+            names = [str(description[0]) for description in (cursor.description or [])]
+            raw_rows = cursor.fetchmany(limit)
+            rows = [{name: _safe(value) for name, value in zip(names, row)} for row in raw_rows]
+            queries.append({"id": query_id, "title": title, "sql": sql, "columns": names, "rows": rows})
+            query_sql.append(f"-- {title}\n{sql.rstrip(';')};")
+            return rows
 
-    try:
         connection.execute(f"CREATE VIEW _hive_fact AS SELECT * FROM {reader_sql}")
         schema_rows = connection.execute("DESCRIBE SELECT * FROM _hive_fact").fetchall()
         columns = [{"name": str(row[0]), "type": str(row[1]).upper()} for row in schema_rows]
@@ -970,5 +964,3 @@ def run_hive_analytics(
             encoding="utf-8",
         )
         return result
-    finally:
-        connection.close()

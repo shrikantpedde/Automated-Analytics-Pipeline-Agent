@@ -756,6 +756,7 @@ def execute_read_only_analytical_query(
             check_deadline("table snapshot setup")
         connection.execute("SET enable_external_access=false")
         connection.execute(f"SET memory_limit={_ql(duck_cfg['memory_limit'])}")
+        connection.execute("SET preserve_insertion_order=false")
         connection.execute("SET threads=2")
         connection.execute("SET lock_configuration=true")
         check_deadline("session setup")

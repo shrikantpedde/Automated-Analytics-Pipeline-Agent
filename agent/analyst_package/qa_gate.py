@@ -1308,10 +1308,9 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             or ((getattr(context, "audit", {}) or {}).get("semantic_profile") or {}).get("domain", "")
         )
         used_duckdb = False
-        if is_sampled and source_path and Path(source_path).is_file():
+        if source_path and Path(source_path).is_file():
             try:
-                import duckdb
-                from agent.config import duckdb_connection_config
+                from agent.config import open_duckdb_connection
                 from agent.sql_utils import qi, ql
 
                 src_path = Path(source_path)
@@ -1320,8 +1319,7 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                     if src_path.suffix.casefold() == ".parquet"
                     else f"read_csv_auto({ql(str(src_path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
                 )
-                dcon = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-                try:
+                with open_duckdb_connection(temp_directory=run_dir / ".duckdb_tmp", preserve_insertion_order=False) as dcon:
                     cols_info = {str(r[0]) for r in dcon.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()}
                     elig_applicable = is_order_eligibility_applicable(list(cols_info), domain)
                     status_col = (
@@ -1347,8 +1345,6 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                             full_missing_share = float(row_stats[4] or 0.0)
                             full_total_rows = int(row_stats[5] or 0)
                             used_duckdb = True
-                finally:
-                    dcon.close()
             except Exception as exc:
                 issues.append(f"Full-table DuckDB metric reconciliation failed ({type(exc).__name__}: {exc}).")
                 used_duckdb = False
@@ -1446,10 +1442,9 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
         total_rows = None
         source_path = getattr(context, "data_source_path", None)
         is_sampled = bool(getattr(getattr(context, "analysis", None), "sampled", False))
-        if is_sampled and source_path and Path(source_path).is_file():
+        if source_path and Path(source_path).is_file():
             try:
-                import duckdb
-                from agent.config import duckdb_connection_config
+                from agent.config import open_duckdb_connection
                 from agent.sql_utils import qi, ql
 
                 src_path = Path(source_path)
@@ -1458,8 +1453,7 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                     if src_path.suffix.casefold() == ".parquet"
                     else f"read_csv_auto({ql(str(src_path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
                 )
-                dcon = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-                try:
+                with open_duckdb_connection(temp_directory=run_dir / ".duckdb_tmp", preserve_insertion_order=False) as dcon:
                     cols_info = {str(r[0]) for r in dcon.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()}
                     domain = str(
                         getattr(context, "domain", "")
@@ -1481,8 +1475,6 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                         if cnt_row:
                             distinct_orders = int(cnt_row[0] or 0)
                             total_rows = int(cnt_row[1] or 0)
-                finally:
-                    dcon.close()
             except Exception as exc:
                 issues.append(f"Full-table DuckDB count reconciliation failed ({type(exc).__name__}: {exc}).")
                 distinct_orders = None
@@ -1500,8 +1492,6 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                     if diff_pct > 0.001:
                         issues.append(f"KPI {kpi.get('key')}: reported {reported_val:,.0f} vs full table distinct {order_col} {distinct_orders:,.0f} ({diff_pct:.2%} diff)")
             elif kpi.get("key") in ("total_rows",):
-                if is_sampled:
-                    continue  # total_rows KPI reports analysed sample row count when sampled=True
                 reported = kpi.get("value")
                 if reported is not None:
                     reported_val = float(reported)

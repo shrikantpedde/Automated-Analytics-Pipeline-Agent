@@ -7,6 +7,7 @@ from the upload can never inject markup.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import html
 import json
 from pathlib import Path
@@ -19,7 +20,7 @@ from .context import PackageContext
 from .dashboard_payload import create_dashboard_payload
 from .engine import as_jsonable, fmt_num, fmt_pct, label
 from .presentation import dashboard_dimensions
-from agent.config import duckdb_connection_config
+from agent.config import open_duckdb_connection
 from agent.insights import strategic_memo_fields
 
 MAX_CUBE_ROWS = 100_000
@@ -52,7 +53,14 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
         ([country_dimension] if country_dimension in df.columns else []) + list(fields.dims),
     )
 
-    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
+    spill_base = path.parent / ".duckdb_tmp"
+    stack = ExitStack()
+    connection = stack.enter_context(
+        open_duckdb_connection(
+            temp_directory=spill_base,
+            preserve_insertion_order=False,
+        )
+    )
     try:
         schema = connection.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
         type_by_name = {str(row[0]): str(row[1]).upper() for row in schema}
@@ -228,7 +236,7 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
             "has_time": bool(date_expr),
         }
     finally:
-        connection.close()
+        stack.close()
 
 
 def _safe_json(obj: Any) -> str:

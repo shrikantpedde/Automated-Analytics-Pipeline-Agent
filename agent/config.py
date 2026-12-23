@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import re
 import logging
+import shutil
+import threading
+import time
+import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Any, Iterator, Literal
 
 from pydantic import AliasChoices, Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 CONSTRAINED_MEMORY_LIMIT_BYTES = 600 * 1024 * 1024
 CONSTRAINED_DUCKDB_MEMORY_LIMIT = "256MB"
+DEFAULT_LAPTOP_DUCKDB_CAP_MB = 1024
+_OLLAMA_PS_CACHE_LOCK = threading.Lock()
+_OLLAMA_PS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
 def available_memory_bytes() -> int | None:
@@ -46,15 +54,139 @@ def available_memory_bytes() -> int | None:
         return None
 
 
+def live_available_memory_bytes() -> int | None:
+    """Return live free/available RAM in bytes, respecting cgroup headroom when present."""
+    sys_avail: int | None = None
+    try:
+        import psutil
+
+        avail = int(psutil.virtual_memory().available)
+        if avail > 0:
+            sys_avail = avail
+    except (ImportError, OSError, AttributeError):
+        sys_avail = None
+
+    cgroup_avail: int | None = None
+    for limit_path, current_path in (
+        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+        (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
+    ):
+        try:
+            raw_limit = limit_path.read_text(encoding="ascii").strip()
+            if raw_limit.casefold() == "max":
+                continue
+            limit_val = int(raw_limit)
+            if 0 < limit_val < (1 << 60):
+                used_val = int(current_path.read_text(encoding="ascii").strip())
+                cgroup_avail = max(0, limit_val - used_val)
+                break
+        except (OSError, ValueError):
+            continue
+
+    if cgroup_avail is not None and sys_avail is not None:
+        return min(cgroup_avail, sys_avail)
+    return cgroup_avail if cgroup_avail is not None else sys_avail
+
+
+def ollama_resident_models(base_url: str | None = None, *, timeout_seconds: float = 0.15) -> list[dict[str, Any]]:
+    """Return currently resident Ollama models from `/api/ps` without blocking."""
+    raw = str(base_url or os.getenv("OLLAMA_BASE_URL") or os.getenv("OLLAMA_CHAT_BASE_URL") or "http://127.0.0.1:11434").strip().rstrip("/")
+    if not raw:
+        return []
+    resolved = re.sub(r"^(https?://)localhost(?=[:/]|$)", r"\g<1>127.0.0.1", raw, flags=re.IGNORECASE)
+    now = time.monotonic()
+    with _OLLAMA_PS_CACHE_LOCK:
+        cached = _OLLAMA_PS_CACHE.get(resolved)
+        if cached is not None and (now - cached[0]) < 5.0:
+            return list(cached[1])
+    models: list[dict[str, Any]] = []
+    try:
+        import httpx
+
+        resp = httpx.get(
+            f"{resolved}/api/ps",
+            timeout=httpx.Timeout(connect=timeout_seconds, read=timeout_seconds, write=timeout_seconds, pool=timeout_seconds),
+        )
+        if resp.is_success:
+            body = resp.json()
+            if isinstance(body, dict) and isinstance(body.get("models"), list):
+                models = [item for item in body["models"] if isinstance(item, dict)]
+    except Exception:
+        models = []
+    with _OLLAMA_PS_CACHE_LOCK:
+        _OLLAMA_PS_CACHE[resolved] = (time.monotonic(), list(models))
+    return models
+
+
+def _parse_memory_limit_bytes(value: str) -> int:
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB)\s*", value, re.I)
+    if match is None:
+        raise ValueError("DuckDB memory limit must be a size such as 512MB or 4GB")
+    factor = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}[match.group(2).upper()]
+    return int(float(match.group(1)) * factor)
+
+
 def default_duckdb_memory_limit() -> str:
-    """Reserve most container RAM for Python, reports, and the web server."""
+    """Bound DuckDB using both total and live available RAM so the laptop stays responsive."""
     total = available_memory_bytes()
     if total is None:
         return "512MB"
     if total <= CONSTRAINED_MEMORY_LIMIT_BYTES:
         return CONSTRAINED_DUCKDB_MEMORY_LIMIT
-    mebibytes = max(1, int(total * 0.35 / (1024**2)))
-    return f"{mebibytes}MB"
+    total_mb = max(256, int(total * 0.35 / (1024**2)))
+    live_avail = live_available_memory_bytes()
+    if live_avail is not None and live_avail > 0:
+        avail_mb = max(256, int(live_avail * 0.45 / (1024**2)))
+        mebibytes = min(total_mb, avail_mb, DEFAULT_LAPTOP_DUCKDB_CAP_MB)
+    else:
+        mebibytes = min(total_mb, DEFAULT_LAPTOP_DUCKDB_CAP_MB)
+    return f"{max(256, mebibytes)}MB"
+
+
+def heavy_duckdb_memory_limit(
+    requested: str | None = None,
+    *,
+    total_memory_bytes: int | None = None,
+    ollama_base_url: str | None = None,
+) -> str:
+    """Re-check live free RAM and Ollama residency before opening a heavy DuckDB connection."""
+    base_limit = effective_duckdb_memory_limit(requested, total_memory_bytes=total_memory_bytes)
+    if is_constrained_container(total_memory_bytes):
+        return base_limit
+    live_avail = live_available_memory_bytes()
+    if live_avail is None or live_avail <= 0:
+        return base_limit
+    avail_mb = live_avail / (1024**2)
+    ollama_disabled = str(os.getenv("LLM_PROVIDER", "") or "").strip().casefold() in {"disabled", "rules", "off", "none"}
+    base_url_env = ollama_base_url if ollama_base_url is not None else (os.getenv("OLLAMA_BASE_URL") or os.getenv("OLLAMA_CHAT_BASE_URL") or "")
+    reserve_mb = 0.0
+    if not ollama_disabled and (base_url_env.strip() or not os.getenv("GROQ_API_KEY")):
+        resident = ollama_resident_models(base_url_env or "http://127.0.0.1:11434")
+        if not resident and avail_mb < 6144.0:
+            # Keep extra headroom if a local model could still be loaded on demand.
+            reserve_mb = 512.0
+    safe_cap_mb = max(256, min(DEFAULT_LAPTOP_DUCKDB_CAP_MB, int(max(0.0, avail_mb - reserve_mb) * 0.30)))
+    requested_mb = max(1, int(_parse_memory_limit_bytes(base_limit) / (1024**2)))
+    return f"{min(requested_mb, safe_cap_mb)}MB"
+
+
+def duckdb_threads(requested: int | None = None) -> int:
+    """Return configured DuckDB worker thread count (defaults to 2)."""
+    if requested is not None:
+        return max(1, min(8, int(requested)))
+    raw = str(os.getenv("DATAPILOT_DUCKDB_THREADS", "2") or "2").strip()
+    try:
+        return max(1, min(8, int(raw)))
+    except ValueError:
+        return 2
+
+
+def create_per_connection_spill_dir(base_dir: str | Path | None = None) -> Path:
+    """Create an isolated per-connection UUID spill directory to prevent worker races."""
+    root = Path(base_dir or os.getenv("DUCKDB_TEMP_DIRECTORY") or "work/duckdb_tmp").expanduser()
+    spill_dir = root / uuid.uuid4().hex
+    spill_dir.mkdir(parents=True, exist_ok=True)
+    return spill_dir.resolve()
 
 
 def duckdb_memory_limit_is_explicit(value: str | None) -> bool:
@@ -104,6 +236,43 @@ def duckdb_connection_config(
         "temp_directory": str(spill_directory.resolve()),
         "TimeZone": "UTC",
     }
+
+
+@contextmanager
+def open_duckdb_connection(
+    database: str | Path = ":memory:",
+    *,
+    requested_memory: str | None = None,
+    temp_directory: str | Path | None = None,
+    preserve_insertion_order: bool = False,
+    threads: int | None = None,
+    heavy: bool = False,
+) -> Iterator[Any]:
+    """Open a bounded DuckDB connection with an isolated per-connection UUID spill dir."""
+    import duckdb
+
+    mem_limit = (
+        heavy_duckdb_memory_limit(requested_memory)
+        if heavy
+        else effective_duckdb_memory_limit(requested_memory)
+    )
+    spill_dir = create_per_connection_spill_dir(temp_directory)
+    cfg = {
+        "memory_limit": mem_limit,
+        "temp_directory": str(spill_dir),
+        "TimeZone": "UTC",
+    }
+    con = duckdb.connect(database=str(database), config=cfg)
+    try:
+        con.execute(f"SET threads={duckdb_threads(threads)}")
+        con.execute(f"SET preserve_insertion_order={'true' if preserve_insertion_order else 'false'}")
+        yield con
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+        shutil.rmtree(spill_dir, ignore_errors=True)
 
 
 class Settings(BaseSettings):

@@ -1652,3 +1652,213 @@ def test_explicit_disabled_provider_suppresses_ollama_even_when_healthy(monkeypa
 
     explicit_ollama = Settings(_env_file=None, llm_provider="disabled", ask_ai_provider_order="ollama")
     assert router._ollama_explicitly_suppressed(explicit_ollama, {}) is False
+
+
+def test_ollama_warmup_requires_active_ask_ai_and_ram_headroom(monkeypatch):
+    import agent.config as config
+    import agent.llm_router as router
+
+    post_calls: list[dict] = []
+
+    class FakeTagsResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"models": [{"name": "qwen2.5:3b"}]}
+
+    class FakeWarmResp:
+        status_code = 200
+        is_error = False
+
+        def raise_for_status(self):
+            return None
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return FakeTagsResp()
+
+        async def post(self, url, json):
+            post_calls.append({"url": url, "json": json})
+            return FakeWarmResp()
+
+    monkeypatch.setattr(router.httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(config, "ollama_resident_models", lambda *_a, **_kw: [])
+    router.clear_provider_cooldowns()
+
+    settings_inactive = Settings(_env_file=None, llm_provider="groq", ollama_chat_base_url="http://127.0.0.1:11434")
+    monkeypatch.setattr(config, "live_available_memory_bytes", lambda: int(6.5 * (1024 ** 3)))
+    res_inactive = asyncio.run(router.warmup_ollama_model(settings_inactive, ask_ai_active=False))
+    assert res_inactive["status"] == "skipped"
+    assert res_inactive["reason"] == "warmup_skipped_ask_ai_inactive"
+    assert post_calls == []
+
+    monkeypatch.setattr(config, "live_available_memory_bytes", lambda: int(4.2 * (1024 ** 3)))
+    res_low_ram = asyncio.run(router.warmup_ollama_model(settings_inactive, ask_ai_active=True))
+    assert res_low_ram["status"] == "skipped"
+    assert res_low_ram["reason"] == "warmup_skipped_low_free_ram"
+    assert res_low_ram["available_ram_gb"] == pytest.approx(4.2, abs=0.05)
+    assert post_calls == []
+
+    monkeypatch.setattr(config, "live_available_memory_bytes", lambda: int(6.0 * (1024 ** 3)))
+    res_warmed = asyncio.run(router.warmup_ollama_model(settings_inactive, ask_ai_active=True, force=True))
+    assert res_warmed["status"] == "warmed"
+    assert len(post_calls) == 1
+    assert post_calls[0]["json"]["options"]["num_ctx"] == router.OLLAMA_ANSWER_NUM_CTX
+    assert post_calls[0]["json"]["options"]["num_predict"] == 1
+    assert router.get_ollama_warmup_status()["status"] == "warmed"
+
+
+def test_ollama_streaming_and_timeout_failover_reason(monkeypatch):
+    import agent.llm_router as router
+
+    router.clear_provider_cooldowns()
+    captured: list[dict] = []
+
+    class FakeStreamResponse:
+        status_code = 200
+        is_error = False
+        reason_phrase = "OK"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def aiter_lines(self):
+            yield json.dumps({"model": "qwen2.5:3b", "message": {"content": '{"answer": "Revenue is 42 '}, "done": False})
+            yield json.dumps({"model": "qwen2.5:3b", "message": {"content": '[E1]."}'}, "done": True})
+
+    class FakeStreamClient:
+        def __init__(self, *, timeout):
+            captured.append({"timeout": timeout})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            class TagsResp:
+                def raise_for_status(self):
+                    return None
+
+                def json(self):
+                    return {"models": [{"name": "qwen2.5:3b"}]}
+
+            return TagsResp()
+
+        def stream(self, _method, _url, *, json):
+            captured.append({"payload": json})
+            return FakeStreamResponse()
+
+    monkeypatch.setattr(router.httpx, "AsyncClient", FakeStreamClient)
+    settings = Settings(
+        _env_file=None,
+        llm_provider="ollama",
+        ollama_chat_model="qwen2.5:3b",
+        ollama_chat_base_url="http://127.0.0.1:11434",
+        groq_api_key="",
+        gemini_api_key="",
+        openai_api_key="",
+        anthropic_api_key="",
+        openrouter_api_key="",
+        nvidia_api_key="",
+        cloudflare_api_key="",
+        freellmapi_enabled=False,
+    )
+    ans, model = asyncio.run(router._ollama_answer("Revenue?", json.dumps({"evidence": [{"id": "E1", "facts": {"total": 42}}]}), settings))
+    assert ans == "Revenue is 42 [E1]."
+    assert model == "qwen2.5:3b"
+    chat_capture = [c for c in captured if "payload" in c][0]["payload"]
+    assert chat_capture["stream"] is True
+    assert chat_capture["options"]["num_ctx"] == 4096
+    assert chat_capture["options"]["num_predict"] == router.OLLAMA_ANSWER_NUM_PREDICT
+    stream_timeout = [c for c in captured if "timeout" in c][-1]["timeout"]
+    assert stream_timeout.connect == router.OLLAMA_CONNECT_TIMEOUT_SECONDS
+    assert stream_timeout.read == router.OLLAMA_CHUNK_IDLE_TIMEOUT_SECONDS
+
+    async def timeout_ollama(*_args, **_kwargs):
+        raise httpx.ReadTimeout("Ollama chunk idle timeout")
+
+    monkeypatch.setattr(router, "_ollama_answer", timeout_ollama)
+    monkeypatch.setattr(router, "_ollama_candidate_available", lambda _s: asyncio.sleep(0, result=True))
+    fallback = asyncio.run(router.route_dataset_chat(
+        "What is total revenue?",
+        json.dumps({"question_evidence": [{"id": "E1", "label": "KPIs", "facts": {"total": 42}}]}),
+        settings,
+    ))
+    assert fallback["provider"] in {"local-deterministic", "local-deterministic-sql"}
+    assert fallback["failover_reason"] == "provider_timeout_or_connection_error"
+
+
+def test_mocked_cloud_llm_http_failover_timeout_429_500_401(monkeypatch):
+    import agent.llm_router as router
+
+    router.clear_provider_cooldowns()
+    settings = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        groq_api_key="groq-secret-key",
+        groq_model="llama-3.3-70b-versatile",
+        gemini_api_key="gemini-secret-key",
+        gemini_models="gemini-2.5-flash",
+        openai_api_key="openai-secret-key",
+        openai_models="gpt-4o-mini",
+        anthropic_api_key="anthropic-secret-key",
+        anthropic_model="claude-3-5-sonnet-latest",
+        openrouter_api_key="openrouter-secret-key",
+        openrouter_models="openrouter/free",
+        ask_ai_provider_order="groq,gemini,openai,anthropic,openrouter",
+    )
+    attempted: list[str] = []
+
+    async def fail_groq(*_args, **_kwargs):
+        attempted.append("groq:timeout")
+        raise httpx.ReadTimeout("mocked upstream timeout")
+
+    async def fail_gemini(*_args, **_kwargs):
+        attempted.append("gemini:429")
+        raise _http_error(429)
+
+    async def fail_openai_or_anthropic(provider, _q, _ctx, candidate, **_kwargs):
+        if provider == "openai":
+            attempted.append("openai:500")
+            raise _http_error(500)
+        attempted.append(f"{provider}:200")
+        return "Verified Answer [E1].", candidate.model
+
+    async def fail_anthropic(*_args, **_kwargs):
+        attempted.append("anthropic:401")
+        raise _http_error(401)
+
+    monkeypatch.setattr(router, "_groq_answer", fail_groq)
+    monkeypatch.setattr(router, "_gemini_answer", fail_gemini)
+    monkeypatch.setattr(router, "_openai_compatible_answer", fail_openai_or_anthropic)
+    monkeypatch.setattr(router, "_anthropic_answer", fail_anthropic)
+
+    res = asyncio.run(router.route_dataset_chat(
+        "Revenue?",
+        json.dumps({"question_evidence": [{"id": "E1", "facts": {"total": 10}}]}),
+        settings,
+        allow_ollama=False,
+    ))
+    assert attempted == ["groq:timeout", "gemini:429", "openai:500", "anthropic:401", "openrouter:200"]
+    assert res["provider"] == "openrouter"
+    assert res["failover_reason"] == "authentication_failed"
+    assert res["routing_diagnostics"]["failover_count"] == 4
+    serialized = json.dumps(res)
+    for secret in ("groq-secret-key", "gemini-secret-key", "openai-secret-key", "anthropic-secret-key", "openrouter-secret-key"):
+        assert secret not in serialized
+

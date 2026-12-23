@@ -66,8 +66,150 @@ def _safe_aggregate(values: pd.Series, is_sum: bool) -> float:
     return float(result) if math.isfinite(float(result)) else 0.0
 
 
+def _build_cube_duckdb(ctx: PackageContext) -> dict[str, Any] | None:
+    """Aggregate the Excel SUMIFS cube over 100% of eligible rows in DuckDB."""
+    source_path = getattr(ctx, "data_source_path", None)
+    if not source_path or not Path(source_path).is_file():
+        return None
+
+    from agent.config import open_duckdb_connection
+    from agent.sql_utils import qi, ql
+    from .metrics_registry import _eligibility_filter
+
+    a, f, df, ts = ctx.analysis, ctx.analysis.fields, ctx.frame, ctx.analysis.timeseries
+    preferred = []
+    for patterns in (("payment_methods", "payment_type", "payment_method"),
+                     ("customer_state", "state", "region"), ("product_category", "category", "product_categories")):
+        match = next((c for c in df.columns if any(p in str(c).casefold() for p in patterns)), None)
+        if match:
+            preferred.append(match)
+    candidates = list(dict.fromkeys([*preferred, *f.dims]))
+    dims = [c for c in analytical_dimensions(df, candidates) if df[c].nunique(dropna=True) > 1][:4]
+
+    src_path = Path(source_path)
+    source = (
+        f"read_parquet({ql(str(src_path))})"
+        if src_path.suffix.casefold() == ".parquet"
+        else f"read_csv_auto({ql(str(src_path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
+    )
+    spill_base = (Path(ctx.run_dir) / ".duckdb_tmp") if getattr(ctx, "run_dir", None) else None
+    domain = str(getattr(ctx, "domain", "") or ((getattr(ctx, "audit", {}) or {}).get("semantic_profile") or {}).get("domain") or "")
+    eligibility = _eligibility_filter([str(c) for c in df.columns], domain=domain) or "TRUE"
+
+    with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False) as con:
+        schema = con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
+        type_by_name = {str(r[0]): str(r[1]).upper() for r in schema}
+        metric = str(f.metric) if f.metric and f.metric in type_by_name else None
+        date = str(f.date) if f.date and f.date in type_by_name and ts.get("available") else None
+        if metric:
+            m_q = qi(metric)
+            m_expr = m_q if any(t in type_by_name[metric] for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT")) else f"TRY_CAST({m_q} AS DOUBLE)"
+            val_expr = f"COALESCE(CASE WHEN {m_expr} IS NOT NULL AND isfinite(CAST({m_expr} AS DOUBLE)) THEN CAST({m_expr} AS DOUBLE) ELSE 0.0 END, 0.0)"
+            nn_expr = f"CASE WHEN {m_expr} IS NOT NULL AND isfinite(CAST({m_expr} AS DOUBLE)) THEN 1 ELSE 0 END"
+            weight_expr = f"SUM(ABS(CASE WHEN {m_expr} IS NOT NULL AND isfinite(CAST({m_expr} AS DOUBLE)) THEN CAST({m_expr} AS DOUBLE) ELSE 0.0 END))"
+        else:
+            val_expr = "1.0"
+            nn_expr = "1"
+            weight_expr = "COUNT(*)"
+
+        if date and ts.get("available"):
+            d_q = qi(date)
+            d_expr = f"CAST({d_q} AS TIMESTAMP)" if any(t in type_by_name[date] for t in ("DATE", "TIME", "TIMESTAMP")) else f"TRY_CAST({d_q} AS TIMESTAMP)"
+            grain = str(ts.get("grain") or "M")
+            unit = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year", "A": "year"}.get(grain.upper(), "month")
+            period_expr = f"DATE_TRUNC('{unit}', {d_expr})"
+            series_periods = [str(p) for p in ts["series"].index]
+            partial = [bool(x) for x in ts["series"]["excluded_from_growth"].tolist()]
+            lookup = {p: i + 1 for i, p in enumerate(series_periods)}
+            p_rows = con.execute(
+                f"SELECT DISTINCT {period_expr} FROM {source} WHERE ({eligibility}) AND {d_expr} IS NOT NULL ORDER BY 1"
+            ).fetchall()
+            period_case_parts: list[str] = []
+            for r_p in p_rows:
+                p_str = str(pd.Period(pd.Timestamp(r_p[0]), freq=grain))
+                if p_str not in lookup:
+                    series_periods.append(p_str)
+                    partial.append(False)
+                    lookup[p_str] = len(series_periods)
+                period_case_parts.append(f"WHEN {period_expr} = TIMESTAMP '{pd.Timestamp(r_p[0]).strftime('%Y-%m-%d %H:%M:%S')}' THEN {lookup[p_str]}")
+            p_sql = f"CASE WHEN {d_expr} IS NULL THEN 0 " + " ".join(period_case_parts) + " ELSE 0 END" if period_case_parts else "0"
+            skipped = int(con.execute(f"SELECT COUNT(*) FROM {source} WHERE ({eligibility}) AND ({d_expr} IS NULL)").fetchone()[0] or 0)
+            periods = series_periods
+            grain_name = ts.get("grain_name", "Period")
+        else:
+            p_sql = "1"
+            skipped = 0
+            periods, partial, grain_name = ["All"], [False], "Period"
+
+        dim_specs: list[tuple[str, list[str], bool]] = []
+        for d in dims[:4]:
+            if d not in type_by_name:
+                continue
+            raw_d = f"COALESCE(NULLIF(TRIM(CAST({qi(d)} AS VARCHAR)), ''), '(missing)')"
+            s_expr = f"CASE WHEN LENGTH({raw_d}) > {MAX_LEN} THEN SUBSTR({raw_d}, 1, {MAX_LEN}) ELSE {raw_d} END"
+            top_rows = con.execute(
+                f"SELECT {s_expr} AS v, {weight_expr} AS w FROM {source} WHERE ({eligibility}) GROUP BY 1 ORDER BY w DESC, v LIMIT {TOP_VALUES + 1}"
+            ).fetchall()
+            keep = [str(r[0]) for r in top_rows[:TOP_VALUES]]
+            has_other = len(top_rows) > TOP_VALUES
+            dim_specs.append((d, keep, has_other))
+
+        def _dim_sql(idx: int) -> str:
+            if idx >= len(dim_specs):
+                return "'All'"
+            d_col, keep_vals, _ = dim_specs[idx]
+            raw_d = f"COALESCE(NULLIF(TRIM(CAST({qi(d_col)} AS VARCHAR)), ''), '(missing)')"
+            s_expr = f"CASE WHEN LENGTH({raw_d}) > {MAX_LEN} THEN SUBSTR({raw_d}, 1, {MAX_LEN}) ELSE {raw_d} END"
+            clauses = " ".join(f"WHEN {ql(v)} THEN {ql(v)}" for v in keep_vals)
+            return f"CASE {s_expr} {clauses} ELSE 'Other' END" if clauses else "'Other'"
+
+        while True:
+            d_exprs = [_dim_sql(i) for i in range(4)]
+            cnt = int(con.execute(
+                f"SELECT COUNT(*) FROM (SELECT {p_sql} AS p, {', '.join(f'{e} AS d{i+1}' for i, e in enumerate(d_exprs))} "
+                f"FROM {source} WHERE ({eligibility}) GROUP BY 1, 2, 3, 4, 5) g"
+            ).fetchone()[0] or 0)
+            if cnt <= MAX_CUBE_ROWS or not dim_specs:
+                break
+            dim_specs.pop()
+
+        d_exprs = [_dim_sql(i) for i in range(4)]
+        agg_rows = con.execute(
+            f"SELECT {p_sql} AS p, {', '.join(f'{e} AS d{i+1}' for i, e in enumerate(d_exprs))}, "
+            f"SUM({val_expr}) AS val, COUNT(*) AS n, SUM({nn_expr}) AS nn "
+            f"FROM {source} WHERE ({eligibility}) GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5"
+        ).fetchall()
+
+    cube = pd.DataFrame(agg_rows, columns=["p", "d1", "d2", "d3", "d4", "val", "n", "nn"])
+    if cube.empty:
+        cube = pd.DataFrame(columns=["p", "d1", "d2", "d3", "d4", "val", "n", "nn"])
+    dim_meta = []
+    for i in range(4):
+        if i < len(dim_specs):
+            d_col, keep_vals, has_other = dim_specs[i]
+            vals = keep_vals + (["Other"] if has_other else [])
+            dim_meta.append({"label": label(d_col), "values": vals})
+        else:
+            dim_meta.append(None)
+    return {
+        "periods": periods,
+        "partial": partial,
+        "grain": grain_name,
+        "dims": dim_meta,
+        "rows": cube,
+        "skipped_no_date": skipped,
+        "full_population": True,
+    }
+
+
 def build_cube(ctx: PackageContext) -> dict[str, Any]:
     """Return a period-by-four-dimension cube for dashboard formulas and chart summaries."""
+    try:
+        duckdb_cube = _build_cube_duckdb(ctx)
+        if duckdb_cube is not None:
+            return duckdb_cube
+    except Exception:
+        pass
     a, f, df, ts = ctx.analysis, ctx.analysis.fields, ctx.frame, ctx.analysis.timeseries
     preferred = []
     for patterns in (("payment_methods", "payment_type", "payment_method"),
@@ -302,7 +444,9 @@ def build_excel_dashboard(path: Path, ctx: PackageContext) -> Path:
     ws.merge_range(0, 1, 0, 12, f"{ml} dashboard - {ctx.run_id}", f_title)
     ws.set_row(0, 30)
     source_rows = int(ctx.source_row_count or len(ctx.frame))
-    if a.sampled:
+    if cube.get("full_population"):
+        sub = f"Interactive: change the yellow cells; every figure and chart recalculates. DuckDB aggregated all {source_rows:,} eligible source rows"
+    elif a.sampled:
         sub = (f"Interactive: change the yellow cells; every figure and chart recalculates. "
                f"DuckDB profiled {source_rows:,} source rows; this dashboard uses a repeatable {len(ctx.frame):,}-row analysis sample.")
     else:

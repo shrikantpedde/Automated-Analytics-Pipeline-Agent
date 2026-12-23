@@ -434,7 +434,7 @@ def _duckdb_hash_csv_in_place(
 ) -> bool:
     """Hash direct-ID PII columns in a CSV file using multi-threaded DuckDB SQL."""
     try:
-        import duckdb
+        from .config import open_duckdb_connection
 
         tmp_exp = export_path.with_suffix(".csv.tmp")
         pii_set = set(pii_columns)
@@ -451,15 +451,17 @@ def _duckdb_hash_csv_in_place(
             else:
                 select_parts.append(q)
         params.append(str(export_path))
-        con = duckdb.connect(":memory:")
-        try:
+        spill_base = export_path.parent / ".duckdb_tmp"
+        with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False, heavy=True) as con:
             con.execute(
                 f"COPY (SELECT {', '.join(select_parts)} FROM read_csv(?, header=true, all_varchar=true, null_padding=true)) "
                 f"TO '{tmp_exp.as_posix()}' (HEADER, DELIMITER ',', NULL '')",
                 params,
             )
-        finally:
-            con.close()
+        try:
+            spill_base.rmdir()
+        except OSError:
+            pass
         if tmp_exp.is_file() and tmp_exp.stat().st_size > 0:
             os.replace(tmp_exp, export_path)
             return True
@@ -639,15 +641,22 @@ def apply_governance_outputs(
         total_rows = 0
 
         fast_master_done = False
-        if (
-            parquet_path.is_file()
-            and _can_duckdb_hash_direct_pii(sample_norm, pii_columns, pii_kind_by_col, scrub_cols)
-            and all(("TIMESTAMP" in duckdb_types.get(c, "") or duckdb_types.get(c, "") == "DATE") for c in iso_datetime_cols)
-        ):
+        iso_ok_in_parquet = all(
+            ("TIMESTAMP" in duckdb_types.get(c, "") or duckdb_types.get(c, "").startswith("DATE"))
+            for c in iso_datetime_cols
+        )
+        if parquet_path.is_file() and iso_ok_in_parquet:
             try:
                 pq_cols = [str(f.name) for f in pq.read_schema(parquet_path)]
-                if set(final_columns).issubset(set(pq_cols)) and not any(is_internal_column(c) for c in final_columns):
-                    import duckdb
+                if not pii_columns and master_cols == final_columns and set(final_columns).issubset(set(pq_cols)):
+                    total_rows = int(pq.read_metadata(parquet_path).num_rows)
+                    fast_master_done = True
+                elif (
+                    _can_duckdb_hash_direct_pii(sample_norm, pii_columns, pii_kind_by_col, scrub_cols)
+                    and set(final_columns).issubset(set(pq_cols))
+                    and not any(is_internal_column(c) for c in final_columns)
+                ):
+                    from .config import open_duckdb_connection
 
                     pii_set = set(pii_columns)
                     params: list[Any] = []
@@ -663,16 +672,21 @@ def apply_governance_outputs(
                         else:
                             select_parts.append(q)
                     params.append(str(parquet_path))
-                    con_m = duckdb.connect(":memory:")
-                    try:
+                    spill_base = run_dir / ".duckdb_tmp"
+                    with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False, heavy=True) as con_m:
                         con_m.execute(
-                            f"CREATE TEMP TABLE _gov_masked_master AS SELECT {', '.join(select_parts)} FROM read_parquet(?)",
+                            f"COPY (SELECT {', '.join(select_parts)} FROM read_parquet(?)) "
+                            f"TO '{parquet_tmp_path.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)",
                             params,
                         )
-                        con_m.execute(f"COPY _gov_masked_master TO '{tmp_path.as_posix()}' (HEADER, DELIMITER ',', NULL '')")
-                        con_m.execute(f"COPY _gov_masked_master TO '{parquet_tmp_path.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)")
-                    finally:
-                        con_m.close()
+                        con_m.execute(
+                            f"COPY (SELECT * FROM read_parquet('{parquet_tmp_path.as_posix()}')) "
+                            f"TO '{tmp_path.as_posix()}' (HEADER, DELIMITER ',', NULL '')"
+                        )
+                    try:
+                        spill_base.rmdir()
+                    except OSError:
+                        pass
                     total_rows = int(pq.read_metadata(parquet_tmp_path).num_rows)
                     os.replace(tmp_path, csv_path)
                     os.replace(parquet_tmp_path, parquet_path)
@@ -855,12 +869,19 @@ def apply_governance_outputs(
         return discovered
 
     if export_candidates:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(4, len(export_candidates))) as _gov_exp_pool:
-            for extra_cols in _gov_exp_pool.map(_protect_single_export, export_candidates):
-                for c in extra_cols:
+        any_large_export = any(p.exists() and p.stat().st_size > 10 * 1024 * 1024 for p in export_candidates)
+        if any_large_export or len(export_candidates) == 1:
+            for exp_path in export_candidates:
+                for c in _protect_single_export(exp_path):
                     if c not in pii_columns:
                         pii_columns.append(c)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, len(export_candidates))) as _gov_exp_pool:
+                for extra_cols in _gov_exp_pool.map(_protect_single_export, export_candidates):
+                    for c in extra_cols:
+                        if c not in pii_columns:
+                            pii_columns.append(c)
         gc.collect()
 
     detail = {item["column"]: item for item in pii_report}

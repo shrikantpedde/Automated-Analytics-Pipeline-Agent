@@ -64,7 +64,7 @@ from agent.semantic_profile import is_order_eligibility_applicable, profile_data
 from agent.sql_utils import qi, ql
 from src.analytics_guardrails import classify_column_role, is_internal_column
 from agent.insights import build_insights as build_strategic_insights
-from agent.config import Settings, duckdb_connection_config
+from agent.config import Settings, duckdb_connection_config, live_available_memory_bytes, open_duckdb_connection
 from .qa_gate import run_qa_audit
 from .presentation import is_high_cardinality
 
@@ -103,6 +103,14 @@ MANDATORY_DELIVERABLES: tuple[str, ...] = (
 MAX_ANALYSIS_ROWS = 500_000
 MAX_ANALYSIS_CELLS = 12_000_000
 MAX_ANALYSIS_FRAME_BYTES = 250 * 1024 * 1024
+DEFAULT_SAMPLE_FRAME_BYTES = 64 * 1024 * 1024
+
+
+def _effective_analysis_byte_budget() -> int:
+    """Cap in-memory visual/diagnostic Pandas frames to <=64 MB without blocking small test overrides."""
+    live_avail = live_available_memory_bytes()
+    adaptive_cap = 32 * 1024 * 1024 if (live_avail is not None and live_avail < 2 * 1024**3) else DEFAULT_SAMPLE_FRAME_BYTES
+    return max(1, min(int(MAX_ANALYSIS_FRAME_BYTES), adaptive_cap))
 
 _INTERNAL_FIELD_RE = re.compile(r"(?<![A-Za-z0-9])_[A-Za-z0-9][A-Za-z0-9_]*", re.I)
 
@@ -264,8 +272,8 @@ def _raw_source_status_counts(
     wanted_status = normalize(status_column)
     wanted_key = normalize(order_key_column or "")
     candidates: list[tuple[int, int, str, dict[str, int]]] = []
-    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-    try:
+    spill_base = run_dir / ".duckdb_tmp"
+    with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False) as connection:
         for path in sorted(raw_root.rglob("*"), key=lambda item: item.as_posix().casefold()):
             if path.is_symlink() or not path.is_file() or path.suffix.casefold() not in {".csv", ".parquet"}:
                 continue
@@ -294,8 +302,10 @@ def _raw_source_status_counts(
             row_count = int(total or 0)
             result = {"total": row_count, "cancelled_or_unavailable": int(cancelled or 0)}
             candidates.append((int(source_key is not None), row_count, path.as_posix().casefold(), result))
-    finally:
-        connection.close()
+    try:
+        spill_base.rmdir()
+    except OSError:
+        pass
 
     if not candidates:
         return None
@@ -473,8 +483,8 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
         f"read_parquet({ql(str(parquet_path))})" if parquet_path.is_file()
         else f"read_csv_auto({ql(str(path))}, header=true, parallel=true, null_padding=false, sample_size=20480)"
     )
-    conn = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-    try:
+    spill_base = run_dir / ".duckdb_tmp"
+    with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False) as conn:
         conn.execute(f"CREATE VIEW _analysis_source AS SELECT * FROM {source_sql}")
         source_rows = int(conn.execute("SELECT COUNT(*) FROM _analysis_source").fetchone()[0])
         described = conn.execute("DESCRIBE SELECT * FROM _analysis_source").fetchall()
@@ -527,6 +537,10 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
                 "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "REAL", "DECIMAL", "BOOLEAN",
             ))
             role = classify_column_role(name, dtype=dtype)
+            is_essential_key_or_status = (
+                normalized in {"orderid", "customerid", "customeruniqueid", "orderstatus", "orderstate", "status", "currency", "currencycode", "transactioncurrency"}
+                or bool(re.search(r"^(?:order|customer|client|account|subscriber|entity|transaction|invoice).*(?:id|key)$", normalized))
+            )
             if is_datetime:
                 priority = 0
                 if has_temporal_type:
@@ -538,22 +552,25 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
             elif is_numeric and role != "identifier":
                 priority = 1
                 bytes_per_row[name] = 8
+            elif is_essential_key_or_status:
+                priority = 2
+                bytes_per_row[name] = 8 if is_numeric else (max(64, int(48 + sample_stats[name][1] * 4)) if name in sample_stats else 64)
             elif name in sample_stats:
                 distinct, average_length = sample_stats[name]
                 low_cardinality = distinct <= min(100, max(1, sample_rows // 2))
-                priority = 2 if low_cardinality else 4
+                priority = 3 if low_cardinality else 5
                 bytes_per_row[name] = max(64, int(48 + average_length * 4))
             elif role == "identifier":
-                priority = 3
+                priority = 4
                 bytes_per_row[name] = 8 if is_numeric else 64
             else:
-                priority = 4
+                priority = 5
                 bytes_per_row[name] = 128
             column_order[name] = (priority, original_index)
 
         ordered_columns = sorted(analysis_columns, key=lambda name: column_order[name])
         estimated_rows = max(row_limit, 1)
-        byte_budget = max(int(MAX_ANALYSIS_FRAME_BYTES), 1)
+        byte_budget = _effective_analysis_byte_budget()
         cell_budget = max(int(MAX_ANALYSIS_CELLS), 1)
         selected_columns: list[str] = []
         estimated_bytes = 0
@@ -589,8 +606,10 @@ def _load_frame(path: Path, use_sample: bool = True) -> tuple[pd.DataFrame, bool
             else f" LIMIT {row_limit + 1}"
         )
         df = conn.execute(f"SELECT {projection} FROM _analysis_source{sample_clause}").fetchdf()
-    finally:
-        conn.close()
+    try:
+        spill_base.rmdir()
+    except OSError:
+        pass
     row_sampled = source_rows > row_limit
     columns_limited = len(selected_columns) < len(analysis_columns)
     sampled = row_sampled or columns_limited
@@ -730,8 +749,8 @@ def _product_revenue_from_duckdb(
         label_join = " LEFT JOIN label_counts labels ON labels.product_key = top_products.product_key AND labels.label_rank = 1"
         label_expression = "COALESCE(labels.label_value, CAST(top_products.product_key AS VARCHAR))"
 
-    connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-    try:
+    spill_base = source_path.parent / ".duckdb_tmp"
+    with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False) as connection:
         description_filter = " AND " + (f"{desc_q} IS NOT NULL" if desc_q else "TRUE")
         excluded_filter = []
         if revenue_class_q:
@@ -782,8 +801,10 @@ def _product_revenue_from_duckdb(
             "SELECT COUNT(*), COALESCE(SUM(total_revenue),0), MIN(row_number) FILTER "
             "(WHERE merchandise_total > 0 AND cumulative_total / merchandise_total * 100 >= 80) FROM ranked"
         ).fetchone()
-    finally:
-        connection.close()
+    try:
+        spill_base.rmdir()
+    except OSError:
+        pass
 
     if product_rows.empty:
         return pd.DataFrame(columns=output_columns)
@@ -1147,17 +1168,12 @@ def _verify_package(run_dir: Path) -> VerificationResult:
         except Exception as exc:
             invalid[summary_path.name] = f"Summary JSON could not be parsed: {type(exc).__name__}: {exc}"
     try:
-        import duckdb
-
         sql_path = run_dir / "analysis_queries.sql"
         if sql_path.is_file() and sql_path.stat().st_size:
-            connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-            try:
+            with open_duckdb_connection(temp_directory=run_dir / ".duckdb_tmp", preserve_insertion_order=False) as connection:
                 parsed = connection.extract_statements(sql_path.read_text(encoding="utf-8"))
                 if not parsed:
                     invalid[sql_path.name] = "SQL script contains no executable statements."
-            finally:
-                connection.close()
     except ImportError:
         invalid["analysis_queries.sql"] = "DuckDB is required to validate the generated analysis SQL."
     except Exception as exc:
@@ -1292,8 +1308,8 @@ def build_analyst_package(
                     if population_source.suffix.casefold() == ".parquet"
                     else f"read_csv_auto({ql(str(population_source))}, header=true, sample_size=-1)"
                 )
-                connection = duckdb.connect(database=":memory:", config=duckdb_connection_config())
-                try:
+                spill_base = run_dir / ".duckdb_tmp"
+                with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False) as connection:
                     raw_total, cancelled_total = connection.execute(
                         f"SELECT COUNT(*), COUNT(*) FILTER (WHERE LOWER(TRIM(CAST({qi(order_status_column)} AS VARCHAR))) IN ('canceled','cancelled','unavailable')) FROM {source_sql}"
                     ).fetchone()
@@ -1301,14 +1317,17 @@ def build_analyst_package(
                         "total": int(raw_total or 0),
                         "cancelled_or_unavailable": int(cancelled_total or 0),
                     }
-                finally:
-                    connection.close()
+                try:
+                    spill_base.rmdir()
+                except OSError:
+                    pass
             raw_status_counts = counted
         if order_status_column:
             eligible_status = ~df[order_status_column].astype("string").str.strip().str.casefold().isin(
                 {"canceled", "cancelled", "unavailable"}
             )
-            df = df.loc[eligible_status].copy()
+            if not bool(eligible_status.all()):
+                df = df.loc[eligible_status].copy()
         df.attrs["source_row_count"] = source_row_count
         df.attrs["eligible_row_count"] = int(len(df))
         df.attrs["sampled"] = sampled

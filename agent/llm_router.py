@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -79,6 +80,18 @@ OLLAMA_CONNECT_TIMEOUT_SECONDS = 0.25
 OLLAMA_PROBE_TIMEOUT_SECONDS = 0.3
 OLLAMA_PROBE_TTL_SECONDS = 60.0
 OLLAMA_LATENCY_BUDGET_SECONDS = 8.0
+OLLAMA_LOCAL_ANSWER_TIMEOUT_SECONDS = 38.0
+OLLAMA_LOCAL_SQL_TIMEOUT_SECONDS = 30.0
+OLLAMA_CHUNK_IDLE_TIMEOUT_SECONDS = 15.0
+OLLAMA_SQL_NUM_CTX = 4096
+OLLAMA_SQL_NUM_PREDICT = 192
+OLLAMA_ANSWER_NUM_CTX = 4096
+OLLAMA_ANSWER_NUM_PREDICT = 256
+OLLAMA_MIN_WARMUP_AVAILABLE_BYTES = int(5.5 * (1024 ** 3))
+_OLLAMA_CALL_BUDGET_VAR: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_OLLAMA_CALL_BUDGET_VAR",
+    default=None,
+)
 CIRCUIT_BREAKER_COOLDOWN_SECONDS = 120.0
 HEDGED_RACE_DELAY_SECONDS = 2.5
 MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 8.0
@@ -391,6 +404,112 @@ PROVIDER_HEALTH_REGISTRY = ProviderHealthRegistry()
 def get_provider_health_snapshot() -> dict[str, dict[str, Any]]:
     """Return a serializable snapshot of provider health and circuit-breaker states."""
     return PROVIDER_HEALTH_REGISTRY.snapshot()
+
+
+_OLLAMA_WARMUP_LOCK = threading.RLock()
+_OLLAMA_WARMUP_STATE: dict[str, Any] = {
+    "status": "not_run",
+    "reason": "warmup_not_requested",
+    "detail": "Ollama warmup has not been evaluated yet; model stays lazy until Ask AI runs.",
+    "model": None,
+    "available_ram_gb": None,
+    "threshold_gb": round(OLLAMA_MIN_WARMUP_AVAILABLE_BYTES / (1024 ** 3), 2),
+}
+
+
+def _set_ollama_warmup_status(**fields: Any) -> dict[str, Any]:
+    with _OLLAMA_WARMUP_LOCK:
+        _OLLAMA_WARMUP_STATE.update(fields)
+        return dict(_OLLAMA_WARMUP_STATE)
+
+
+def get_ollama_warmup_status() -> dict[str, Any]:
+    """Return the latest Ollama warmup state and any RAM/idle skip reason."""
+    with _OLLAMA_WARMUP_LOCK:
+        return dict(_OLLAMA_WARMUP_STATE)
+
+
+def _ollama_budget_and_timeout(
+    settings: Settings,
+    *,
+    default_budget: float,
+    timeout_seconds: float | None = None,
+) -> tuple[httpx.Timeout, float]:
+    ctx_budget = _OLLAMA_CALL_BUDGET_VAR.get()
+    raw_setting = getattr(settings, "ollama_latency_budget_seconds", None)
+    fields_set = getattr(settings, "model_fields_set", set())
+    if timeout_seconds is not None:
+        budget = max(0.5, float(timeout_seconds))
+    elif ctx_budget is not None:
+        budget = max(0.5, float(ctx_budget))
+    elif raw_setting is not None and ("ollama_latency_budget_seconds" in fields_set or not hasattr(settings, "model_fields_set")):
+        budget = max(0.5, float(raw_setting))
+    else:
+        budget = float(default_budget)
+    if raw_setting is not None and ("ollama_latency_budget_seconds" in fields_set or not hasattr(settings, "model_fields_set")):
+        budget = min(budget, max(0.5, float(raw_setting)))
+    connect = min(OLLAMA_CONNECT_TIMEOUT_SECONDS, budget)
+    chunk_read = min(budget, OLLAMA_CHUNK_IDLE_TIMEOUT_SECONDS)
+    write = min(5.0, budget)
+    return httpx.Timeout(connect=connect, read=chunk_read, write=write, pool=connect), budget
+
+
+async def _ollama_chat_request(
+    base_url: str,
+    payload: dict[str, Any],
+    *,
+    timeout: httpx.Timeout,
+    total_budget: float,
+) -> tuple[str, str]:
+    """Call Ollama /api/chat with NDJSON streaming when available, else mock-compatible POST."""
+    model_fallback = str(payload.get("model") or "qwen2.5:3b")
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        if hasattr(client, "stream") and callable(client.stream):
+            stream_payload = {**payload, "stream": True}
+            chunks: list[str] = []
+            used_model = model_fallback
+            async with asyncio.timeout(total_budget):
+                async with client.stream("POST", base_url + "/api/chat", json=stream_payload) as response:
+                    if response.is_error:
+                        await response.aread()
+                        raise httpx.HTTPStatusError(
+                            f"Ollama HTTP {response.status_code}: {response.reason_phrase}",
+                            request=response.request,
+                            response=response,
+                        )
+                    async for raw_line in response.aiter_lines():
+                        line = str(raw_line or "").strip()
+                        if not line:
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        if chunk.get("error"):
+                            raise ValueError(f"Ollama error: {chunk['error']}")
+                        used_model = str(chunk.get("model") or used_model)
+                        msg = chunk.get("message")
+                        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                            chunks.append(msg["content"])
+                        if chunk.get("done"):
+                            break
+            return "".join(chunks), used_model
+
+        response = await asyncio.wait_for(
+            client.post(base_url + "/api/chat", json=payload),
+            timeout=total_budget,
+        )
+        if response.is_error:
+            raise httpx.HTTPStatusError(
+                f"Ollama HTTP {response.status_code}: {response.reason_phrase}",
+                request=response.request,
+                response=response,
+            )
+        body = response.json()
+        content = body.get("message", {}).get("content")
+        return (str(content) if isinstance(content, str) else ""), str(body.get("model") or model_fallback)
 
 
 def _split_api_keys(value: Any) -> list[str]:
@@ -1756,31 +1875,29 @@ async def _ollama_sql(
         "stream": False,
         "format": "json",
         "keep_alive": "10m",
-        "options": {"temperature": 0, "num_ctx": 8192},
+        "options": {
+            "temperature": 0,
+            "num_ctx": OLLAMA_SQL_NUM_CTX,
+            "num_predict": OLLAMA_SQL_NUM_PREDICT,
+        },
     }
-    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url, ask_ai=ask_ai)
-    ollama_budget = min(
-        float(getattr(settings, "ollama_latency_budget_seconds", OLLAMA_LATENCY_BUDGET_SECONDS) or OLLAMA_LATENCY_BUDGET_SECONDS),
-        float(timeout.read or OLLAMA_LATENCY_BUDGET_SECONDS),
+    timeout, ollama_budget = _ollama_budget_and_timeout(
+        settings,
+        default_budget=OLLAMA_LOCAL_SQL_TIMEOUT_SECONDS,
     )
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await asyncio.wait_for(
-            client.post(base_url + "/api/chat", json=payload),
-            timeout=ollama_budget,
-        )
-    if response.is_error:
-        raise httpx.HTTPStatusError(
-            f"Ollama HTTP {response.status_code}: {response.reason_phrase}",
-            request=response.request,
-            response=response,
-        )
     try:
-        body = response.json()
-        content = body.get("message", {}).get("content")
+        content, used_model = await _ollama_chat_request(
+            base_url,
+            payload,
+            timeout=timeout,
+            total_budget=ollama_budget,
+        )
         parsed = _extract_sql_json(content)
+    except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
+        raise
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("Ollama returned invalid SQL-generation JSON.") from exc
-    return _validated_sql_output(parsed, str(body.get("model") or model))
+    return _validated_sql_output(parsed, used_model or model)
 
 
 _SCHEMA_INSPECTION_SQL_RE = re.compile(r"^(?:DESCRIBE|DESC|SHOW|PRAGMA|EXPLAIN)\b", re.IGNORECASE)
@@ -1950,6 +2067,115 @@ def _ollama_explicitly_suppressed(settings: Settings, environ: Mapping[str, str]
         ) if part.strip()
     )
     return "ollama" not in [item.strip().casefold() for item in re.split(r"[,\r\n]+", configured_order) if item.strip()]
+
+
+async def warmup_ollama_model(
+    settings: Settings,
+    *,
+    force: bool = False,
+    ask_ai_active: bool = False,
+) -> dict[str, Any]:
+    """Warm Ollama ONLY when Ask AI/Ollama is active AND live free RAM >= 5.5 GB."""
+    from .config import live_available_memory_bytes, ollama_resident_models
+
+    model_name = str(getattr(settings, "ollama_chat_model", "") or "").strip() or "qwen2.5:3b"
+    base_url_raw = str(getattr(settings, "ollama_chat_base_url", "") or "").strip()
+    avail_bytes = live_available_memory_bytes()
+    avail_gb = round(avail_bytes / (1024 ** 3), 2) if avail_bytes is not None else None
+
+    if not base_url_raw:
+        return _set_ollama_warmup_status(
+            status="skipped",
+            reason="ollama_disabled_no_base_url",
+            detail="Ollama base URL is unset; skipping warmup.",
+            model=model_name,
+            available_ram_gb=avail_gb,
+        )
+    if _ollama_explicitly_suppressed(settings):
+        return _set_ollama_warmup_status(
+            status="skipped",
+            reason="ollama_suppressed",
+            detail="Ollama is suppressed while llm_provider is disabled.",
+            model=model_name,
+            available_ram_gb=avail_gb,
+        )
+    ollama_primary = str(getattr(settings, "llm_provider", "") or "").strip().casefold() == "ollama"
+    if not ask_ai_active and not ollama_primary:
+        return _set_ollama_warmup_status(
+            status="skipped",
+            reason="warmup_skipped_ask_ai_inactive",
+            detail="Ask AI is not active and Ollama is not primary; keeping model loading lazy on-demand.",
+            model=model_name,
+            available_ram_gb=avail_gb,
+        )
+
+    base_url = _normalize_ollama_base_url(base_url_raw)
+    resident = ollama_resident_models(base_url, timeout_seconds=OLLAMA_PROBE_TIMEOUT_SECONDS)
+    if any(str(name).casefold() == model_name.casefold() for name in resident):
+        return _set_ollama_warmup_status(
+            status="already_warm",
+            reason="ollama_model_already_loaded",
+            detail=f"Model {model_name} is already resident in Ollama.",
+            model=model_name,
+            available_ram_gb=avail_gb,
+        )
+    if avail_bytes is not None and avail_bytes < OLLAMA_MIN_WARMUP_AVAILABLE_BYTES:
+        reason_msg = (
+            f"Live available RAM {avail_bytes / (1024 ** 3):.2f} GB is below 5.50 GB threshold; "
+            f"keeping {model_name} lazy on-demand to avoid pagefile thrashing."
+        )
+        logger.info("Skipping Ollama warmup: %s", reason_msg)
+        return _set_ollama_warmup_status(
+            status="skipped",
+            reason="warmup_skipped_low_free_ram",
+            detail=reason_msg,
+            model=model_name,
+            available_ram_gb=avail_gb,
+        )
+    if not await probe_ollama_health(settings, force=force):
+        return _set_ollama_warmup_status(
+            status="skipped",
+            reason="warmup_skipped_ollama_unreachable",
+            detail="Ollama /api/tags probe did not report model ready.",
+            model=model_name,
+            available_ram_gb=avail_gb,
+        )
+
+    warmup_timeout = httpx.Timeout(
+        connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
+        read=OLLAMA_CHUNK_IDLE_TIMEOUT_SECONDS,
+        write=5.0,
+        pool=OLLAMA_CONNECT_TIMEOUT_SECONDS,
+    )
+    payload = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": False,
+        "keep_alive": "10m",
+        "options": {"num_ctx": OLLAMA_ANSWER_NUM_CTX, "num_predict": 1},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=warmup_timeout) as client:
+            resp = await asyncio.wait_for(
+                client.post(base_url + "/api/chat", json=payload),
+                timeout=OLLAMA_CHUNK_IDLE_TIMEOUT_SECONDS,
+            )
+        resp.raise_for_status()
+        return _set_ollama_warmup_status(
+            status="warmed",
+            reason="warmup_succeeded",
+            detail=f"Warmed {model_name} cleanly with {avail_gb} GB free RAM.",
+            model=model_name,
+            available_ram_gb=avail_gb,
+        )
+    except Exception as exc:
+        return _set_ollama_warmup_status(
+            status="skipped",
+            reason="warmup_failed",
+            detail=f"Ollama warmup skipped after error: {str(exc)[:180]}",
+            model=model_name,
+            available_ram_gb=avail_gb,
+        )
 
 
 async def _ollama_candidate_available(settings: Settings) -> bool:
@@ -2403,6 +2629,10 @@ async def generate_readonly_sql(
             raise ChatProviderError("Configured providers could not generate a valid analytical query.", [])
         return {"sql": None, "provider": "unconfigured", "model": None}
 
+    is_local_only_ollama = (not candidates and sequence == ["ollama"])
+    if is_local_only_ollama and routing_deadline is None:
+        deadline = time.monotonic() + _ask_ai_routing_budget_seconds(settings, OLLAMA_LOCAL_SQL_TIMEOUT_SECONDS)
+
     def _is_cooling(item: ProviderModelCandidate | str) -> bool:
         if item == "ollama":
             ollama_cand = ProviderModelCandidate(
@@ -2416,20 +2646,29 @@ async def generate_readonly_sql(
 
     async def _run_sql_item(item: ProviderModelCandidate | str) -> tuple[bool, Any, dict[str, Any] | None]:
         if item == "ollama":
-            generated = await _run_provider_attempt(
-                lambda: _generate_ollama_sql(
-                    question,
-                    query_context_json,
-                    settings,
-                    repair_error=repair_error,
-                    previous_sql=previous_sql,
-                    ask_ai=ask_ai,
-                ),
-                settings,
-                deadline=deadline,
-                max_timeout_seconds=attempt_timeout_seconds,
-                ask_ai=ask_ai,
+            sql_budget = OLLAMA_LOCAL_SQL_TIMEOUT_SECONDS if is_local_only_ollama else min(
+                attempt_timeout_seconds,
+                OLLAMA_LATENCY_BUDGET_SECONDS,
             )
+            local_budget = min(sql_budget, max(0.5, deadline - time.monotonic()))
+            token = _OLLAMA_CALL_BUDGET_VAR.set(local_budget)
+            try:
+                generated = await _run_provider_attempt(
+                    lambda: _generate_ollama_sql(
+                        question,
+                        query_context_json,
+                        settings,
+                        repair_error=repair_error,
+                        previous_sql=previous_sql,
+                        ask_ai=ask_ai,
+                    ),
+                    settings,
+                    deadline=deadline,
+                    max_timeout_seconds=sql_budget if is_local_only_ollama else attempt_timeout_seconds,
+                    ask_ai=ask_ai,
+                )
+            finally:
+                _OLLAMA_CALL_BUDGET_VAR.reset(token)
             if generated.get("intercepted_schema_query"):
                 return True, {**generated, "sql": None}, None
             if ask_ai and generated.get("sql") is None:
@@ -2602,10 +2841,9 @@ async def _ollama_answer(question: str, context_json: str, settings: Settings) -
     model_name = settings.ollama_chat_model.strip() or "qwen2.5:3b"
     base_url = _normalize_ollama_base_url(settings.ollama_chat_base_url)
     await _require_ollama_model(base_url, model_name)
-    timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url, ask_ai=True)
-    ollama_budget = min(
-        float(getattr(settings, "ollama_latency_budget_seconds", OLLAMA_LATENCY_BUDGET_SECONDS) or OLLAMA_LATENCY_BUDGET_SECONDS),
-        float(timeout.read or OLLAMA_LATENCY_BUDGET_SECONDS),
+    timeout, ollama_budget = _ollama_budget_and_timeout(
+        settings,
+        default_budget=OLLAMA_LOCAL_ANSWER_TIMEOUT_SECONDS,
     )
     payload = {
         "model": model_name,
@@ -2616,23 +2854,26 @@ async def _ollama_answer(question: str, context_json: str, settings: Settings) -
         "stream": False,
         "format": "json",
         "keep_alive": "10m",
-        "options": {"temperature": 0.1, "num_ctx": 4096},
+        "options": {
+            "temperature": 0.1,
+            "num_ctx": OLLAMA_ANSWER_NUM_CTX,
+            "num_predict": OLLAMA_ANSWER_NUM_PREDICT,
+        },
     }
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await asyncio.wait_for(
-            client.post(base_url + "/api/chat", json=payload),
-            timeout=ollama_budget,
-        )
-    if response.is_error:
-        raise httpx.HTTPStatusError(f"Ollama HTTP {response.status_code}: {response.reason_phrase}", request=response.request, response=response)
     try:
-        body = response.json()
-        content = body.get("message", {}).get("content")
+        content, used_model = await _ollama_chat_request(
+            base_url,
+            payload,
+            timeout=timeout,
+            total_budget=ollama_budget,
+        )
+    except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
+        raise
     except (ValueError, AttributeError) as exc:
         raise ValueError("Ollama returned a non-JSON response.") from exc
     if not isinstance(content, str) or not content.strip():
         raise ValueError("Ollama returned an empty chat answer.")
-    return _answer_text(content), str(body.get("model") or payload["model"])
+    return _answer_text(content), str(used_model or payload["model"])
 
 
 def _format_metric(value: Any) -> str | None:
@@ -3637,6 +3878,10 @@ async def route_dataset_chat(
             or (isinstance(item, ProviderModelCandidate) and item.provider not in excluded_norm)
         ]
 
+    is_local_only_ollama = (not candidates and sequence == ["ollama"])
+    if is_local_only_ollama and routing_deadline is None:
+        deadline = time.monotonic() + _ask_ai_routing_budget_seconds(settings, OLLAMA_LOCAL_ANSWER_TIMEOUT_SECONDS)
+
     def _is_cooling(item: ProviderModelCandidate | str) -> bool:
         if item == "ollama":
             ollama_cand = ProviderModelCandidate(
@@ -3650,13 +3895,21 @@ async def route_dataset_chat(
 
     async def _run_answer_item(item: ProviderModelCandidate | str) -> tuple[bool, Any, dict[str, Any] | None]:
         if item == "ollama":
-            answer, used_model = await _run_provider_attempt(
-                lambda: _ollama_answer(question, context_json, settings),
-                settings,
-                deadline=deadline,
-                max_timeout_seconds=MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS,
-                ask_ai=True,
-            )
+            answer_budget = OLLAMA_LOCAL_ANSWER_TIMEOUT_SECONDS if (
+                is_local_only_ollama or (preferred_provider and preferred_provider.strip().casefold() == "ollama")
+            ) else MAX_ASK_AI_ANSWER_ATTEMPT_TIMEOUT_SECONDS
+            local_budget = min(answer_budget, max(0.5, deadline - time.monotonic()))
+            token = _OLLAMA_CALL_BUDGET_VAR.set(local_budget)
+            try:
+                answer, used_model = await _run_provider_attempt(
+                    lambda: _ollama_answer(question, context_json, settings),
+                    settings,
+                    deadline=deadline,
+                    max_timeout_seconds=answer_budget,
+                    ask_ai=True,
+                )
+            finally:
+                _OLLAMA_CALL_BUDGET_VAR.reset(token)
             return True, {
                 "answer": answer,
                 "provider": "ollama",
@@ -3798,13 +4051,18 @@ async def route_dataset_chat(
             failure_summary,
         )
 
-    if has_configured_llm:
+    if candidates and has_configured_llm:
         raise ChatProviderError(
             "All configured LLM providers failed to produce a valid Ask AI response.",
             attempts,
         )
 
-    if not sequence:
+    fallback_reason = (
+        str(attempts[-1].get("failure_reason") or "local_provider_unavailable")
+        if attempts
+        else None
+    )
+    if not sequence and not attempts:
         attempts.append({
             "provider": "configured providers",
             "status_code": None,
@@ -3857,7 +4115,12 @@ async def route_dataset_chat(
                 context_data=ctx_obj if isinstance(ctx_obj, dict) else None,
             )
             if formatted:
-                return {"answer": formatted, "provider": "local-deterministic-sql", "model": "duckdb-semantic-planner"}
+                return {
+                    "answer": formatted,
+                    "provider": "local-deterministic-sql",
+                    "model": "duckdb-semantic-planner",
+                    **({"failover_reason": fallback_reason} if fallback_reason else {}),
+                }
     except Exception:
         logger.exception("Senior analyst SQL response formatter failed")
 
@@ -3868,7 +4131,12 @@ async def route_dataset_chat(
         answer = None
     if answer is None:
         answer = _local_clarification_answer(question, context_json)
-    return {"answer": answer, "provider": "local-deterministic", "model": "computed-dataset-metrics"}
+    return {
+        "answer": answer,
+        "provider": "local-deterministic",
+        "model": "computed-dataset-metrics",
+        **({"failover_reason": fallback_reason} if fallback_reason else {}),
+    }
 
 
 async def _raw_openai_compatible_completion(
