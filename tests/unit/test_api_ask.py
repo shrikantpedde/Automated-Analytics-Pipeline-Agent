@@ -2567,3 +2567,70 @@ def test_dynamic_fallback_title_uses_actual_requested_metrics():
 
     assert title == "Average Item Price and Product Photos Count"
 
+
+def test_greeting_reports_source_table_count_not_duckdb_relation_count(tmp_path: Path, monkeypatch):
+    import pandas as pd
+    from fastapi.testclient import TestClient
+    import agent.api as api
+
+    monkeypatch.setattr(api, "OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("DATAPILOT_OUTPUT_ROOT", str(tmp_path))
+    run_id = "run_20261223_000001_abcdef012345"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir(parents=True)
+
+    # Primary parquet + 9 cleaned source CSVs + derived CSV marts (produces 28+ DuckDB catalog aliases)
+    pd.DataFrame({"order_id": ["o1", "o2"], "customer_unique_id": ["c1", "c2"], "payment_value": [50.0, 75.0]}).to_parquet(
+        run_dir / "master_analytics.parquet", index=False
+    )
+    table_names = [
+        "olist_customers_dataset",
+        "olist_geolocation_dataset",
+        "olist_order_items_dataset",
+        "olist_order_payments_dataset",
+        "olist_order_reviews_dataset",
+        "olist_orders_dataset",
+        "olist_products_dataset",
+        "olist_sellers_dataset",
+        "product_category_name_translation",
+    ]
+    for tbl in table_names:
+        pd.DataFrame({"id": [1]}).to_csv(run_dir / f"cleaned_{tbl}.csv", index=False)
+    for derived in ("category_revenue", "product_revenue", "cohort_retention", "payment_method_breakdown"):
+        pd.DataFrame({"k": [1]}).to_csv(run_dir / f"{derived}.csv", index=False)
+
+    (run_dir / "quality_report.json").write_text(
+        json.dumps({"gate_status": "PASS", "tables": {name: {"cleaned_rows": 1} for name in table_names}}),
+        encoding="utf-8",
+    )
+    (run_dir / "metrics_registry.json").write_text(
+        json.dumps({
+            "canonical_revenue": {"label": "Net Merchandise Revenue", "value": 125.0, "currency_code": "BRL", "currency_symbol": "R$"},
+            "canonical_orders": {"label": "Eligible orders", "value": 2},
+            "canonical_customers": {"label": "Unique customers", "value": 2},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "analysis_summary.json").write_text(
+        json.dumps({"run_id": run_id, "rows_analysed": 2, "table_count": 9}),
+        encoding="utf-8",
+    )
+
+    async def _no_llm(*_args, **_kwargs):
+        return {"answer": "", "provider": "local-deterministic", "model": None}
+
+    monkeypatch.setattr(api, "route_dataset_chat", _no_llm)
+    api.CHAT_RESPONSE_CACHE.clear()
+
+    sources = api._ask_dataset_sources(run_dir)
+    assert len(sources) > 20  # Confirm internal DuckDB aliases exceed 9
+
+    client = TestClient(api.app)
+    resp = client.post("/api/chat", json={"run_id": run_id, "question": "hi"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["intent"] == "GREETING_OR_HELP"
+    assert "9 source table(s)" in body["answer"]
+    assert f"{len(sources)} table(s)" not in body["answer"]
+
+

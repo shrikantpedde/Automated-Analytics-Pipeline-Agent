@@ -335,6 +335,8 @@ def _diagnostic_driver_insights(diagnostics: dict[str, Any], metric: str) -> lis
         if share is None:
             continue
         dimension = str(item.get("dimension", "dimension"))
+        if re.search(r"(?:^|_|\b)(?:rating|review_?score|stars?|nps|sentiment|grade)(?:\b|_|$)", dimension, re.I):
+            continue
         m_phrase = _humanize_phrase(metric) or "target metric"
         d_phrase = _humanize_phrase(dimension) or "dimension"
         coverage = item.get("positive_target_coverage_pct")

@@ -127,21 +127,43 @@ def _clean(v: Any) -> Any:
     return v
 
 
+_FONT_CACHE: dict[tuple[Any, ...], Any] = {}
+_FILL_CACHE: dict[str, Any] = {}
+_ALIGN_CACHE: dict[tuple[bool, Any], Any] = {}
+
+
 def _put(ws, row: int, col: int, value: Any, *, bold: bool = False, size: int = 10, color: str | None = None,
          fill: str | None = None, fmt: str | None = None, wrap: bool = False, align: str | None = None,
          border: bool = False, italic: bool = False) -> Any:
     c = ws.cell(row=row, column=col)
     value = _clean(value)
+    if isinstance(value, str):
+        from src.analytics_guardrails import sanitize_spreadsheet_cell
+        value = sanitize_spreadsheet_cell(value)
     c.value = value
-    if isinstance(value, str) and value.startswith("="):
-        c.data_type = "s"          # untrusted text beginning with '=' must never become a formula
-    c.font = Font(name=FONT, size=size, bold=bold, italic=italic, color=color)
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r", "'"):
+        c.data_type = "s"          # untrusted text beginning with formula/sign triggers must never become a formula
+    fk = (size, bold, italic, color)
+    fnt = _FONT_CACHE.get(fk)
+    if fnt is None:
+        fnt = Font(name=FONT, size=size, bold=bold, italic=italic, color=color)
+        _FONT_CACHE[fk] = fnt
+    c.font = fnt
     if fill:
-        c.fill = PatternFill("solid", fgColor=fill)
+        fl = _FILL_CACHE.get(fill)
+        if fl is None:
+            fl = PatternFill("solid", fgColor=fill)
+            _FILL_CACHE[fill] = fl
+        c.fill = fl
     if fmt:
         c.number_format = fmt
     if wrap or align:
-        c.alignment = Alignment(wrap_text=wrap, vertical="top" if wrap else "center", horizontal=align)
+        ak = (wrap, align)
+        al = _ALIGN_CACHE.get(ak)
+        if al is None:
+            al = Alignment(wrap_text=wrap, vertical="top" if wrap else "center", horizontal=align)
+            _ALIGN_CACHE[ak] = al
+        c.alignment = al
     if border:
         c.border = BORDER
     return c
@@ -188,11 +210,16 @@ def _write_df(ws, df: pd.DataFrame, row: int = 4, col: int = 1, *, index: bool =
             [("0.0%" if str(df.columns[j]) in pct_cols else "#,##0" if str(df.columns[j]) in int_cols else _fmt_for(str(df.columns[j]), df.iloc[:, j]))
              for j in range(df.shape[1])])
     if plain:   # fast path for large detail sheets: plain values without per-cell styling
+        from src.analytics_guardrails import sanitize_spreadsheet_cell
+
         for rec in df.itertuples(index=False):
             cells: list[Any] = [None] * (col - 1)
             for j, v in enumerate(rec):
-                c = Cell(ws, value=_clean(v))
-                if isinstance(c.value, str) and c.value.startswith("="):
+                cleaned_v = _clean(v)
+                if isinstance(cleaned_v, str):
+                    cleaned_v = sanitize_spreadsheet_cell(cleaned_v)
+                c = Cell(ws, value=cleaned_v)
+                if isinstance(c.value, str) and c.value[:1] in ("=", "+", "-", "@", "\t", "\r", "'"):
                     c.data_type = "s"          # untrusted text must never become a formula
                 cells.append(c)
             ws.append(cells)
@@ -368,10 +395,20 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
         ws.merge_cells(start_row=row, start_column=col, end_row=row, end_column=col + 1)
         ws.merge_cells(start_row=row + 1, start_column=col, end_row=row + 1, end_column=col + 1)
         _put(ws, row, col, k["name"], size=9, color=SLATE, fill=LIGHT, align="center")
-        operation = "AVERAGE" if "avg" in str(k.get("key", "")).casefold() else "IF" if k.get("unit") == "ratio" else "SUM"
+        operation = "AVERAGE" if "avg" in str(k.get("key", "")).casefold() else "IF" if k.get("unit") in {"ratio", "percent"} else "SUM"
         formula = _live_formula(wb, f"Executive Summary — {k['name']}", k.get("value"), operation=operation)
+        _u = str(k.get("unit") or "").casefold()
+        _is_pct = _u in {"ratio", "percent"}
+        _is_money = _u in {"amount", "currency", "monetary_unspecified"} or _u.startswith("currency:")
+        _fmt_str = (
+            ("0.0%" if (isinstance(k.get("value"), (int, float)) and abs(float(k["value"])) <= 1.05) else '0.00"%"')
+            if _is_pct
+            else "#,##0" if _u in {"count", "records"}
+            else _currency_number_format(ctx) if _is_money
+            else "#,##0.00"
+        )
         if formula:
-            fmt = "0.0%" if k.get("unit") == "ratio" else "#,##0" if k.get("unit") in {"count", "records"} else _currency_number_format(ctx) if k.get("unit") in {"amount", "currency"} else "#,##0.00"
+            fmt = _fmt_str
             _formula_cell(ws, row + 1, col, formula, fmt, cached=_live_cached(k.get("value"), operation))
             ws.cell(row=row + 1, column=col).font = Font(name=FONT, size=18, bold=True, color=NAVY)
             ws.cell(row=row + 1, column=col).fill = PatternFill("solid", fgColor=LIGHT)
@@ -380,7 +417,7 @@ def _exec_summary(wb: Workbook, ctx: PackageContext) -> None:
             _tile_value = _live_cached(k.get("value"), "SUM")
             if _tile_value is not None:          # numeric cell + number format, not the display string
                 _put(ws, row + 1, col, _tile_value, bold=True, size=18, color=NAVY, fill=LIGHT, align="center")
-                ws.cell(row=row + 1, column=col).number_format = "0.0%" if k.get("unit") == "ratio" else "#,##0" if k.get("unit") in {"count", "records"} else _currency_number_format(ctx) if k.get("unit") in {"amount", "currency"} else "#,##0.00"
+                ws.cell(row=row + 1, column=col).number_format = _fmt_str
             else:
                 _put(ws, row + 1, col, k["display"], bold=True, size=18, color=NAVY, fill=LIGHT, align="center")
         ws.cell(row=row, column=col + 1).fill = PatternFill("solid", fgColor=LIGHT)
@@ -453,14 +490,16 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
         seen.add(dedup_key)
         rows.append({"KPI": name, "Value": k["display"], "Definition": k["definition"], "Formula": k["formula"],
                      "Source columns": k["source_columns"], "Grain": k["grain"]})
-        live_values.setdefault(name, (k.get("value"), "AVERAGE" if "avg" in str(k.get("key", "")).casefold() else "IF" if k.get("unit") == "ratio" else "SUM"))
+        live_values.setdefault(name, (k.get("value"), "AVERAGE" if "avg" in str(k.get("key", "")).casefold() else "IF" if k.get("unit") in {"ratio", "percent"} else "SUM"))
         try:
             _num = float(k.get("value"))
         except (TypeError, ValueError):
             _num = None
         if _num is not None and math.isfinite(_num):
-            _unit = k.get("unit")
-            numeric_values.setdefault(name, (_num, "0.0%" if _unit == "ratio" else _currency_number_format(ctx) if _unit in {"amount", "currency"} else "#,##0" if _unit in {"count", "records"} else "#,##0.00"))
+            _unit = str(k.get("unit") or "").casefold()
+            _is_money_u = _unit in {"amount", "currency", "monetary_unspecified"} or _unit.startswith("currency:")
+            _pct_fmt = "0.0%" if abs(_num) <= 1.05 else '0.00"%"'
+            numeric_values.setdefault(name, (_num, _pct_fmt if _unit in {"ratio", "percent"} else _currency_number_format(ctx) if _is_money_u else "#,##0" if _unit in {"count", "records"} else "#,##0.00"))
     reconciliation = ctx.audit.get("dataset_reconciliation") or {}
     totals = reconciliation.get("metric_totals") or {}
     counts = reconciliation.get("row_counts") or {}
@@ -473,7 +512,8 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
             "Source columns": reconciliation.get("metric_column") or "Primary verified metric",
             "Grain": "Full eligible dataset",
         })
-        live_values[str(canonical.get("label") or "Primary Metric")] = (float(canonical["value"]), "SUM")
+        canon_op = "AVERAGE" if str(canonical.get("aggregation") or "sum").casefold() in {"mean", "avg", "average"} else "SUM"
+        live_values[str(canonical.get("label") or "Primary Metric")] = (float(canonical["value"]), canon_op)
         numeric_values[str(canonical.get("label") or "Primary Metric")] = (float(canonical["value"]), _currency_number_format(ctx))
     if counts:
         rows.append({"KPI": "Raw ingested rows", "Value": f"{int(counts.get('raw_ingested_rows', 0)):,}", "Definition": "Rows read from all classified input sheets before deduplication and eligibility quarantine.", "Formula": "COUNT(*) at ingestion", "Source columns": "All source rows", "Grain": "Source row"})
@@ -519,7 +559,8 @@ def _kpis(wb: Workbook, ctx: PackageContext) -> None:
             formula_value = _live_formula(wb, f"KPI — {kpi_name}", value, operation=operation)
             if formula_value:
                 kpi_meta = next((item for item in ctx.analysis.kpis if str(item.get("name")) == kpi_name), {})
-                is_amount = kpi_meta.get("unit") in {"amount", "currency"} or any(
+                _ku = str(kpi_meta.get("unit") or "").casefold()
+                is_amount = _ku in {"amount", "currency", "monetary_unspecified"} or _ku.startswith("currency:") or any(
                     token in kpi_name.casefold() for token in ("revenue", "value", "sales", "fees", "adjustment")
                 )
                 fmt = "0.00%" if operation == "IF" else _currency_number_format(ctx) if is_amount else "#,##0.00" if operation == "AVERAGE" else "#,##0"

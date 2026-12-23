@@ -182,8 +182,9 @@ def _build_cube_duckdb(ctx: PackageContext, metrics_registry: dict[str, Any]) ->
             ).fetchone()[0]
             if not has_other:
                 dim_meta[index]["values"] = keep
+        is_mixed_unconverted = bool(metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"))
         metric_total = ((metrics_registry.get("canonical_revenue") or {}).get("value"))
-        if metric_total is None:
+        if metric_total is None and not is_mixed_unconverted:
             aggregation = str(getattr(fields, "metric_agg", "sum") or "sum").casefold()
             if metric_expr and aggregation == "mean":
                 metric_total = connection.execute(f"SELECT AVG({metric_expr}) FILTER (WHERE {metric_expr} IS NOT NULL AND isfinite(CAST({metric_expr} AS DOUBLE))) FROM {source}").fetchone()[0]
@@ -982,12 +983,18 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
     metric_label = str((metrics_registry.get("canonical_revenue") or {}).get("label") or (label(f.metric) if f.metric else "Records"))
     order_label = label(f.order).replace(" Id", "") if f.order else "records"
     values = pd.to_numeric(ctx.frame[f.metric], errors="coerce").replace([np.inf, -np.inf], np.nan) if f.metric else None
+    is_mixed_unconverted = bool(metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"))
     all_time_value = (metrics_registry.get("canonical_revenue") or {}).get("value")
-    if all_time_value is None:
+    if all_time_value is None and not is_mixed_unconverted:
         all_time_value = (values.sum(min_count=1) if f.metric and f.metric_agg == "sum" else values.mean() if f.metric else len(ctx.frame))
     meta = {
         "title": f"{metric_label} Dashboard - {ctx.run_id}", "metric": metric_label, "agg": f.metric_agg if f.metric else "sum",
-        "all_time_value": _clean_num(float(all_time_value)) if all_time_value is not None and np.isfinite(all_time_value) else 0.0,
+        "mixed_currency": is_mixed_unconverted,
+        "all_time_value": (
+            _clean_num(float(all_time_value))
+            if all_time_value is not None and np.isfinite(all_time_value)
+            else (None if is_mixed_unconverted else 0.0)
+        ),
         "all_time_rows": int(len(ctx.frame)), "analysis_rows": int(len(ctx.frame)), "sampled": bool(a.sampled),
         "rows_label": "Orders" if (f.order and cube["order_unique"]) else "Rows", "row_unit": "order" if (f.order and cube["order_unique"]) else "row",
         "distinct_orders": int(ctx.frame[f.order].nunique()) if f.order else None, "order_label": order_label,
@@ -1021,13 +1028,30 @@ def build_dashboard_html(path: Path, ctx: PackageContext) -> Path:
         "<button type='button' onclick='window.print()'>Print / Save PDF</button></div></header>",
         ("<section class='audit-callout' aria-labelledby='audit-title'>"
          "<h2 id='audit-title'>Data Model / Audit</h2><h3>Metric verification &amp; row eligibility</h3>"
-         + _collapsible_list_html(ctx.audit_lines(), "Show all metric verification & eligibility caveats") + "</section>"
-         if ctx.audit_lines() else ""),
+         + _collapsible_list_html([*ctx.audit_lines(), *(ctx.technical_lineage_lines() if hasattr(ctx, "technical_lineage_lines") else [])], "Show all metric verification & eligibility caveats") + "</section>"
+         if (ctx.audit_lines() or (hasattr(ctx, "technical_lineage_lines") and ctx.technical_lineage_lines())) else ""),
         _bluf_html(ctx),
         _executive_decisions_html(ctx),
         "<div class='filters' id='filters' role='group' aria-label='Global dashboard filters'><div class='scope'><strong>Filters · KPIs &amp; Core Trends</strong><span class='muted'>Global filters synchronize all interactive totals, charts and drill-down rows.</span></div></div>",
         "<section aria-labelledby='kpi-title'><h2 id='kpi-title'>Decision KPIs · selected value vs. prior complete period</h2><div class='grid tiles' id='tiles' aria-live='polite'></div></section>",
     ]
+    if is_mixed_unconverted and (metrics_registry.get("currency_partitions") or []):
+        part_rows = []
+        for p in metrics_registry.get("currency_partitions") or []:
+            if not isinstance(p, dict) or p.get("eligible_total") is None:
+                continue
+            code = html.escape(str(p.get("currency_code") or "UNSPECIFIED"))
+            elig = f"{float(p['eligible_total']):,.2f}"
+            raw = f"{float(p.get('raw_total') or 0.0):,.2f}"
+            st = "Conserved" if p.get("conserves", True) else "Conservation FAIL"
+            part_rows.append(f"<tr><td><strong>{code}</strong></td><td>{elig}</td><td>{raw}</td><td>{st}</td></tr>")
+        if part_rows:
+            parts.append(
+                "<section class='currency-partitions' aria-labelledby='currency-part-title'>"
+                "<h2 id='currency-part-title'>Mixed-Currency Partitions (No Cross-Currency Sum)</h2>"
+                "<div class='card'><table><thead><tr><th>Currency</th><th>Eligible Total</th><th>Raw Total</th><th>Status</th></tr></thead>"
+                f"<tbody>{''.join(part_rows)}</tbody></table></div></section>"
+            )
     if cube["has_time"]:
         trend_title = str(titles.get("trend") or f"Review {metric_label} change by {cube['grain'].lower()}.")
         parts.append(f"<div class='grid'>{_card('c-trend', trend_title, 'Period-over-period badges use complete periods only. Hover or use arrow keys.')}</div>")

@@ -147,7 +147,7 @@ class Settings(BaseSettings):
     llm_cooldown_missing_model_seconds: int = Field(default=900, ge=0, le=3600)
     llm_cooldown_local_connect_seconds: int = Field(default=300, ge=0, le=3600)
     llm_cooldown_transient_seconds: int = Field(default=30, ge=0, le=1800)
-    llm_base_url: str = "http://localhost:11434/v1"
+    llm_base_url: str = "http://127.0.0.1:11434/v1"
     llm_api_key: str = "local"
     llm_provider_order: str = ""
     ask_ai_provider_order: str = ""
@@ -219,7 +219,7 @@ class Settings(BaseSettings):
     groq_model: str = Field(default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), validate_default=True)
     groq_base_url: str = "https://api.groq.com/openai/v1"
     ollama_chat_base_url: str = Field(
-        default="http://localhost:11434",
+        default="http://127.0.0.1:11434",
         validation_alias=AliasChoices("OLLAMA_BASE_URL", "OLLAMA_CHAT_BASE_URL"),
     )
     ollama_chat_model: str = Field(

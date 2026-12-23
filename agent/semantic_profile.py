@@ -34,17 +34,21 @@ _ENTITY_TOKENS = {
     "transaction", "user", "vendor", "visitor",
 }
 _EVENT_TOKENS = {
-    "activity", "admission", "closed", "effective", "encounter", "event", "occurred",
-    "opened", "order", "posted", "purchase", "renewal", "sale", "service", "start",
-    "transaction", "visit",
+    "activity", "admission", "asof", "billing", "closed", "effective", "encounter", "event",
+    "hire", "inspection", "month", "occurred", "opened", "order", "period", "posted",
+    "purchase", "renewal", "reporting", "sale", "service", "snapshot", "start",
+    "statement", "transaction", "visit",
 }
 _METADATA_TIME_TOKENS = {"created", "ingested", "imported", "loaded", "modified", "synced", "updated"}
 _TEXT_TOKENS = {"comment", "description", "message", "note", "remark", "review", "text"}
 _SENSITIVE_TOKENS = {"address", "email", "name", "patient", "phone", "ssn", "token"}
 _METRIC_TOKENS = {
-    "amount", "arr", "balance", "cost", "count", "credit", "debit", "expense", "fee",
-    "income", "margin", "mrr", "price", "profit", "quantity", "qty", "rate", "revenue",
-    "sales", "score", "spend", "total", "value", "volume", "weight",
+    "amount", "arr", "balance", "charge", "charges", "clicks", "conversions", "cost",
+    "count", "credit", "days", "debit", "defect", "defects", "duration", "expense", "fee",
+    "gmv", "hours", "impressions", "income", "lag", "latency", "margin", "minutes",
+    "months", "mrr", "payment", "price", "profit", "quantity", "qty", "rate", "revenue",
+    "salary", "sales", "score", "seats", "seconds", "sessions", "spend", "stay",
+    "subscribers", "total", "units", "value", "visit", "visits", "volume", "weight",
 }
 _TRUE_COGS_TOKENS = {"cogs", "cost", "expense"}
 _NON_COGS_CHARGE_TOKENS = {
@@ -158,6 +162,12 @@ _DOMAIN_CONCEPTS: dict[str, tuple[tuple[str, ...], ...]] = {
         ("warehouse", "freight", "logistics", "carrier", "supplier", "vendor", "route"),
         ("lead_time", "leadtime", "transit", "on_time", "ontime", "backorder", "stockout"),
         ("inventory", "reorder", "safety_stock", "safetystock", "stock_adjustment", "allocation"),
+    ),
+    "manufacturing": (
+        ("defect", "defects", "scrap", "rework", "qc", "pass_rate"),
+        ("batch", "production", "line", "shift", "machine", "assembly"),
+        ("cycle", "inspected", "inspection", "units", "throughput", "yield"),
+        ("plant", "factory", "tolerance", "quality"),
     ),
 }
 
@@ -440,37 +450,24 @@ def _looks_like_identifier(name: str, tokens: tuple[str, ...], sample: pd.Series
 
 
 def _unit(tokens: tuple[str, ...], patterns: tuple[str, ...], sample: pd.Series | None = None, *, name: str = "") -> str | None:
+    from .unit_semantics import canonical_unit_for_column
+
+    unit = canonical_unit_for_column(
+        name or "_".join(tokens),
+        sample_patterns=patterns,
+        sample_values=sample,
+        for_semantic_column_profile=True,
+    )
+    if unit is not None:
+        if unit in {"score", "number", "text", "date"}:
+            return None
+        return unit
     token_set = set(tokens)
-    if "percentage_suffix" in patterns or token_set & _PERCENT_TOKENS:
-        return "percent"
-    if sample is not None and token_set & {"rate", "ratio"} and not _is_physical_rate(name, tokens):
-        values = pd.to_numeric(sample, errors="coerce").dropna()
-        if not values.empty and (values.between(0, 1).all() or values.between(0, 100).all()):
-            return "percent"
-    if token_set & {"ratio", "rate"} and not _is_physical_rate(name, tokens):
-        return "ratio"
-    compact = _compact(tokens)
-    if set(tokens) & _CURRENCY_TOKENS:
-        return "currency"
-    # Keep visible symbol evidence in sample_patterns; a symbol alone cannot
-    # reliably establish the currency in a global dataset.
-    if any(item.startswith("currency_symbol:") for item in patterns):
-        return "currency"
-    if set(tokens) & _COUNT_TOKENS:
+    if token_set & _COUNT_TOKENS:
         return "count"
-    if compact.endswith(("seconds", "second", "sec")) or token_set & {"seconds", "sec"}:
-        return "duration_seconds"
-    if compact.endswith(("minutes", "minute", "mins")) or token_set & {"minutes", "mins"}:
-        return "duration_minutes"
-    if compact.endswith(("hours", "hour", "hrs")) or token_set & {"hours", "hrs"}:
-        return "duration_hours"
-    if compact.endswith(("days", "day")) or token_set & {"days"}:
-        return "duration_days"
-    if compact.endswith("duration") or token_set & {"duration", "latency", "lag", "delay"}:
-        return "duration"
-    if token_set & {"weight", "kg", "grams", "gram", "lbs", "oz"} or compact.endswith(("weight", "mass")):
+    if token_set & {"weight", "kg", "grams", "gram", "lbs", "oz"} or _compact(tokens).endswith(("weight", "mass")):
         return "weight"
-    if token_set & {"distance", "km", "miles", "meters"} or compact.endswith("distance"):
+    if token_set & {"distance", "km", "miles", "meters"} or _compact(tokens).endswith("distance"):
         return "distance"
     return None
 
@@ -555,13 +552,13 @@ def _semantic_role(
     if _is_boolean_flag(name, series, sample):
         return "boolean_flag"
     if role == "metric":
-        name_tokens = tuple(_tokens(name))
-        if (
-            unit == "percent"
-            or _is_unit_price_tokens(name_tokens)
-            or (set(name_tokens) & _RATE_TOKENS and not _is_physical_rate(name, name_tokens))
-        ):
+        from agent.unit_semantics import classify_aggregation_semantics
+
+        sem_kind = classify_aggregation_semantics(name, unit=unit)
+        if sem_kind == "rate_or_average":
             return "measure_ratio_or_rate"
+        if sem_kind == "stock_snapshot":
+            return "measure_stock_snapshot"
         return "measure_additive"
     return "dimension_categorical"
 
@@ -699,8 +696,10 @@ def profile_dataset(
             kind, time_signals, name_rank = _timestamp_kind(tokens)
             rank = name_rank + date_rate + coverage * 0.2
             timestamps.append(TimestampCandidate(name, round(date_rate, 4), kind, round(rank, 4), tuple(time_signals)))
+        elif _is_boolean_flag(name, series, sample):
+            role, confidence = "dimension", 0.94
         elif (numeric_parse_rate or 0.0) >= MIN_METRIC_PARSE_RATE and distinct > 1:
-            low_cardinality_numeric = distinct <= 5 and not (set(tokens) & _METRIC_TOKENS)
+            low_cardinality_numeric = distinct <= 5 and not (set(tokens) & _METRIC_TOKENS) and unit is None
             if low_cardinality_numeric:
                 role, confidence = "dimension", 0.76
             else:
@@ -717,13 +716,19 @@ def profile_dataset(
                 unit_str = str(unit or "")
                 metric_kind = (
                     "currency" if (unit_str == "currency" or unit_str.startswith("currency:"))
+                    else "monetary_unspecified" if unit_str == "monetary_unspecified"
                     else "percentage" if unit_str == "percent"
                     else "ratio" if unit_str == "ratio"
-                    else "duration" if unit_str.startswith("duration")
+                    else "duration" if (
+                        unit_str.startswith("duration")
+                        or unit_str in {"milliseconds", "seconds", "minutes", "hours", "days", "months", "years"}
+                    )
                     else unit_str if unit_str in {"count", "weight", "distance"}
                     else "numeric"
                 )
-                aggregation = "mean" if unit == "percent" or is_unit_price or bool(token_set & _RATE_TOKENS) else "sum"
+                from agent.unit_semantics import recommended_aggregation
+
+                aggregation = recommended_aggregation(name, unit=unit)
                 metric_evidence = list(evidence)
                 metric_evidence.append("numeric_distribution")
                 if is_cost_metric:
@@ -808,6 +813,34 @@ def profile_dataset(
     primary_metric = max(metric_ranks, default=(0.0, ""), key=lambda item: item[0])[1] or None
     event_candidates = [item for item in timestamps if item.kind == "event" and item.parse_rate >= MIN_TIMESTAMP_PARSE_RATE]
     primary_event_timestamp = max(event_candidates, default=None, key=lambda item: item.rank)
+    _ts_candidates = (
+        [primary_event_timestamp.column]
+        if primary_event_timestamp
+        else [item.column for item in timestamps if item.kind != "metadata" and item.parse_rate >= MIN_TIMESTAMP_PARSE_RATE]
+    )
+    _has_multi_dates = any(c.name in _ts_candidates and c.distinct_count >= 2 for c in columns)
+    _repeating_entity = any(
+        c.name in entity_ids and c.non_null_count > 0 and c.distinct_count < c.non_null_count * 0.85
+        for c in columns
+    )
+    if _has_multi_dates and _repeating_entity:
+        from agent.unit_semantics import classify_aggregation_semantics, recommended_aggregation
+
+        updated_metrics: list[MetricCandidate] = []
+        for mc in metrics:
+            if classify_aggregation_semantics(mc.column, unit=mc.unit, is_longitudinal=True) == "stock_snapshot":
+                rec = recommended_aggregation(mc.column, unit=mc.unit, is_longitudinal=True)
+                if rec != mc.aggregation:
+                    mc = MetricCandidate(
+                        column=mc.column,
+                        kind=mc.kind,
+                        unit=mc.unit,
+                        confidence=mc.confidence,
+                        aggregation=rec,
+                        evidence=tuple(dict.fromkeys([*mc.evidence, "non_additive_stock_over_time"])),
+                    )
+            updated_metrics.append(mc)
+        metrics = updated_metrics
     if primary_event_timestamp is None and timestamps:
         warnings.append("No high-confidence event timestamp was found; metadata or ambiguous timestamps were not promoted.")
     if domain == "unknown":
@@ -873,7 +906,7 @@ def is_order_eligibility_applicable(
         return True
     if "status" not in norm_cols:
         return False
-    if domain_norm in {"retail", "ecommerce", "olist"}:
+    if domain_norm in {"retail", "ecommerce"}:
         return True
     all_tokens = {tok for col in col_list for tok in _tokens(col)}
     if all_tokens & {"subscription", "mrr", "arr", "patient", "diagnosis", "employee", "attrition", "salary", "shipment", "carrier"}:
@@ -910,8 +943,23 @@ def resolve_semantic_contract(
             metric_agg = str(item.get("aggregation") or "sum").casefold()
             break
     if candidate_metric:
-        metric_tokens = set(_tokens(candidate_metric))
-        if metric_tokens & _RATE_TOKENS or metric_tokens & _PHYSICAL_MEASUREMENT_TOKENS:
+        from agent.unit_semantics import recommended_aggregation
+
+        cm_unit = next(
+            (str(col.get("unit") or "") for col in (profile_dict.get("columns") or ()) if isinstance(col, dict) and col.get("name") == candidate_metric),
+            "",
+        )
+        rec_agg = recommended_aggregation(
+            candidate_metric,
+            unit=cm_unit,
+            is_longitudinal=any(
+                isinstance(item, dict)
+                and item.get("column") == candidate_metric
+                and "non_additive_stock_over_time" in (item.get("evidence") or ())
+                for item in (profile_dict.get("metrics") or ())
+            ),
+        )
+        if rec_agg == "mean":
             metric_agg = "mean"
 
     norm_cols = {re.sub(r"[^a-z0-9]", "", n.casefold()): n for n in col_names}

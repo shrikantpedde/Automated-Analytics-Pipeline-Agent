@@ -160,10 +160,22 @@ def _infer_grain(df: pd.DataFrame, domain: str, entity_col: str | None, order_co
     return "record"
 
 
-def _select_primary_metric(df: pd.DataFrame, domain: str, measures: list[str]) -> tuple[str | None, str]:
+def _select_primary_metric(
+    df: pd.DataFrame,
+    domain: str,
+    measures: list[str],
+    *,
+    is_longitudinal: bool = False,
+) -> tuple[str | None, str]:
     """Select the primary North-Star metric and its aggregation."""
     if not measures:
         return None, "sum"
+    from agent.unit_semantics import recommended_aggregation
+
+    def _pick_agg(col: str) -> str:
+        if any(t in snake(col) for t in RATE_TOKENS):
+            return "mean"
+        return recommended_aggregation(col, is_longitudinal=is_longitudinal)
 
     # Domain-specific metric preference
     if domain in DOMAIN_INDICATORS:
@@ -171,20 +183,18 @@ def _select_primary_metric(df: pd.DataFrame, domain: str, measures: list[str]) -
         for p in preferred:
             for m in measures:
                 if p in snake(m):
-                    agg = "mean" if any(t in snake(m) for t in RATE_TOKENS) else "sum"
-                    return m, agg
+                    return m, _pick_agg(m)
 
     # Generic revenue-like metric selection
     for m in measures:
         c = compact(m)
         for tok in REVENUE_TOKENS:
             if tok in c and not any(b in c for b in ("profit", "cost", "tax", "discount", "freight", "shipping", "fee")):
-                return m, "sum"
+                return m, _pick_agg(m)
 
     # Fallback: most complete, most variable numeric column
     best = max(measures, key=lambda m: (df[m].notna().mean(), df[m].std() or 0))
-    agg = "mean" if any(t in snake(best) for t in RATE_TOKENS) else "sum"
-    return best, agg
+    return best, _pick_agg(best)
 
 
 def _select_dimensions(df: pd.DataFrame, domain: str, entity_col: str | None, order_col: str | None,
@@ -339,16 +349,27 @@ def discover_schema(df: pd.DataFrame, table_name: str = "",
 
     # Detect numeric measures
     measures = []
+    from agent.unit_semantics import classify_aggregation_semantics
+
     for col in df.columns:
         s = df[col]
-        if is_numeric(s) and s.notna().sum() >= max(5, 0.1 * len(df)) and s.nunique(dropna=True) >= 3:
-            if not re.search(r"(^|_)(year|month|day|week|quarter|hour)$", snake(col)):
-                measures.append(col)
+        if not is_numeric(s) or re.search(r"(^|_)(year|month|day|week|quarter|hour)$", snake(col)):
+            continue
+        _sem = classify_aggregation_semantics(col, is_longitudinal=True)
+        _is_explicit = (_sem in {"additive_flow", "stock_snapshot", "rate_or_average"} or any(tok in compact(col) for tok in REVENUE_TOKENS)) and not re.search(r"(^|_)(flag|is_|has_)", snake(col))
+        _min_uniq = 2 if _is_explicit else 3
+        if s.notna().sum() >= max(5, 0.1 * len(df)) and s.nunique(dropna=True) >= _min_uniq:
+            measures.append(col)
 
     # Select key fields
     date_axis = _select_date_axis(df, domain, date_cols)
     entity_id = _select_entity_id(df, domain, id_cols)
-    primary_metric, metric_agg = _select_primary_metric(df, domain, measures)
+    _is_long = False
+    if date_axis and entity_id and date_axis in df.columns and entity_id in df.columns and len(df) >= 4:
+        _ent_n = int(df[entity_id].nunique(dropna=True))
+        if 0 < _ent_n < len(df) * 0.85 and int(df[date_axis].nunique(dropna=True)) >= 2:
+            _is_long = True
+    primary_metric, metric_agg = _select_primary_metric(df, domain, measures, is_longitudinal=_is_long)
     dimensions = _select_dimensions(df, domain, entity_id, None, date_axis, primary_metric)
     grain = _infer_grain(df, domain, entity_id, None, date_axis)
 

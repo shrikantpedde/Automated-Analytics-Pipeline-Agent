@@ -603,4 +603,42 @@ def infer_geo_bounding_box(
     return default_box
 
 
+_SIGNED_NUMERIC_TEXT_RE = re.compile(
+    r"^[+-]\s*(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:\s*%)?$"
+)
+
+
+def sanitize_spreadsheet_cell(value: Any) -> Any:
+    """Neutralize CSV/Excel formula injection in untrusted text without mangling signed numbers."""
+    if value is None or isinstance(value, bool):
+        return value
+    if not isinstance(value, str):
+        return value
+    text = value
+    stripped = text.lstrip()
+    if not stripped:
+        return text
+    first = stripped[0]
+    if first in ("=", "@", "\t", "\r", "\n") or (len(text) > 0 and text[0] in ("\t", "\r", "\n")):
+        return "'" + text
+    if first in ("+", "-"):
+        if _SIGNED_NUMERIC_TEXT_RE.fullmatch(stripped):
+            return text
+        return "'" + text
+    return text
+
+
+def sanitize_csv_frame(df: Any) -> Any:
+    """Return a copy of DataFrame with formula-injection neutralization on text columns only."""
+    import pandas as pd
+
+    out = df.copy()
+    for col in out.columns:
+        series = out[col]
+        if not pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_datetime64_any_dtype(series) and not pd.api.types.is_bool_dtype(series):
+            out[col] = series.map(sanitize_spreadsheet_cell)
+    return out
+
+
+
 

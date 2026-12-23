@@ -909,3 +909,81 @@ def test_numeric_claim_verifier_allows_only_display_precision_rounding():
     assert not verify_numeric_claims(
         "$50.0M", {"revenue": 13_494_400.740012063, "cost": 50_000_000.0}
     )
+
+
+def test_gauntlet_discovered_unit_parquet_stock_and_ratio_contracts():
+    from agent.analyst_package.engine import detect_fields
+    from agent.analyst_package.quality import table_scorecard
+    from agent.governance import _is_preserved_string_code
+    from agent.semantic_plan import _deterministic_heuristic_plan
+    from agent.semantic_profile import profile_dataset
+    from agent.unit_semantics import canonical_unit_for_column, derive_kpi_owner
+
+    # 1. Word-boundary lag guard: boolean flag ending in _flag must not match "lag" -> "duration"
+    assert canonical_unit_for_column("readmitted_flag") != "duration"
+    assert canonical_unit_for_column("delivery_lag_days") == "days"
+
+    # 2. Domain owner mappings for Human Resources and Manufacturing
+    assert derive_kpi_owner("Human Resources", "avg_salary", "Average Salary", "salary") == "People Operations"
+    assert derive_kpi_owner("manufacturing", "avg_cycle_duration_seconds", "Average Cycle Duration Seconds", "cycle_duration_seconds") == "Production / Industrial Engineering"
+    assert derive_kpi_owner("manufacturing", "total_defects", "Total Defects", "defect_count") == "Quality / Operations"
+
+    # 3. Governance string-code guard must not stringify numeric monetary/stock measures containing "account"
+    assert _is_preserved_string_code("account_balance") is False
+    assert _is_preserved_string_code("account_id") is True
+    assert _is_preserved_string_code("account_number") is True
+
+    # 4. Longitudinal stock panel with low-cardinality balance (2 values) keeps mean aggregation
+    panel_df = pd.DataFrame({
+        "account_id": [f"A{i}" for _m in range(3) for i in range(1, 21)],
+        "statement_date": [d for d in ("2025-01-31", "2025-02-28", "2025-03-31") for _ in range(20)],
+        "segment": ["Wealth" if i <= 5 else "Retail" for _ in range(3) for i in range(1, 21)],
+        "account_balance": [10000.0 if i <= 5 else 2000.0 for _ in range(3) for i in range(1, 21)],
+    })
+    sp = profile_dataset(panel_df, source_name="account_balances")
+    assert sp.primary_metric == "account_balance"
+    assert any(m.column == "account_balance" and m.aggregation == "mean" for m in sp.metrics)
+    f, _ = detect_fields(panel_df, hints={"metric": "account_balance", "metric_agg": "sum"}, semantic_profile=sp.to_dict())
+    assert f.metric == "account_balance"
+    assert f.metric_agg == "mean"
+
+    # 5. Semantic plan mixed-currency branch must not hit UnboundLocalError on recommended_aggregation / _is_long
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE t AS "
+            "SELECT 'USD' AS currency, 100.0 AS amount, '2025-01-01'::DATE AS txn_date "
+            "UNION ALL SELECT 'EUR' AS currency, 200.0 AS amount, '2025-01-02'::DATE AS txn_date"
+        )
+        plan = _deterministic_heuristic_plan(
+            con, "t", "t",
+            {"t": {"columns": [
+                {"name": "currency", "type": "VARCHAR"},
+                {"name": "amount", "type": "DOUBLE"},
+                {"name": "txn_date", "type": "DATE"},
+            ]}},
+            {}, {}, raw_currency_warnings=[{"column": "currency", "detected_markers": ["USD", "EUR"]}],
+        )
+        assert plan["mixed_currency"] is True
+    finally:
+        con.close()
+
+    # 6. Composite child table (order_id + payment_sequential) must not degrade uniqueness_after < uniqueness_before
+    sc = table_scorecard(
+        quality={"order_payments": {
+            "raw_rows": 132, "cleaned_rows": 132, "duplicate_rows_removed": 0,
+            "exact_duplicate_rows_detected": 0, "columns": [
+                {"name": "order_id"}, {"name": "payment_sequential"}, {"name": "payment_value"},
+            ],
+        }},
+        profiles={"order_payments": {
+            "rows": 132,
+            "columns": [
+                {"name": "order_id", "distinct_count": 131, "null_count": 0},
+                {"name": "payment_sequential", "distinct_count": 2, "null_count": 0},
+                {"name": "payment_value", "distinct_count": 100, "null_count": 0},
+            ],
+        }},
+    )
+    assert float(sc.iloc[0]["dq_score_after"]) >= float(sc.iloc[0]["dq_score_before"])
+

@@ -1,4 +1,6 @@
 """Automated pre-delivery quality assurance gate for DataPilot AI."""
+import contextlib
+import contextvars
 import io
 import json
 import posixpath
@@ -9,9 +11,93 @@ from pathlib import Path
 from typing import Any
 import pandas as pd
 from agent.semantic_profile import is_order_eligibility_applicable
+from agent.unit_semantics import validate_unit_semantics
 from ..excel_warnings import suppress_openpyxl_extension_warnings
 from .engine import as_jsonable
 from .quality import ISSUE_REGISTER_COLUMNS
+
+
+_QA_FILE_CACHE: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.ContextVar("_qa_file_cache", default=None)
+
+
+def _cached_pdf_pages(path: Path) -> list[str]:
+    cache = _QA_FILE_CACHE.get()
+    key = ("pdf_pages", str(path))
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        from PyPDF2 import PdfReader
+    pages = [page.extract_text() or "" for page in PdfReader(str(path)).pages]
+    if cache is not None:
+        cache[key] = pages
+    return pages
+
+
+def _cached_pptx_slides(path: Path) -> list[dict[str, Any]]:
+    cache = _QA_FILE_CACHE.get()
+    key = ("pptx_slides", str(path))
+    if cache is not None and key in cache:
+        return cache[key]
+    from pptx import Presentation
+    prs = Presentation(str(path))
+    slides: list[dict[str, Any]] = []
+    for sl in prs.slides:
+        parts: list[str] = []
+        blank_table = False
+        for sh in sl.shapes:
+            if getattr(sh, "has_text_frame", False):
+                parts.append(sh.text_frame.text)
+            if getattr(sh, "has_table", False):
+                rows = list(sh.table.rows)
+                if len(rows) <= 1 or all(not str(c.text or "").strip() for r in rows[1:] for c in r.cells):
+                    blank_table = True
+                for r in rows:
+                    parts.append(" | ".join(c.text for c in r.cells))
+        if getattr(sl, "has_notes_slide", False):
+            with contextlib.suppress(Exception):
+                notes_txt = sl.notes_slide.notes_text_frame.text
+                if notes_txt:
+                    parts.append(notes_txt)
+        slides.append({"text": "\n".join(parts), "blank_table": blank_table})
+    if cache is not None:
+        cache[key] = slides
+    return slides
+
+
+def _cached_docx_data(path: Path) -> dict[str, str]:
+    cache = _QA_FILE_CACHE.get()
+    key = ("docx_data", str(path))
+    if cache is not None and key in cache:
+        return cache[key]
+    from docx import Document
+    doc_obj = Document(str(path))
+    parts = [p.text for p in doc_obj.paragraphs if p.text]
+    for tbl in doc_obj.tables:
+        for row in tbl.rows:
+            parts.append(" | ".join(c.text for c in row.cells))
+    xml_txt = ""
+    with contextlib.suppress(Exception):
+        with zipfile.ZipFile(path) as zf:
+            xml_txt = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+    data = {"text": "\n".join(parts), "xml": xml_txt}
+    if cache is not None:
+        cache[key] = data
+    return data
+
+
+def _cached_html_data(path: Path) -> dict[str, str]:
+    cache = _QA_FILE_CACHE.get()
+    key = ("html_data", str(path))
+    if cache is not None and key in cache:
+        return cache[key]
+    raw_html = path.read_text(encoding="utf-8", errors="ignore")
+    vis = _extract_html_visible_text(raw_html)
+    data = {"raw": raw_html, "visible": vis}
+    if cache is not None:
+        cache[key] = data
+    return data
 
 
 class QAAuditError(RuntimeError):
@@ -38,6 +124,7 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
             "visuals_tables": {"status": "PASS", "details": []},
             "narrative": {"status": "PASS", "details": []},
             "canonical_revenue_consistency": {"status": "PASS", "details": []},
+            "unit_semantics": {"status": "PASS", "details": []},
             "forecast_ci_integrity": {"status": "PASS", "details": []},
             "dq_score_monotonicity": {"status": "PASS", "details": []},
             "year_formatting_integrity": {"status": "PASS", "details": []},
@@ -46,6 +133,14 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
     }
 
     all_pass = True
+    _qa_cache_token = _QA_FILE_CACHE.set({})
+    try:
+        return _run_qa_audit_inner(run_dir, fact_table, context, audit, all_pass)
+    finally:
+        _QA_FILE_CACHE.reset(_qa_cache_token)
+
+
+def _run_qa_audit_inner(run_dir: Path, fact_table: pd.DataFrame, context: Any, audit: dict[str, Any], all_pass: bool) -> dict[str, Any]:
 
     # 1. Formula Integrity Check
     try:
@@ -135,6 +230,20 @@ def run_qa_audit(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[
         ]
         all_pass = False
 
+    # 5b. Canonical Unit & Period Semantics (impossible/contradictory metadata fails QA)
+    try:
+        unit_issues = _check_unit_semantics(run_dir, context)
+        if unit_issues:
+            audit["checks"]["unit_semantics"]["status"] = "FAIL"
+            audit["checks"]["unit_semantics"]["details"] = unit_issues
+            all_pass = False
+        else:
+            audit["checks"]["unit_semantics"]["details"] = ["All KPI unit, period-change, and grain labels are consistent"]
+    except Exception as e:
+        audit["checks"]["unit_semantics"]["status"] = "ERROR"
+        audit["checks"]["unit_semantics"]["details"] = [f"Unit semantics check failed: {type(e).__name__}: {e}"]
+        all_pass = False
+
     # 6. Forecast confidence intervals must satisfy ci_lower < value < ci_upper when MAPE > 0.
     try:
         ci_issues = _check_forecast_ci_integrity(run_dir)
@@ -216,7 +325,8 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
     expected_value = (canonical or {}).get("value")
     if expected_value is None:
         expected_value = totals.get("primary_revenue_value")
-    if totals.get("mixed_currency") and not totals.get("fx_converted"):
+    is_mixed_unconverted = bool(totals.get("mixed_currency") and not totals.get("fx_converted"))
+    if is_mixed_unconverted:
         issues: list[str] = []
         if canonical and canonical.get("value") is not None:
             issues.append(
@@ -228,12 +338,13 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                 f"Mixed unconverted currencies present, yet dataset_reconciliation primary_revenue_value="
                 f"{totals.get('primary_revenue_value')} was populated."
             )
-        parts = list(registry.get("currency_partitions") or totals.get("currency_partitions") or [])
+        parts = [
+            p for p in (registry.get("currency_partitions") or totals.get("currency_partitions") or [])
+            if isinstance(p, dict)
+        ]
         if not parts:
             issues.append("Mixed unconverted currencies detected, but currency_partitions is empty.")
         for part in parts:
-            if not isinstance(part, dict):
-                continue
             c_diff = float(part.get("conservation_diff") or 0.0)
             if part.get("conserves") is False or abs(c_diff) > 0.01:
                 issues.append(
@@ -272,6 +383,7 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                     issues.append(f"metric_reconciliation_signoff.csv: reconciliation_status is {srow.get('reconciliation_status') or 'missing'}.")
             except (OSError, IndexError, pd.errors.ParserError) as exc:
                 issues.append(f"metric_reconciliation_signoff.csv: unreadable ({exc}).")
+        issues.extend(_check_mixed_currency_deliverables(run_dir, registry, parts))
         return issues
     if not totals or (expected_value is None and not reconciliation.get("metric_column")):
         # The dataset has no monetary primary metric (e.g. an HR, ops or survey table): there is no canonical figure
@@ -383,40 +495,23 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
         issues.append(f"{executive_md.name}: required report missing or unreadable ({exc}).")
     docx = run_dir / "business_report.docx"
     try:
-        from docx import Document
-        text_sources[docx.name] = "\n".join(p.text for p in Document(docx).paragraphs) + "\n" + "\n".join(
-            " ".join(cell.text for cell in row.cells)
-            for table in Document(docx).tables for row in table.rows
-        )
+        text_sources[docx.name] = _cached_docx_data(docx)["text"]
     except Exception as exc:
         issues.append(f"{docx.name}: required report missing or unreadable ({type(exc).__name__}).")
     pptx = run_dir / "executive_presentation.pptx"
     try:
-        from pptx import Presentation
-        presentation = Presentation(pptx)
-        text_sources[pptx.name] = "\n".join(
-            shape.text for slide in presentation.slides for shape in slide.shapes if getattr(shape, "has_text_frame", False)
-        ) + "\n" + "\n".join(
-            slide.notes_slide.notes_text_frame.text for slide in presentation.slides
-            if getattr(slide, "has_notes_slide", False)
-        )
+        text_sources[pptx.name] = "\n".join(sl["text"] for sl in _cached_pptx_slides(pptx))
     except Exception as exc:
         issues.append(f"{pptx.name}: required presentation missing or unreadable ({type(exc).__name__}).")
     for filename in ("executive_insight_report.pdf",):
         path = run_dir / filename
         try:
-            try:
-                from pypdf import PdfReader
-            except ImportError:
-                from PyPDF2 import PdfReader
-            reader = PdfReader(str(path))
-            content = "\n".join(page.extract_text() or "" for page in reader.pages)
-            text_sources[filename] = content
+            text_sources[filename] = "\n".join(_cached_pdf_pages(path))
         except Exception as exc:
             issues.append(f"{filename}: required PDF missing or unreadable ({type(exc).__name__}).")
     html_path = run_dir / "interactive_dashboard.html"
     try:
-        html = html_path.read_text(encoding="utf-8")
+        html = _cached_html_data(html_path)["raw"]
         match = re.search(r"<script[^>]*id=['\"]dashboard-payload['\"][^>]*>(.*?)</script>", html, re.S | re.I)
         embedded = json.loads(match.group(1)) if match else None
         if not isinstance(embedded, dict) or not isinstance(embedded.get("metrics_registry"), dict):
@@ -554,6 +649,229 @@ def _check_text_registry_facts(name: str, content: str, registry: dict[str, Any]
                     f"{name}: Month-1 cohort retention ({observed_m1:.2f}%) contradicts metrics_registry ({expected_m1:.2f}%)."
                 )
                 break
+
+
+def _check_mixed_currency_deliverables(
+    run_dir: Path,
+    registry: dict[str, Any],
+    parts: list[dict[str, Any]],
+) -> list[str]:
+    """Enforce cross-artifact currency partition consistency on mixed-currency runs."""
+    issues: list[str] = []
+    expected_parts: list[tuple[str, float]] = []
+    for p in parts:
+        code = str(p.get("currency_code") or "").strip().upper()
+        val = p.get("eligible_total")
+        if code and val is not None:
+            try:
+                expected_parts.append((code, float(val)))
+            except (TypeError, ValueError):
+                continue
+    if not expected_parts:
+        return issues
+
+    combined_eligible = sum(val for _, val in expected_parts)
+    distinct_part_vals = {round(val, 2) for _, val in expected_parts}
+    check_combined_sum = len(expected_parts) >= 2 and round(combined_eligible, 2) not in distinct_part_vals
+
+    def _has_partition_pair(content: str, code: str, expected_val: float) -> bool:
+        for m in re.finditer(rf"\b{re.escape(code)}\b", content, re.IGNORECASE):
+            nearby = content[max(0, m.start() - 80):m.end() + 180]
+            for tok in re.findall(r"[-+]?\s*\d[\d,]*(?:\.\d+)?", nearby):
+                try:
+                    num = float(tok.replace(",", "").replace(" ", ""))
+                except ValueError:
+                    continue
+                if abs(num - expected_val) < 0.01:
+                    return True
+        return False
+
+    def _has_unpartitioned_scalar_sum(name: str, content: str) -> str | None:
+        if not check_combined_sum:
+            return None
+        anchor_re = re.compile(
+            r"(?:Canonical revenue|Total\s+(?:amount|revenue|sales|gmv)|"
+            r"Headline\s+(?:revenue|amount)|All[- ]time\s+(?:total|value))",
+            re.IGNORECASE,
+        )
+        for m in anchor_re.finditer(content):
+            nearby = content[m.start():m.end() + 180]
+            for tok in re.findall(r"[-+]?\s*\d[\d,]*(?:\.\d+)?", nearby):
+                try:
+                    num = float(tok.replace(",", "").replace(" ", ""))
+                except ValueError:
+                    continue
+                if abs(num - combined_eligible) < 0.01:
+                    return (
+                        f"{name}: un-partitioned cross-currency scalar sum "
+                        f"{combined_eligible:,.2f} appeared near '{m.group(0)}'."
+                    )
+        return None
+
+    text_deliverables: dict[str, str] = {}
+    md_path = run_dir / "executive_insight_report.md"
+    if md_path.is_file():
+        text_deliverables[md_path.name] = md_path.read_text(encoding="utf-8", errors="ignore")
+    else:
+        issues.append(f"{md_path.name}: required report missing under mixed-currency QA.")
+
+    exec_md_path = run_dir / "executive_summary.md"
+    if exec_md_path.is_file():
+        exec_md_txt = exec_md_path.read_text(encoding="utf-8", errors="ignore")
+        if "## Canonical metrics registry" in exec_md_txt:
+            text_deliverables[exec_md_path.name] = exec_md_txt
+
+    docx_path = run_dir / "business_report.docx"
+    if docx_path.is_file():
+        try:
+            text_deliverables[docx_path.name] = _cached_docx_data(docx_path)["text"]
+        except Exception as exc:
+            issues.append(f"{docx_path.name}: unreadable ({type(exc).__name__}).")
+    else:
+        issues.append(f"{docx_path.name}: required report missing under mixed-currency QA.")
+
+    pptx_path = run_dir / "executive_presentation.pptx"
+    if pptx_path.is_file():
+        try:
+            text_deliverables[pptx_path.name] = "\n".join(sl["text"] for sl in _cached_pptx_slides(pptx_path))
+        except Exception as exc:
+            issues.append(f"{pptx_path.name}: unreadable ({type(exc).__name__}).")
+    else:
+        issues.append(f"{pptx_path.name}: required presentation missing under mixed-currency QA.")
+
+    pdf_path = run_dir / "executive_insight_report.pdf"
+    if pdf_path.is_file():
+        try:
+            text_deliverables[pdf_path.name] = "\n".join(_cached_pdf_pages(pdf_path))
+        except Exception as exc:
+            issues.append(f"{pdf_path.name}: unreadable ({type(exc).__name__}).")
+    else:
+        issues.append(f"{pdf_path.name}: required PDF missing under mixed-currency QA.")
+
+    html_path = run_dir / "interactive_dashboard.html"
+    if html_path.is_file():
+        _hdata = _cached_html_data(html_path)
+        raw_html = _hdata["raw"]
+        visible_html = _hdata["visible"]
+        text_deliverables[html_path.name] = visible_html
+        dp_match = re.search(r"<script[^>]*id=['\"]dp-data['\"][^>]*>(.*?)</script>", raw_html, re.S | re.I)
+        if dp_match:
+            try:
+                dp_json = json.loads(dp_match.group(1))
+                meta_all = (dp_json.get("meta") or {}).get("all_time_value")
+                cube_all = (dp_json.get("cube") or {}).get("all_time_value")
+                if check_combined_sum:
+                    for fld_name, fld_val in (("meta.all_time_value", meta_all), ("cube.all_time_value", cube_all)):
+                        if isinstance(fld_val, (int, float)) and abs(float(fld_val) - combined_eligible) < 0.01:
+                            issues.append(
+                                f"{html_path.name}: {fld_name}={fld_val} leaks un-partitioned cross-currency scalar sum."
+                            )
+            except (ValueError, TypeError):
+                pass
+        reg_match = re.search(r"<script[^>]*id=['\"]dashboard-payload['\"][^>]*>(.*?)</script>", raw_html, re.S | re.I)
+        if not reg_match:
+            issues.append(f"{html_path.name}: embedded dashboard-payload JSON is missing.")
+        else:
+            try:
+                emb = json.loads(reg_match.group(1))
+                emb_parts = ((emb.get("metrics_registry") or {}).get("currency_partitions") or []) if isinstance(emb, dict) else []
+                emb_map = {
+                    str(p.get("currency_code") or "").upper(): p.get("eligible_total")
+                    for p in emb_parts if isinstance(p, dict)
+                }
+                for code, expected_val in expected_parts:
+                    if code not in emb_map or not _same_number(emb_map[code], expected_val):
+                        issues.append(
+                            f"{html_path.name}: embedded dashboard-payload missing or wrong currency partition {code}={expected_val:,.2f}."
+                        )
+            except (ValueError, TypeError) as exc:
+                issues.append(f"{html_path.name}: malformed dashboard-payload JSON ({exc}).")
+    else:
+        issues.append(f"{html_path.name}: required HTML dashboard missing under mixed-currency QA.")
+
+    for fname, content in text_deliverables.items():
+        for code, expected_val in expected_parts:
+            if not _has_partition_pair(content, code, expected_val):
+                issues.append(
+                    f"{fname}: currency partition {code}={expected_val:,.2f} is missing or disagrees with metrics_registry.json."
+                )
+        bad_sum = _has_unpartitioned_scalar_sum(fname, content)
+        if bad_sum:
+            issues.append(bad_sum)
+
+    xlsx_path = run_dir / "analysis_workbook.xlsx"
+    if xlsx_path.is_file():
+        try:
+            import openpyxl
+            with suppress_openpyxl_extension_warnings():
+                wb = openpyxl.load_workbook(xlsx_path, data_only=True, read_only=True)
+            if "Metrics_Registry" not in wb.sheetnames:
+                issues.append(f"{xlsx_path.name}: Metrics_Registry sheet is missing.")
+            else:
+                rows = list(wb["Metrics_Registry"].iter_rows(values_only=True))
+                header = next((tuple(str(v) for v in row) for row in rows if row and row[0] == "Metric"), ())
+                if not header:
+                    issues.append(f"{xlsx_path.name}: Metrics_Registry headers are missing.")
+                else:
+                    metric_i = header.index("Metric")
+                    value_i = header.index("Value")
+                    for row in rows:
+                        if row and len(row) > max(metric_i, value_i) and row[metric_i] == "Canonical revenue":
+                            if row[value_i] is not None and str(row[value_i]).strip() != "":
+                                issues.append(
+                                    f"{xlsx_path.name}: Metrics_Registry Canonical revenue value={row[value_i]!r} must be blank under mixed currencies."
+                                )
+                    for code, expected_val in expected_parts:
+                        if not any(
+                            row and len(row) > max(metric_i, value_i)
+                            and str(row[metric_i] or "") == f"Currency partition ({code})"
+                            and _same_number(row[value_i], expected_val)
+                            for row in rows
+                        ):
+                            issues.append(
+                                f"{xlsx_path.name}: Metrics_Registry missing or wrong Currency partition ({code})={expected_val:,.2f}."
+                            )
+            wb.close()
+        except Exception as exc:
+            issues.append(f"{xlsx_path.name}: unreadable ({type(exc).__name__}).")
+    else:
+        issues.append(f"{xlsx_path.name}: required workbook missing under mixed-currency QA.")
+
+    return issues
+
+
+def _check_unit_semantics(run_dir: Path, context: Any) -> list[str]:
+    """Fail QA whenever KPI definitions or registry custom_kpis contain contradictory/impossible units."""
+    records: list[dict[str, Any]] = []
+    kpi_csv = run_dir / "kpi_definitions.csv"
+    if kpi_csv.is_file():
+        try:
+            df_kpi = pd.read_csv(kpi_csv, encoding="utf-8-sig")
+            records.extend(df_kpi.to_dict(orient="records"))
+        except Exception:
+            pass
+    summary_path = run_dir / "analysis_summary.json"
+    if summary_path.is_file():
+        try:
+            sdoc = json.loads(summary_path.read_text(encoding="utf-8"))
+            for item in (sdoc.get("kpis") or []):
+                if isinstance(item, dict):
+                    records.append(item)
+        except (OSError, ValueError):
+            pass
+    reg = getattr(context, "metrics_registry", None)
+    if not isinstance(reg, dict) or not reg:
+        reg_path = run_dir / "metrics_registry.json"
+        if reg_path.is_file():
+            try:
+                reg = json.loads(reg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                reg = {}
+    if isinstance(reg, dict):
+        for item in (reg.get("custom_kpis") or []):
+            if isinstance(item, dict):
+                records.append(item)
+    return validate_unit_semantics(records)
 
 
 def validate_executive_summary_registry(run_dir: Path, registry: dict[str, Any]) -> list[str]:
@@ -852,9 +1170,15 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                 if ret_net == "NO":
                     quar_cnt = pd.to_numeric(srow.get("quarantined_rows"), errors="coerce")
                     excl_cnt = pd.to_numeric(srow.get("excluded_cancelled_sales"), errors="coerce")
+                    ret_cnt = pd.to_numeric(srow.get("matched_returns"), errors="coerce")
                     reg_doc = getattr(context, "metrics_registry", None) or {}
                     canc_orders = reg_doc.get("cancelled_order_count") or 0
-                    if (pd.notna(quar_cnt) and float(quar_cnt) > 0) or (pd.notna(excl_cnt) and float(excl_cnt) > 0) or int(canc_orders or 0) > 0:
+                    if (
+                        (pd.notna(quar_cnt) and float(quar_cnt) > 0)
+                        or (pd.notna(excl_cnt) and float(excl_cnt) > 0)
+                        or (pd.notna(ret_cnt) and abs(float(ret_cnt)) > 0)
+                        or int(canc_orders or 0) > 0
+                    ):
                         issues.append(
                             "metric_reconciliation_signoff.csv has returns_netted=NO while canceled/returned rows exist in source data."
                         )
@@ -1058,6 +1382,18 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             kpi_def = kpi.get("definition", "").lower()
             kpi_name = kpi.get("name", "").lower()
             kpi_key = kpi.get("key", "").lower()
+            kpi_formula = str(kpi.get("formula") or "").lower()
+            kpi_unit = str(kpi.get("unit") or "").lower()
+            # Derived ratio-of-sums / percentage / multi-column KPIs must NOT be compared against single-column SUM(metric)
+            is_ratio_kpi = (
+                kpi_unit in {"ratio", "percent"}
+                or "/" in kpi_formula
+                or "ratio" in kpi_def
+                or len(source_columns) > 1
+                or kpi_key in {"ctr", "cvr", "roas", "cac", "cpa", "margin", "freight_to_revenue", "repeat_rate", "cancel_rate"}
+            )
+            if is_ratio_kpi:
+                continue
             # Check key for count-type KPIs first (more reliable than name)
             is_count_kpi = "count" in kpi_def or "distinct" in kpi_def or "number of" in kpi_name or kpi_key in ("records", "orders", "total_rows", "customers", "unique_customers", "repeat_rate")
             is_avg_kpi = "mean" in kpi_def or "average" in kpi_def or "avg" in kpi_name or kpi_key in ("avg_per_record", "average", "mean")
@@ -1068,7 +1404,7 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
             # compared against that statistic. "Total" in the name (e.g. "Average
             # Totalcharges per Record") must not override an explicit mean/median/
             # p90/missing classification.
-            is_sum_kpi = ("sum" in kpi_def or "total" in kpi_name) and not is_count_kpi and not is_avg_kpi and not is_median_kpi and not is_p90_kpi and not is_missing_kpi
+            is_sum_kpi = ("sum" in kpi_def or "total" in kpi_name) and not is_count_kpi and not is_avg_kpi and not is_median_kpi and not is_p90_kpi and not is_missing_kpi and not is_ratio_kpi
 
             # Determine which full-table statistic this KPI should match.
             # A KPI is compared against the statistic its own definition names, not
@@ -1414,54 +1750,22 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
         if suffix == ".md":
             chunks.append((path.name, path.read_text(encoding="utf-8", errors="ignore")))
         elif suffix == ".html":
-            raw_html = path.read_text(encoding="utf-8", errors="ignore")
-            vis = _extract_html_visible_text(raw_html)
+            vis = _cached_html_data(path)["visible"]
             if vis:
                 chunks.append((path.name, vis))
         elif suffix == ".pptx":
-            from pptx import Presentation
-
-            prs = Presentation(str(path))
-            for idx, sl in enumerate(prs.slides, start=1):
-                parts: list[str] = []
-                for shape in sl.shapes:
-                    if getattr(shape, "has_text_frame", False):
-                        parts.append(shape.text_frame.text)
-                    elif getattr(shape, "has_table", False):
-                        for row in shape.table.rows:
-                            parts.append(" | ".join(cell.text for cell in row.cells))
-                if getattr(sl, "has_notes_slide", False):
-                    try:
-                        notes_txt = sl.notes_slide.notes_text_frame.text
-                        if notes_txt:
-                            parts.append(notes_txt)
-                    except Exception:
-                        pass
-                chunks.append((f"{path.name} slide {idx}", "\n".join(parts)))
+            for idx, sl in enumerate(_cached_pptx_slides(path), start=1):
+                chunks.append((f"{path.name} slide {idx}", sl["text"]))
         elif suffix == ".docx":
             try:
-                from docx import Document
-
-                doc = Document(str(path))
-                parts = [p.text for p in doc.paragraphs if p.text]
-                for tbl in doc.tables:
-                    for row in tbl.rows:
-                        parts.append(" | ".join(c.text for c in row.cells))
-                chunks.append((path.name, "\n".join(parts)))
+                chunks.append((path.name, _cached_docx_data(path)["text"]))
             except Exception:
                 with zipfile.ZipFile(path) as zf:
                     root = ET.fromstring(zf.read("word/document.xml"))
                 parts = [t.text for t in root.iter() if t.tag.endswith("}t") and t.text]
                 chunks.append((path.name, " ".join(parts)))
         elif suffix == ".pdf":
-            try:
-                from pypdf import PdfReader
-            except ImportError:
-                from PyPDF2 import PdfReader
-
-            reader = PdfReader(str(path))
-            for idx, page in enumerate(reader.pages, start=1):
-                txt = page.extract_text() or ""
+            for idx, txt in enumerate(_cached_pdf_pages(path), start=1):
                 if txt:
                     chunks.append((f"{path.name} page {idx}", txt))
         return chunks
@@ -1554,49 +1858,26 @@ def _check_narrative(run_dir: Path) -> list[str]:
         try:
             content = ""
             if fname.endswith(".docx"):
-                import zipfile
-                with zipfile.ZipFile(fpath) as z:
-                    content = z.read("word/document.xml").decode("utf-8", errors="ignore")
+                content = _cached_docx_data(fpath)["xml"]
+                if not content:
+                    with zipfile.ZipFile(fpath) as z:
+                        content = z.read("word/document.xml").decode("utf-8", errors="ignore")
             elif fname.endswith(".json"):
                 with open(fpath, encoding="utf-8") as f:
                     content = json.dumps(json.load(f))
             elif fname.endswith(".pptx"):
-                from pptx import Presentation
-                prs = Presentation(str(fpath))
                 slide_texts: list[str] = []
-                for s_idx, slide_obj in enumerate(prs.slides, start=1):
-                    s_parts: list[str] = []
-                    for shape in slide_obj.shapes:
-                        if getattr(shape, "has_text_frame", False):
-                            s_parts.append(shape.text_frame.text)
-                        if getattr(shape, "has_table", False):
-                            rows = list(shape.table.rows)
-                            if len(rows) <= 1 or all(
-                                not str(cell.text or "").strip()
-                                for r in rows[1:] for cell in r.cells
-                            ):
-                                issues.append(f"{fname} slide {s_idx}: Empty or blank data table detected.")
-                            for r in rows:
-                                s_parts.append(" | ".join(cell.text for cell in r.cells))
-                    if getattr(slide_obj, "has_notes_slide", False):
-                        try:
-                            ntxt = slide_obj.notes_slide.notes_text_frame.text
-                            if ntxt:
-                                s_parts.append(ntxt)
-                        except Exception:
-                            pass
-                    slide_texts.append("\n".join(s_parts))
+                for s_idx, slide_info in enumerate(_cached_pptx_slides(fpath), start=1):
+                    if slide_info.get("blank_table"):
+                        issues.append(f"{fname} slide {s_idx}: Empty or blank data table detected.")
+                    slide_texts.append(slide_info["text"])
                 content = "\n".join(slide_texts)
             elif fname.endswith(".pdf"):
-                try:
-                    from pypdf import PdfReader
-                except ImportError:
-                    from PyPDF2 import PdfReader
-                reader = PdfReader(str(fpath))
-                content = "\n".join(page.extract_text() or "" for page in reader.pages)
+                content = "\n".join(_cached_pdf_pages(fpath))
             elif fname.endswith(".html"):
-                raw_html = fpath.read_text(encoding="utf-8", errors="ignore")
-                content = _extract_html_visible_text(raw_html)
+                _hdata = _cached_html_data(fpath)
+                raw_html = _hdata["raw"]
+                content = _hdata["visible"]
                 m_dp = re.search(r"<script[^>]*id=['\"]dashboard-payload['\"][^>]*>(.*?)</script>", raw_html, re.S | re.I)
                 if m_dp:
                     try:
@@ -1721,7 +2002,7 @@ def run_qa_gate(run_dir: Path, fact_table: pd.DataFrame, context: Any) -> dict[s
 
 # Checks whose failure means the NUMBERS in the package cannot be trusted. They block delivery (ZIP download, e-mail,
 # Drive). Cosmetic completeness checks (empty optional chart, placeholder wording) are reported but do not block.
-BLOCKING_CHECKS = ("formula_integrity", "reconciliation", "canonical_revenue_consistency")
+BLOCKING_CHECKS = ("formula_integrity", "reconciliation", "canonical_revenue_consistency", "unit_semantics")
 
 
 def blocking_failures(qa_result: dict | None) -> list[str]:

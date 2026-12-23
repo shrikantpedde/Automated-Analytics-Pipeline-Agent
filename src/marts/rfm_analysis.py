@@ -514,7 +514,10 @@ class RFMMart:
                 if monetary_column in orders_df.columns else None
             )
             unit = metric_metadata.get("unit") or metric_candidate.get("unit") or metric_definition.get("result_unit")
-            currency_verified = bool(unit == "currency" or str(unit or "").startswith("currency:"))
+            currency_verified = bool(
+                (unit in {"currency", "monetary_unspecified"} or str(unit or "").startswith("currency:"))
+                and str(unit or "") != "currency:MIXED"
+            )
             if selection.get("reportable") is False:
                 result["status"] = "blocked"
                 result["reason"] = selection.get("block_reason") or "The verified primary metric is hard-blocked."

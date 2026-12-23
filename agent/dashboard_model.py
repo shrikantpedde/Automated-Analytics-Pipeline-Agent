@@ -56,6 +56,7 @@ DASHBOARD_MODEL_SCHEMA: dict[str, Any] = {
                 "distinct_orders": {"type": ["integer", "null"], "minimum": 0},
                 "order_label": {"type": "string"},
                 "source_rows": {"type": "integer", "minimum": 0},
+                "mixed_currency": {"type": "boolean"},
             },
         },
         "cube": {

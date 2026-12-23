@@ -282,7 +282,11 @@ class OlistPlugin:
             price_total = con.execute(
                 f"SELECT SUM(TRY_CAST({qi(price)} AS DOUBLE)) FROM {qi(items[1])}"
             ).fetchone()[0]
-        price_is_currency = price_unit == "currency" or str(price_unit or "").startswith("currency:")
+        price_is_currency = (
+            price_unit == "currency"
+            or str(price_unit or "").startswith("currency:")
+            or price_unit == "monetary_unspecified"
+        ) and str(price_unit or "") != "currency:MIXED"
         price_is_blocked_upstream = bool(
             isinstance(item_metric_audit, dict)
             and item_metric_audit.get("reportable") is False
@@ -319,12 +323,11 @@ class OlistPlugin:
             if sellers and iseller and sid and sstate:
                 joins.append(f"LEFT JOIN {qi(sellers[1])} s ON CAST(i.{qi(iseller)} AS VARCHAR)=CAST(s.{qi(sid)} AS VARCHAR)")
                 seller = f"CAST(s.{qi(sstate)} AS VARCHAR)"
-            stat_filter = "LOWER(COALESCE(ob.order_status,'')) NOT IN ('canceled','cancelled','unavailable')"
             ctes.append("items_by_order AS (SELECT ob.order_id, COUNT(*) AS item_count, "
                         f"SUM({item_price_expr}) AS gmv, SUM({item_freight_expr}) AS freight_value, "
                         f"string_agg(DISTINCT CAST({category} AS VARCHAR), ', ' ORDER BY CAST({category} AS VARCHAR)) AS product_categories, "
                         f"string_agg(DISTINCT CAST({seller} AS VARCHAR), ', ' ORDER BY CAST({seller} AS VARCHAR)) AS seller_states "
-                        f"FROM {qi(items[1])} i {' '.join(joins)} WHERE {stat_filter} GROUP BY ob.order_id)")
+                        f"FROM {qi(items[1])} i {' '.join(joins)} GROUP BY ob.order_id)")
         else:
             ctes.append("items_by_order AS (SELECT NULL::VARCHAR order_id,NULL::BIGINT item_count,NULL::DOUBLE gmv,NULL::DOUBLE freight_value,NULL::VARCHAR product_categories,NULL::VARCHAR seller_states WHERE FALSE)")
 
@@ -387,14 +390,25 @@ class OlistPlugin:
         con.execute("CREATE OR REPLACE TEMP TABLE _olist_order_analytics AS WITH " + ", ".join(ctes) + f" SELECT {projection} FROM order_analytics")
         con.execute(f"CREATE OR REPLACE TEMP TABLE _olist_eligible_analytics AS SELECT {projection} FROM _olist_order_analytics WHERE is_eligible")
 
-        # Write single canonical reproducible SQL exposing both full audit view and default eligible mart
+        # Write single canonical reproducible SQL exposing raw vs eligible marts and reconciliation totals
         (run_dir / "master_join_query.sql").write_text(
             "-- Canonical reproducible order-grain mart. Run after registering the cleaned source tables\n"
             "-- named below in the same DuckDB session. Child tables are aggregated to one row per\n"
             "-- order before joining, preventing item/payment/review fan-out.\n"
+            "-- final_analytics_dataset retains raw all-source order totals (marked by is_eligible);\n"
+            "-- eligible_analytics_dataset filters strictly WHERE is_eligible matching canonical metrics_registry.\n"
             "CREATE OR REPLACE VIEW final_analytics_dataset AS WITH " + ",\n".join(ctes)
             + f"\nSELECT {projection} FROM order_analytics;\n"
-            + f"CREATE OR REPLACE VIEW eligible_analytics_dataset AS SELECT {projection} FROM final_analytics_dataset WHERE is_eligible;\n",
+            + f"CREATE OR REPLACE VIEW eligible_analytics_dataset AS SELECT {projection} FROM final_analytics_dataset WHERE is_eligible;\n"
+            + "CREATE OR REPLACE VIEW ssot_reconciliation_totals AS\n"
+            + "SELECT\n"
+            + "  COUNT(*)::BIGINT AS raw_orders,\n"
+            + "  COUNT(*) FILTER (WHERE is_eligible)::BIGINT AS eligible_orders,\n"
+            + "  ROUND(SUM(COALESCE(gmv, 0.0)), 2) AS raw_price_only_gmv,\n"
+            + "  ROUND(SUM(COALESCE(gmv, 0.0)) FILTER (WHERE is_eligible), 2) AS eligible_price_only_gmv,\n"
+            + "  ROUND(SUM(COALESCE(gmv, 0.0) + COALESCE(freight_value, 0.0)), 2) AS raw_price_plus_freight,\n"
+            + "  ROUND(SUM(COALESCE(gmv, 0.0) + COALESCE(freight_value, 0.0)) FILTER (WHERE is_eligible), 2) AS eligible_price_plus_freight\n"
+            + "FROM final_analytics_dataset;\n",
             encoding="utf-8",
         )
 
@@ -488,6 +502,9 @@ class OlistPlugin:
         correlations = []
 
         def _write_csv_sig(df_out: pd.DataFrame, target_path: Path) -> None:
+            from src.analytics_guardrails import sanitize_csv_frame
+
+            df_out = sanitize_csv_frame(df_out)
             if not df_out.empty and len(df_out) >= 1000:
                 try:
                     import pyarrow as pa
@@ -1101,7 +1118,9 @@ class OlistPlugin:
             kpis["geo_max_distance_km_cap"] = float(geo_box.get("max_distance_km") or 20004.0)
             add_dq("coordinates_outside_country_bounds", geolocation[0], f"{lat}/{lon}", geo_bad, geo_total,
                    f"Filtered out-of-box GPS coords outside {geo_box.get('country')} [{lat_lo}..{lat_hi}, {lng_lo}..{lng_hi}] before centroid aggregation.")
-        pd.DataFrame(dq_rows).to_csv(run_dir / "domain_data_quality_log.csv", index=False, encoding="utf-8-sig")
+        from src.analytics_guardrails import sanitize_csv_frame
+
+        sanitize_csv_frame(pd.DataFrame(dq_rows)).to_csv(run_dir / "domain_data_quality_log.csv", index=False, encoding="utf-8-sig")
 
         # Feature importance & statistical tests (including Haversine distance_km when geolocation exists)
         analysis_columns = [
@@ -1166,10 +1185,10 @@ class OlistPlugin:
         (run_dir / "delivery_driver_analysis.json").write_text(
             json.dumps(_json_safe(driver_analysis), indent=2, ensure_ascii=False, default=str, allow_nan=False), encoding="utf-8"
         )
-        pd.DataFrame(driver_analysis.get("statistical_tests", [])).to_csv(
+        sanitize_csv_frame(pd.DataFrame(driver_analysis.get("statistical_tests", []))).to_csv(
             run_dir / "hypothesis_tests.csv", index=False, encoding="utf-8-sig"
         )
-        pd.DataFrame(driver_analysis.get("feature_importance", [])).to_csv(
+        sanitize_csv_frame(pd.DataFrame(driver_analysis.get("feature_importance", []))).to_csv(
             run_dir / "delivery_feature_importance.csv", index=False, encoding="utf-8-sig"
         )
 

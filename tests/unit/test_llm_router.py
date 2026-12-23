@@ -1380,9 +1380,9 @@ def test_deterministic_local_answer_covers_all_five_olist_questions():
                 "olist_eligible_orders": 98207,
                 "olist_total_orders": 99441,
                 "olist_on_time_delivery_review_average": 4.29,
-                "olist_late_delivery_review_average": 2.57,
-                "olist_late_delivery_review_score_gap": 1.72,
-                "olist_reviewed_delivery_order_count": 96361,
+                "olist_late_delivery_review_average": 2.27,
+                "olist_late_delivery_review_score_gap": 2.02,
+                "olist_reviewed_delivery_order_count": 95824,
                 "top_categories": [
                     {"category_english": "health_beauty", "total_item_revenue": 1258681.34, "units_sold": 9670},
                     {"category_english": "watches_gifts", "total_item_revenue": 1205005.68, "units_sold": 5991},
@@ -1414,7 +1414,7 @@ def test_deterministic_local_answer_covers_all_five_olist_questions():
     assert state_ans and "SP" in state_ans and "38.56%" in state_ans
 
     rev_ans = deterministic_local_answer("Compare average review scores for on-time vs late deliveries", evidence_payload)
-    assert rev_ans and "4.29" in rev_ans and "2.57" in rev_ans
+    assert rev_ans and "4.29" in rev_ans and "2.27" in rev_ans
 
 
 def test_ask_ai_dynamic_priority_queue_starts_with_gemini_and_includes_anthropic(monkeypatch):
@@ -1625,3 +1625,30 @@ def test_sql_sanitizer_strips_fences_and_intercepts_describe_show():
     sql, _model = out
     assert sql is None
     assert out.metadata["intercepted_schema_query"] == "SHOW TABLES"
+
+
+def test_explicit_disabled_provider_suppresses_ollama_even_when_healthy(monkeypatch):
+    import agent.llm_router as router
+
+    probe_calls: list[bool] = []
+
+    async def healthy_probe(_settings):
+        probe_calls.append(True)
+        return True
+
+    async def fail_ollama(*_args, **_kwargs):
+        pytest.fail("Ollama must not be invoked when llm_provider='disabled' is explicitly set.")
+
+    monkeypatch.setattr(router, "_ollama_candidate_available", healthy_probe)
+    monkeypatch.setattr(router, "_ollama_answer", fail_ollama)
+
+    disabled_settings = Settings(_env_file=None, llm_provider="disabled")
+    assert router._ollama_explicitly_suppressed(disabled_settings, {}) is True
+    assert "ollama" not in router._provider_order(disabled_settings, {}, ask_ai=True, task="fast")
+
+    result = asyncio.run(route_dataset_chat("Question?", "{}", disabled_settings))
+    assert result["provider"] == "local-deterministic"
+    assert probe_calls == []
+
+    explicit_ollama = Settings(_env_file=None, llm_provider="disabled", ask_ai_provider_order="ollama")
+    assert router._ollama_explicitly_suppressed(explicit_ollama, {}) is False

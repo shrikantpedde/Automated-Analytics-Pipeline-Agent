@@ -444,12 +444,10 @@ def _build_audit_context(
 
 
 def _csv_safe(df: pd.DataFrame) -> pd.DataFrame:
-    """Neutralise spreadsheet formula injection in text cells that originate from uploaded data."""
-    out = df.copy()
-    for c in out.columns:
-        if not pd.api.types.is_numeric_dtype(out[c]) and not pd.api.types.is_datetime64_any_dtype(out[c]):
-            out[c] = out[c].map(lambda v: "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v)
-    return out
+    """Neutralise spreadsheet formula injection in text cells without mangling signed numbers."""
+    from src.analytics_guardrails import sanitize_csv_frame
+
+    return sanitize_csv_frame(df)
 
 
 # Item-key detection must ignore separators: "stock_code", "Stock Code" and "StockCode" are the same column. Missing this
@@ -1341,12 +1339,15 @@ def build_analyst_package(
             and bool(cohort_payload["rfm"].get("segments"))
             and has_enough_entities
         )
+        _stats_t0 = time.perf_counter()
+        _analyze_hints = {**(hints or {}), "currency": audit_context.get("currency")}
         analysis: Analysis = analyze(
-            df, hints, sampled=sampled, semantic_profile=semantic_for_engine,
+            df, _analyze_hints, sampled=sampled, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
             raw_status_counts=raw_status_counts,
             skip_customer_rfm=bool(full_rfm_available),
         )
+        _stats_elapsed = time.perf_counter() - _stats_t0
         frame = analysis.analyzed_frame if analysis.analyzed_frame is not None else detect_fields(
             df, hints, semantic_profile=semantic_for_engine,
             metric_verification=audit_context.get("metric_verification"),
@@ -1464,7 +1465,17 @@ def build_analyst_package(
                 metric_verification = audit_context.get("metric_verification", {})
                 diagnostics = {
                     "trend": analysis.timeseries.get("trend", {}),
-                    "pareto_concentration": [{"dimension": s.get("dim"), "top_contributors": [{"group": str(s["table"].index[0]), "share_of_positive_target_pct": float(s.get("top1_share", 0) * 100)}] if s.get("top1_share") else [], "group_count": s.get("n_segments"), "groups_for_80_pct": s.get("n_for_80pct")} for s in analysis.segments if s.get("top1_share")],
+                    "pareto_concentration": [
+                        {
+                            "dimension": s.get("dim"),
+                            "top_contributors": [{"group": str(s["table"].index[0]), "share_of_positive_target_pct": float(s.get("top1_share", 0) * 100)}] if s.get("top1_share") else [],
+                            "group_count": s.get("n_segments"),
+                            "groups_for_80_pct": s.get("n_for_80pct"),
+                        }
+                        for s in analysis.segments
+                        if s.get("top1_share")
+                        and not re.search(r"(?:^|_|\b)(?:rating|review_?score|stars?|nps|sentiment|grade)(?:\b|_|$)", str(s.get("dim") or ""), re.I)
+                    ],
                     "target_metric": {"column": analysis.fields.metric},
                     "metric_verification": metric_verification,
                     "metric_block": {"reason": analysis.metric_block_reason} if analysis.metric_block_reason else None,
@@ -1623,10 +1634,13 @@ def build_analyst_package(
 
     # Build structured dashboard payload now (after assumptions are populated, using no strategic_insights)
     # while _insights_future finishes concurrently in background.
+    _stage_timings: dict[str, float] = {"stats_ml": round(_stats_elapsed, 4), "excel": 0.0, "pptx": 0.0, "pdf": 0.0, "docx": 0.0, "html": 0.0}
+    _pl_t0 = time.perf_counter()
     payload_path = guard(
         "Structured dashboard payload",
         lambda: build_dashboard_payload(run_dir / "dashboard_payload.json", ctx),
     )
+    _stage_timings["html"] += time.perf_counter() - _pl_t0
     if payload_path is not None:
         status["files"].append("dashboard_payload.json")
         if on_core_ready is not None:
@@ -1651,7 +1665,9 @@ def build_analyst_package(
     # Charts, grouped tables, and independent CSV exports run while strategic insights finish in background.
     cat_res = guard("Category aggregations", lambda: _write_category_tables(run_dir, ctx))
     status["files"].extend(cat_res or [])
+    _ch_t0 = time.perf_counter()
     chart_paths = guard("Charts", lambda: make_charts(ctx, run_dir)) or []
+    _stage_timings["stats_ml"] = round(_stage_timings["stats_ml"] + (time.perf_counter() - _ch_t0), 4)
     ctx.chart_files = sorted({p.name for p in chart_paths} | {p.name for p in run_dir.glob("*.png") if p.is_file()})
     status["files"].extend(ctx.chart_files)
 
@@ -1743,6 +1759,8 @@ def build_analyst_package(
         q_sections.append("## 2. Metric Verification & Reconciliation")
         for line in ctx.audit_lines():
             q_sections.append(f"- {line}")
+        for line in ctx.technical_lineage_lines():
+            q_sections.append(f"- {line}")
         if ctx.reconciliation:
             q_sections.append("TABLE_HEADER | Check | Expected | Actual | Difference | Status")
             for rec in ctx.reconciliation[:20]:
@@ -1813,7 +1831,21 @@ def build_analyst_package(
     }
     # Run pure-Python deliverables sequentially to avoid CPython GIL contention.
     for name, build in all_build_tasks.items():
+        _tk0 = time.perf_counter()
         result = guard(name, build)
+        _tk_el = time.perf_counter() - _tk0
+        if name in {"Excel workbook", "Excel interactive dashboard"}:
+            _stage_timings["excel"] += _tk_el
+        elif name == "Executive presentation":
+            _stage_timings["pptx"] += _tk_el
+        elif name == "Quality report PDF":
+            _stage_timings["pdf"] += _tk_el
+        elif name in {"Interactive dashboard", "Structured dashboard payload"}:
+            _stage_timings["html"] += _tk_el
+        elif name == "Executive insight report":
+            _rt = (ctx.audit.get("report_timings") or {}) if isinstance(getattr(ctx, "audit", None), dict) else {}
+            _stage_timings["pdf"] += float(_rt.get("pdf") or 0.0)
+            _stage_timings["docx"] += float(_rt.get("docx") or 0.0)
         if name == "Executive insight report":
             status["files"].extend(result or [])
         else:
@@ -1875,10 +1907,10 @@ def build_analyst_package(
     }
     guard("analysis_summary.json", lambda: (run_dir / "analysis_summary.json").write_text(json.dumps(as_jsonable(summary), indent=2, default=str, allow_nan=False), encoding="utf-8"))
     status["files"].append("analysis_summary.json")
-    existing = sorted(p.name for p in run_dir.iterdir() if p.is_file())
+    existing = sorted(p.name for p in run_dir.iterdir() if p.is_file() and not p.name.startswith("."))
     guard("lineage", lambda: (run_dir / "data_lineage.md").write_text(lineage_md(ctx, list(applied_relationships or []), list(input_files or []), existing), encoding="utf-8"))
     status["files"].append("data_lineage.md")
-    present = set(status["files"]) | set(existing) | {p.name for p in run_dir.iterdir() if p.is_file()} | {"analyst_package_status.json"}
+    present = set(status["files"]) | set(existing) | {p.name for p in run_dir.iterdir() if p.is_file() and not p.name.startswith(".")} | {"analyst_package_status.json"}
     (run_dir / "00_README_deliverables_index.md").write_text(deliverables_index(ctx, present), encoding="utf-8")
     status["files"].append("00_README_deliverables_index.md")
 
@@ -1941,6 +1973,7 @@ def build_analyst_package(
         "data_quality": ctx.overall_dq,
         "reconciliation_failures": [r for r in ctx.reconciliation if r["status"] == "FAIL"],
         "seconds": round(time.time() - started, 2),
+        "stage_timings": {k: round(float(v), 3) for k, v in _stage_timings.items()},
         "generated_at": generated_at,
         "recommendations": ctx.recommendations,  # Add recommendations for test_recommendations_are_data_driven_not_boilerplate
         "qa_audit": qa_result,

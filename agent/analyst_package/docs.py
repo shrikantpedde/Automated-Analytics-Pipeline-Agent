@@ -477,31 +477,16 @@ def build_assumptions(ctx: PackageContext) -> list[str]:
 # KPI definitions CSV, SQL, lineage
 # ------------------------------------------------------------------------------------------------
 def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
-    """Generate deduplicated KPI definitions with proper owners and formulas."""
-    a = ctx.analysis
-    # Define KPI ownership mapping based on business function
-    owner_map = {
-        "metric_total": "Commercial / Revenue Operations",
-        "total_gmv": "Commercial / Revenue Operations",
-        "Total Revenue": "Commercial / Revenue Operations",
-        "total_orders": "Commercial / Revenue Operations",
-        "Total Orders": "Commercial / Revenue Operations",
-        "distinct_customers": "CRM / Retention",
-        "Distinct Customers": "CRM / Retention",
-        "average_order_value": "Finance",
-        "Avg Order Value": "Finance",
-        "Average Order Value": "Finance",
-        "repeat_customer_rate": "CRM / Retention",
-        "Repeat Customer Rate": "CRM / Retention",
-        "return_rate": "Commercial / Revenue Operations",
-        "Cancellation Rate": "Commercial / Revenue Operations",
-        "gross_revenue": "Commercial / Revenue Operations",
-        "Net Revenue": "Commercial / Revenue Operations",
-        "customer_lifetime_value": "CRM / Retention",
-        "Customer LTV": "CRM / Retention",
-        "customer_value": "CRM / Retention",
-    }
+    """Generate deduplicated KPI definitions with domain-accurate units, owners, and formulas."""
+    from agent.unit_semantics import (
+        canonical_unit_for_column,
+        derive_kpi_owner,
+        derive_quarantine_definition,
+    )
 
+    a = ctx.analysis
+    domain = str(getattr(ctx, "domain", "") or "")
+    currency = getattr(ctx, "currency", None)
     seen_kpis = set()
     rows = []
 
@@ -513,32 +498,34 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
             continue
         seen_kpis.add(kpi_name)
 
-        # Determine owner from map or default
-        owner = owner_map.get(kpi_name, "Commercial / Revenue Operations")
-
-        # Add additional KPIs that may be computed but not in the KPI list
-        if kpi_name == "Total Revenue":
-            # Ensure we also have Gross vs Net distinction
-            pass
-
         cols = k.get("source_columns")
         if isinstance(cols, list):
             cols_str = ", ".join(map(str, cols))
         else:
             cols_str = str(cols or "")
 
+        disp_val = str(k.get("display") or "").removeprefix("'")
+        raw_unit = str(k.get("unit") or "").strip()
+        resolved_unit = canonical_unit_for_column(
+            cols_str or kpi_name,
+            currency=currency,
+            display=disp_val,
+            kpi_key=str(k.get("key") or ""),
+        )
+        final_unit = resolved_unit if (raw_unit in {"", "amount", "number", "ratio"} and resolved_unit) else (raw_unit or resolved_unit or "number")
+        owner = derive_kpi_owner(domain, str(k.get("key") or ""), kpi_name, cols_str)
+
         rows.append({
             "kpi": kpi_name,
-            "value": str(k.get("display") or "").removeprefix("'"),
-            "unit": k.get("unit"),
+            "value": disp_val,
+            "unit": final_unit,
             "definition": k.get("definition"),
             "formula": k.get("formula"),
             "source_columns": cols_str,
-            "grain": k.get("grain", "transaction"),
-            "owner": owner
+            "grain": k.get("grain", "record"),
+            "owner": owner,
         })
 
-    # Add cancellation/return rate if not present
     kpi_names = [r["kpi"] for r in rows]
     dataset_recon = (ctx.audit or {}).get("dataset_reconciliation") or {}
     metric_totals = dataset_recon.get("metric_totals") or {}
@@ -552,12 +539,14 @@ def kpi_definitions(ctx: PackageContext) -> pd.DataFrame:
         rows.append({
             "kpi": "Quarantine Rate % (rows)",
             "value": rate_val,
-            "unit": "%",
-            "definition": "Share of raw source rows excluded by business-rule quarantine (cancellations, negative quantities, non-positive prices, non-product rows). Not a customer return rate.",
+            "unit": "percent",
+            "definition": derive_quarantine_definition(
+                domain, dataset_recon.get("quarantine_by_table"), row_counts
+            ),
             "formula": "quarantined_rows / total_raw_rows * 100",
             "source_columns": "quarantined_rows, total_raw_rows",
-            "grain": "transaction",
-            "owner": "Commercial / Revenue Operations"
+            "grain": "record",
+            "owner": derive_kpi_owner(domain, "quarantine_rate", "Quarantine Rate % (rows)"),
         })
 
     if metric_totals.get("returns_netted") and metric_totals.get("gross_sales_value") is not None:

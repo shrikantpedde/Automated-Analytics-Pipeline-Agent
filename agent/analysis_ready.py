@@ -95,6 +95,7 @@ def _measure_stats(con: Any, table: str, candidates: list[str]) -> dict[str, dic
         fields: dict[str, int] = {}
         for key, expression in (
             ("count", f"COUNT(*) FILTER (WHERE {finite})"),
+            ("nunique", f"COUNT(DISTINCT {value}) FILTER (WHERE {finite})"),
             ("minimum", f"MIN({value}) FILTER (WHERE {finite})"),
             ("median", f"MEDIAN({value}) FILTER (WHERE {finite})"),
             ("q1", f"quantile_cont({value}, 0.25) FILTER (WHERE {finite})"),
@@ -168,32 +169,9 @@ def _numeric_text_fields(con: Any, table: str, columns: list[dict[str, str]]) ->
 
 
 def _bounds(item: dict[str, Any]) -> tuple[float, float, str] | None:
-    count, q1, q3 = int(item.get("count") or 0), item.get("q1"), item.get("q3")
-    if count < 5 or q1 is None or q3 is None:
-        return None
-    q1, q3 = float(q1), float(q3)
-    iqr = q3 - q1
-    skew = float(item.get("skew") or 0.0)
-    minimum = float(item.get("minimum") or 0.0)
-    if count >= 30 and skew > 1.0 and minimum >= 0.0:
-        p995 = float(item.get("p995") or q3)
-        log_med = item.get("log_med")
-        log_mad = item.get("log_mad")
-        if log_med is not None and log_mad is not None and float(log_mad) > 0.0:
-            upper = max(p995, math.expm1(min(700.0, float(log_med) + 3.5 * float(log_mad) / 0.6745)))
-        else:
-            upper = p995
-        return 0.0, upper, f"upper-tail log-MAD / P99.5 (skew {skew:.1f})"
-    mad = item.get("mad")
-    if abs(skew) > 1.0 and mad is not None and float(mad) > 0:
-        half_width = 3.5 * float(mad) / 0.6745
-        median = float(item["median"])
-        lower = max(0.0, median - half_width) if minimum >= 0.0 else (median - half_width)
-        return lower, median + half_width, f"MAD 3.5 (skew {skew:.1f})"
-    if iqr <= 0 or not math.isfinite(iqr):
-        return None
-    lower = max(0.0, q1 - 1.5 * iqr) if minimum >= 0.0 else (q1 - 1.5 * iqr)
-    return lower, q3 + 1.5 * iqr, "IQR 1.5x"
+    from .robust_bounds import compute_robust_bounds_from_stats
+
+    return compute_robust_bounds_from_stats(item)
 
 
 def prepare_master_analytics_for_eda(con: Any, table: str) -> dict[str, Any]:

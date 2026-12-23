@@ -267,14 +267,6 @@ class PackageContext:
             message = block.get("message") if isinstance(block, dict) else str(block)
             if message:
                 lines.append(f"HARD BLOCK — {message}")
-        for join in audit.get("blocked_joins", []) or []:
-            if not isinstance(join, dict):
-                lines.append(f"BLOCKED JOIN — {join}")
-                continue
-            source = f"{join.get('fact_table') or join.get('fromTable') or '(source)'}.{join.get('fact_column') or join.get('fromColumn') or '?'}"
-            target = f"{join.get('dimension_table') or join.get('toTable') or '(target)'}.{join.get('dimension_column') or join.get('toColumn') or '?'}"
-            reason = join.get("block_reason") or join.get("reason") or "Join failed cardinality or reconciliation checks."
-            lines.append(f"BLOCKED JOIN — {source} -> {target}: {reason}")
         for caveat in audit.get("soft_caveats", []) or []:
             message = caveat.get("message") if isinstance(caveat, dict) else str(caveat)
             if message:
@@ -283,7 +275,7 @@ class PackageContext:
         dom_low = str(self.domain or "").strip().casefold()
         is_commerce_entity = (
             not dom_low
-            or dom_low in {"retail", "ecommerce", "e-commerce", "commerce", "olist", "general", "general tabular", "general_tabular"}
+            or dom_low in {"retail", "ecommerce", "e-commerce", "commerce", "marketplace", "general", "general tabular", "general_tabular"}
             or any(k in dom_low for k in ("retail", "commerce", "consumer", "store", "shop"))
         ) and (
             not entity_name or any(t in entity_name for t in ("customer", "client", "buyer", "shopper", "user", "account"))
@@ -305,6 +297,31 @@ class PackageContext:
                 seen.add(key)
                 deduplicated.append(line)
         return deduplicated
+
+    def technical_lineage_rows(self) -> list[dict[str, str]]:
+        """Return structured join-blocker rows for the Technical Lineage / Appendix section."""
+        audit = self.audit if isinstance(self.audit, dict) else {}
+        rows: list[dict[str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for join in audit.get("blocked_joins", []) or []:
+            if not isinstance(join, dict):
+                row = {"source": str(join), "target": "-", "reason": "Blocked by join safety guard."}
+            else:
+                src = f"{join.get('fact_table') or join.get('fromTable') or '(source)'}.{join.get('fact_column') or join.get('fromColumn') or '?'}"
+                tgt = f"{join.get('dimension_table') or join.get('toTable') or '(target)'}.{join.get('dimension_column') or join.get('toColumn') or '?'}"
+                reason = str(join.get("block_reason") or join.get("reason") or "Join failed cardinality or reconciliation checks.")
+                row = {"source": src, "target": tgt, "reason": reason}
+            sig = (row["source"], row["target"], row["reason"])
+            if sig not in seen:
+                seen.add(sig)
+                rows.append(row)
+        return rows
+
+    def technical_lineage_lines(self) -> list[str]:
+        return [
+            f"BLOCKED JOIN — {r['source']} -> {r['target']}: {r['reason']}"
+            for r in self.technical_lineage_rows()
+        ]
 
     @property
     def insights(self) -> list[dict[str, Any]]:

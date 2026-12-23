@@ -847,6 +847,8 @@ def _apply_canonical_period_kpis(ctx: Any, registry: dict[str, Any]) -> None:
                 timeseries[metric] = float(value) / 100.0
         if periods.get("yoy_comparison_period"):
             timeseries["yoy_comparison_period"] = periods["yoy_comparison_period"]
+    from agent.unit_semantics import period_change_metadata
+
     for metric, registry_key, metric_key in (
         ("mom", "mom_growth_pct", "mom"),
         ("yoy", "yoy_growth_pct", "yoy"),
@@ -858,11 +860,19 @@ def _apply_canonical_period_kpis(ctx: Any, registry: dict[str, Any]) -> None:
         if kpi is not None:
             kpi["value"] = float(value) / 100.0
             kpi["display"] = fmt_pct(float(value) / 100.0, signed=True)
-            kpi["definition"] = (
-                f"Latest complete period versus {periods.get('mom_comparison_period')} (MoM)."
-                if metric == "mom"
-                else f"Latest complete period versus the same period one year earlier ({periods.get('yoy_comparison_period')}); this is single-period YoY."
-            )
+            kpi["unit"] = "percent"
+            if metric == "mom":
+                _p_name, _p_tag, _p_def = period_change_metadata(
+                    periods.get("grain") or "Month",
+                    (periods.get("latest_period") or {}).get("period"),
+                    periods.get("mom_comparison_period"),
+                )
+                kpi["name"] = _p_name
+                kpi["definition"] = _p_def
+            else:
+                kpi["definition"] = (
+                    f"Latest complete period versus the same period one year earlier ({periods.get('yoy_comparison_period')}); this is single-period YoY."
+                )
 
 
 def build_metrics_registry(ctx: Any) -> dict[str, Any]:
@@ -1149,7 +1159,46 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
             ],
         },
     }
+    _normalize_analysis_kpi_units(ctx, registry)
     return registry
+
+
+def _normalize_analysis_kpi_units(ctx: Any, registry: dict[str, Any]) -> None:
+    """Ensure every KPI in ctx.analysis.kpis uses canonical verified units."""
+    from agent.unit_semantics import canonical_unit_for_column
+
+    mixed_unconverted = bool(registry.get("mixed_currency")) and not bool(registry.get("fx_converted"))
+    if mixed_unconverted:
+        reg_currency: dict[str, Any] = {"mixed": True}
+    else:
+        canon = registry.get("canonical_revenue") or {}
+        _raw_cur = getattr(ctx, "currency", None)
+        if isinstance(_raw_cur, dict):
+            ctx_cur = dict(_raw_cur)
+        elif isinstance(_raw_cur, str) and _raw_cur.strip():
+            _s_cur = _raw_cur.strip()
+            ctx_cur = {"code": _s_cur.upper()} if (_s_cur.isalpha() and len(_s_cur) == 3) else {"symbol": _s_cur}
+        else:
+            ctx_cur = {}
+        if not ctx_cur.get("code") and canon.get("currency_code"):
+            ctx_cur["code"] = canon.get("currency_code")
+        if not ctx_cur.get("symbol") and canon.get("currency_symbol"):
+            ctx_cur["symbol"] = canon.get("currency_symbol")
+        reg_currency = ctx_cur
+
+    for item in getattr(ctx.analysis, "kpis", []) or []:
+        if not isinstance(item, dict):
+            continue
+        cur_u = str(item.get("unit") or "").strip().casefold()
+        if cur_u in {"amount", "number", "ratio", ""}:
+            resolved_u = canonical_unit_for_column(
+                item.get("source_columns") or item.get("name") or item.get("key") or "",
+                currency=reg_currency,
+                display=item.get("display") or "",
+                kpi_key=item.get("key") or "",
+            )
+            if resolved_u:
+                item["unit"] = resolved_u
 
 
 def metrics_registry_for(ctx: Any) -> dict[str, Any]:
@@ -1157,6 +1206,8 @@ def metrics_registry_for(ctx: Any) -> dict[str, Any]:
     if not isinstance(registry, dict) or not registry:
         registry = build_metrics_registry(ctx)
         ctx.metrics_registry = registry
+    else:
+        _normalize_analysis_kpi_units(ctx, registry)
     return registry
 
 

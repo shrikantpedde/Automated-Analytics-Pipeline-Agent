@@ -693,6 +693,27 @@ def run_hive_analytics(
         )
         fact_rows = int(summary_rows[0]["fact_rows"]) if summary_rows else 0
 
+        currency_col = next(
+            (
+                col for col in columns
+                if re.sub(r"[^a-z0-9]", "", col["name"].casefold()) in {"currency", "currencycode", "transactioncurrency", "ccy", "curr"}
+            ),
+            None,
+        )
+        mixed_currencies: list[str] = []
+        if currency_col:
+            c_sql = _qi(currency_col["name"])
+            c_codes = [
+                str(r[0]) for r in connection.execute(
+                    f"SELECT DISTINCT UPPER(TRIM(CAST({c_sql} AS VARCHAR))) FROM _hive_fact "
+                    f"WHERE {c_sql} IS NOT NULL AND TRIM(CAST({c_sql} AS VARCHAR)) <> '' ORDER BY 1 LIMIT 20"
+                ).fetchall() if r and r[0]
+            ]
+            if len(c_codes) > 1:
+                mixed_currencies = c_codes
+        is_mixed_currency = len(mixed_currencies) > 1
+        ccy_expr = f"UPPER(TRIM(CAST({_qi(currency_col['name'])} AS VARCHAR)))" if is_mixed_currency and currency_col else None
+
         metric = numeric_columns[0] if numeric_columns else None
         if preferred_metric:
             pref_norm = re.sub(r"[^a-z0-9]", "", str(preferred_metric).casefold())
@@ -709,28 +730,49 @@ def run_hive_analytics(
         if metric:
             field = _qi(metric["name"])
             agg_mode = str(preferred_agg or "sum").casefold()
-            summary = execute(
-                "measure_summary",
-                f"{metric['name']} summary",
-                f"SELECT\n"
-                f"  COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows,\n"
-                f"  SUM(TRY_CAST({field} AS DOUBLE)) AS total,\n"
-                f"  AVG(TRY_CAST({field} AS DOUBLE)) AS average,\n"
-                f"  MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median,\n"
-                f"  MIN(TRY_CAST({field} AS DOUBLE)) AS minimum,\n"
-                f"  MAX(TRY_CAST({field} AS DOUBLE)) AS maximum\n"
-                f"FROM _hive_fact\n"
-                f"WHERE TRY_CAST({field} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST({field} AS DOUBLE))",
-                1,
-            )
             kpis["primary_measure"] = metric["name"]
             kpis["primary_measure_agg"] = agg_mode
-            if summary:
-                kpis.update({f"measure_{key}": value for key, value in summary[0].items()})
-                if agg_mode == "mean" and summary[0].get("average") is not None:
-                    kpis["measure_headline_value"] = summary[0]["average"]
-                elif summary[0].get("total") is not None:
-                    kpis["measure_headline_value"] = summary[0]["total"]
+            if is_mixed_currency and ccy_expr:
+                part_summary = execute(
+                    "measure_summary_by_currency",
+                    f"{metric['name']} summary by currency",
+                    f"SELECT\n"
+                    f"  {ccy_expr} AS currency,\n"
+                    f"  COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows,\n"
+                    f"  SUM(TRY_CAST({field} AS DOUBLE)) AS total,\n"
+                    f"  AVG(TRY_CAST({field} AS DOUBLE)) AS average,\n"
+                    f"  MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median,\n"
+                    f"  MIN(TRY_CAST({field} AS DOUBLE)) AS minimum,\n"
+                    f"  MAX(TRY_CAST({field} AS DOUBLE)) AS maximum\n"
+                    f"FROM _hive_fact\n"
+                    f"WHERE TRY_CAST({field} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST({field} AS DOUBLE)) AND {ccy_expr} IS NOT NULL\n"
+                    f"GROUP BY 1 ORDER BY 1",
+                    20,
+                )
+                kpis["mixed_currency"] = True
+                kpis["currencies"] = mixed_currencies
+                kpis["currency_partitions"] = part_summary
+            else:
+                summary = execute(
+                    "measure_summary",
+                    f"{metric['name']} summary",
+                    f"SELECT\n"
+                    f"  COUNT(TRY_CAST({field} AS DOUBLE))::BIGINT AS observed_rows,\n"
+                    f"  SUM(TRY_CAST({field} AS DOUBLE)) AS total,\n"
+                    f"  AVG(TRY_CAST({field} AS DOUBLE)) AS average,\n"
+                    f"  MEDIAN(TRY_CAST({field} AS DOUBLE)) AS median,\n"
+                    f"  MIN(TRY_CAST({field} AS DOUBLE)) AS minimum,\n"
+                    f"  MAX(TRY_CAST({field} AS DOUBLE)) AS maximum\n"
+                    f"FROM _hive_fact\n"
+                    f"WHERE TRY_CAST({field} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST({field} AS DOUBLE))",
+                    1,
+                )
+                if summary:
+                    kpis.update({f"measure_{key}": value for key, value in summary[0].items()})
+                    if agg_mode == "mean" and summary[0].get("average") is not None:
+                        kpis["measure_headline_value"] = summary[0]["average"]
+                    elif summary[0].get("total") is not None:
+                        kpis["measure_headline_value"] = summary[0]["total"]
 
         date_column = _field(columns, (
             "orderpurchasetimestamp", "orderpurchaseat", "transactiontimestamp",
@@ -744,17 +786,31 @@ def run_hive_analytics(
             date_column = next((column for column in columns if re.search(r"date|time|period|month", column["name"], re.I)), None)
         if date_column and metric:
             dt, measure = _qi(date_column["name"]), _qi(metric["name"])
-            execute(
-                "monthly_trend",
-                f"Monthly {metric['name']} trend",
-                f"SELECT strftime(date_trunc('month', TRY_CAST({dt} AS TIMESTAMP)), '%Y-%m') AS period, "
-                f"SUM(TRY_CAST({measure} AS DOUBLE)) AS total, COUNT(*)::BIGINT AS records "
-                f"FROM _hive_fact WHERE TRY_CAST({dt} AS TIMESTAMP) IS NOT NULL "
-                f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL "
-                f"GROUP BY 1 ORDER BY 1 DESC LIMIT 36",
-                36,
-            )
-            queries[-1]["rows"].reverse()
+            if is_mixed_currency and ccy_expr:
+                execute(
+                    "monthly_trend_by_currency",
+                    f"Monthly {metric['name']} trend by currency",
+                    f"SELECT strftime(date_trunc('month', TRY_CAST({dt} AS TIMESTAMP)), '%Y-%m') AS period, "
+                    f"{ccy_expr} AS currency, "
+                    f"SUM(TRY_CAST({measure} AS DOUBLE)) AS total, COUNT(*)::BIGINT AS records "
+                    f"FROM _hive_fact WHERE TRY_CAST({dt} AS TIMESTAMP) IS NOT NULL "
+                    f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL AND {ccy_expr} IS NOT NULL "
+                    f"GROUP BY 1, 2 ORDER BY 1 DESC, 2 LIMIT 60",
+                    60,
+                )
+                queries[-1]["rows"].reverse()
+            else:
+                execute(
+                    "monthly_trend",
+                    f"Monthly {metric['name']} trend",
+                    f"SELECT strftime(date_trunc('month', TRY_CAST({dt} AS TIMESTAMP)), '%Y-%m') AS period, "
+                    f"SUM(TRY_CAST({measure} AS DOUBLE)) AS total, COUNT(*)::BIGINT AS records "
+                    f"FROM _hive_fact WHERE TRY_CAST({dt} AS TIMESTAMP) IS NOT NULL "
+                    f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL "
+                    f"GROUP BY 1 ORDER BY 1 DESC LIMIT 36",
+                    36,
+                )
+                queries[-1]["rows"].reverse()
 
         dimension = None
         dim_candidates = [
@@ -804,15 +860,27 @@ def run_hive_analytics(
                         continue
         if dimension and metric:
             dim, measure = _qi(dimension["name"]), _qi(metric["name"])
-            execute(
-                "segment_breakdown",
-                f"{metric['name']} by {dimension['name']}",
-                f"SELECT CAST({dim} AS VARCHAR) AS segment, SUM(TRY_CAST({measure} AS DOUBLE)) AS total, "
-                f"COUNT(*)::BIGINT AS records FROM _hive_fact WHERE {dim} IS NOT NULL "
-                f"AND TRIM(CAST({dim} AS VARCHAR)) <> '' "
-                f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL GROUP BY 1 ORDER BY total DESC LIMIT 20",
-                20,
-            )
+            if is_mixed_currency and ccy_expr:
+                execute(
+                    "segment_breakdown_by_currency",
+                    f"{metric['name']} by {dimension['name']} and currency",
+                    f"SELECT CAST({dim} AS VARCHAR) AS segment, {ccy_expr} AS currency, SUM(TRY_CAST({measure} AS DOUBLE)) AS total, "
+                    f"COUNT(*)::BIGINT AS records FROM _hive_fact WHERE {dim} IS NOT NULL "
+                    f"AND TRIM(CAST({dim} AS VARCHAR)) <> '' "
+                    f"AND {ccy_expr} IS NOT NULL "
+                    f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL GROUP BY 1, 2 ORDER BY currency, total DESC LIMIT 40",
+                    40,
+                )
+            else:
+                execute(
+                    "segment_breakdown",
+                    f"{metric['name']} by {dimension['name']}",
+                    f"SELECT CAST({dim} AS VARCHAR) AS segment, SUM(TRY_CAST({measure} AS DOUBLE)) AS total, "
+                    f"COUNT(*)::BIGINT AS records FROM _hive_fact WHERE {dim} IS NOT NULL "
+                    f"AND TRIM(CAST({dim} AS VARCHAR)) <> '' "
+                    f"AND TRY_CAST({measure} AS DOUBLE) IS NOT NULL GROUP BY 1 ORDER BY total DESC LIMIT 20",
+                    20,
+                )
 
         actual = _field(columns, ("orderdeliveredcustomerdate", "actualdeliverydate", "delivereddate", "deliveredat"))
         estimated = _field(columns, ("orderestimateddeliverydate", "estimateddeliverydate", "estimateddeliveryat"))

@@ -160,7 +160,11 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     metrics_registry = metrics_registry_for(ctx)
     canonical_revenue = metrics_registry.get("canonical_revenue") or {}
     ml = str(canonical_revenue.get("label") or (label(f.metric) if f.metric else "Records"))
-    monetary_metric = any(k.get("key") == "metric_total" and k.get("unit") == "amount" for k in a.kpis)
+    monetary_metric = any(
+        k.get("key") == "metric_total"
+        and (str(k.get("unit") or "").casefold() in {"amount", "currency", "monetary_unspecified"} or str(k.get("unit") or "").casefold().startswith("currency:"))
+        for k in a.kpis
+    )
 
     def tb(slide, x, y, w, h, text, size=14, bold=False, color=INK, align=None, anchor=None, wrap=True):
         box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
@@ -263,13 +267,23 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     s = slide("Headline numbers", "Definitions are in kpi_definitions.csv")
     tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "freight_to_revenue", "repeat_rate", "customers", "top_share")][:8]
     canonical_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
+    reg_parts = list((metrics_registry.get("currency_partitions") or canonical_totals.get("currency_partitions") or []))
+    is_mixed_unconverted = bool(
+        (metrics_registry.get("mixed_currency") or canonical_totals.get("mixed_currency"))
+        and not (metrics_registry.get("fx_converted") or canonical_totals.get("fx_converted"))
+    )
     mixed_currency_lines: list[str] = []
-    if isinstance(canonical_totals, dict) and canonical_totals.get("mixed_currency") and not canonical_totals.get("fx_converted"):
+    if is_mixed_unconverted:
+        cur_codes = (
+            metrics_registry.get("currencies")
+            or canonical_totals.get("currencies")
+            or [str(p.get("currency_code") or "") for p in reg_parts if isinstance(p, dict) and p.get("currency_code")]
+        )
         mixed_currency_lines.append(
-            f"Mixed currencies detected ({', '.join(canonical_totals.get('currencies') or [])}); "
+            f"Mixed currencies detected ({', '.join(cur_codes)}); "
             "all monetary metrics are partitioned by currency without cross-currency aggregation."
         )
-        for part in canonical_totals.get("currency_partitions") or []:
+        for part in reg_parts:
             if isinstance(part, dict) and part.get("eligible_total") is not None:
                 code = str(part.get("currency_code") or "UNSPECIFIED")
                 mixed_currency_lines.append(
@@ -291,7 +305,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             "definition": "Canonical full-dataset reconciliation control total.", "unit": "amount",
         })
         tiles = tiles[:8]
-    elif canonical_totals.get("mixed_currency") and not canonical_totals.get("fx_converted"):
+    elif is_mixed_unconverted:
         tiles = [k for k in a.kpis if str(k.get("key") or "").startswith("partition_total_") or k.get("key") in ("records", "customers", "repeat_rate")][:8]
     for i, k in enumerate(tiles):
         x, yy = 0.6 + (i % 4) * 3.1, 2.0 + (i // 4) * 2.3
@@ -304,7 +318,7 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         value_size = 26 if len(value_text) <= 11 else 20 if len(value_text) <= 15 else 15 if len(value_text) <= 20 else 12
         tb(s, x + 0.08, yy + 0.8, 2.74, 0.9, value_text, size=value_size, bold=True, color=NAVY, wrap=False)
     if mixed_currency_lines:
-        tb(s, 0.6, 6.45, 12.1, 0.55, "\n".join(mixed_currency_lines[:4]), size=9.0, color=MUTED)
+        tb(s, 0.6, 6.32, 12.1, 0.72, "\n".join(mixed_currency_lines), size=8.5, color=MUTED)
     _rec_rev = canonical_totals.get("recognized_delivered_revenue")
     _inf_gmv = canonical_totals.get("in_flight_pending_gmv")
     _ppf_rev = canonical_totals.get("product_plus_freight_revenue")
@@ -555,10 +569,16 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
                 c.vertical_anchor = MSO_ANCHOR.MIDDLE
         iss = ctx.issues
         lines = []
+        def _word_trim(txt: Any, limit: int = 220) -> str:
+            s_txt = " ".join(str(txt or "").split())
+            if len(s_txt) <= limit:
+                return s_txt
+            cut = s_txt[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-(")
+            return (cut if len(cut) >= limit // 2 else s_txt[:limit].rstrip()) + "\u2026"
         if not iss.empty:
             lines.append(f"{int((iss['severity'] == 'High').sum())} high / {int((iss['severity'] == 'Medium').sum())} medium / {int((iss['severity'] == 'Low').sum())} low open issues")
-            lines += [f"• {r.category}: {r.description[:110]}" for r in iss.head(4).itertuples()]
-        tb(s, 8.3, 2.1, 4.6, 4.7, lines or ["Zero open data-quality issues logged."], size=13)
+            lines += [f"• {r.category}: {_word_trim(r.description, 220)}" for r in iss.head(4).itertuples()]
+        tb(s, 8.3, 2.0, 4.6, 4.8, lines or ["Zero open data-quality issues logged."], size=11)
 
     def _fit_picture(slide_obj, img_path: Path, x: float, y: float, max_w: float, max_h: float):
         from PIL import Image
@@ -575,39 +595,69 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
 
     # 8 cohort / product Pareto visual
     run_dir_path = Path(ctx.run_dir)
-    products = getattr(ctx, "product_revenue", None)
-    if isinstance(products, pd.DataFrame) and not products.empty:
-        if not {"Description", "Total Revenue"}.issubset(products.columns):
-            if {"product_id", "total_revenue"}.issubset(products.columns):
-                _desc_col = "product_category_name_english" if "product_category_name_english" in products.columns else "product_id"
-                products = pd.DataFrame({
-                    "StockCode": products["product_id"].astype("string"),
-                    "Description": products[_desc_col].astype("string"),
-                    "Total Revenue": pd.to_numeric(products["total_revenue"], errors="coerce"),
-                    "Cumulative Pareto %": pd.to_numeric(products.get("cumulative_pareto_pct"), errors="coerce"),
-                }).dropna(subset=["Total Revenue"])
-    else:
-        products = pd.DataFrame()
+    _opaque_id_re = re.compile(r"^(?:[0-9a-fA-F]{12,}|[0-9a-fA-F-]{16,})$")
+
+    def _normalize_pareto_products(raw_df: Any) -> pd.DataFrame:
+        """Normalize product Pareto inputs into clean display labels while preserving StockCode/product_id."""
+        if not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
+            return pd.DataFrame()
+        df_in = raw_df.copy()
+        if {"Description", "Total Revenue"}.issubset(df_in.columns):
+            df_in["Total Revenue"] = pd.to_numeric(df_in["Total Revenue"], errors="coerce")
+            df_in = df_in.dropna(subset=["Total Revenue"]).sort_values("Total Revenue", ascending=False).reset_index(drop=True)
+            if "StockCode" not in df_in.columns:
+                df_in["StockCode"] = ""
+            if "Category" not in df_in.columns:
+                _cat_col = "product_category_name_english" if "product_category_name_english" in df_in.columns else None
+                df_in["Category"] = df_in[_cat_col].astype("string") if _cat_col else "—"
+            return df_in
+        if {"product_id", "total_revenue"}.issubset(df_in.columns):
+            df_in["_rev_num"] = pd.to_numeric(df_in["total_revenue"], errors="coerce")
+            df_in = df_in.dropna(subset=["_rev_num"]).sort_values("_rev_num", ascending=False).reset_index(drop=True)
+            _cat_col = (
+                "product_category_name_english"
+                if "product_category_name_english" in df_in.columns
+                else ("category" if "category" in df_in.columns else None)
+            )
+            _cats = df_in[_cat_col] if _cat_col else pd.Series([""] * len(df_in), index=df_in.index)
+            _desc_vals: list[str] = []
+            _cat_vals: list[str] = []
+            _code_vals: list[str] = []
+            for idx_sku, (c_raw, p_raw) in enumerate(zip(_cats, df_in["product_id"]), start=1):
+                c_str = "" if pd.isna(c_raw) else str(c_raw).strip()
+                if c_str.casefold() in {"nan", "none", "null"}:
+                    c_str = ""
+                p_str = "" if pd.isna(p_raw) else str(p_raw).strip()
+                if p_str.casefold() in {"nan", "none", "null"}:
+                    p_str = ""
+                _code_vals.append(p_str)
+                _cat_vals.append(c_str or "—")
+                if c_str:
+                    if p_str and not _opaque_id_re.fullmatch(p_str):
+                        _desc_vals.append(f"{c_str} ({p_str})")
+                    else:
+                        _desc_vals.append(f"{c_str} · Top SKU #{idx_sku}")
+                elif p_str and _opaque_id_re.fullmatch(p_str):
+                    _desc_vals.append(f"Top SKU #{idx_sku}")
+                else:
+                    _desc_vals.append(p_str or f"Top SKU #{idx_sku}")
+            return pd.DataFrame({
+                "StockCode": pd.Series(_code_vals, index=df_in.index, dtype="string"),
+                "Category": pd.Series(_cat_vals, index=df_in.index, dtype="string"),
+                "Description": pd.Series(_desc_vals, index=df_in.index, dtype="string"),
+                "Total Revenue": df_in["_rev_num"],
+                "Cumulative Pareto %": pd.to_numeric(df_in.get("cumulative_pareto_pct"), errors="coerce"),
+            })
+        return pd.DataFrame()
+
+    products = _normalize_pareto_products(getattr(ctx, "product_revenue", None))
 
     if products.empty:
         _pr_csv = run_dir_path / "product_revenue.csv"
         if _pr_csv.is_file():
             try:
                 _cand = pd.read_csv(_pr_csv, encoding="utf-8-sig")
-                if {"Description", "Total Revenue"}.issubset(_cand.columns):
-                    products = _cand.copy()
-                elif {"product_id", "total_revenue"}.issubset(_cand.columns):
-                    _desc_col = "product_category_name_english" if "product_category_name_english" in _cand.columns else "product_id"
-                    _desc_vals = [
-                        f"{str(d)} ({str(p)[:6]})" if d and str(d) != "nan" and str(p) else str(p)[:12]
-                        for d, p in zip(_cand[_desc_col], _cand["product_id"])
-                    ]
-                    products = pd.DataFrame({
-                        "StockCode": _cand["product_id"].astype("string"),
-                        "Description": pd.Series(_desc_vals, index=_cand.index, dtype="string"),
-                        "Total Revenue": pd.to_numeric(_cand["total_revenue"], errors="coerce"),
-                        "Cumulative Pareto %": pd.to_numeric(_cand.get("cumulative_pareto_pct"), errors="coerce"),
-                    }).dropna(subset=["Total Revenue"]).sort_values("Total Revenue", ascending=False)
+                products = _normalize_pareto_products(_cand)
             except (OSError, UnicodeError, pd.errors.ParserError, TypeError, ValueError):
                 products = pd.DataFrame()
 
@@ -643,12 +693,51 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
     _has_prod_png = _prod_png.is_file() and _prod_png.stat().st_size > 0
     _has_cat_png = _cat_png.is_file() and _cat_png.stat().st_size > 0
 
+    _sku_ref_rows: list[tuple[str, str, str, str]] = []
+    if not products.empty and {"Description", "StockCode", "Total Revenue"}.issubset(products.columns):
+        for _, _srow in products.head(3).iterrows():
+            _pid = "" if pd.isna(_srow.get("StockCode")) else str(_srow.get("StockCode")).strip()
+            _dlbl = str(_srow.get("Description") or "").strip()
+            if _pid and _pid.casefold() not in {"nan", "none", "<na>"} and _pid != _dlbl:
+                _cat_txt = "" if pd.isna(_srow.get("Category")) else str(_srow.get("Category")).strip()
+                if not _cat_txt or _cat_txt.casefold() in {"nan", "none", "<na>"}:
+                    _cat_txt = "—"
+                _sku_ref_rows.append((_dlbl[:48], _cat_txt[:28], _pid, fmt_num(_srow["Total Revenue"])))
+
+    def _add_sku_ref_table(slide_obj: Any, rows_data: list[tuple[str, str, str, str]], *, y: float = 5.82) -> None:
+        """Render a compact 3-row SKU reference table mapping readable Top SKU labels back to exact product_id."""
+        if not rows_data:
+            return
+        n_rows = len(rows_data) + 1
+        tbl_shape = slide_obj.shapes.add_table(
+            n_rows, 4, Inches(0.55), Inches(y), Inches(12.23), Inches(0.26 * n_rows)
+        ).table
+        headers = (("SKU Reference", 2.95), ("Category", 2.25), ("Product ID (product_id)", 5.18), (f"{ml}", 1.85))
+        for _j, (_h_lbl, _w) in enumerate(headers):
+            tbl_shape.columns[_j].width = Inches(_w)
+            _hc = tbl_shape.cell(0, _j)
+            _hc.fill.solid()
+            _hc.fill.fore_color.rgb = rgb((0xEF, 0xF6, 0xFF))
+            _hc.text = _h_lbl
+            _hc.vertical_anchor = MSO_ANCHOR.MIDDLE
+            _hp = _hc.text_frame.paragraphs[0]
+            _hp.font.size, _hp.font.bold, _hp.font.color.rgb, _hp.font.name = Pt(8.5), True, rgb(NAVY), "Calibri"
+        for _i, (_lbl, _cat, _pid, _rev) in enumerate(rows_data, start=1):
+            for _j, _val in enumerate((_lbl, _cat, _pid, _rev)):
+                _dc = tbl_shape.cell(_i, _j)
+                _dc.text = _val
+                _dc.vertical_anchor = MSO_ANCHOR.MIDDLE
+                _dp = _dc.text_frame.paragraphs[0]
+                _dp.font.size, _dp.font.color.rgb, _dp.font.name = Pt(8.5), rgb(INK), "Calibri"
+                if _j == 3:
+                    _dp.alignment = PP_ALIGN.RIGHT
+
     if not products.empty or not _cat_pareto.empty:
         s = slide("Product Pareto", "Top merchandise products and categories driving verified revenue (from pareto_analysis / product_revenue)")
         pareto_notes: list[str] = []
         if not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
             _top3_prod = ", ".join(
-                f"{str(r['Description'])[:24]} ({fmt_num(r['Total Revenue'])})"
+                f"{str(r['Description'])[:48].strip()} ({fmt_num(r['Total Revenue'])})"
                 for _, r in products.head(3).iterrows()
             )
             pareto_notes.append(f"Top products: {_top3_prod}.")
@@ -664,16 +753,24 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         if attrs.get("skus_for_80pct") is not None and not pareto_notes:
             pareto_notes.append(f"{int(attrs['skus_for_80pct']):,} of {int(attrs.get('total_skus') or 0):,} SKUs drive at least 80% of merchandise revenue.")
 
+        _note_line = " ".join(pareto_notes) if pareto_notes else "Calculated directly from product_revenue.csv and pareto_analysis.csv."
         if _has_prod_png and _has_cat_png:
-            _fit_picture(s, _prod_png, 0.55, 1.82, 6.0, 4.35)
-            _fit_picture(s, _cat_png, 6.78, 1.82, 6.0, 4.35)
-            tb(s, 0.65, 6.22, 12.0, 0.65, pareto_notes or ["Calculated directly from product_revenue.csv and pareto_analysis.csv."], size=10.5, color=MUTED)
+            if _sku_ref_rows:
+                _fit_picture(s, _prod_png, 0.55, 1.74, 6.0, 3.58)
+                _fit_picture(s, _cat_png, 6.78, 1.74, 6.0, 3.58)
+                tb(s, 0.55, 5.38, 12.23, 0.40, _note_line, size=9, color=MUTED)
+                _add_sku_ref_table(s, _sku_ref_rows, y=5.82)
+            else:
+                _fit_picture(s, _prod_png, 0.55, 1.82, 6.0, 4.35)
+                _fit_picture(s, _cat_png, 6.78, 1.82, 6.0, 4.35)
+                tb(s, 0.65, 6.22, 12.0, 0.65, pareto_notes or ["Calculated directly from product_revenue.csv and pareto_analysis.csv."], size=10.5, color=MUTED)
         elif _has_prod_png or _has_cat_png:
             _chosen_png = _prod_png if _has_prod_png else _cat_png
-            _fit_picture(s, _chosen_png, 0.55, 1.82, 7.6, 4.55)
+            _chart_h = 3.58 if _sku_ref_rows else 4.55
+            _fit_picture(s, _chosen_png, 0.55, 1.76 if _sku_ref_rows else 1.82, 7.6, _chart_h)
             if not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
-                _top_p = products.head(8)
-                _ptbl = s.shapes.add_table(len(_top_p) + 1, 2, Inches(8.35), Inches(1.88), Inches(4.4), Inches(0.38 * (len(_top_p) + 1))).table
+                _top_p = products.head(6 if _sku_ref_rows else 8)
+                _ptbl = s.shapes.add_table(len(_top_p) + 1, 2, Inches(8.35), Inches(1.80 if _sku_ref_rows else 1.88), Inches(4.4), Inches(0.36 * (len(_top_p) + 1))).table
                 _ptbl.columns[0].width, _ptbl.columns[1].width = Inches(2.85), Inches(1.55)
                 for _j, _h in enumerate(("Product / Category", ml)):
                     _ptbl.cell(0, _j).text = _h
@@ -685,13 +782,18 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
                     for _cell in _ptbl.rows[_i].cells:
                         _cell.text_frame.paragraphs[0].font.size = Pt(8.5)
                         _cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-            tb(s, 0.65, 6.45, 12.0, 0.4, pareto_notes or ["Calculated directly from pareto_analysis.csv / product_revenue.csv."], size=10.5, color=MUTED)
+            if _sku_ref_rows:
+                tb(s, 0.55, 5.38, 12.23, 0.40, _note_line, size=9, color=MUTED)
+                _add_sku_ref_table(s, _sku_ref_rows, y=5.82)
+            else:
+                tb(s, 0.65, 6.45, 12.0, 0.4, pareto_notes or ["Calculated directly from pareto_analysis.csv / product_revenue.csv."], size=10.5, color=MUTED)
         elif not products.empty and {"Description", "Total Revenue"}.issubset(products.columns):
             prod = products.head(8)
             cd = CategoryChartData()
             cd.categories = [str(value)[:48] for value in prod["Description"].iloc[::-1]]
             cd.add_series("Merchandise revenue", [float(value or 0) for value in prod["Total Revenue"].iloc[::-1]])
-            graph = s.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(0.6), Inches(1.9), Inches(12.1), Inches(4.5), cd)
+            _bar_h = 3.50 if _sku_ref_rows else 4.5
+            graph = s.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED, Inches(0.6), Inches(1.78 if _sku_ref_rows else 1.9), Inches(12.1), Inches(_bar_h), cd)
             style_chart(graph.chart)
             graph.chart.has_title = False
             graph.chart.value_axis.tick_labels.number_format = "#,##0.00"
@@ -699,7 +801,11 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             graph.chart.value_axis.visible = False
             graph.chart.series[0].format.fill.solid()
             graph.chart.series[0].format.fill.fore_color.rgb = rgb(BLUE)
-            tb(s, 0.7, 6.45, 11.8, 0.35, pareto_notes or ["Pareto is calculated on the full product table."], size=11, color=MUTED)
+            if _sku_ref_rows:
+                tb(s, 0.55, 5.38, 12.23, 0.40, _note_line, size=9, color=MUTED)
+                _add_sku_ref_table(s, _sku_ref_rows, y=5.82)
+            else:
+                tb(s, 0.7, 6.45, 11.8, 0.35, pareto_notes or ["Pareto is calculated on the full product table."], size=11, color=MUTED)
 
     # 8b cohort retention: read from cohort_payload or cohort_retention.csv and embed cohort_retention.png
     retention = (cohort_payload.get("retention") or {}) if isinstance(cohort_payload, dict) else {}
@@ -804,14 +910,25 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
         adjusted = (benchmarks.get("month_1_excluding_opening_cohort") or {}).get("retention_pct") if isinstance(benchmarks, dict) else None
         raw_m1 = (benchmarks.get("month_1") or {}).get("retention_pct") if isinstance(benchmarks, dict) else None
         reg_cohort = metrics_registry.get("cohort_retention") or {}
+        reg_repeat = (metrics_registry.get("repeat_customer_rate") or {}).get("pct")
+        repeat_clause = f" Any-later-month repeat rate: {float(reg_repeat):.2f}%." if reg_repeat is not None else ""
         if adjusted is not None and raw_m1 is not None:
-            footnote += f"Month-1 retention: {float(raw_m1):.2f}% raw, {float(adjusted):.2f}% excluding the opening cohort. "
+            footnote += f"Month-1 retention: {float(raw_m1):.2f}% raw, {float(adjusted):.2f}% excluding the opening cohort.{repeat_clause} "
         elif reg_cohort.get("month_1_pct") is not None:
-            footnote += f"Canonical Month-1 cohort retention ({reg_cohort.get('method') or 'cohort-size-weighted'}): {float(reg_cohort['month_1_pct']):.2f}%. "
+            footnote += f"Canonical Month-1 cohort retention ({reg_cohort.get('method') or 'cohort-size-weighted'}): {float(reg_cohort['month_1_pct']):.2f}%.{repeat_clause} "
         else:
-            _m1_vals = [float((r.get("retention_pct") or {})["M1"]) for r in cohort_rows if isinstance((r.get("retention_pct") or {}).get("M1"), (int, float))]
-            if _m1_vals:
-                footnote += f"Mean observed M1 retention across {len(_m1_vals)} cohorts: {sum(_m1_vals)/len(_m1_vals):.2f}%. "
+            _sized_m1 = [
+                (int(r.get("cohort_size") or 0), float((r.get("retention_pct") or {})["M1"]))
+                for r in cohort_rows
+                if isinstance((r.get("retention_pct") or {}).get("M1"), (int, float)) and int(r.get("cohort_size") or 0) > 0
+            ]
+            if _sized_m1:
+                _sizes = sorted(sz for sz, _ in _sized_m1)
+                _med_sz = _sizes[len(_sizes) // 2]
+                _floor = max(5, int(round(0.05 * _med_sz))) if _med_sz >= 20 else 1
+                _kept = [(sz, pct) for sz, pct in _sized_m1 if sz >= _floor] or _sized_m1
+                _w_m1 = sum(sz * pct for sz, pct in _kept) / max(1, sum(sz for sz, _ in _kept))
+                footnote += f"Canonical Month-1 cohort retention (cohort-size-weighted across {len(_kept)} cohorts): {_w_m1:.2f}%.{repeat_clause} "
         footnote += "— = not yet observed."
         tb(s, 0.6, 6.42, 12.1, 0.5, footnote, size=10, color=MUTED)
 

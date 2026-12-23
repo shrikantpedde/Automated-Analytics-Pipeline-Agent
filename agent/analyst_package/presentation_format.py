@@ -30,6 +30,8 @@ def source_currency_text(value: Any) -> str:
 def presentation_kpi_display(kpi: dict[str, Any]) -> str:
     """Format monetary KPI values consistently with the Excel dashboard."""
     value = kpi.get("value")
-    if kpi.get("unit") == "amount" and isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value):
+    unit = str(kpi.get("unit") or "").casefold()
+    is_monetary = unit in {"amount", "currency", "monetary_unspecified"} or unit.startswith("currency:")
+    if is_monetary and isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value):
         return f"{value:,.2f}"
     return source_currency_text(kpi.get("display", ""))

@@ -33,7 +33,8 @@ def _operational_next_step(ctx: Any, text: str, rationale: str = "") -> str:
                 "payment", "credit_card", "credit card", "boleto", "voucher", "debit", "installment",
                 "sla", "late", "delay", "delivery", "freight", "shipping",
                 "retention", "churn", "repeat", "cohort", "at risk", "at-risk", "lapsed",
-                "review", "score", "sentiment", "complaint", "missing", "null", "timestamp", "reconcil",
+                "review score", "review_score", "sentiment", "complaint", "missing", "null", "timestamp", "reconcil",
+                "customer_state", "state", "region", "country", "geographic",
                 "category", "product", "sku", "pareto", "trend", "plateau", "season",
             ))
             and any(k in combined for k in keywords)
@@ -50,10 +51,12 @@ def _operational_next_step(ctx: Any, text: str, rationale: str = "") -> str:
         return f"Review high freight-to-price lanes and free-shipping thresholds at {grain} grain; measure net contribution effect on {metric}."
     if _match(("retention", "churn", "repeat", "cohort", "at risk", "at-risk", "lapsed")):
         return f"Launch targeted second-order/renewal outreach on identified repeat cohorts ({grain} -> entity grain) and track 30-day cohort retention."
-    if _match(("review", "score", "sentiment", "complaint", "ticket")):
+    if _match(("review score", "review_score", "average review score", "customer review", "sentiment", "complaint", "ticket")):
         return f"Prioritize operational remediation on top complaint drivers tied to late deliveries and low review scores; track {metric} and score recovery weekly."
-    if _match(("product", "sku", "categor", "pareto")):
-        return f"Review top-decile SKUs/categories by realized contribution at {grain} grain, verify fulfillment reliability for Pareto leaders, and monitor stockout risk."
+    if _match(("customer_state", "state", "region", "country", "geographic", "territory", "market group", "hhi")):
+        return f"Audit regional conversion, fulfillment cost, and growth headroom across leading vs. lagging markets at {grain} grain; track {metric} share and regional SLA monthly."
+    if _match(("product", "sku", "categor", "pareto", "segment", "department")):
+        return f"Audit the leading segments driving top concentration at {grain} grain, benchmark service/quality consistency across lagging peers, and monitor capacity risk."
     if _match(("trend", "growth", "plateau", "regime", "season", "peak", "trough")):
         return f"Benchmark operating targets against recent regime run-rate rather than early ramp-up rates; separate structural growth from seasonal peaks."
     if _match(("missing", "null", "timestamp", "reconcil", "orphan", "quarantine", "duplicate", "blocked join")):

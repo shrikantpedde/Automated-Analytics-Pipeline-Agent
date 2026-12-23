@@ -78,6 +78,7 @@ MODEL_UNAVAILABLE_HTTP_STATUSES = frozenset({404, 410})
 OLLAMA_CONNECT_TIMEOUT_SECONDS = 0.25
 OLLAMA_PROBE_TIMEOUT_SECONDS = 0.3
 OLLAMA_PROBE_TTL_SECONDS = 60.0
+OLLAMA_LATENCY_BUDGET_SECONDS = 8.0
 CIRCUIT_BREAKER_COOLDOWN_SECONDS = 120.0
 HEDGED_RACE_DELAY_SECONDS = 2.5
 MAX_PROVIDER_ATTEMPT_TIMEOUT_SECONDS = 8.0
@@ -474,14 +475,19 @@ def _provider_order(
     )
     if not task and (bool(env_ask_ai or settings_ask_ai) or has_explicit_order):
         has_explicit_task_override = True
+    def _filter_ollama_if_suppressed(seq: list[str]) -> list[str]:
+        if _ollama_explicitly_suppressed(settings, environ):
+            return [p for p in seq if p != "ollama"]
+        return seq
+
     if task == "fast":
-        return list(dict.fromkeys([
+        return _filter_ollama_if_suppressed(list(dict.fromkeys([
             *(["ollama"] if (preferred == "ollama" and "ollama" in ordered) else []),
             *_FAST_TIER_ORDER,
-        ]))
+        ])))
     if task in {"sql", "multi_table_sql"}:
         fallback_order = _MULTI_TABLE_SQL_TIER_ORDER if task == "multi_table_sql" else _SQL_TIER_ORDER
-        return (
+        return _filter_ollama_if_suppressed(
             list(dict.fromkeys([*ordered, *(p for p in fallback_order if p not in ordered)]))
             if has_explicit_task_override
             else list(dict.fromkeys([
@@ -491,7 +497,7 @@ def _provider_order(
         )
     elif task in {"synthesis", "planning"}:
         fallback_order = _SYNTHESIS_TIER_ORDER
-        return (
+        return _filter_ollama_if_suppressed(
             list(dict.fromkeys([*ordered, *(p for p in fallback_order if p not in ordered)]))
             if has_explicit_task_override
             else list(dict.fromkeys([
@@ -501,7 +507,9 @@ def _provider_order(
         )
     else:
         fallback_order = _ASK_AI_PROVIDER_ORDER if ask_ai else _PROVIDER_ORDER
-    return list(dict.fromkeys([*ordered, *(provider for provider in fallback_order if provider not in ordered)]))
+    return _filter_ollama_if_suppressed(
+        list(dict.fromkeys([*ordered, *(provider for provider in fallback_order if provider not in ordered)]))
+    )
 
 
 def _boost_tier_models(models: list[ProviderModelCandidate], task: str | None) -> list[ProviderModelCandidate]:
@@ -1751,8 +1759,15 @@ async def _ollama_sql(
         "options": {"temperature": 0, "num_ctx": 8192},
     }
     timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url, ask_ai=ask_ai)
+    ollama_budget = min(
+        float(getattr(settings, "ollama_latency_budget_seconds", OLLAMA_LATENCY_BUDGET_SECONDS) or OLLAMA_LATENCY_BUDGET_SECONDS),
+        float(timeout.read or OLLAMA_LATENCY_BUDGET_SECONDS),
+    )
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(base_url + "/api/chat", json=payload)
+        response = await asyncio.wait_for(
+            client.post(base_url + "/api/chat", json=payload),
+            timeout=ollama_budget,
+        )
     if response.is_error:
         raise httpx.HTTPStatusError(
             f"Ollama HTTP {response.status_code}: {response.reason_phrase}",
@@ -1888,6 +1903,9 @@ async def probe_ollama_health(settings: Settings, *, force: bool = False) -> boo
 
 async def _require_ollama_model(base_url: str, model_name: str) -> None:
     """Skip local Ollama quickly when its server or configured model is unavailable."""
+    cached = PROVIDER_HEALTH_REGISTRY.get_ollama_cached_probe(OLLAMA_PROBE_TTL_SECONDS)
+    if cached is False:
+        raise OllamaUnavailable("Ollama offline/cold probe cached; skipping without blocking.")
     resolved_base_url = _normalize_ollama_base_url(base_url)
     probe_timeout = httpx.Timeout(
         connect=OLLAMA_CONNECT_TIMEOUT_SECONDS,
@@ -1914,6 +1932,24 @@ async def _require_ollama_model(base_url: str, model_name: str) -> None:
     }
     if model_name.strip().casefold() not in available:
         raise OllamaUnavailable(f"Configured Ollama model {model_name!r} is not installed.")
+
+
+def _ollama_explicitly_suppressed(settings: Settings, environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when caller explicitly set llm_provider='disabled' without naming ollama in any order."""
+    fields_set = getattr(settings, "model_fields_set", set())
+    preferred = str(getattr(settings, "llm_provider", "disabled") or "disabled").strip().casefold()
+    if "llm_provider" not in fields_set or preferred not in {"disabled", "rules", "off", "none"}:
+        return False
+    env = os.environ if environ is None else environ
+    configured_order = ",".join(
+        part for part in (
+            str(env.get("ASK_AI_PROVIDER_ORDER", "") or ""),
+            str(getattr(settings, "ask_ai_provider_order", "") or ""),
+            str(env.get("LLM_PROVIDER_ORDER", "") or ""),
+            str(getattr(settings, "llm_provider_order", "") or ""),
+        ) if part.strip()
+    )
+    return "ollama" not in [item.strip().casefold() for item in re.split(r"[,\r\n]+", configured_order) if item.strip()]
 
 
 async def _ollama_candidate_available(settings: Settings) -> bool:
@@ -2324,8 +2360,10 @@ async def generate_readonly_sql(
             or getattr(settings, "ask_ai_provider_order", "")
             or configured_order
         )
-    include_ollama = ask_ai or provider == "ollama" or any(
-        item.strip().casefold() == "ollama" for item in re.split(r"[,\r\n]+", configured_order)
+    include_ollama = (not _ollama_explicitly_suppressed(settings)) and (
+        ask_ai or provider == "ollama" or any(
+            item.strip().casefold() == "ollama" for item in re.split(r"[,\r\n]+", configured_order)
+        )
     )
     if ask_ai and include_ollama:
         if not str(getattr(settings, "ollama_chat_base_url", "") or "").strip():
@@ -2565,6 +2603,10 @@ async def _ollama_answer(question: str, context_json: str, settings: Settings) -
     base_url = _normalize_ollama_base_url(settings.ollama_chat_base_url)
     await _require_ollama_model(base_url, model_name)
     timeout = _provider_http_timeout(settings, connect_seconds=OLLAMA_CONNECT_TIMEOUT_SECONDS, base_url=base_url, ask_ai=True)
+    ollama_budget = min(
+        float(getattr(settings, "ollama_latency_budget_seconds", OLLAMA_LATENCY_BUDGET_SECONDS) or OLLAMA_LATENCY_BUDGET_SECONDS),
+        float(timeout.read or OLLAMA_LATENCY_BUDGET_SECONDS),
+    )
     payload = {
         "model": model_name,
         "messages": [
@@ -2577,7 +2619,10 @@ async def _ollama_answer(question: str, context_json: str, settings: Settings) -
         "options": {"temperature": 0.1, "num_ctx": 4096},
     }
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(base_url + "/api/chat", json=payload)
+        response = await asyncio.wait_for(
+            client.post(base_url + "/api/chat", json=payload),
+            timeout=ollama_budget,
+        )
     if response.is_error:
         raise httpx.HTTPStatusError(f"Ollama HTTP {response.status_code}: {response.reason_phrase}", request=response.request, response=response)
     try:
@@ -3560,7 +3605,11 @@ async def route_dataset_chat(
                 model=settings.llm_model.strip() or ("local-model" if provider == "lmstudio" else "gpt-4o-mini"),
                 base_url=settings.llm_base_url,
             ))
-    ollama_available = await _ollama_candidate_available(settings) if allow_ollama else False
+    ollama_available = (
+        await _ollama_candidate_available(settings)
+        if (allow_ollama and not _ollama_explicitly_suppressed(settings))
+        else False
+    )
     sequence = _provider_attempt_sequence(
         settings,
         candidates,
@@ -3956,7 +4005,11 @@ async def complete_prompt_task(
     """Execute a structured or conversational LLM prompt via tiered hedged routing."""
     deadline = time.monotonic() + max(1.0, float(total_budget_seconds))
     candidates = provider_model_candidates(settings, discover_nvidia=False)
-    ollama_ok = await _ollama_candidate_available(settings) if allow_ollama else False
+    ollama_ok = (
+        await _ollama_candidate_available(settings)
+        if (allow_ollama and not _ollama_explicitly_suppressed(settings))
+        else False
+    )
     sequence = _provider_attempt_sequence(
         settings,
         candidates,

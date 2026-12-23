@@ -74,6 +74,11 @@ def verify_olist_run(olist_dir: Path, outputs_root: Path) -> tuple[str, dict[str
 
     assert elapsed < 45.0, f"Olist runtime {elapsed:.2f}s exceeded 45.0s budget!"
 
+    qa_doc = json.loads((run_dir / "qa_audit_report.json").read_text(encoding="utf-8"))
+    qual_doc = json.loads((run_dir / "quality_report.json").read_text(encoding="utf-8"))
+    assert str(qa_doc.get("overall") or "").upper() == "PASS", f"Expected Olist qa_audit_report overall=PASS, got {qa_doc.get('overall')}"
+    assert str(qual_doc.get("gate_status") or "").upper() == "PASS", f"Expected Olist gate_status=PASS when QA passed, got {qual_doc.get('gate_status')}"
+
     registry = json.loads((run_dir / "metrics_registry.json").read_text(encoding="utf-8"))
     summary = json.loads((run_dir / "analysis_summary.json").read_text(encoding="utf-8"))
     rev_val = float((registry.get("canonical_revenue") or {}).get("value") or 0.0)
@@ -176,6 +181,12 @@ def verify_unseen_saas_loan_dataset(temp_root: Path) -> dict[str, Any]:
     print(f"    -> Unseen dataset run_id={run_dir.name} finished in {elapsed:.2f}s (status={res.get('status')})")
 
     assert (run_dir / "semantic_plan.json").is_file(), "semantic_plan.json not generated!"
+    qa_doc = json.loads((run_dir / "qa_audit_report.json").read_text(encoding="utf-8"))
+    q_rep = json.loads((run_dir / "quality_report.json").read_text(encoding="utf-8"))
+    if str(qa_doc.get("overall") or "").upper() == "FAIL":
+        assert str(q_rep.get("gate_status") or "").upper() == "FAIL", "Fail-closed violation: qa_audit_report=FAIL must not have non-FAIL gate_status"
+    assert str(qa_doc.get("overall") or "").upper() == "PASS", f"Expected unseen SaaS qa_audit_report overall=PASS, got {qa_doc.get('overall')}"
+    assert str(q_rep.get("gate_status") or "").upper() == "PASS", f"Expected unseen SaaS gate_status=PASS, got {q_rep.get('gate_status')}"
     sp = json.loads((run_dir / "semantic_plan.json").read_text(encoding="utf-8"))
     kpis_exec = sp.get("executed_custom_kpis") or []
     assert len(kpis_exec) >= 2, f"Expected >=2 executed DuckDB custom KPIs, got {len(kpis_exec)}"

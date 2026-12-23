@@ -175,6 +175,15 @@ def test_enrichment_analytics_geospatial_text_ledger_temporal(tmp_path: Path) ->
         assert (tmp_path / "monetary_reconciliation_audit.csv").is_file()
         comp = ledger_res["comparisons"][0]
         assert comp["variance_keys"] >= 3
+        assert "variance_keys_gt_1e_6" in comp
+        assert comp["variance_keys_gt_1e_6"] >= comp["variance_keys"]
+        assert "raw_float_variance_keys" not in comp
+        assert "ABS(left - right) > 1e-6" in comp["tolerance_basis"]
+        assert "ROUND(ABS(left - right), 2) > 0.01" in comp["tolerance_basis"]
+        assert "ROUND(ABS(left - right), 2) > 0.05" in comp["tolerance_basis"]
+        audit_csv = pd.read_csv(tmp_path / "monetary_reconciliation_audit.csv")
+        assert "variance_keys_gt_1e_6" in audit_csv.columns
+        assert "raw_float_variance_keys" not in audit_csv.columns
         assert comp["left_only_orphans"] == 2
         assert comp["right_only_orphans"] == 2
 

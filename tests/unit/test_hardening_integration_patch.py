@@ -73,10 +73,14 @@ def test_pptx_slides_9_10_read_csvs_embed_pngs_and_qa_fails_on_fallback_phrases(
         "top_20_percent_flag": [True, False, True],
     }).to_csv(run_dir / "pareto_analysis.csv", index=False)
     pd.DataFrame({
-        "product_id": ["sku_001", "sku_002"],
-        "product_category_name_english": ["Bed Bath", "Watches"],
-        "total_revenue": [1800.0, 1200.0],
-        "cumulative_pareto_pct": [60.0, 100.0],
+        "product_id": [
+            "bb50f2e236e5eea0100680137654686c",
+            "6cdd53843498f92890544667809f1595",
+            "d6160fb7873f184099d9bc95e30376af",
+        ],
+        "product_category_name_english": ["health_beauty", "health_beauty", "computers"],
+        "total_revenue": [63885.0, 54730.2, 48899.34],
+        "cumulative_pareto_pct": [0.48, 0.89, 1.25],
     }).to_csv(run_dir / "product_revenue.csv", index=False)
     pd.DataFrame({
         "cohort_month": ["2024-01", "2024-02"],
@@ -104,6 +108,16 @@ def test_pptx_slides_9_10_read_csvs_embed_pngs_and_qa_fails_on_fallback_phrases(
     ]
     all_text = "\n".join(slide_texts)
     assert any("Product Pareto" in t for t in slide_texts)
+    pareto_slide = next(t for t in slide_texts if "Product Pareto" in t)
+    assert "health_beauty · Top SKU #1" in pareto_slide
+    assert "health_beauty · Top SKU #2" in pareto_slide
+    assert "computers · Top SKU #3" in pareto_slide
+    # Headline/bullet stays human-readable without raw hex hashes; full product_id lives in the reference table
+    top_products_line = next(line for line in pareto_slide.splitlines() if line.startswith("Top products:"))
+    assert "bb50f2e236e5eea0100680137654686c" not in top_products_line
+    assert "bb50f2e236e5eea0100680137654686c" in pareto_slide
+    assert "6cdd53843498f92890544667809f1595" in pareto_slide
+    assert "d6160fb7873f184099d9bc95e30376af" in pareto_slide
     assert any("Cohort retention" in t for t in slide_texts)
     assert "No verified" not in all_text
     assert "was unavailable" not in all_text

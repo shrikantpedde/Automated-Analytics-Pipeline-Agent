@@ -293,7 +293,9 @@ def compute_geospatial_haversine(
         ).fetchdf()
         if band_df is not None and not band_df.empty:
             band_df = band_df.drop(columns=["band_order"], errors="ignore")
-            band_df.to_csv(run_dir / "geospatial_distance_analysis.csv", index=False, encoding="utf-8-sig")
+            from src.analytics_guardrails import sanitize_csv_frame
+
+            sanitize_csv_frame(band_df).to_csv(run_dir / "geospatial_distance_analysis.csv", index=False, encoding="utf-8-sig")
             result["bands"] = band_df.to_dict(orient="records")
 
             # Generate concise chart using thread-safe FigureCanvasAgg
@@ -671,7 +673,9 @@ def mine_free_text_columns(
         )
 
     if topic_rows:
-        pd.DataFrame(topic_rows).to_csv(run_dir / "text_mining_topics.csv", index=False, encoding="utf-8-sig")
+        from src.analytics_guardrails import sanitize_csv_frame
+
+        sanitize_csv_frame(pd.DataFrame(topic_rows)).to_csv(run_dir / "text_mining_topics.csv", index=False, encoding="utf-8-sig")
     return result
 
 
@@ -760,7 +764,13 @@ def reconcile_monetary_ledgers(
                             SUM(COALESCE(l.lv, 0.0)) AS total_left,
                             SUM(COALESCE(r.rv, 0.0)) AS total_right,
                             SUM(COALESCE(l.lv, 0.0) - COALESCE(r.rv, 0.0)) AS net_variance,
-                            SUM(ABS(COALESCE(l.lv, 0.0) - COALESCE(r.rv, 0.0))) AS abs_variance
+                            SUM(ABS(COALESCE(l.lv, 0.0) - COALESCE(r.rv, 0.0))) AS abs_variance,
+                            -- Thresholds across identical ROUND(SUM(...), 2) per-key totals (lv, rv):
+                            -- * variance_keys_gt_1e_6: ABS(left - right) > 1e-6 (any non-zero >= 0.01 diff after sum rounding)
+                            -- * variance_keys: ROUND(ABS(left - right), 2) > tol (cent-rounded > 0.01 default)
+                            -- * variance_keys_tol_005: ROUND(ABS(left - right), 2) > 0.05
+                            COUNT(*) FILTER (WHERE l.k IS NOT NULL AND r.k IS NOT NULL AND ABS(l.lv - r.rv) > 1e-6)::BIGINT AS variance_keys_gt_1e_6,
+                            COUNT(*) FILTER (WHERE l.k IS NOT NULL AND r.k IS NOT NULL AND ROUND(ABS(l.lv - r.rv), 2) > 0.05)::BIGINT AS variance_keys_tol_005
                         FROM l FULL OUTER JOIN r USING (k)
                         """
                     ).fetchone()
@@ -775,12 +785,21 @@ def reconcile_monetary_ledgers(
                     entry = {
                         "population_scope": scope_name,
                         "tolerance": tol,
+                        "tolerance_basis": (
+                            f"Across ROUND(SUM(...), 2) key totals: variance_keys_gt_1e_6 checks ABS(left - right) > 1e-6; "
+                            f"variance_keys checks ROUND(ABS(left - right), 2) > {tol:.2f} (cent-rounded); "
+                            f"variance_keys_tol_005 checks ROUND(ABS(left - right), 2) > 0.05 "
+                            "(freight-inclusive where freight column present)"
+                        ),
+                        "rounding_method": "ROUND(SUM(...), 2)",
                         "left_table": f"{left_n} ({' + '.join(left['cols'])})",
                         "right_table": f"{right_n} ({' + '.join(right['cols'])})",
                         "join_key": left["key"],
                         "total_keys": int(stats[0] or 0),
                         "exact_match_keys": int(stats[1] or 0),
                         "variance_keys": int(stats[2] or 0),
+                        "variance_keys_gt_1e_6": int(stats[9] or 0),
+                        "variance_keys_tol_005": int(stats[10] or 0),
                         "left_only_orphans": int(stats[3] or 0),
                         "right_only_orphans": int(stats[4] or 0),
                         "payment_orphans_no_order": orphan_no_order,
@@ -794,16 +813,20 @@ def reconcile_monetary_ledgers(
                     result["comparisons"].append(entry)
                     result["insights"].append(
                         f"Cross-table ledger reconciliation [{scope_name}] ({entry['left_table']} vs {entry['right_table']}): "
-                        f"{entry['exact_match_keys']:,} / {entry['total_keys']:,} {entry['join_key']}s match within {tol:.2f}; "
-                        f"{entry['variance_keys']:,} show variance (net diff {entry['net_variance']:,.2f}; "
-                        f"left_only_zero_payment={entry['left_only_orphans']:,}, right_only_no_left={entry['right_only_orphans']:,}, "
-                        f"missing_from_orders={orphan_no_order:,})."
+                        f"{entry['exact_match_keys']:,} / {entry['total_keys']:,} {entry['join_key']}s match within "
+                        f"ROUND(ABS(left-right),2)<={tol:.2f}; {entry['variance_keys']:,} show cent-rounded variance >{tol:.2f} "
+                        f"(ABS(left-right)>1e-6: {entry['variance_keys_gt_1e_6']:,}, "
+                        f"ROUND(ABS(left-right),2)>0.05: {entry['variance_keys_tol_005']:,}; "
+                        f"net diff {entry['net_variance']:,.2f}; left_only_zero_payment={entry['left_only_orphans']:,}, "
+                        f"right_only_no_left={entry['right_only_orphans']:,}, missing_from_orders={orphan_no_order:,})."
                     )
                 except Exception as exc:
                     logger.debug("Ledger reconciliation skipped for %s vs %s (%s): %s", left_n, right_n, scope_name, exc)
 
     if audit_rows:
-        pd.DataFrame(audit_rows).to_csv(run_dir / "monetary_reconciliation_audit.csv", index=False, encoding="utf-8-sig")
+        from src.analytics_guardrails import sanitize_csv_frame
+
+        sanitize_csv_frame(pd.DataFrame(audit_rows)).to_csv(run_dir / "monetary_reconciliation_audit.csv", index=False, encoding="utf-8-sig")
     return result
 
 
@@ -893,7 +916,9 @@ def audit_temporal_anomalies(run_dir: Path, analysis_table: str | None = None, c
             "worst_negative_hours": max_neg_h,
             "kpi_handling": "Excluded invalid/negative duration intervals from delivery/cycle-time averages so KPIs are unskewed.",
         })
-    pd.DataFrame(rows_out).to_csv(run_dir / "temporal_anomaly_root_cause.csv", index=False, encoding="utf-8-sig")
+    from src.analytics_guardrails import sanitize_csv_frame
+
+    sanitize_csv_frame(pd.DataFrame(rows_out)).to_csv(run_dir / "temporal_anomaly_root_cause.csv", index=False, encoding="utf-8-sig")
 
     result["available"] = True
     result["failing_pairs"] = rows_out

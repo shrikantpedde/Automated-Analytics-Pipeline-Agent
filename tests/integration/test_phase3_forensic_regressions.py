@@ -519,3 +519,35 @@ def test_phase3_qa_gate_negative_controls(tmp_path: Path, monkeypatch: pytest.Mo
     r4 = _run_neg_case("returns_netted_no", _bad_returns_netted)
     assert r4["overall"] == "FAIL"
     assert r4["checks"]["reconciliation"]["status"] == "FAIL"
+
+
+def test_hostile_one_row_qa_fail_forces_gate_status_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When pre-delivery qa_audit_report reports overall=FAIL (e.g. hostile 1-row input), gate_status must FAIL closed and never report PASS."""
+    _isolated_env(monkeypatch, tmp_path / "env")
+    raw_dir = tmp_path / "raw_1row"
+    out_root = tmp_path / "out_1row"
+    raw_dir.mkdir()
+    pd.DataFrame({"order_id": ["only_1"], "status": ["active"]}).to_csv(raw_dir / "hostile_one_row.csv", index=False)
+
+    res = run_pipeline(raw_dir, out_root, use_ai=False)
+    run_dir = Path(res["output_dir"])
+    qa = json.loads((run_dir / "qa_audit_report.json").read_text(encoding="utf-8"))
+    assert qa["overall"] == "FAIL"
+
+    quality_report = json.loads((run_dir / "quality_report.json").read_text(encoding="utf-8"))
+    summary = json.loads((run_dir / "analysis_summary.json").read_text(encoding="utf-8"))
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    run_manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+
+    assert res["quality"]["gate_status"] == "FAIL"
+    assert quality_report["gate_status"] == "FAIL"
+    assert quality_report["quality_check_status"] == "FAIL"
+    assert summary["gate_status"] == "FAIL"
+    assert manifest["gate_status"] == "FAIL"
+    assert run_manifest["gate_status"] == "FAIL"
+
+    import agent.api as api
+    pkg_status = json.loads((run_dir / "analyst_package_status.json").read_text(encoding="utf-8"))
+    badge = api._quality_badge(run_dir, quality_report["gate_status"], pkg_status)
+    assert badge["status"] == "FAIL"
+

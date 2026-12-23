@@ -539,11 +539,18 @@ def _generic_joined_dataset(
                     impact = impact_data.get("excluded_value")
                 exclusions[label] = ExclusionImpact(count, metric_impact=impact, reason="Rows were excluded and counted in the run audit.")
         tolerance = max(1e-6, abs(float(fact_total or 0)) * 1e-9)
+        mixed_currency_flag = bool((fact_quality or {}).get("mixed_currency_detected")) or (
+            metric_column_profile is not None and str(metric_column_profile.unit or "") == "currency:MIXED"
+        )
         metric_verification = verify_metric(MetricEvidence(
-            metric_name=metric_name, value=total,
-            unit=(metric_definition or {}).get("result_unit") if derived else (metric_column_profile.unit if metric_column_profile else None),
+            metric_name=metric_name, value=None if mixed_currency_flag else total,
+            unit=(
+                "currency:MIXED"
+                if mixed_currency_flag
+                else ((metric_definition or {}).get("result_unit") if derived else (metric_column_profile.unit if metric_column_profile else None))
+            ),
             expected_unit="currency" if derived else (metric_column_profile.unit if metric_column_profile else None),
-            units_compatible=(metric_definition or {}).get("units_compatible") if derived else True,
+            units_compatible=False if mixed_currency_flag else ((metric_definition or {}).get("units_compatible") if derived else True),
             formula=(metric_definition or {}).get("exact_expression") if derived else None,
             formula_is_derived=derived, formula_valid=True if derived else None,
             formula_assumptions=tuple((metric_definition or {}).get("assumptions", [])) if derived else (),
@@ -776,7 +783,7 @@ def analyze_joined_business_metrics(
         try:
             years = con.execute(
                 f"SELECT EXTRACT(YEAR FROM {date_expr})::INTEGER AS year, "
-                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {ts_table_ref} "
+                f"{agg_fn}(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {ts_table_ref} "
                 f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1 DESC LIMIT 2"
             ).fetchall()
@@ -818,7 +825,7 @@ def analyze_joined_business_metrics(
             values = con.execute(
                 f"SELECT EXTRACT(MONTH FROM {date_expr})::INTEGER AS month, "
                 f"COUNT(DISTINCT EXTRACT(YEAR FROM {date_expr}))::INTEGER AS year_count, "
-                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {ts_table_ref} "
+                f"{agg_fn}(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {ts_table_ref} "
                 f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1"
             ).fetchall()
@@ -866,7 +873,7 @@ def analyze_joined_business_metrics(
         try:
             series = con.execute(
                 f"SELECT strftime(date_trunc('month', {date_expr}), '%Y-%m') AS period, "
-                f"SUM(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
+                f"{agg_fn}(CAST({revenue_col} AS DOUBLE)) AS metric_total FROM {qi(table)} "
                 f"WHERE {date_expr} IS NOT NULL AND {revenue_col} IS NOT NULL "
                 "GROUP BY 1 ORDER BY 1 DESC LIMIT 120"
             ).fetchall()
@@ -947,7 +954,7 @@ def analyze_joined_business_metrics(
         rows = query_one(
             "regional variance",
             f"WITH region_totals AS (SELECT CAST({region_col} AS VARCHAR) AS region, "
-            f"SUM(CAST({metric_col} AS DOUBLE)) AS metric_total, COUNT(*) AS row_count FROM {qi(table)} "
+            f"{agg_fn}(CAST({metric_col} AS DOUBLE)) AS metric_total, COUNT(*) AS row_count FROM {qi(table)} "
             f"WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL GROUP BY 1), "
             "eligible_regions AS (SELECT region, metric_total, row_count FROM region_totals "
             "WHERE row_count >= 30 OR ((SELECT SUM(row_count) FROM region_totals) < 60 AND row_count >= 2)) "
@@ -959,10 +966,10 @@ def analyze_joined_business_metrics(
             if rows[0] is not None and math.isfinite(float(rows[0])):
                 kpis["regional_variance_pct"] = float(rows[0])
             from .analyst_package.engine import label as _humanize_label
-            findings.append(f"Regional {_humanize_label(str(revenue['name']))} ranges from {rows[4]} ({_display_number(rows[5], 2)}) to {rows[2]} ({_display_number(rows[3], 2)}); relative max-to-min spread is {_display_number(rows[0] * 100, 1) if rows[0] is not None else 'not defined'}% of the mean regional total.")
+            findings.append(f"Regional {_humanize_label(str(revenue['name']))} ranges from {rows[4]} ({_display_number(rows[5], 2)}) to {rows[2]} ({_display_number(rows[3], 2)}); relative max-to-min spread is {_display_number(rows[0] * 100, 1) if rows[0] is not None else 'not defined'}% of the mean regional {'average' if agg_fn == 'AVG' else 'total'}.")
             region_rows = con.execute(
                 f"WITH region_totals AS (SELECT CAST({region_col} AS VARCHAR) AS region, "
-                f"SUM(CAST({metric_col} AS DOUBLE)) AS metric_total, COUNT(*) AS row_count "
+                f"{agg_fn}(CAST({metric_col} AS DOUBLE)) AS metric_total, COUNT(*) AS row_count "
                 f"FROM {qi(table)} WHERE {region_col} IS NOT NULL AND {metric_col} IS NOT NULL GROUP BY 1) "
                 "SELECT region, metric_total FROM region_totals "
                 "WHERE row_count >= 30 OR ((SELECT SUM(row_count) FROM region_totals) < 60 AND row_count >= 2) "
@@ -984,7 +991,7 @@ def analyze_joined_business_metrics(
         )
         if values and int(values[0] or 0) > 1:
             category_rows = con.execute(
-                f"SELECT CAST({category_col} AS VARCHAR) AS label, SUM(CAST({metric_col} AS DOUBLE)) AS metric_total "
+                f"SELECT CAST({category_col} AS VARCHAR) AS label, {agg_fn}(CAST({metric_col} AS DOUBLE)) AS metric_total "
                 f"FROM {qi(table)} WHERE {category_col} IS NOT NULL AND {metric_col} IS NOT NULL{merchandise_filter} "
                 "GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
             ).fetchall()
@@ -1550,7 +1557,7 @@ def _clean_sentinel_text_sql(source_col: str, *, include_symbolic: bool = True) 
     if not include_symbolic:
         return trimmed
     literals = ", ".join(_SENTINEL_NULL_LITERALS)
-    return f"CASE WHEN LOWER({trimmed}) IN ({literals}) THEN NULL ELSE {trimmed} END"
+    return f"list_transform([{trimmed}], _t -> CASE WHEN LOWER(_t) IN ({literals}) THEN NULL ELSE _t END)[1]"
 
 
 _STRICT_NUMERIC_TEXT_REGEX = (
@@ -1700,36 +1707,34 @@ def _digit_content_ratio(con: duckdb.DuckDBPyConnection, table: str, col: str) -
 def _numeric_text_expression(source_col: str) -> str:
     """Parse common currency/number strings without changing identifier columns."""
     sentinel_clean = _clean_sentinel_text_sql(source_col, include_symbolic=True)
-    strict_text = (
-        f"CASE WHEN {sentinel_clean} IS NOT NULL AND regexp_matches({sentinel_clean}, {ql(_STRICT_NUMERIC_TEXT_REGEX)}) "
-        f"THEN {sentinel_clean} ELSE NULL END"
+    cleaned_expr = (
+        "regexp_replace(regexp_replace(regexp_replace(_s, "
+        "'[^0-9eE+.,()-]', '', 'g'), '(^|[^0-9])[eE]+', '\\1', 'g'), "
+        "'[eE]+([^0-9+-]|$)', '\\1', 'g')"
     )
-    cleaned = (
-        f"regexp_replace({strict_text}, "
-        "'[^0-9eE+.,()-]', '', 'g')"
-    )
-    cleaned = (
-        f"regexp_replace(regexp_replace({cleaned}, '(^|[^0-9])[eE]+', '\\1', 'g'), "
-        f"'[eE]+([^0-9+-]|$)', '\\1', 'g')"
-    )
-    unsigned = f"replace(replace({cleaned}, '(', ''), ')', '')"
-    normalized = (
+    normalized_expr = (
         "CASE "
-        f"WHEN contains({unsigned}, ',') AND contains({unsigned}, '.') "
-        f"AND strpos({unsigned}, ',') > strpos({unsigned}, '.') "
-        f"THEN replace(replace({unsigned}, '.', ''), ',', '.') "
-        f"WHEN contains({unsigned}, ',') AND contains({unsigned}, '.') "
-        f"THEN replace({unsigned}, ',', '') "
-        f"WHEN regexp_matches({unsigned}, '^[+-]?[0-9]{{1,3}}(\\.[0-9]{{3}}){{2,}}$') "
-        f"THEN replace({unsigned}, '.', '') "
-        f"WHEN contains({unsigned}, ',') AND regexp_matches({unsigned}, ',[0-9]{{1,2}}$') "
-        f"THEN replace({unsigned}, ',', '.') "
-        f"ELSE replace({unsigned}, ',', '') END"
+        "WHEN contains(_u, ',') AND contains(_u, '.') "
+        "AND strpos(_u, ',') > strpos(_u, '.') "
+        "THEN replace(replace(_u, '.', ''), ',', '.') "
+        "WHEN contains(_u, ',') AND contains(_u, '.') "
+        "THEN replace(_u, ',', '') "
+        "WHEN regexp_matches(_u, '^[+-]?[0-9]{1,3}(\\.[0-9]{3}){2,}$') "
+        "THEN replace(_u, '.', '') "
+        "WHEN contains(_u, ',') AND regexp_matches(_u, ',[0-9]{1,2}$') "
+        "THEN replace(_u, ',', '.') "
+        "ELSE replace(_u, ',', '') END"
     )
-    parsed = f"TRY_CAST(({normalized}) AS DOUBLE)"
+    inner_u = (
+        f"list_transform([replace(replace(_c, '(', ''), ')', '')], _u -> "
+        f"list_transform([TRY_CAST(({normalized_expr}) AS DOUBLE)], _p -> "
+        f"CASE WHEN left(_c, 1) = '(' AND right(_c, 1) = ')' THEN -abs(_p) ELSE _p END)[1])[1]"
+    )
+    inner_c = f"list_transform([{cleaned_expr}], _c -> {inner_u})[1]"
     return (
-        f"CASE WHEN left({cleaned}, 1) = '(' AND right({cleaned}, 1) = ')' "
-        f"THEN -abs({parsed}) ELSE {parsed} END"
+        f"list_transform([{sentinel_clean}], _s -> "
+        f"CASE WHEN _s IS NOT NULL AND regexp_matches(_s, {ql(_STRICT_NUMERIC_TEXT_REGEX)}) "
+        f"THEN {inner_c} ELSE NULL END)[1]"
     )
 
 
@@ -1914,25 +1919,27 @@ def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, li
     Returns (sql expression, formats used in priority order, day/month order was ambiguous).
     """
     text = _clean_sentinel_text_sql(source_col, include_symbolic=True)
-    candidates = [("native", f"TRY_CAST({text} AS TIMESTAMP)")]
-    candidates += [(fmt, f"try_strptime({text}, {ql(fmt)})") for fmt in _DATE_FORMATS]
-    candidates.append(("Excel serial", _excel_serial_date_sql(text)))
-    counts = con.execute(
+    dt_var = "_dt"
+    dt_candidates = [("native", f"TRY_CAST({dt_var} AS TIMESTAMP)")]
+    dt_candidates += [(fmt, f"try_strptime({dt_var}, {ql(fmt)})") for fmt in _DATE_FORMATS]
+    dt_candidates.append(("Excel serial", _excel_serial_date_sql(dt_var)))
+    text_counts = (
         "SELECT " + ", ".join(
-            f"COUNT(*) FILTER (WHERE {text} IS NOT NULL AND {expr} IS NOT NULL)"
-            for _, expr in candidates
-        ) + f" FROM {qi(raw_table)}"
-    ).fetchone()
+            f"COUNT(*) FILTER (WHERE {dt_var} IS NOT NULL AND {expr} IS NOT NULL)"
+            for _, expr in dt_candidates
+        ) + f" FROM (SELECT {text} AS {dt_var} FROM {qi(raw_table)}) _dt_src"
+    )
+    counts = con.execute(text_counts).fetchone()
     scored = [(int(count or 0), index) for index, count in enumerate(counts) if count]
     ranked = sorted(
         scored,
         key=lambda item: (-item[0], item[1]),
     )[:6]
     if not ranked:
-        return candidates[0][1], [], False
-    chosen = [candidates[index] for _, index in ranked]
+        return f"TRY_CAST({text} AS TIMESTAMP)", [], False
+    chosen = [dt_candidates[index] for _, index in ranked]
     best_score = max(count for count, _ in scored)
-    best_formats = [candidates[index][0] for count, index in scored if count == best_score]
+    best_formats = [dt_candidates[index][0] for count, index in scored if count == best_score]
 
     def day_month_order(fmt: str) -> str | None:
         tokens = re.findall(r"%[dmY]", fmt)
@@ -1949,7 +1956,8 @@ def _date_parse_plan(con: Any, raw_table: str, source_col: str) -> tuple[str, li
         # policy before DuckDB's locale-dependent native cast is attempted.
         day_first = [item for item in chosen if day_month_order(item[0]) == "day-first"]
         chosen = day_first + [item for item in chosen if item not in day_first]
-    expression = chosen[0][1] if len(chosen) == 1 else "COALESCE(" + ", ".join(e for _, e in chosen) + ")"
+    inner_expr = chosen[0][1] if len(chosen) == 1 else "COALESCE(" + ", ".join(e for _, e in chosen) + ")"
+    expression = f"list_transform([{text}], {dt_var} -> {inner_expr})[1]"
     return expression, [name for name, _ in chosen], ambiguous
 
 
@@ -2138,7 +2146,10 @@ def derive_revenue_column(
     q_profile, p_profile = column_profile_by_name[quantity], column_profile_by_name[price]
     formula = f"{quantity} * {price}"
     p_unit_str = str(p_profile.unit or "")
-    if q_profile.unit != "count" or not (p_unit_str == "currency" or p_unit_str.startswith("currency:")):
+    if q_profile.unit != "count" or not (
+        p_unit_str in {"currency", "monetary_unspecified"}
+        or (p_unit_str.startswith("currency:") and p_unit_str != "currency:MIXED")
+    ):
         return result(None, None, {
             **blocked, "status": "blocked", "metric_name": "revenue", "formula": formula,
             "exact_expression": f"SUM({formula})", "source_columns": [quantity, price],
@@ -2196,7 +2207,7 @@ def make_clean_table(
     try:
         from .semantic_profile import is_order_eligibility_applicable, profile_dataset, resolve_semantic_contract
         profile_sample = con.execute(
-            f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(raw_table)} LIMIT 1500"
+            f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(raw_table)} LIMIT 1000"
         ).fetchdf()
         _raw_profile = profile_dataset(profile_sample, source_name=raw_table)
         domain = _raw_profile.domain
@@ -2214,6 +2225,16 @@ def make_clean_table(
     timestamp_checks: list[dict[str, Any]] = []
     numeric_cast_checks: list[dict[str, Any]] = []
     nonfinite_numeric_checks: list[dict[str, Any]] = []
+    float_col_names = [col["name"] for col in columns if col["type"].upper().startswith(("DOUBLE", "FLOAT", "REAL"))]
+    nonfinite_counts_by_col: dict[str, int] = {}
+    if float_col_names:
+        nf_exprs = ", ".join(
+            f'COUNT(*) FILTER (WHERE "{n.replace(chr(34), chr(34)*2)}" IS NOT NULL AND NOT isfinite("{n.replace(chr(34), chr(34)*2)}"))'
+            for n in float_col_names
+        )
+        nf_row = con.execute(f"SELECT {nf_exprs} FROM {qi(raw_table)}").fetchone()
+        if nf_row:
+            nonfinite_counts_by_col = {n: int(nf_row[idx] or 0) for idx, n in enumerate(float_col_names)}
     value_standardizations: list[dict[str, Any]] = []
     raw_currency_hints: dict[str, dict[str, Any]] = {}
     inline_currency_source_cols: list[str] = []
@@ -2323,8 +2344,7 @@ def make_clean_table(
             })
             if converted:
                 expressions.append(
-                    f"CASE WHEN isfinite({parse_expr}) THEN {parse_expr} "
-                    f"ELSE NULL END AS {source_col}"
+                    f"list_transform([{parse_expr}], _v -> CASE WHEN isfinite(_v) THEN _v ELSE NULL END)[1] AS {source_col}"
                 )
             else:
                 expressions.append(f"{cleaned_num_text} AS {source_col}")
@@ -2335,12 +2355,7 @@ def make_clean_table(
                 expressions.append(f"NULLIF(TRIM({source_col}), '') AS {source_col}")
         elif dtype.startswith(("DOUBLE", "FLOAT", "REAL")):
             source_col = '"' + name.replace(chr(34), chr(34)*2) + '"'
-            nonfinite_count = int(
-                con.execute(
-                    f"SELECT COUNT(*) FILTER (WHERE {source_col} IS NOT NULL "
-                    f"AND NOT isfinite({source_col})) FROM {qi(raw_table)}"
-                ).fetchone()[0] or 0
-            )
+            nonfinite_count = nonfinite_counts_by_col.get(name, 0)
             if nonfinite_count:
                 nonfinite_numeric_checks.append(
                     {"column": name, "count": nonfinite_count}
@@ -3122,7 +3137,7 @@ def _cohort_rfm_from_duckdb(
     unit = (profile_columns.get(metric_column, {}).get("unit")
             or profile_metrics.get(metric_column, {}).get("unit")
             or definition.get("result_unit"))
-    if not (unit == "currency" or str(unit or "").startswith("currency:")):
+    if not (unit in {"currency", "monetary_unspecified"} or (str(unit or "").startswith("currency:") and str(unit or "") != "currency:MIXED")):
         result.update(
             status="blocked",
             reason=f"RFM monetary analysis is blocked: verified primary metric {metric_column!r} has unverified currency units ({unit or 'unknown'}).",
@@ -5038,8 +5053,9 @@ def _dataset_reconciliation(
     post_dedup_rows = max(0, raw_rows - empty_rows - sparse_rows - duplicates - conflict_rows)
     metric_reconciliation = table_quality.get("metric_reconciliation") or {}
     mixed_currency = bool(table_quality.get("mixed_currency_detected") or metric_reconciliation.get("mixed_currency"))
-    raw_metric_total = None if mixed_currency else metric_reconciliation.get("normalized_total")
-    deduplicated_metric_total = None if mixed_currency else metric_reconciliation.get("cleaned_total")
+    _is_non_additive_mean = str(metric_agg or "sum").casefold() == "mean"
+    raw_metric_total = None if (mixed_currency or _is_non_additive_mean) else metric_reconciliation.get("normalized_total")
+    deduplicated_metric_total = None if (mixed_currency or _is_non_additive_mean) else metric_reconciliation.get("cleaned_total")
     eligible_metric_total = None
     headline_metric_value = None
     merchandise_total = None
@@ -5050,7 +5066,7 @@ def _dataset_reconciliation(
         metric_type = next((str(column.get("type", "")).upper() for column in columns if str(column.get("name")) == metric), "")
         metric_value = f"CAST({metric_ref} AS DOUBLE)" if _numeric_type(metric_type) else f"TRY_CAST({metric_ref} AS DOUBLE)"
         values = con.execute(f"SELECT SUM({metric_value}), AVG({metric_value}) FROM {qi(fact_table)}").fetchone()
-        eligible_metric_total = json_safe(values[0] if values else None)
+        eligible_metric_total = None if _is_non_additive_mean else json_safe(values[0] if values else None)
         analysis_mean = None
         if str(metric_agg or "sum").casefold() == "mean" and analysis_table:
             analysis_cols = {str(col["name"]) for col in columns_for(con, analysis_table)}
@@ -5274,18 +5290,18 @@ def _dataset_reconciliation(
         "metric_totals": {
             "raw_normalized_total": raw_metric_total,
             "after_deduplication_total": deduplicated_metric_total,
-            "blank_sparse_metric_removed": None if mixed_currency else metric_reconciliation.get("blank_sparse_metric_removed"),
-            "exact_duplicate_metric_removed": None if mixed_currency else metric_reconciliation.get("exact_duplicate_metric_removed"),
-            "conflict_quarantined_metric_value": None if mixed_currency else metric_reconciliation.get("conflict_quarantined_metric_value"),
+            "blank_sparse_metric_removed": None if (mixed_currency or _is_non_additive_mean) else metric_reconciliation.get("blank_sparse_metric_removed"),
+            "exact_duplicate_metric_removed": None if (mixed_currency or _is_non_additive_mean) else metric_reconciliation.get("exact_duplicate_metric_removed"),
+            "conflict_quarantined_metric_value": None if (mixed_currency or _is_non_additive_mean) else metric_reconciliation.get("conflict_quarantined_metric_value"),
             "conflict_quarantine_logged": bool(metric_reconciliation.get("conflict_quarantine_logged", True)),
-            "all_eligible_revenue": None if mixed_currency else eligible_metric_total,
-            "net_merchandise_revenue": None if mixed_currency else (canonical_net if canonical_net is not None else merchandise_total),
-            "shipping_fees_manual_adjustments": None if mixed_currency else charge_total,
+            "all_eligible_revenue": None if (mixed_currency or _is_non_additive_mean) else eligible_metric_total,
+            "net_merchandise_revenue": None if (mixed_currency or _is_non_additive_mean) else (canonical_net if canonical_net is not None else merchandise_total),
+            "shipping_fees_manual_adjustments": None if (mixed_currency or _is_non_additive_mean) else charge_total,
             "non_merchandise_label": (
-                "Shipping / Non-Merchandise Fees" if charge_total is not None else None
+                "Shipping / Non-Merchandise Fees" if (charge_total is not None and not _is_non_additive_mean) else None
             ),
             "non_merchandise_charge_rows": charge_rows,
-            "net_reconciled_revenue_value": None if mixed_currency else eligible_metric_total,
+            "net_reconciled_revenue_value": None if (mixed_currency or _is_non_additive_mean) else eligible_metric_total,
             "primary_revenue_label": primary_revenue_label,
             "primary_revenue_value": primary_revenue_value,
             "primary_revenue_currency_basis": (
@@ -5490,6 +5506,7 @@ def _olist_grain_reconciliation(
         "price_plus_freight_vs_payment_diff": payment_diff,
         "primary_revenue_label": "Net Merchandise Revenue",
         "primary_revenue_value": eligible_sales,
+        "metric_column": analysis_columns.get("gmv") or metric or "gmv",
         "shipping_fees_manual_adjustments": json_safe(freight_value or 0.0),
         "non_merchandise_label": "Shipping / Freight Revenue",
     })
@@ -5554,6 +5571,22 @@ def run_pipeline(
     global LLM_CALLS
     LLM_CALLS = 0
     started = time.time()
+    _perf_started = time.perf_counter()
+    _timings: dict[str, float] = {
+        "ingest": 0.0,
+        "clean": 0.0,
+        "semantic_profile": 0.0,
+        "join_mart": 0.0,
+        "domain_plugin": 0.0,
+        "stats_ml": 0.0,
+        "excel": 0.0,
+        "pptx": 0.0,
+        "pdf": 0.0,
+        "docx": 0.0,
+        "html": 0.0,
+        "qa_gate": 0.0,
+        "total": 0.0,
+    }
 
     from .config import dotenv_disabled
 
@@ -5561,28 +5594,25 @@ def run_pipeline(
         from dotenv import load_dotenv
         load_dotenv()
 
-    # Overlap pure-Python delivery library cold imports with early DuckDB C++ ingest/cleaning.
+    # Overlap pure-Python delivery library cold imports with clean/join CPU & DuckDB SQL AFTER CSV ingest completes.
     import sys as _sys
     import threading as _threading
     _preload_thread: _threading.Thread | None = None
-    if any(m not in _sys.modules for m in ("xlsxwriter", "openpyxl", "docx", "pptx")):
-        def _preload_heavy_delivery_libs() -> None:
-            for _mod in (
-                "openpyxl",
-                "xlsxwriter",
-                "docx",
-                "pptx",
-                "reportlab.platypus",
-                "sklearn.ensemble",
-                "scipy.stats",
-                "statsmodels.tsa.holtwinters",
-            ):
-                try:
-                    __import__(_mod)
-                except Exception:
-                    pass
-        _preload_thread = _threading.Thread(target=_preload_heavy_delivery_libs, daemon=True)
-        _preload_thread.start()
+    def _preload_heavy_delivery_libs() -> None:
+        for _mod in (
+            "openpyxl",
+            "xlsxwriter",
+            "docx",
+            "pptx",
+            "reportlab.platypus",
+            "sklearn.ensemble",
+            "scipy.stats",
+            "statsmodels.tsa.holtwinters",
+        ):
+            try:
+                __import__(_mod)
+            except Exception:
+                pass
 
     input_dir = Path(input_dir).resolve()
     output_dir = Path(output_dir).resolve()
@@ -5602,6 +5632,16 @@ def run_pipeline(
             continue
     else:
         raise FileExistsError("Could not allocate a unique run directory after five attempts.")
+    _ws_id = os.getenv("DATAPILOT_WORKSPACE", "").strip() or os.getenv("DATAPILOT_WORKSPACE_ID", "").strip() or None
+    _ws_tok = os.getenv("DATAPILOT_WORKSPACE_TOKEN", "").strip() or os.getenv("DATAPILOT_SESSION_TOKEN", "").strip() or None
+    _ws_scope: dict[str, Any] = {
+        "output_root": str(output_root.resolve()),
+        "workspace_id": _ws_id,
+    }
+    if _ws_tok:
+        import hashlib as _hashlib
+        _ws_scope["workspace_token_sha256"] = _hashlib.sha256(_ws_tok.encode("utf-8")).hexdigest()
+    write_json(run_dir / ".workspace_scope.json", _ws_scope)
     # A run directory must remain discoverable even when setup fails before the
     # analyst-package phase. The completed package replaces this partial status.
     write_json(run_dir / "analyst_package_status.json", {
@@ -5633,6 +5673,7 @@ def run_pipeline(
     con.execute("SET TimeZone = 'UTC'")
 
     try:
+        _t_ing0 = time.perf_counter()
         registry, source_metadata, sheet_classifications = register_sources(
             con,
             files,
@@ -5640,6 +5681,11 @@ def run_pipeline(
             allow_pickle=allow_pickle,
             return_metadata=True,
         )
+        _timings["ingest"] = round(time.perf_counter() - _t_ing0, 3)
+        if any(m not in _sys.modules for m in ("xlsxwriter", "openpyxl", "docx", "pptx")):
+            _preload_thread = _threading.Thread(target=_preload_heavy_delivery_libs, daemon=True)
+            _preload_thread.start()
+        _t_clean0 = time.perf_counter()
         clean_tables: dict[str, str] = {}
         raw_tables = dict(registry)
         quality: dict[str, Any] = {}
@@ -5736,10 +5782,12 @@ def run_pipeline(
                     for column in quality[name]["columns"]
                 ],
             }
+            _sp_t0 = time.perf_counter()
             semantic_frame = con.execute(
                 f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(clean_table)} LIMIT 1500"
             ).fetchdf()
             semantic_profile = profile_dataset(semantic_frame, source_name=name)
+            _timings["semantic_profile"] += time.perf_counter() - _sp_t0
             metric_definition = quality[name].get("metric_definition", {})
             metric_name = (
                 str(metric_definition.get("metric_name") or "revenue")
@@ -5997,6 +6045,8 @@ def run_pipeline(
             "flagged only, not removed."
             for check in outlier_summary.get("columns", [])
         )
+        _timings["clean"] = round(max(0.0, time.perf_counter() - _t_clean0 - _timings["semantic_profile"]), 3)
+        _t_join0 = time.perf_counter()
         # Multi-table relationship detection runs once in the branch below.
 
         def export_table(
@@ -6140,11 +6190,13 @@ def run_pipeline(
             applied_relationships = []
             joined_dataset = {}
             if domain_plugin:
+                _t_dom0 = time.perf_counter()
                 domain_analysis = domain_plugin.analyze(
                     con, clean_tables, profiles, run_dir, quality=quality, outlier_summary=outlier_summary,
                     semantic_profiles=semantic_profiles,
                     metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
                 )
+                _timings["domain_plugin"] += time.perf_counter() - _t_dom0
                 if domain_analysis.get("detected") and getattr(domain_plugin, "owns_final_dataset", False):
                     _tbls = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
                     _pref = domain_plugin.preferred_analysis_table(_tbls) if hasattr(domain_plugin, "preferred_analysis_table") else None
@@ -6430,11 +6482,13 @@ def run_pipeline(
 
             if domain_plugin:
                 # Run domain-specific analysis
+                _t_dom0 = time.perf_counter()
                 domain_analysis = domain_plugin.analyze(
                     con, clean_tables, profiles, run_dir, quality=quality, outlier_summary=outlier_summary,
                     semantic_profiles=semantic_profiles,
                     metric_verification={name: item.get("metric_verification") for name, item in quality.items()},
                 )
+                _timings["domain_plugin"] += time.perf_counter() - _t_dom0
                 if domain_analysis.get("detected"):
                     if getattr(domain_plugin, "owns_final_dataset", False):
                         _tbls = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
@@ -6461,6 +6515,25 @@ def run_pipeline(
         analysis_master_sql = f"SELECT * FROM {qi(analysis_table)}"
         _contract_cols = columns_for(con, analysis_table)
         _fact_semantic_doc = semantic_profiles.get(fact_name, {})
+        _fact_pm = str(_fact_semantic_doc.get("primary_metric") or "")
+        _contract_col_names = {str(c.get("name") or "") for c in _contract_cols}
+        if (
+            not _fact_pm
+            or _fact_pm not in _contract_col_names
+            or (domain_analysis.get("detected") and getattr(domain_plugin, "owns_final_dataset", False))
+        ):
+            _sp_t0 = time.perf_counter()
+            _analysis_sem_df = con.execute(
+                f"SELECT * EXCLUDE ({qi('__agent_source_row__')}) FROM {qi(analysis_table)} LIMIT 1500"
+                if "__agent_source_row__" in _contract_col_names
+                else f"SELECT * FROM {qi(analysis_table)} LIMIT 1500"
+            ).fetchdf()
+            _analysis_sem_doc = profile_dataset(_analysis_sem_df, source_name=analysis_table).to_dict()
+            _timings["semantic_profile"] += time.perf_counter() - _sp_t0
+            if not _analysis_sem_doc.get("domain") or _analysis_sem_doc.get("domain") == "unknown":
+                if _fact_semantic_doc.get("domain"):
+                    _analysis_sem_doc["domain"] = _fact_semantic_doc["domain"]
+            _fact_semantic_doc = _analysis_sem_doc
         if domain_analysis.get("detected") and domain_plugin:
             _contract_domain = str(getattr(domain_plugin, "domain_id", "") or _fact_semantic_doc.get("domain") or "unknown")
         else:
@@ -6671,6 +6744,7 @@ def run_pipeline(
                         "detected_markers": list(_hint.get("currencies") or []),
                         "currency_counts": dict(_hint.get("counts") or {}),
                     })
+        _sp_plan_t0 = time.perf_counter()
         semantic_plan = generate_and_execute_semantic_plan(
             con,
             run_dir,
@@ -6688,6 +6762,8 @@ def run_pipeline(
             pii_columns=_semantic_pii_cols,
             raw_currency_warnings=_raw_currency_warnings,
         )
+        _timings["semantic_profile"] += time.perf_counter() - _sp_plan_t0
+        _timings["join_mart"] += max(0.0, time.perf_counter() - _t_join0 - _timings["domain_plugin"] - (time.perf_counter() - _sp_plan_t0))
         if _enrichment_state["error"] is not None:
             raise _enrichment_state["error"]
         if not _enrichment_state["done"]:
@@ -6931,6 +7007,7 @@ def run_pipeline(
                 ])
 
         cohort_rfm_payload: dict[str, Any] = {"module": "cohort_rfm", "status": "skipped", "reason": "Customer, event date, or verified monetary fields were not available."}
+        _t_st0 = time.perf_counter()
         rfm_columns = columns_for(con, clean_tables[fact_name])
         rfm_date = _event_date_column(rfm_columns)
         rfm_customer = dataset_reconciliation["customer_column"]
@@ -7101,7 +7178,7 @@ def run_pipeline(
         b_kpis = business_analysis.get("kpis") or {}
         b_charts = business_analysis.get("chart_data") or {}
         b_fields = business_analysis.get("selected_fields") or {}
-        m_tot = b_kpis.get("joined_metric_total")
+        m_tot = None if ((dataset_reconciliation.get("metric_totals") or {}).get("mixed_currency") and not (dataset_reconciliation.get("metric_totals") or {}).get("fx_converted")) else b_kpis.get("joined_metric_total")
         if isinstance(m_tot, (int, float)) and float(m_tot) > 0:
             for c_key, f_key in (("region", "region"), ("category", "category")):
                 grp = b_charts.get(c_key) or []
@@ -7157,7 +7234,8 @@ def run_pipeline(
         selected_fields = business_analysis.get("selected_fields") or {}
         business_kpis = business_analysis.get("kpis") or {}
         chart_data = business_analysis.get("chart_data") or {}
-        metric_total = business_kpis.get("joined_metric_total")
+        mixed_unconverted = bool((dataset_reconciliation.get("metric_totals") or {}).get("mixed_currency")) and not bool((dataset_reconciliation.get("metric_totals") or {}).get("fx_converted"))
+        metric_total = None if mixed_unconverted else business_kpis.get("joined_metric_total")
         if isinstance(metric_total, (int, float)) and math.isfinite(float(metric_total)) and float(metric_total) > 0:
             for chart_key, field_key in (("category", "category"), ("region", "region")):
                 groups = chart_data.get(chart_key) or []
@@ -7331,12 +7409,13 @@ def run_pipeline(
         _exec_story_insights: list[str] = []
         _dr_counts = (dataset_reconciliation.get("row_counts") or {}) if isinstance(dataset_reconciliation, dict) else {}
         _dr_metrics = (dataset_reconciliation.get("metric_totals") or {}) if isinstance(dataset_reconciliation, dict) else {}
+        _mixed_unconverted = bool(_dr_metrics.get("mixed_currency")) and not bool(_dr_metrics.get("fx_converted"))
         _dr_cov = (dataset_reconciliation.get("entity_coverage") or {}) if isinstance(dataset_reconciliation, dict) else {}
         _bk = business_analysis.get("kpis") or {}
         _bc = business_analysis.get("chart_data") or {}
         _bf = business_analysis.get("selected_fields") or {}
         _eligible_n = int(_dr_counts.get("eligible_rows") or quality.get(fact_name, {}).get("cleaned_rows") or 0)
-        _tot_m = (
+        _tot_m = None if _mixed_unconverted else (
             _dr_metrics.get("primary_revenue_value")
             if _dr_metrics.get("primary_revenue_value") is not None
             else (
@@ -7372,6 +7451,16 @@ def run_pipeline(
             _exec_tot = f"{exec_currency or ''}{float(_tot_m):,.2f}"
             _exec_story_insights.append(
                 f"Business scale & trajectory: {_eligible_n:,} clean records{_ent_txt} {_exec_verb} {_exec_tot} in {_metric_lbl}{_yoy_txt}."
+            )
+        elif _eligible_n and _mixed_unconverted:
+            _part_summary = "; ".join(
+                f"{p.get('currency_code')}: {float(p.get('eligible_total') or 0.0):,.2f} ({int(p.get('eligible_rows') or 0):,} rows)"
+                for p in (_dr_metrics.get("currency_partitions") or [])
+                if isinstance(p, dict) and p.get("eligible_total") is not None
+            )
+            _exec_story_insights.append(
+                f"Business scale & trajectory (mixed unconverted currencies): {_eligible_n:,} clean records{_ent_txt}; cross-currency sum suppressed"
+                + (f" ({_part_summary})." if _part_summary else ".")
             )
         # Concentration risk across top business dimension
         if isinstance(_tot_m, (int, float)) and float(_tot_m) > 0:
@@ -7615,6 +7704,7 @@ def run_pipeline(
             _materialize_master_analytics_csv(run_dir)
             from .analyst_package import build_analyst_package
             _pkg_csv = "eligible_analytics_dataset.csv" if (run_dir / "eligible_analytics_dataset.csv").is_file() else "final_analytics_dataset.csv"
+            _pkg_t0 = time.perf_counter()
             analyst_package_status = build_analyst_package(
                 run_dir,
                 run_id=run_name,
@@ -7655,6 +7745,10 @@ def run_pipeline(
                 defer_qa=True,
                 qa_context_holder=package_qa_context,
             )
+            _pkg_st = (analyst_package_status.get("stage_timings") or {}) if isinstance(analyst_package_status, dict) else {}
+            _timings["stats_ml"] += (time.perf_counter() - _t_st0) - sum(float(_pkg_st.get(k) or 0.0) for k in ("excel", "pptx", "pdf", "docx", "html"))
+            for _k in ("excel", "pptx", "pdf", "docx", "html"):
+                _timings[_k] += float(_pkg_st.get(_k) or 0.0)
         except Exception as exc:
             from .analyst_package.status_schema import ensure_status_contract
             analyst_package_status = ensure_status_contract(
@@ -7922,6 +8016,7 @@ def run_pipeline(
         if domain_analysis.get("detected") and domain_plugin:
             methodology_lines.extend(domain_plugin.get_methodology_notes())
         total_reconciliation = dataset_reconciliation.get("metric_totals") or {}
+        mixed_unconverted_rec = bool(total_reconciliation.get("mixed_currency")) and not bool(total_reconciliation.get("fx_converted"))
         dataset_reconciliation_lines: list[str] = []
         if row_reconciliation:
             dataset_reconciliation_lines.extend([
@@ -7933,11 +8028,23 @@ def run_pipeline(
                 f"Business-rule quarantines: {int(row_reconciliation.get('business_rule_quarantined_rows', 0)):,}.",
                 f"Final eligible rows: {int(row_reconciliation.get('eligible_rows', 0)):,}.",
             ])
-        if total_reconciliation.get("raw_normalized_total") is not None:
+        if mixed_unconverted_rec:
+            dataset_reconciliation_lines.append(
+                f"Mixed unconverted currencies ({', '.join(total_reconciliation.get('currencies') or [])}); cross-currency scalar total suppressed."
+            )
+            for _part in total_reconciliation.get("currency_partitions") or []:
+                if isinstance(_part, dict) and _part.get("eligible_total") is not None:
+                    dataset_reconciliation_lines.append(
+                        f"Currency partition ({_part.get('currency_code') or 'UNSPECIFIED'}): "
+                        f"eligible total = {float(_part.get('eligible_total') or 0.0):,.2f}; "
+                        f"raw total = {float(_part.get('raw_total') or 0.0):,.2f} "
+                        f"({'conserves' if _part.get('conserves', True) else 'mismatch'})."
+                    )
+        if not mixed_unconverted_rec and total_reconciliation.get("raw_normalized_total") is not None:
             dataset_reconciliation_lines.append(f"Gross source metric before deduplication / eligibility: {_display_number(total_reconciliation['raw_normalized_total'], 2)}.")
-        if total_reconciliation.get("all_eligible_revenue") is not None:
+        if not mixed_unconverted_rec and total_reconciliation.get("all_eligible_revenue") is not None:
             dataset_reconciliation_lines.append(f"All-eligible revenue: {_display_number(total_reconciliation['all_eligible_revenue'], 2)}.")
-        if total_reconciliation.get("net_merchandise_revenue") is not None:
+        if not mixed_unconverted_rec and total_reconciliation.get("net_merchandise_revenue") is not None:
             dataset_reconciliation_lines.extend([
                 f"Net merchandise revenue: {_display_number(total_reconciliation['net_merchandise_revenue'], 2)}.",
                 f"{non_merchandise_label}: {_display_number(total_reconciliation.get('shipping_fees_manual_adjustments') or 0, 2)}.",
@@ -8001,9 +8108,18 @@ def run_pipeline(
             "shipping_fees_manual_adjustments": non_merchandise_label,
             "yoy_growth_pct": f"{yoy_prefix} ({kpis.get('yoy_months') or ''} {kpis.get('yoy_prior_year', '')} vs {kpis.get('yoy_latest_year', '')})".replace("  ", " ").strip(),
         }
+        _mixed_suppress_kpi_keys = {
+            "metric_total", "total_gmv", "joined_metric_total", "measure_total", "measure_headline_value",
+            "all_eligible_revenue", "net_merchandise_revenue", "shipping_fees_manual_adjustments",
+            "gross_sales_value", "net_revenue_value", "raw_normalized_total", "after_deduplication_total",
+            "avg_order_value", "average_order_value", "avg_per_record", "median", "p90",
+            "recognized_delivered_revenue", "in_flight_pending_gmv", "total_revenue", "revenue",
+            "total_revenue_or_amount", "measure_average", "measure_median", "measure_minimum", "measure_maximum",
+        }
         kpi_lines = [
             f"KPI | {name} | {format_kpi_line(name, value, currency_sym, kpi_labels=_kpi_label_overrides)}"
             for name, value in kpis.items()
+            if not (mixed_unconverted_rec and str(name).casefold() in _mixed_suppress_kpi_keys)
         ]
         # Executive KPI callout cards from domain plugin (if detected)
         exec_kpi_lines = []
@@ -8017,9 +8133,16 @@ def run_pipeline(
             executive_takeaways = [str(item) for item in business_analysis.get("findings", [])[:4]]
         executive_takeaways = ["- " + item for item in executive_takeaways[:4]]
         executive_kpi_table = ["| Measure | Value |", "|:--|--:|"]
-        canonical_value = total_reconciliation.get("primary_revenue_value")
+        canonical_value = None if mixed_unconverted_rec else total_reconciliation.get("primary_revenue_value")
         canonical_label = str(total_reconciliation.get("primary_revenue_label") or "Primary Metric")
-        if canonical_value is not None:
+        if mixed_unconverted_rec:
+            for _part in total_reconciliation.get("currency_partitions") or []:
+                if isinstance(_part, dict) and _part.get("eligible_total") is not None:
+                    _pcode = str(_part.get("currency_code") or "UNSPECIFIED")
+                    executive_kpi_table.append(
+                        f"| Currency Partition ({_pcode}) | {_pcode} {_display_number(_part['eligible_total'], 2)} |"
+                    )
+        elif canonical_value is not None:
             executive_kpi_table.append(
                 f"| {canonical_label} | {currency_sym} {_display_number(canonical_value, 2)} |"
             )
@@ -8027,6 +8150,8 @@ def run_pipeline(
             if is_internal_column(str(name)) or not isinstance(value, (int, float)) or isinstance(value, bool):
                 continue
             if str(name).casefold() in {"metric_total", "total_gmv"}:
+                continue
+            if mixed_unconverted_rec and str(name).casefold() in _mixed_suppress_kpi_keys:
                 continue
             if canonical_value is not None and str(name) == "net_merchandise_revenue" and canonical_label.casefold() == "net merchandise revenue":
                 continue
@@ -8239,10 +8364,23 @@ def run_pipeline(
         if metrics_registry:
             from .currency import money_text
             canonical = metrics_registry.get("canonical_revenue") or {}
-            registry_lines = [
-                f"Canonical headline revenue: {canonical.get('label') or 'Primary Metric'} = "
-                f"{money_text(float(canonical['value']), relational_analysis.get('currency'), decimals=2)}."
-            ] if canonical.get("value") is not None else []
+            registry_lines = []
+            if metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"):
+                registry_lines.append(
+                    f"Mixed unconverted currencies ({', '.join(metrics_registry.get('currencies') or [])}); cross-currency scalar total suppressed."
+                )
+                for _p in metrics_registry.get("currency_partitions") or []:
+                    if isinstance(_p, dict) and _p.get("eligible_total") is not None:
+                        registry_lines.append(
+                            f"Currency partition ({_p.get('currency_code') or 'UNSPECIFIED'}): "
+                            f"eligible total = {float(_p.get('eligible_total') or 0.0):,.2f} "
+                            f"(raw = {float(_p.get('raw_total') or 0.0):,.2f})."
+                        )
+            elif canonical.get("value") is not None:
+                registry_lines.append(
+                    f"Canonical headline revenue: {canonical.get('label') or 'Primary Metric'} = "
+                    f"{money_text(float(canonical['value']), relational_analysis.get('currency'), decimals=2)}."
+                )
             country = metrics_registry.get("geo_shares") or metrics_registry.get("country_shares") or {}
             _reg_geo_lbl = str(country.get("geo_label") or str(country.get("dimension") or "Geographic Segment").replace("_", " ").title())
             _reg_share_lbl = str(
@@ -8339,6 +8477,7 @@ def run_pipeline(
             _write_executive_summary_outputs()
 
         if package_qa_context:
+            _t_qa0 = time.perf_counter()
             try:
                 from types import SimpleNamespace
                 from .analyst_package.qa_gate import blocking_failures, run_qa_audit, validate_executive_summary_registry
@@ -8406,8 +8545,11 @@ def run_pipeline(
                 analyst_package_status.setdefault("warnings", []).append(
                     f"QA Gate DID NOT RUN (deferred audit failed: {type(exc).__name__}: {exc})."
                 )
+            finally:
+                _timings["qa_gate"] = round(time.perf_counter() - _t_qa0, 3)
 
         # Reconcile final gate status with pre-delivery QA & reconciliation signoff so no artifact shows split-brain.
+        warnings_before = list(quality_warnings)
         final_qa_data: dict[str, Any] = {}
         qa_audit_path = run_dir / "qa_audit_report.json"
         if qa_audit_path.is_file():
@@ -8417,11 +8559,13 @@ def run_pipeline(
                     final_qa_data = loaded_qa
             except (OSError, ValueError, TypeError):
                 final_qa_data = {}
-        final_qa_overall = str(final_qa_data.get("overall") or "").upper()
+        pkg_qa = (analyst_package_status.get("qa_audit") or {}) if isinstance(analyst_package_status, dict) else {}
+        final_qa_overall = str(final_qa_data.get("overall") or pkg_qa.get("overall") or "").strip().upper()
         if final_qa_overall and final_qa_overall != "PASS":
-            qa_msg = f"Pre-delivery QA audit status is {final_qa_overall}: {'; '.join(final_qa_data.get('summary') or []) or 'check qa_audit_report.json'}."
+            qa_msg = f"Pre-delivery QA audit status is {final_qa_overall}: {'; '.join(final_qa_data.get('summary') or pkg_qa.get('summary') or []) or 'check qa_audit_report.json'}."
             if qa_msg not in quality_warnings:
                 quality_warnings.append(qa_msg)
+        signoff_failed = False
         signoff_csv_path = run_dir / "metric_reconciliation_signoff.csv"
         if signoff_csv_path.is_file():
             try:
@@ -8431,6 +8575,8 @@ def run_pipeline(
                 if _first_row:
                     _rec_st = str(_first_row.get("reconciliation_status") or "").strip().upper()
                     _qa_st = str(_first_row.get("qa_status") or "").strip().upper()
+                    if _rec_st in {"FAIL", "ERROR"} or _qa_st in {"FAIL", "ERROR"}:
+                        signoff_failed = True
                     if _rec_st and _rec_st != "PASS":
                         _msg = f"Metric reconciliation sign-off status is {_rec_st}."
                         if _msg not in quality_warnings:
@@ -8441,9 +8587,18 @@ def run_pipeline(
                             quality_warnings.append(_msg)
             except (OSError, ValueError):
                 pass
-        reconciled_check_status = "WARN" if quality_warnings else "PASS"
-        reconciled_gate_status = "PASS" if reconciled_check_status == "PASS" else "REVIEW"
-        if reconciled_check_status != quality_check_status or reconciled_gate_status != analysis_status:
+        qa_failed = (
+            final_qa_overall in {"FAIL", "ERROR"}
+            or signoff_failed
+            or bool(analyst_package_status.get("delivery_blocked"))
+        )
+        reconciled_check_status = "FAIL" if qa_failed else ("WARN" if quality_warnings else "PASS")
+        reconciled_gate_status = "FAIL" if qa_failed else ("PASS" if reconciled_check_status == "PASS" else "REVIEW")
+        if (
+            reconciled_check_status != quality_check_status
+            or reconciled_gate_status != analysis_status
+            or quality_warnings != warnings_before
+        ):
             quality_check_status = reconciled_check_status
             analysis_status = reconciled_gate_status
             quality_report["gate_status"] = analysis_status
@@ -8597,6 +8752,14 @@ def run_pipeline(
 
         # Record generated artifacts and execution details. No ZIP is made.
         elapsed = round(time.time() - started, 2)
+        _timings["total"] = round(time.perf_counter() - _perf_started, 3)
+        _stage_timings_rounded = {k: round(float(v), 3) for k, v in _timings.items()}
+        write_json(run_dir / "run_timings.json", {
+            "run_id": run_name,
+            "use_ai": bool(use_ai),
+            "stage_timings": _stage_timings_rounded,
+        })
+        _timing_summary = ", ".join(f"{k}={v:.2f}s" for k, v in _stage_timings_rounded.items())
         try:
             import psutil
             memory = {
@@ -8611,6 +8774,7 @@ def run_pipeline(
         log_text = (
             f"Started: {datetime.fromtimestamp(started).isoformat()}\n"
             f"Elapsed seconds: {elapsed}\n"
+            f"Stage timings: {_timing_summary}\n"
             f"LLM API calls: {LLM_CALLS}\n"
             f"Memory: {memory}\n"
             f"Analysis status: {analysis_status}\n"

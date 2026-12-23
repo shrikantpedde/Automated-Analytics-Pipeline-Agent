@@ -259,7 +259,28 @@ def _deterministic_heuristic_plan(
     mixed_currencies = _detect_mixed_currencies(con, analysis_table, cols_desc, raw_currency_warnings=raw_currency_warnings)
     mixed_currency_detected = bool(mixed_currencies)
 
+    from .unit_semantics import canonical_unit_for_column, detect_ratio_of_sums_specs, recommended_aggregation
+
     custom_kpis: list[dict[str, Any]] = []
+    _is_long = False
+    if date_col and entity_col:
+        try:
+            _cnt_r = con.execute(
+                f"SELECT COUNT(*), COUNT(DISTINCT {_qi(entity_col)}), COUNT(DISTINCT CAST({_qi(date_col)} AS DATE)) FROM {_qi(analysis_table)}"
+            ).fetchone()
+            if _cnt_r and int(_cnt_r[2] or 0) >= 2 and 0 < int(_cnt_r[1] or 0) < int(_cnt_r[0] or 0) * 0.85:
+                _is_long = True
+        except Exception:
+            _is_long = False
+    elif date_col:
+        try:
+            _dt_cnt = con.execute(
+                f"SELECT COUNT(DISTINCT strftime(TRY_CAST({_qi(date_col)} AS TIMESTAMP), '%Y-%m')) FROM {_qi(analysis_table)} WHERE TRY_CAST({_qi(date_col)} AS TIMESTAMP) IS NOT NULL"
+            ).fetchone()
+            if _dt_cnt and int(_dt_cnt[0] or 0) >= 2:
+                _is_long = True
+        except Exception:
+            _is_long = False
     if primary_metric and mixed_currency_detected:
         pm_q = _qi(primary_metric)
         curr_col = next(
@@ -297,19 +318,21 @@ def _deterministic_heuristic_plan(
                 pass
     elif primary_metric:
         pm_q = _qi(primary_metric)
-        custom_kpis.append({
-            "key": "total_primary_metric",
-            "name": f"Total {primary_metric.replace('_', ' ').title()}",
-            "sql": f"SELECT SUM(TRY_CAST({pm_q} AS DOUBLE)) AS value FROM eligible_analytics_dataset",
-            "unit": "currency" if (currency or {}).get("code") else "number",
-            "grain": entity_col or "record",
-        })
+        pm_unit = canonical_unit_for_column(primary_metric, currency=currency) or "number"
+        if recommended_aggregation(primary_metric, unit=pm_unit, is_longitudinal=_is_long) == "sum":
+            custom_kpis.append({
+                "key": "total_primary_metric",
+                "name": f"Total {primary_metric.replace('_', ' ').title()}",
+                "sql": f"SELECT SUM(TRY_CAST({pm_q} AS DOUBLE)) AS value FROM eligible_analytics_dataset",
+                "unit": pm_unit,
+                "grain": entity_col or "record",
+            })
         custom_kpis.append({
             "key": "avg_primary_metric",
             "name": f"Average {primary_metric.replace('_', ' ').title()}",
             "sql": f"SELECT AVG(TRY_CAST({pm_q} AS DOUBLE)) AS value FROM eligible_analytics_dataset",
-            "unit": "currency" if (currency or {}).get("code") else "number",
-            "grain": entity_col or "record",
+            "unit": pm_unit,
+            "grain": f"per-period snapshot ({entity_col or 'record'})" if _is_long else (entity_col or "record"),
         })
     if entity_col:
         custom_kpis.append({
@@ -319,6 +342,21 @@ def _deterministic_heuristic_plan(
             "unit": "count",
             "grain": entity_col,
         })
+    for spec in detect_ratio_of_sums_specs([c["name"] for c in cols_desc]):
+        if spec["den"] == "*":
+            continue
+        custom_kpis.append({
+            "key": spec["key"],
+            "name": spec["name"],
+            "sql": (
+                f"SELECT SUM(TRY_CAST({_qi(spec['num'])} AS DOUBLE)) * 1.0 / "
+                f"NULLIF(SUM(TRY_CAST({_qi(spec['den'])} AS DOUBLE)), 0) AS value "
+                f"FROM eligible_analytics_dataset"
+            ),
+            "unit": spec["unit"] if spec["unit"] != "monetary" else (canonical_unit_for_column(spec["num"], currency=currency) or "monetary_unspecified"),
+            "grain": f"ratio of sums ({spec['formula']})",
+        })
+
     for m in metric_candidates[:4]:
         if m == primary_metric:
             continue
@@ -326,7 +364,7 @@ def _deterministic_heuristic_plan(
             "key": f"avg_{m.casefold()}",
             "name": f"Average {m.replace('_', ' ').title()}",
             "sql": f"SELECT AVG(TRY_CAST({_qi(m)} AS DOUBLE)) AS value FROM eligible_analytics_dataset",
-            "unit": "percent" if re.search(r"(?:rate|breach|ratio|default|churn|pct|share)", m, re.I) else "number",
+            "unit": canonical_unit_for_column(m, currency=currency) or "number",
             "grain": entity_col or "record",
         })
 
@@ -343,6 +381,17 @@ def _deterministic_heuristic_plan(
                     curr_group_col = "__agent_row_currency"
             except Exception:
                 curr_group_col = None
+    _pm_agg_mode = (
+        recommended_aggregation(
+            primary_metric,
+            unit=canonical_unit_for_column(primary_metric, currency=currency) or "number",
+            is_longitudinal=_is_long,
+        )
+        if primary_metric
+        else "sum"
+    )
+    _pm_agg_sql = "AVG" if _pm_agg_mode == "mean" else "SUM"
+    _pm_value_alias = "avg_value" if _pm_agg_mode == "mean" else "total_value"
     for dim in dim_candidates[:3]:
         if primary_metric and not (mixed_currency_detected and not curr_group_col):
             group_cols_sql = (
@@ -352,15 +401,20 @@ def _deterministic_heuristic_plan(
                 else f"COALESCE(CAST({_qi(dim)} AS VARCHAR), '(missing)') AS segment"
             )
             group_by_sql = "GROUP BY 1, 2" if curr_group_col else "GROUP BY 1"
+            _extra_col_sql = (
+                f", SUM(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS total_value, "
+                f"AVG(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS avg_value "
+                if _pm_agg_mode != "mean"
+                else f", AVG(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS avg_value "
+            )
             deep_dives.append({
                 "title": f"{primary_metric.replace('_', ' ').title()} by {dim.replace('_', ' ').title()}" + (" and Currency" if curr_group_col else ""),
                 "category": "segment_mix",
                 "sql": (
                     f"SELECT {group_cols_sql}, "
-                    f"COUNT(*) AS records, "
-                    f"SUM(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS total_value, "
-                    f"AVG(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS avg_value "
-                    f"FROM eligible_analytics_dataset {group_by_sql} ORDER BY total_value DESC NULLS LAST LIMIT 15"
+                    f"COUNT(*) AS records"
+                    f"{_extra_col_sql}"
+                    f"FROM eligible_analytics_dataset {group_by_sql} ORDER BY {_pm_value_alias} DESC NULLS LAST LIMIT 15"
                 ),
             })
     if date_col and primary_metric and not (mixed_currency_detected and not curr_group_col):
@@ -376,7 +430,7 @@ def _deterministic_heuristic_plan(
             "category": "time_series",
             "sql": (
                 f"SELECT {month_group_sql}, "
-                f"COUNT(*) AS records, SUM(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS total_value "
+                f"COUNT(*) AS records, {_pm_agg_sql}(TRY_CAST({_qi(primary_metric)} AS DOUBLE)) AS {_pm_value_alias} "
                 f"FROM eligible_analytics_dataset WHERE TRY_CAST({_qi(date_col)} AS TIMESTAMP) IS NOT NULL "
                 f"{month_by_sql}"
             ),
@@ -754,6 +808,18 @@ def generate_and_execute_semantic_plan(
                     pass
 
     plan = _execute_plan_queries(con, analysis_table, plan, allowed_tables, seed_plan, pii_columns=pii_raw)
+    from .unit_semantics import canonical_unit_for_column
+
+    for ck in plan.get("executed_custom_kpis") or []:
+        if isinstance(ck, dict):
+            normalized_u = canonical_unit_for_column(
+                ck.get("name") or ck.get("key") or "",
+                currency=currency,
+                display=str(ck.get("value") or ""),
+                kpi_key=str(ck.get("key") or ""),
+            )
+            if normalized_u:
+                ck["unit"] = normalized_u
     plan = _scrub_pii_obj(plan)
     try:
         (run_dir / "semantic_plan.json").write_text(

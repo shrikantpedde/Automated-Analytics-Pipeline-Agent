@@ -107,7 +107,7 @@ def table_scorecard(
         if chrono_n == 0 and any("order" in k.casefold() for k in chrono_by_table) and (
             "order" in name.casefold() and "item" not in name.casefold() and "payment" not in name.casefold() and "review" not in name.casefold()
         ):
-            chrono_n = sum(v for k, v in chrono_by_table.items() if "_olist_order_analytics" in k or k == name)
+            chrono_n = sum(v for k, v in chrono_by_table.items() if k.endswith("_order_analytics") or k == name)
         if "business_rule_quarantined" in q and raw:
             invalid += business_invalid
             checked += raw
@@ -141,6 +141,11 @@ def table_scorecard(
         # uniqueness: evaluate both near-unique PK duplication AND any unremoved exact duplicates
         n_clean = max(1, int(prof.get("rows", clean) or clean))
         table_singular = snake(name).rstrip("s")
+        col_names_snake = {snake(c["name"]) for c in prof.get("columns", [])}
+        has_composite_seq = any(
+            tok in cn for cn in col_names_snake
+            for tok in ("payment_sequential", "order_item_id", "line_number", "line_id", "sequence", "_seq")
+        )
         pk_candidates = [
             c for c in prof.get("columns", [])
             if n_clean > 100 and (
@@ -148,7 +153,7 @@ def table_scorecard(
                 or bool(c.get("is_primary_key"))
             )
         ]
-        if not pk_candidates and len([
+        if not pk_candidates and not has_composite_seq and len([
             c for c in prof.get("columns", [])
             if re.search(r"(^|_)(id|key|uuid|guid)$", snake(c["name"]))
         ]) == 1:
@@ -165,8 +170,10 @@ def table_scorecard(
         uniq_after = min([*(r for r in key_ratios if 0.98 <= r < 1.0), residual_uniq])
         if dup_removed > 0:
             uniq_after = max(uniq_before, uniq_after)
-        elif residual_dups > 0 and uniq_after < uniq_before:
-            uniq_after = uniq_before
+        elif (residual_dups > 0 or raw == clean) and uniq_after < uniq_before:
+            uniq_before = min(uniq_before, uniq_after) if dup_detected == 0 else uniq_before
+            if residual_dups > 0:
+                uniq_after = max(uniq_after, uniq_before)
 
         def score(c: float, v: float, u: float, k: float) -> float:
             return 100 * (WEIGHTS["completeness"] * c + WEIGHTS["validity"] * v + WEIGHTS["uniqueness"] * u + WEIGHTS["consistency"] * k)
@@ -518,7 +525,7 @@ def issues_register(quality: dict[str, Any], profiles: dict[str, Any], *, min_re
         for r in colq.itertuples():
             fl = r.flags or ""
             if "high_missing" in fl:
-                add(_sev_by_pct(r.null_pct, 0.5, 0.3), "Completeness", r.table, r.column, f"{r.null_pct:.1%} of values are still missing after cleaning.", int(r.null_count), r.null_pct,
+                add(_sev_by_pct(r.null_pct, 0.5, 0.3), "Completeness", r.table, r.column, f"{r.table}.{r.column}: {r.null_pct:.1%} of values ({int(r.null_count):,} rows) remain missing after cleaning.", int(r.null_count), r.null_pct,
                     "Left as NULL (or imputed - see column_quality.csv).", "Analyses using this column cover only part of the data.", "Improve capture or drop from analyses.", "Data owner", "Open")
             if "constant" in fl:
                 add("Low", "Relevance", r.table, r.column, "Column has a single value; it carries no analytical information.", int(r.rows), 1.0, "None.", "None.", "Drop from the model.", "Analytics", "Open")

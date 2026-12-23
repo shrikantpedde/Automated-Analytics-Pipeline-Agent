@@ -134,15 +134,18 @@ def enforce_iso_formats(frame: pd.DataFrame) -> pd.DataFrame:
             converted.loc[text_mask] = pd.to_datetime(
                 date_text, errors="coerce", format="ISO8601", utc=True
             )
-            # Resolve slash dates only when one ordering is valid and the
-            # other is not. Values such as 01/02/2025 remain unchanged because
-            # their meaning cannot be inferred safely from the value alone.
-            day_first = pd.to_datetime(date_text, errors="coerce", format="%d/%m/%Y", utc=True)
-            month_first = pd.to_datetime(date_text, errors="coerce", format="%m/%d/%Y", utc=True)
-            only_day_first = day_first.notna() & month_first.isna()
-            only_month_first = month_first.notna() & day_first.isna()
-            converted.loc[only_day_first.index[only_day_first]] = day_first.loc[only_day_first]
-            converted.loc[only_month_first.index[only_month_first]] = month_first.loc[only_month_first]
+            missing_text = converted.loc[text_mask].isna()
+            if missing_text.any():
+                unresolved_text = date_text.loc[missing_text]
+                # Resolve slash dates only when one ordering is valid and the
+                # other is not. Values such as 01/02/2025 remain unchanged because
+                # their meaning cannot be inferred safely from the value alone.
+                day_first = pd.to_datetime(unresolved_text, errors="coerce", format="%d/%m/%Y", utc=True)
+                month_first = pd.to_datetime(unresolved_text, errors="coerce", format="%m/%d/%Y", utc=True)
+                only_day_first = day_first.notna() & month_first.isna()
+                only_month_first = month_first.notna() & day_first.isna()
+                converted.loc[only_day_first.index[only_day_first]] = day_first.loc[only_day_first]
+                converted.loc[only_month_first.index[only_month_first]] = month_first.loc[only_month_first]
 
         valid = converted.notna()
         if not valid.any():
@@ -522,12 +525,18 @@ def _is_preserved_string_code(column_name: Any) -> bool:
     """Return True for identifier/zip/postal/phone/hash columns whose leading zeros must never be stripped."""
     name = str(column_name)
     norm_name = re.sub(r"[^a-z0-9]", "", name.casefold())
+    norm_snake = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
     if norm_name.endswith(("itemid", "sequential", "seq")):
         return False
     tokens = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).casefold()))
-    if tokens & {"zip", "postal", "postcode", "pincode", "phone", "mobile", "tel", "fax", "ssn", "ein", "iban", "upc", "sku", "hash", "uuid", "guid", "account"}:
+    # Never treat monetary/duration/count measure columns (e.g. account_balance, phone_wait_seconds) as text codes.
+    if tokens & {"balance", "amount", "value", "revenue", "sales", "mrr", "arr", "price", "cost", "fee", "salary", "count", "days", "months", "seconds", "minutes", "hours", "duration", "rate", "pct"}:
+        return False
+    if tokens & {"zip", "postal", "postcode", "pincode", "phone", "mobile", "tel", "fax", "ssn", "ein", "iban", "upc", "sku", "hash", "uuid", "guid"}:
         return True
     if any(tok in norm_name for tok in ("zip", "postal", "postcode", "pincode", "phone", "hash", "uuid", "guid")):
+        return True
+    if re.search(r"(^|_)(account|acct)_?(id|key|no|num|number|code|ref)$", norm_snake):
         return True
     return bool(norm_name.endswith("id") and len(norm_name) > 2)
 
@@ -543,16 +552,17 @@ def _prepare_parquet_frame(
     for col in pq_frame.columns:
         col_str = str(col)
         target_dtype = str((duckdb_types or {}).get(col_str, "")).upper()
+        is_explicit_float = any(tok in target_dtype for tok in ("DOUBLE", "FLOAT", "REAL", "DECIMAL"))
         if col_str in iso_datetime_cols or "TIMESTAMP" in target_dtype or target_dtype == "DATE":
             parsed = pd.to_datetime(pq_frame[col], errors="coerce", format="ISO8601", utc=True)
             pq_frame[col] = parsed.dt.tz_convert(None)
-        elif _is_preserved_string_code(col_str):
+        elif _is_preserved_string_code(col_str) and not is_explicit_float:
             pq_frame[col] = pq_frame[col].map(lambda v: None if pd.isna(v) else str(v)).astype("string")
         elif pd.api.types.is_numeric_dtype(pq_frame[col]) or pd.api.types.is_bool_dtype(pq_frame[col]) or pd.api.types.is_datetime64_any_dtype(pq_frame[col]):
             if pd.api.types.is_integer_dtype(pq_frame[col]) and duckdb_types and "DOUBLE" in target_dtype:
                 pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce").astype("float64")
         else:
-            if duckdb_types and any(tok in target_dtype for tok in ("DOUBLE", "FLOAT", "REAL", "DECIMAL")):
+            if duckdb_types and is_explicit_float:
                 pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce").astype("float64")
             elif duckdb_types and any(tok in target_dtype for tok in ("BIGINT", "INTEGER", "HUGEINT", "INT")):
                 pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce")
@@ -589,7 +599,7 @@ def apply_governance_outputs(
         csv_path = run_dir / "final_analytics_dataset.csv"
     parquet_path = run_dir / "master_analytics.parquet"
     salt, salt_source = pii_salt(run_id)
-    large_threshold_bytes = 15 * 1024 * 1024
+    large_threshold_bytes = 2 * 1024 * 1024
     streaming_master = csv_path.exists() and csv_path.stat().st_size > large_threshold_bytes
 
     duckdb_types: dict[str, str] = {}

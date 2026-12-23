@@ -23,6 +23,7 @@ import os
 
 from collections import deque
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
 import re
 
@@ -341,9 +342,12 @@ app.add_middleware(
 
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization", "X-Workspace-Id", "X-Workspace-Token", "X-Session-Token"],
 
 )
+
+_REQUEST_WORKSPACE_CTX: ContextVar[str | None] = ContextVar("datapilot_request_workspace", default=None)
+_REQUEST_TOKEN_CTX: ContextVar[str | None] = ContextVar("datapilot_request_workspace_token", default=None)
 
 
 _RATE_LIMIT_LOCK = threading.Lock()
@@ -433,6 +437,19 @@ async def require_api_token_and_security_headers(request: Request, call_next):
                 if limited is not None:
                     return _apply_security_headers(limited)
 
+    ws_header = (
+        request.headers.get("X-Workspace-Id")
+        or request.headers.get("X-Datapilot-Workspace")
+        or request.query_params.get("workspace_id")
+        or ""
+    ).strip() or None
+    tok_header = (
+        request.headers.get("X-Workspace-Token")
+        or request.headers.get("X-Session-Token")
+        or ""
+    ).strip() or None
+    ws_tok = _REQUEST_WORKSPACE_CTX.set(ws_header)
+    sec_tok = _REQUEST_TOKEN_CTX.set(tok_header)
     try:
         response = await call_next(request)
     except Exception as exc:
@@ -444,6 +461,9 @@ async def require_api_token_and_security_headers(request: Request, call_next):
             logger.debug("Client disconnected cleanly on %s %s", request.method, path)
             return Response(status_code=499)
         raise
+    finally:
+        _REQUEST_WORKSPACE_CTX.reset(ws_tok)
+        _REQUEST_TOKEN_CTX.reset(sec_tok)
     return _apply_security_headers(response)
 
 _jobs: dict[str, dict[str, Any]] = {}
@@ -1082,6 +1102,33 @@ def _ask_dataset_sources(run_dir: Path) -> dict[str, Path]:
     return sources
 
 
+def _overview_source_table_count(run_context: dict[str, Any], dataset_sources: dict[str, Path]) -> int:
+    """Count distinct raw source tables, excluding internal aliases, cleaned views, and derived marts."""
+    for meta_key in ("quality_report", "profile", "model_schema"):
+        meta = run_context.get(meta_key)
+        if isinstance(meta, dict):
+            tables = meta.get("tables")
+            if isinstance(tables, (dict, list)) and len(tables) > 0:
+                return len(tables)
+    summary = run_context.get("analysis_summary")
+    if isinstance(summary, dict):
+        try:
+            tc = int(summary.get("table_count") or 0)
+            if tc > 0:
+                return tc
+        except (TypeError, ValueError):
+            pass
+    # Fallback when metadata lacks table registry: deduplicate cleaned_/staged_ physical files.
+    source_paths: set[str] = set()
+    for alias, path in (dataset_sources or {}).items():
+        if alias in {"active_dataset", "master_analytics"}:
+            continue
+        low_name = Path(path).name.casefold()
+        if low_name.startswith(("cleaned_", "staged_")):
+            source_paths.add(str(Path(path)).casefold())
+    return len(source_paths) if source_paths else 1
+
+
 def _ask_result_fallback(query_result: dict[str, Any], evidence_id: str) -> str:
     """Give a direct, evidence-cited answer if synthesis defers despite a live result."""
     rows = query_result.get("rows", [])
@@ -1637,7 +1684,7 @@ def _ask_full_population_metrics(
         for column in numeric:
             name = str(column["name"])
             unit = _column_unit_class(name, str(column.get("type") or ""))
-            if unit == "currency" or name.casefold() == registered_source.casefold():
+            if unit in {"currency", "monetary_unspecified"} or str(unit).startswith("currency:") or name.casefold() == registered_source.casefold():
                 sums.append({"name": name, "alias": f"sum_metric_{len(sums)}"})
     order_columns = [
         str(column["name"]) for column in columns
@@ -3827,28 +3874,138 @@ def _cleanup_generated_storage() -> None:
     except Exception:
         logger.exception("Excel cache cleanup failed; retaining existing cache entries.")
 
+_WORKSPACE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _active_workspace_scope() -> tuple[str | None, str | None]:
+    ws = (
+        _REQUEST_WORKSPACE_CTX.get()
+        or os.getenv("DATAPILOT_WORKSPACE", "").strip()
+        or os.getenv("DATAPILOT_WORKSPACE_ID", "").strip()
+        or None
+    )
+    tok = (
+        _REQUEST_TOKEN_CTX.get()
+        or os.getenv("DATAPILOT_WORKSPACE_TOKEN", "").strip()
+        or os.getenv("DATAPILOT_SESSION_TOKEN", "").strip()
+        or None
+    )
+    return ws, tok
+
+
+def _verify_run_workspace_scope(
+    run_path: Path,
+    output_root: Path,
+    active_ws: str | None,
+    active_tok: str | None,
+    *,
+    subdir_workspace: str | None = None,
+) -> None:
+    if active_tok:
+        scope_file = run_path / ".workspace_scope.json"
+        if scope_file.is_file() and not scope_file.is_symlink():
+            try:
+                scope = json.loads(scope_file.read_text(encoding="utf-8"))
+                expected_tok = str(scope.get("workspace_token") or "").strip()
+                if expected_tok and not hashlib.sha256(active_tok.encode("utf-8")).hexdigest() == expected_tok and active_tok != expected_tok:
+                    raise HTTPException(status_code=403, detail="Workspace session token mismatch.")
+            except (OSError, json.JSONDecodeError):
+                pass
+    scope_file = run_path / ".workspace_scope.json"
+    if scope_file.is_file() and not scope_file.is_symlink():
+        try:
+            scope = json.loads(scope_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            scope = {}
+        if isinstance(scope, dict):
+            recorded_root = str(scope.get("output_root") or "").strip()
+            if recorded_root:
+                try:
+                    rec_norm = os.path.normcase(str(Path(recorded_root).resolve()))
+                    act_norm = os.path.normcase(str(output_root))
+                    expected_parent_norm = os.path.normcase(str(run_path.parent))
+                    if rec_norm != act_norm and rec_norm != expected_parent_norm:
+                        raise HTTPException(status_code=403, detail="Access to run from isolated output root is forbidden.")
+                except OSError:
+                    raise HTTPException(status_code=403, detail="Access to run from isolated output root is forbidden.")
+            recorded_ws = str(scope.get("workspace_id") or "").strip() or None
+            if recorded_ws:
+                if active_ws and recorded_ws != active_ws:
+                    raise HTTPException(status_code=403, detail="Access to run in another workspace is forbidden.")
+                if not active_ws and subdir_workspace != recorded_ws:
+                    raise HTTPException(status_code=403, detail="Workspace scope is required for this isolated run.")
+            recorded_tok_hash = str(scope.get("workspace_token_sha256") or "").strip()
+            if recorded_tok_hash:
+                provided_hash = hashlib.sha256(active_tok.encode("utf-8")).hexdigest() if active_tok else ""
+                if provided_hash != recorded_tok_hash:
+                    raise HTTPException(status_code=403, detail="Access to scoped run requires matching workspace token.")
+
+
 def _run_directory(run_id: str) -> Path:
-
     if not _RUN_ID_RE.fullmatch(run_id):
-
         raise HTTPException(status_code=404, detail="Analysis run was not found.")
 
     out_root = _output_root()
+    if out_root.is_symlink():
+        raise HTTPException(status_code=404, detail="Analysis run was not found.")
     output_root = out_root.resolve()
-    candidates = [out_root / run_id]
-    if out_root.is_dir():
-        candidates.extend(
-            workspace / run_id
-            for workspace in out_root.iterdir()
-            if workspace.is_dir() and not workspace.is_symlink()
-        )
-    for candidate in candidates:
-        if candidate.is_symlink() or not candidate.is_dir():
-            continue
-        path = candidate.resolve()
-        if not path.is_relative_to(output_root):
-            continue
-        if path.parent == output_root or path.parent.parent == output_root:
+    active_ws, active_tok = _active_workspace_scope()
+
+    if active_ws:
+        if not _WORKSPACE_ID_RE.fullmatch(active_ws):
+            raise HTTPException(status_code=403, detail="Invalid workspace identifier.")
+        ws_dir = out_root / active_ws
+        candidate = ws_dir / run_id
+        if not ws_dir.is_symlink() and not candidate.is_symlink() and candidate.is_dir():
+            path = candidate.resolve()
+            if path.is_relative_to(output_root) and path.parent == ws_dir.resolve() and path.parent.parent == output_root:
+                _verify_run_workspace_scope(path, output_root, active_ws, active_tok, subdir_workspace=active_ws)
+                return path
+        # Fail closed (403) if the requested run exists in another workspace rather than silently serving it.
+        other_direct = out_root / run_id
+        if not other_direct.is_symlink() and other_direct.is_dir():
+            raise HTTPException(status_code=403, detail="Access to run outside the active workspace is forbidden.")
+        if out_root.is_dir():
+            for other in out_root.iterdir():
+                if other.is_symlink() or not other.is_dir() or other.name == active_ws:
+                    continue
+                if (other / run_id).is_dir():
+                    raise HTTPException(status_code=403, detail="Access to run in another workspace is forbidden.")
+        raise HTTPException(status_code=404, detail="Analysis run was not found.")
+
+    direct = out_root / run_id
+    if not direct.is_symlink() and direct.is_dir():
+        path = direct.resolve()
+        if path.is_relative_to(output_root) and path.parent == output_root:
+            _verify_run_workspace_scope(path, output_root, active_ws, active_tok, subdir_workspace=None)
+            return path
+
+    strict_isolation = os.getenv("DATAPILOT_STRICT_WORKSPACE_ISOLATION", "").strip().lower() in {"1", "true", "yes"}
+    if not strict_isolation and out_root.is_dir():
+        ws_dirs_with_runs: list[Path] = []
+        matching: list[tuple[Path, Path]] = []
+        for workspace in out_root.iterdir():
+            if workspace.is_symlink() or not workspace.is_dir() or workspace.name.startswith((".", "_")):
+                continue
+            has_runs = any(
+                child.is_dir() and not child.is_symlink() and _RUN_ID_RE.fullmatch(child.name)
+                for child in workspace.iterdir()
+            )
+            if has_runs:
+                ws_dirs_with_runs.append(workspace)
+            candidate = workspace / run_id
+            if not candidate.is_symlink() and candidate.is_dir():
+                path = candidate.resolve()
+                if path.is_relative_to(output_root) and path.parent == workspace.resolve() and path.parent.parent == output_root:
+                    matching.append((workspace, path))
+        if matching:
+            if len(ws_dirs_with_runs) >= 2:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Workspace scope is required when multiple workspaces exist.",
+                )
+            ws_dir, path = matching[0]
+            _verify_run_workspace_scope(path, output_root, active_ws, active_tok, subdir_workspace=ws_dir.name)
             return path
 
     raise HTTPException(status_code=404, detail="Analysis run was not found.")
@@ -3892,19 +4049,26 @@ def _sanitize_public_payload(value: Any) -> Any:
 def _quality_badge(run_dir: Path, gate_status: Any, package_status: dict[str, Any]) -> dict[str, Any]:
     """One header badge from the three quality signals: pipeline gate, package QA audit, data-quality scorecard.
 
-    FAIL  - an integrity check failed or delivery is blocked;  REVIEW - any other signal is not clean;  PASS - all clean.
+    FAIL  - an integrity check failed, QA audit overall failed, or delivery is blocked;  REVIEW - any other signal is not clean;  PASS - all clean.
     """
     from .analyst_package.qa_gate import blocking_failures
 
-    qa = (package_status or {}).get("qa_audit") or {}
+    qa = (package_status or {}).get("qa_audit") or (_read_json(run_dir / "qa_audit_report.json", {}) or {})
     reasons: list[str] = []
     status = "PASS"
     blocking = blocking_failures(qa) if qa else []
+    qa_overall = str(qa.get("overall") or "").strip().upper()
     if (package_status or {}).get("delivery_blocked") or blocking:
         status = "FAIL"
         reasons.append("Integrity checks failed: " + (", ".join(blocking) or "delivery blocked"))
     gate = str(gate_status or "UNKNOWN").strip().upper()
-    if gate not in {"PASS", "GREEN"}:
+    if gate in {"FAIL", "ERROR"} or qa_overall in {"FAIL", "ERROR"}:
+        status = "FAIL"
+        if gate in {"FAIL", "ERROR"}:
+            reasons.append(f"Pipeline quality gate: {gate}")
+        if qa_overall in {"FAIL", "ERROR"} and not blocking:
+            reasons.append(f"Pre-delivery QA audit: {qa_overall}")
+    elif gate not in {"PASS", "GREEN"}:
         status = "REVIEW" if status == "PASS" else status
         reasons.append(f"Pipeline quality gate: {gate}")
     failed_checks = [name for name, check in (qa.get("checks") or {}).items() if (check or {}).get("status") not in (None, "PASS") and name not in blocking]
@@ -4799,13 +4963,18 @@ def get_job(job_id: str) -> dict[str, Any]:
 def list_runs() -> dict[str, Any]:
 
     out_root = _output_root()
-    out_root.mkdir(parents=True, exist_ok=True)
+    active_ws, _active_tok = _active_workspace_scope()
+    scan_root = (out_root / active_ws) if active_ws and _WORKSPACE_ID_RE.fullmatch(active_ws) else out_root
+    if not active_ws:
+        out_root.mkdir(parents=True, exist_ok=True)
+    elif not scan_root.is_dir() or scan_root.is_symlink():
+        return {"runs": []}
 
     runs = []
 
-    for path in out_root.glob("run_*"):
+    for path in scan_root.glob("run_*"):
 
-        if path.is_dir() and _RUN_ID_RE.fullmatch(path.name):
+        if path.is_dir() and not path.is_symlink() and _RUN_ID_RE.fullmatch(path.name):
 
             summary = _summary(path)
 
@@ -4827,8 +4996,10 @@ def get_dashboard_data(run_id: str | None = None) -> dict[str, Any]:
     if run_id:
         run_dir = _run_directory(run_id)
     else:
-        out_root = _output_root()
-        if not out_root.is_dir():
+        active_ws, _active_tok = _active_workspace_scope()
+        raw_out_root = _output_root()
+        out_root = (raw_out_root / active_ws) if active_ws and _WORKSPACE_ID_RE.fullmatch(active_ws) else raw_out_root
+        if not out_root.is_dir() or out_root.is_symlink():
             return {
                 "available": False, "run_id": None, "summary": None,
                 "missing_values_handled": 0,
@@ -4944,10 +5115,10 @@ def _json_drilldown_cell(value: Any) -> Any:
 
 
 def _formula_safe_csv_cell(value: Any) -> str:
+    from src.analytics_guardrails import sanitize_spreadsheet_cell
+
     text = "" if value is None else str(value)
-    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
-        return "'" + text
-    return text
+    return str(sanitize_spreadsheet_cell(text))
 
 
 @app.get("/api/runs/{run_id}/drilldown")
@@ -5245,6 +5416,8 @@ def _surface_partial_period_note(answer: str, question: str, notes: list[str], e
 def _ask_chat_timeout_fallback(request: ChatRequest) -> dict[str, Any] | JSONResponse:
     """Build a verified local summary when request work reaches its outer deadline."""
     requested_run_id = request.session_id or request.run_id
+    if request.run_id and request.session_id and request.session_id != request.run_id and _RUN_ID_RE.fullmatch(request.session_id):
+        return _chat_error(403, "session_run_mismatch", "Session run scope does not match requested run_id.")
     if not requested_run_id:
         return _chat_error(409, "no_active_run", "Upload and analyze a dataset before asking a question.")
     try:
@@ -5516,6 +5689,8 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
     if not question:
         return _chat_error(422, "invalid_question", "Enter a message or question.")
     requested_run_id = request.session_id or request.run_id
+    if request.run_id and request.session_id and request.session_id != request.run_id and _RUN_ID_RE.fullmatch(request.session_id):
+        return _chat_error(403, "session_run_mismatch", "Session run scope does not match requested run_id.")
     if not requested_run_id:
         return _chat_error(409, "no_active_run", "Upload and analyze a dataset before asking a question.")
     try:
@@ -5533,7 +5708,8 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
     dataset_sources = _ask_dataset_sources(run_dir)
     intent = _classify_chat_intent(question)
     normalized_question = re.sub(r"\s+", " ", question).strip().casefold()
-    cache_key = CHAT_RESPONSE_CACHE.key(run_dir.name, normalized_question)
+    scope_ws, _ = _ask_cache_scope(run_dir)
+    cache_key = CHAT_RESPONSE_CACHE.key(f"{scope_ws}:{run_dir.name}", normalized_question)
 
     async def _run_pipeline_turn(emit_stage: Any | None = None) -> dict[str, Any]:
         cached = CHAT_RESPONSE_CACHE.get(cache_key)
@@ -5629,6 +5805,7 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                 if part_strs:
                     primary_kpi_display = "; ".join(part_strs) + " (partitioned by currency)"
             cust_count_val = canonical_customers.get("value") if isinstance(canonical_customers, dict) else None
+            source_table_count = _overview_source_table_count(run_context, dataset_sources)
             overview_facts: dict[str, Any] = {
                 "row_count": int(row_count_val) if isinstance(row_count_val, (int, float)) else row_count_val,
                 "entity_count": int(cust_count_val) if isinstance(cust_count_val, (int, float)) else cust_count_val,
@@ -5637,7 +5814,8 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                 "date_range": date_range or "not specified",
                 "currency_code": currency_code or ("MIXED" if registry.get("mixed_currency") else "numeric/count"),
                 "currency_symbol": currency_symbol or None,
-                "table_count": len(dataset_sources),
+                "table_count": source_table_count,
+                "source_table_count": source_table_count,
                 "primary_metric": primary_kpi_label or None,
                 "primary_metric_display": primary_kpi_display,
                 "suggested_questions": suggested_questions,
@@ -5664,8 +5842,8 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                     "currency_instruction": currency_instruction,
                     "instruction": (
                         "Respond warmly and concisely in 2-3 sentences introducing the active dataset "
-                        "(row/entity count, date range if known, primary verified KPI with units, and detected currency/unit) "
-                        "and list 3 grounded example questions. Cite [E1]."
+                        "(row/entity count, source_table_count source table(s) if > 1, date range if known, "
+                        "primary verified KPI with units, and detected currency/unit) and list 3 grounded example questions. Cite [E1]."
                     ),
                 },
                 ensure_ascii=False,
@@ -5710,7 +5888,11 @@ async def chat_dataset(request: ChatRequest, http_request: Request) -> Any:
                     if isinstance(overview_facts.get("entity_count"), int) and int(overview_facts["entity_count"]) > 0
                     else ""
                 )
-                tbl_txt = f" across **{int(overview_facts['table_count'])} table(s)**" if int(overview_facts.get("table_count") or 0) > 1 else ""
+                tbl_txt = (
+                    f" across **{int(overview_facts['source_table_count'])} source table(s)**"
+                    if int(overview_facts.get("source_table_count") or 0) > 1
+                    else ""
+                )
                 date_txt = f" spanning **{date_range}**" if date_range else ""
                 kpi_txt = (
                     f" Verified headline **{primary_kpi_label or 'Primary Metric'}**: **{primary_kpi_display}**."

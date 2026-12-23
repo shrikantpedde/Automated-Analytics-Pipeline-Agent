@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -145,7 +146,7 @@ def _impact_field_label(ctx: PackageContext) -> str:
     domain_text = str(getattr(ctx, "domain", "") or "").casefold()
     metric_text = str(getattr(getattr(ctx.analysis, "fields", None), "metric", "") or "").casefold()
     finance_tokens = ("revenue", "sales", "gmv", "mrr", "arr", "profit", "margin", "cost", "price", "salary", "income", "spend", "budget", "payment", "amount", "fee")
-    if ctx.currency or any(tok in domain_text or tok in metric_text for tok in finance_tokens) or domain_text in {"ecommerce", "retail", "olist", "saas", "finance", "supply_chain"}:
+    if ctx.currency or any(tok in domain_text or tok in metric_text for tok in finance_tokens) or domain_text in {"ecommerce", "retail", "commerce", "marketplace", "saas", "finance", "supply_chain"}:
         return "Financial Impact"
     return "Operational Impact"
 
@@ -222,6 +223,9 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     from reportlab.lib.units import cm
     from reportlab.platypus import Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+    from .metrics_registry import metrics_registry_for
+
+    metrics_registry = metrics_registry_for(ctx)
     a, o = ctx.analysis, ctx.overall_dq
     navy, blue, slate = colors.HexColor("#1B365D"), colors.HexColor("#2A78D6"), colors.HexColor("#4A5568")
     ss = getSampleStyleSheet()
@@ -316,6 +320,22 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
         story.append(Spacer(1, 6))
 
     story.append(Paragraph("Core Performance Metrics", H2))
+
+    if metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"):
+        part_rows = [
+            [
+                str(p.get("currency_code") or "UNSPECIFIED"),
+                f"{float(p.get('eligible_total') or 0.0):,.2f}",
+                f"{float(p.get('raw_total') or 0.0):,.2f}",
+                "Conserved" if p.get("conserves", True) else "FAIL",
+            ]
+            for p in (metrics_registry.get("currency_partitions") or [])
+            if isinstance(p, dict) and p.get("eligible_total") is not None
+        ]
+        if part_rows:
+            story.append(Paragraph("Mixed-Currency Partitions (No Cross-Currency Sum)", H2))
+            story.append(table([["Currency", "Eligible Total", "Raw Total", "Status"], *part_rows], [W * 0.20, W * 0.30, W * 0.30, W * 0.20]))
+            story.append(Spacer(1, 6))
 
     audit_lines = ctx.audit_lines()
     if audit_lines:
@@ -480,6 +500,16 @@ def _pdf(path: Path, ctx: PackageContext, charts: list[str], run_dir: Path) -> N
     ]
     story.append(table(rrows, [W * 0.06, W * 0.48, W * 0.14, W * 0.14, W * 0.18]))
 
+    tech_rows = ctx.technical_lineage_rows() if hasattr(ctx, "technical_lineage_rows") else []
+    if tech_rows:
+        story.append(Spacer(1, 8))
+        story.append(Paragraph("Technical Lineage & Join Governance Appendix", H2))
+        trows = [["Source Join Key", "Target Join Key", "Governance Action / Reason"]] + [
+            [tr["source"], tr["target"], tr["reason"]]
+            for tr in tech_rows[:12]
+        ]
+        story.append(table(trows, [W * 0.27, W * 0.27, W * 0.46]))
+
     def footer(canvas, doc):
         canvas.saveState()
         canvas.setFont("Helvetica", 7.5)
@@ -537,6 +567,22 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         _sec("Core Performance Metrics"),
     ]
     audit_lines = ctx.audit_lines()
+    if ctx.metrics_registry.get("mixed_currency") and not ctx.metrics_registry.get("fx_converted"):
+        md_parts = [
+            p for p in (ctx.metrics_registry.get("currency_partitions") or [])
+            if isinstance(p, dict) and p.get("eligible_total") is not None
+        ]
+        if md_parts:
+            lines.extend([
+                "", "## Mixed-Currency Partitions (No Cross-Currency Sum)",
+                "| Currency | Eligible Total | Raw Total | Status |",
+                "| --- | ---: | ---: | --- |",
+                *[
+                    f"| {p.get('currency_code', 'UNSPECIFIED')} | {float(p['eligible_total']):,.2f} | {float(p.get('raw_total') or 0.0):,.2f} | {'Conserved' if p.get('conserves', True) else 'FAIL'} |"
+                    for p in md_parts
+                ],
+                "",
+            ])
     if audit_lines:
         lines.extend(["", "## Metric verification & row eligibility", *[f"- {line}" for line in audit_lines], ""])
     seen_kpi_sig: set[tuple[str, str]] = set()
@@ -747,11 +793,23 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     lines.append("Metrics are computed deterministically from the cleaned dataset (SQL/pandas); no LLM-generated figures or confidence scores are used. "
                  "Tests reported in this pack (trend OLS, Kruskal-Wallis, Pearson/Spearman) show their statistic, p-value and effect size where they appear; "
                  "anything not shown with a statistic should be read as descriptive only. Row exclusions and their effect on totals are listed in the metric verification section.")
+    tech_rows = ctx.technical_lineage_rows() if hasattr(ctx, "technical_lineage_rows") else []
+    if tech_rows:
+        lines.extend([
+            "",
+            _sec("Technical Lineage & Join Governance Appendix"),
+            "| Source Join Key | Target Join Key | Governance Action / Reason |",
+            "| --- | --- | --- |",
+            *[f"| {tr['source']} | {tr['target']} | {tr['reason']} |" for tr in tech_rows[:12]],
+        ])
     lines.append("")
+    _t_md0 = time.perf_counter()
     md.write_text(source_currency_text("\n".join(lines)), encoding="utf-8")
     written.append(md.name)
+    _t_md = time.perf_counter() - _t_md0
 
     pdf_path = run_dir / "executive_insight_report.pdf"
+    _t_pdf0 = time.perf_counter()
     try:
         _pdf(pdf_path, ctx, charts, run_dir)
         written.append(pdf_path.name)
@@ -760,8 +818,10 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         ctx.audit.setdefault("artifact_warnings", []).append(
             f"executive_insight_report.pdf could not be built ({type(exc).__name__}: {exc})."
         )
+    _t_pdf = time.perf_counter() - _t_pdf0
 
     from ..report_styling import docx_report
+    _t_docx0 = time.perf_counter()
     docx_lines = ["## Executive Summary", _headline(ctx)]
     audit_lines = ctx.audit_lines()
     if audit_lines:
@@ -901,6 +961,13 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
     schema_diagram = run_dir / "model_schema.png"
     if schema_diagram.is_file():
         docx_lines.extend(["", "## Data Model", "CHART | model_schema.png | Data model | Detected tables and their validated relationships | Schema view | Validate the relationship design before operational use"])
+    tech_rows_docx = ctx.technical_lineage_rows() if hasattr(ctx, "technical_lineage_rows") else []
+    if tech_rows_docx:
+        docx_lines.extend([
+            "", "## Technical Lineage & Join Governance Appendix",
+            "TABLE_HEADER | Source Join Key | Target Join Key | Governance Action / Reason",
+            *[f"TABLE | {tr['source']} | {tr['target']} | {tr['reason']}" for tr in tech_rows_docx[:12]],
+        ])
     docx_report(
         run_dir / "business_report.docx",
         "Executive Business Report",
@@ -908,5 +975,12 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
         [*([schema_diagram] if schema_diagram.is_file() else []), *[run_dir / c for c in charts if (run_dir / c).is_file()]],
     )
     written.append("business_report.docx")
+    _t_docx = time.perf_counter() - _t_docx0
+    if isinstance(getattr(ctx, "audit", None), dict):
+        ctx.audit["report_timings"] = {
+            "md": round(_t_md, 4),
+            "pdf": round(_t_pdf, 4),
+            "docx": round(_t_docx, 4),
+        }
 
     return written

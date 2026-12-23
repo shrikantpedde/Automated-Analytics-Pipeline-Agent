@@ -119,38 +119,22 @@ def _sensitive(name: str) -> bool:
 
 
 def _column_unit_class(name: str, dtype: str = "") -> str:
-    """Classify output units from column semantics, never from the dataset currency alone."""
-    tokens = set(re.findall(r"[a-z0-9]+", str(name).casefold()))
-    explicit_percentage = tokens & {
-        "percent", "percentage", "pct", "share", "ratio", "margin",
-        "conversion", "churn", "retention", "repeat",
-    }
-    if explicit_percentage:
-        return "percent"
-    physical_rate_tokens = {
-        "heart", "flow", "sampling", "frame", "pulse", "respiratory", "respiration",
-        "ventilation", "breathing", "speed", "velocity", "heartbeats",
-    }
-    physical_rate = "rate" in tokens and bool(tokens & physical_rate_tokens)
-    if "rate" in tokens and not physical_rate:
-        return "percent"
-    explicit_unitless = tokens & {
-        "review", "score", "rating", "day", "days", "duration", "time", "age",
-        "quantity", "qty", "frequency", "freq", "sequence", "sequential",
-    }
-    if explicit_unitless:
-        if tokens & {"quantity", "qty", "frequency", "freq"}:
-            return "count"
-        return "number"
-    if tokens & _MONETARY_COLUMN_TERMS:
+    """Classify output units from canonical column semantics, never inventing currency."""
+    from .unit_semantics import canonical_unit_for_column
+
+    unit = canonical_unit_for_column(name, dtype=dtype or "DOUBLE", for_semantic_column_profile=True)
+    if unit in {"score", None}:
+        tokens = set(re.findall(r"[a-z0-9]+", str(name).casefold()))
+        if tokens & _MONETARY_COLUMN_TERMS:
+            return "currency"
+        if any(marker in str(dtype).upper() for marker in NUMERIC_TYPES):
+            return "number"
+        return "text"
+    if unit == "monetary_unspecified":
+        return "monetary_unspecified"
+    if unit and unit.startswith("currency"):
         return "currency"
-    if tokens & _NON_MONETARY_COLUMN_TERMS:
-        if tokens & {"count", "counts", "order", "orders", "record", "records", "row", "rows", "seller", "sellers", "customer", "customers", "unit", "units"}:
-            return "count"
-        return "number"
-    if any(marker in str(dtype).upper() for marker in NUMERIC_TYPES):
-        return "number"
-    return "text"
+    return str(unit)
 
 
 def _output_unit_class(
@@ -169,7 +153,7 @@ def _output_unit_class(
             None,
         )
     source_unit = _column_unit_class(source_column or "") if source_column else ""
-    if alias_unit == "percent":
+    if alias_unit in {"percent", "ratio", "seconds", "minutes", "hours", "days", "months", "milliseconds", "duration"}:
         return alias_unit
     if alias_unit == "count":
         if source_unit == "currency" and "value" in alias_tokens:
@@ -180,10 +164,18 @@ def _output_unit_class(
         column_name.casefold(),
     ):
         return alias_unit
-    if supplied in {"count", "number", "percent", "text"}:
+    if supplied in {"count", "percent", "ratio", "seconds", "minutes", "hours", "days", "months", "duration", "text", "monetary_unspecified"}:
+        return supplied
+    if supplied == "number":
+        if source_unit in {"currency", "monetary_unspecified"} or source_unit.startswith("currency:"):
+            return source_unit
+        if not source_column and (alias_unit in {"currency", "monetary_unspecified"} or alias_unit.startswith("currency:")):
+            return alias_unit
         return supplied
     if (alias_unit == "currency" or supplied == "currency" or source_unit == "currency") and source_unit != "number":
         return "currency"
+    if source_unit == "monetary_unspecified" and alias_unit == "monetary_unspecified":
+        return "monetary_unspecified"
     return alias_unit
 
 
@@ -250,24 +242,187 @@ def _ast_condition_has_column_ref(node: Any) -> bool:
     return False
 
 
-def _ast_condition_is_tautology(node: Any) -> bool:
-    """Return True if a JOIN ON expression is a constant tautology or lacks column predicates."""
+def _collect_relation_aliases(node: Any) -> set[str]:
+    """Collect effective table aliases exposed by a FROM/JOIN relation subtree."""
+    if not isinstance(node, dict):
+        return set()
+    ntype = str(node.get("type") or "").upper()
+    if ntype == "JOIN":
+        return _collect_relation_aliases(node.get("left")) | _collect_relation_aliases(node.get("right"))
+    alias = str(node.get("alias") or "").strip()
+    if alias:
+        return {alias.casefold()}
+    tname = str(node.get("table_name") or "").strip()
+    if tname:
+        return {tname.casefold()}
+    return set()
+
+
+_SAFE_JOIN_KEY_FUNCTIONS = {
+    "trim", "btrim", "ltrim", "rtrim", "lower", "upper",
+    "cast", "try_cast", "nullif", "coalesce", "regexp_replace", "regexp_full_match",
+}
+
+
+def _extract_column_ref(node: Any) -> tuple[str | None, str] | None:
+    """Return ``(table_alias_or_none, column_name)`` from a COLUMN_REF or safe key-normalization wrapper."""
+    if not isinstance(node, dict):
+        return None
+    ntype = str(node.get("type") or "").upper()
+    nclass = str(node.get("class") or "").upper()
+    if ntype == "COLUMN_REF" or nclass == "COLUMN_REF":
+        names = [str(part).strip() for part in (node.get("column_names") or []) if str(part).strip()]
+        if len(names) >= 2:
+            return names[-2].casefold(), names[-1].casefold()
+        if len(names) == 1:
+            return None, names[0].casefold()
+        return None
+    if ntype in {"OPERATOR_CAST", "CAST", "OPERATOR_TRY_CAST"} and isinstance(node.get("child"), dict):
+        return _extract_column_ref(node["child"])
+    if ntype == "CASE_EXPR" or nclass == "CASE":
+        checks = node.get("case_checks") or []
+        else_expr = node.get("else_expr")
+        if not checks or not isinstance(else_expr, dict):
+            return None
+        refs: list[tuple[str | None, str]] = []
+        for chk in checks:
+            if not isinstance(chk, dict):
+                return None
+            wref = _extract_column_ref(chk.get("when_expr"))
+            tref = _extract_column_ref(chk.get("then_expr"))
+            if wref is None or tref is None:
+                return None
+            refs.extend([wref, tref])
+        eref = _extract_column_ref(else_expr)
+        if eref is None:
+            return None
+        refs.append(eref)
+        if refs and len(set(refs)) == 1:
+            return refs[0]
+        return None
+    if (
+        ntype == "OPERATOR_COALESCE"
+        or (
+            (ntype == "FUNCTION" or nclass == "FUNCTION")
+            and str(node.get("function_name") or "").strip().casefold() in _SAFE_JOIN_KEY_FUNCTIONS
+        )
+    ):
+        children = node.get("children") or []
+        if children:
+            col_refs: list[tuple[str | None, str]] = []
+            for child in children:
+                cref = _extract_column_ref(child)
+                if cref is not None:
+                    col_refs.append(cref)
+                    continue
+                is_const, _ = _constant_eval(child)
+                if not is_const:
+                    return None
+            if col_refs and len(set(col_refs)) == 1:
+                return col_refs[0]
+    return None
+
+
+def _constant_eval(node: Any) -> tuple[bool, Any]:
+    if not isinstance(node, dict):
+        return False, None
+    ntype = str(node.get("type") or "").upper()
+    nclass = str(node.get("class") or "").upper()
+    if ntype == "VALUE_CONSTANT" or nclass == "CONSTANT":
+        val = node.get("value")
+        if isinstance(val, dict):
+            if val.get("is_null"):
+                return True, None
+            return True, val.get("value")
+        return True, val
+    return False, None
+
+
+def _is_constant_or_self_tautology(node: Any) -> bool:
+    """Return True if a predicate node or comparison evaluates identically on constants or self-columns."""
     if not isinstance(node, dict):
         return True
+    ntype = str(node.get("type") or "").upper()
     if not _ast_condition_has_column_ref(node):
         return True
+    if ntype in {"CONJUNCTION_OR", "CONJUNCTION_AND"}:
+        children = node.get("children") or []
+        return any(_is_constant_or_self_tautology(child) for child in children)
+    if ntype == "COMPARE_EQUAL":
+        left = node.get("left")
+        right = node.get("right")
+        l_col = _extract_column_ref(left)
+        r_col = _extract_column_ref(right)
+        if l_col is not None and r_col is not None:
+            l_tbl, _ = l_col
+            r_tbl, _ = r_col
+            if l_tbl is None or r_tbl is None or l_tbl == r_tbl:
+                return True
+        l_is_const, l_val = _constant_eval(left)
+        r_is_const, r_val = _constant_eval(right)
+        if l_is_const and r_is_const:
+            return l_val == r_val
+    return False
+
+
+def _has_cross_relation_equi_pair(
+    node: Any,
+    left_aliases: set[str],
+    right_aliases: set[str],
+) -> bool:
+    """Return True only when predicate contains a non-tautological cross-relation equality key pair."""
+    if not isinstance(node, dict):
+        return False
     ntype = str(node.get("type") or "").upper()
-    if ntype in {"CONJUNCTION_OR"}:
+    if ntype == "CONJUNCTION_OR":
         children = node.get("children") or []
-        return any(_ast_condition_is_tautology(child) for child in children)
-    if ntype in {"CONJUNCTION_AND"}:
+        return bool(children) and all(
+            not _is_constant_or_self_tautology(child)
+            and _has_cross_relation_equi_pair(child, left_aliases, right_aliases)
+            for child in children
+        )
+    if ntype == "CONJUNCTION_AND":
         children = node.get("children") or []
-        return all(_ast_condition_is_tautology(child) for child in children)
+        if not children or any(_is_constant_or_self_tautology(child) for child in children):
+            return False
+        return any(
+            _has_cross_relation_equi_pair(child, left_aliases, right_aliases)
+            for child in children
+        )
+    if ntype == "COMPARE_EQUAL":
+        l_col = _extract_column_ref(node.get("left"))
+        r_col = _extract_column_ref(node.get("right"))
+        if l_col is None or r_col is None:
+            return False
+        l_tbl, _ = l_col
+        r_tbl, _ = r_col
+        if not l_tbl or not r_tbl or l_tbl == r_tbl:
+            return False
+        if left_aliases and right_aliases:
+            return (
+                (l_tbl in left_aliases and r_tbl in right_aliases)
+                or (l_tbl in right_aliases and r_tbl in left_aliases)
+            )
+        return True
+    return False
+
+
+def _ast_condition_is_tautology(
+    node: Any,
+    *,
+    left_aliases: set[str] | None = None,
+    right_aliases: set[str] | None = None,
+) -> bool:
+    """Return True if a JOIN ON expression is a constant/self tautology or lacks cross-relation equality."""
+    if _is_constant_or_self_tautology(node):
+        return True
+    if not _has_cross_relation_equi_pair(node, left_aliases or set(), right_aliases or set()):
+        return True
     return False
 
 
 def _validate_ast_joins(ast_doc: Any) -> None:
-    """Reject Cartesian/CROSS/NATURAL joins, tautological predicates, and >4 JOINs."""
+    """Reject Cartesian/CROSS/NATURAL joins, tautological/self-column predicates, and >4 JOINs."""
     join_count = 0
 
     def _walk(node: Any) -> None:
@@ -283,15 +438,23 @@ def _validate_ast_joins(ast_doc: Any) -> None:
             raise ValueError("CROSS JOIN and Cartesian products are not allowed in analytical queries.")
         if ntype == "JOIN":
             ref_type = str(node.get("ref_type") or "").upper()
-            if ref_type in _JOIN_REF_BLOCKED:
-                raise ValueError(f"{ref_type} JOIN is not allowed in analytical queries.")
+            join_type = str(node.get("join_type") or "").upper()
+            if ref_type in _JOIN_REF_BLOCKED or join_type == "CROSS":
+                raise ValueError(f"{ref_type or join_type} JOIN is not allowed in analytical queries.")
             join_count += 1
             if join_count > _MAX_ANALYTICAL_JOINS:
                 raise ValueError(f"Analytical queries may include at most {_MAX_ANALYTICAL_JOINS} JOIN clauses.")
             condition = node.get("condition")
             using_cols = node.get("using_columns") or []
-            if not using_cols and _ast_condition_is_tautology(condition):
-                raise ValueError("Each JOIN must specify a valid non-tautological key predicate (e.g. ON a.id = b.id).")
+            left_aliases = _collect_relation_aliases(node.get("left"))
+            right_aliases = _collect_relation_aliases(node.get("right"))
+            if not using_cols and _ast_condition_is_tautology(
+                condition, left_aliases=left_aliases, right_aliases=right_aliases
+            ):
+                raise ValueError(
+                    "Each JOIN must specify a valid non-tautological cross-relation key equality "
+                    "(e.g. ON a.id = b.id; self-column joins like a.id = a.id and OR tautologies are blocked)."
+                )
         for value in node.values():
             if isinstance(value, (dict, list)):
                 _walk(value)
@@ -3281,9 +3444,13 @@ def plan_deterministic_analytical_sql(
                 if best_secondary is not None:
                     score = _col_match_score(phrase, phrase_tokens, best_secondary["name"], _MEASURE_SYNONYM_PATTERNS)
                     if score >= 45:
-                        alias = f"Avg {m_label(best_secondary['name'])}"
+                        sec_name = best_secondary["name"]
+                        sec_unit = _column_unit_class(sec_name)
+                        if sec_unit == "count":
+                            sec_unit = "number"
+                        alias = f"Avg {m_label(sec_name)}"
                         if not any(item[0] == alias for item in secondary_aggs):
-                            secondary_aggs.append((alias, _q_ident(best_secondary["name"]), best_secondary["name"], "number"))
+                            secondary_aggs.append((alias, _q_ident(sec_name), sec_name, sec_unit))
 
             for entity in schema.get("identifiers") or []:
                 if entity.get("table") and entity.get("table") != "active_dataset":
@@ -3325,6 +3492,7 @@ def plan_deterministic_analytical_sql(
                 f"ROUND(100.0 * COUNT(*) / NULLIF((SELECT n_tot FROM tot), 0), 2) AS \"Share (%)\" "
                 f"FROM active_dataset WHERE {where_clause} GROUP BY 1 ORDER BY COUNT(*) {order_dir} LIMIT {top_n}"
             )
+        _primary_unit = _column_unit_class(metric or "") if metric else "number"
         return {
             "intent": "bottom_n" if is_bottom else ("top_n" if is_top_n else "breakdown"),
             "denominator_note": locals().get("denominator_note", f"Share (%) is measured against all records with a known {dl}."),
@@ -3338,8 +3506,8 @@ def plan_deterministic_analytical_sql(
             "unit_hint": unit_hint,
             "unit_hints": {
                 **{alias: unit for alias, _expression, _source, unit in secondary_aggs},
-                f"Total {metric_label}": "currency" if _column_unit_class(metric) == "currency" else "number",
-                f"Avg {metric_label}": "currency" if _column_unit_class(metric) == "currency" else "number",
+                f"Total {metric_label}": _primary_unit if _primary_unit in {"currency", "monetary_unspecified", "count", "percent", "seconds", "minutes", "hours", "days", "months", "duration"} else "number",
+                f"Avg {metric_label}": _primary_unit if _primary_unit in {"currency", "monetary_unspecified", "percent", "seconds", "minutes", "hours", "days", "months", "duration"} else "number",
             },
             "source_columns": {
                 **{alias: source for alias, _expression, source, _unit in secondary_aggs},
@@ -3500,7 +3668,7 @@ def _fmt_cell(
             return f"{int(round(fval)):,}"
         if any(k in c_norm for k in ("days", "freq")):
             return f"{fval:,.1f}" if abs(fval) < 100 and not float(fval).is_integer() else f"{int(round(fval)):,}"
-        prefix = resolved_unit_hint if resolved_unit_hint and (unit_class == "currency" or (is_delta_col and unit_class != "count")) else ""
+        prefix = resolved_unit_hint if resolved_unit_hint and (unit_class in {"currency", "monetary_unspecified"} or unit_class.startswith("currency:") or (is_delta_col and unit_class != "count")) else ""
         if is_delta_col:
             sign = "+" if fval > 0 else ("-" if fval < 0 else "")
             if prefix:
@@ -3607,7 +3775,7 @@ def format_deterministic_analyst_response(
             column_units=unit_hints,
             source_column=str(source_columns.get("Value") or "") or None,
         )
-        return _fmt_cell(value, label, unit_hint if unit_class == "currency" else "")
+        return _fmt_cell(value, label, unit_hint if (unit_class in {"currency", "monetary_unspecified"} or unit_class.startswith("currency:")) else "")
 
     # Normalize dict or list rows cleanly into positional tuples aligned with `raw_cols`
     norm_rows: list[list[Any]] = []

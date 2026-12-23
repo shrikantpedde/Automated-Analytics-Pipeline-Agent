@@ -260,10 +260,45 @@ class Fields:
     metric_block_reason: str | None = None
 
 
-def _measure_agg(name: str) -> str:
+def _is_longitudinal_panel(df: pd.DataFrame | None, date_col: str | None, entity_col: str | None) -> bool:
+    """Return True when multiple observations over time represent repeated snapshots rather than a single snapshot."""
+    if df is None or not date_col or date_col not in df.columns or len(df) < 4:
+        return False
+    dates = pd.to_datetime(df[date_col], errors="coerce").dropna()
+    if dates.nunique() < 2:
+        return False
+    # If entities repeat across periods (e.g. account/employee monthly panel), summing stock balances across time double-counts.
+    if entity_col and entity_col in df.columns:
+        ent_n = int(df[entity_col].nunique(dropna=True))
+        if 0 < ent_n < len(df) * 0.85:
+            # Verify entity actually spans >1 distinct date
+            per_ent_dates = df.groupby(entity_col, observed=True)[date_col].nunique()
+            if int((per_ent_dates > 1).sum()) >= max(2, int(ent_n * 0.2)):
+                return True
+        return False
+    # Aggregate timeseries table without entity ID where >1 date periods exist (e.g. monthly ARR/headcount log)
+    return int(dates.dt.to_period("M").nunique()) >= 2
+
+
+def _measure_agg(
+    name: str,
+    *,
+    df: pd.DataFrame | None = None,
+    date_col: str | None = None,
+    entity_col: str | None = None,
+) -> str:
+    from agent.unit_semantics import classify_aggregation_semantics, recommended_aggregation
+
     n = snake(name)
-    if re.search(r"(unit|avg|average|mean|median)_?price", n):
+    if re.search(r"(unit|avg|average|mean|median)_?(price|cost)", n):
         return "mean"
+    sem_kind = classify_aggregation_semantics(name)
+    if sem_kind == "rate_or_average":
+        return "mean"
+    if sem_kind == "stock_snapshot":
+        is_long = _is_longitudinal_panel(df, date_col, entity_col)
+        if recommended_aggregation(name, is_longitudinal=is_long) == "mean":
+            return "mean"
     if any(tok in compact(n) for tok in _REVENUE_TOKENS) and not _MEAN_NAME.search(n.replace("price", "")):
         return "sum"
     return "mean" if _MEAN_NAME.search(n) else "sum"
@@ -403,6 +438,8 @@ def detect_fields(
         f.notes.append(f"Primary metric analyses suppressed: {metric_block_reason}")
 
     measures: list[str] = []
+    from agent.unit_semantics import canonical_unit_for_column, classify_aggregation_semantics
+
     for col in df.columns:
         s = df[col]
         if is_internal_column(str(col)) or _is_analysis_diagnostic(str(col)) or col in f.id_cols or col in date_cols or not _is_numeric(s):
@@ -411,9 +448,17 @@ def detect_fields(
             continue
         nn = int(s.notna().sum())
         is_profile_metric = col == profiled_metric and profile_columns.get(str(col), {}).get("role") == "metric"
-        if (nn < max(5, 0.2 * n) or s.nunique(dropna=True) < 3) and not is_profile_metric:
+        _col_unit = canonical_unit_for_column(col) or ""
+        _col_snake = snake(col)
+        _has_explicit_measure_semantics = (
+            classify_aggregation_semantics(col, unit=_col_unit, is_longitudinal=True) in {"additive_flow", "stock_snapshot", "rate_or_average"}
+            or _col_unit in {"monetary_unspecified", "days", "seconds", "minutes", "hours", "months", "duration", "count", "percent"}
+            or _col_unit.startswith("currency:")
+        ) and not re.search(r"(^|_)flag$", _col_snake) and not _col_snake.startswith(("is_", "has_"))
+        _min_uniq = 2 if _has_explicit_measure_semantics else 3
+        if (nn < max(5, 0.2 * n) or s.nunique(dropna=True) < _min_uniq) and not is_profile_metric:
             continue
-        if re.search(r"(^|_)(year|month|day|week|quarter|hour)$", snake(col)):
+        if re.search(r"(^|_)(year|month|day|week|quarter|hour)$", _col_snake):
             continue
         measures.append(col)
     f.measures = measures
@@ -457,10 +502,27 @@ def detect_fields(
             cost_pool = [m for m in measures if _is_cost_measure(m)]
             f.metric = max(cost_pool, key=lambda c: (float(df[c].notna().mean()), float(df[c].std() or 0)))
     if f.metric:
+        from agent.unit_semantics import classify_aggregation_semantics
+
+        computed_agg = _measure_agg(f.metric, df=df, date_col=f.date, entity_col=f.entity)
         if hinted_metric == f.metric and hints.get("metric_agg") in {"sum", "mean"}:
-            f.metric_agg = str(hints["metric_agg"])
+            # Never override non-additive rate/longitudinal-stock safety guard
+            if computed_agg == "mean" and str(hints["metric_agg"]).lower() == "sum":
+                f.metric_agg = "mean"
+                if classify_aggregation_semantics(f.metric, is_longitudinal=True) == "stock_snapshot":
+                    f.notes.append(
+                        f"Stock/snapshot metric '{f.metric}' is aggregated as period average/snapshot rather than summing across periods to avoid double-counting."
+                    )
+            else:
+                f.metric_agg = str(hints["metric_agg"])
         elif f.metric != profiled_metric or not profile_metric.get("aggregation"):
-            f.metric_agg = _measure_agg(f.metric)
+            f.metric_agg = computed_agg
+        elif f.metric_agg == "sum" and computed_agg == "mean":
+            f.metric_agg = "mean"
+            if classify_aggregation_semantics(f.metric, is_longitudinal=True) == "stock_snapshot":
+                f.notes.append(
+                    f"Stock/snapshot metric '{f.metric}' is aggregated as period average/snapshot rather than summing across periods to avoid double-counting."
+                )
 
     cost_hint, profit_hint = hints.get("cost"), hints.get("profit")
     if cost_hint in measures and cost_hint != f.metric and not is_non_cogs_charge_column(cost_hint):
@@ -2221,7 +2283,12 @@ def analyze(
 
     ts = build_timeseries(df, f)
     segs = []
-    for dim in f.dims[:3]:
+    _rating_dim_re = re.compile(r"(?:^|_|\b)(?:rating|review_?score|stars?|nps|sentiment)(?:\b|_|$)", re.I)
+    for dim in f.dims:
+        if len(segs) >= 3:
+            break
+        if _rating_dim_re.search(str(dim)):
+            continue
         if is_high_cardinality(df[dim], str(dim)):
             notes.append(f"Segment analysis for {dim} was skipped because it has high cardinality.")
             continue
@@ -2313,35 +2380,41 @@ def analyze(
 
     total = None
     if f.metric:
+        from agent.unit_semantics import canonical_unit_for_column
+
+        _currency_ctx = hints.get("currency") if isinstance(hints, dict) else None
+        _metric_unit = canonical_unit_for_column(f.metric, currency=_currency_ctx) or "number"
+        if _metric_unit == "score":
+            _metric_unit = "number"
         s = df[f.metric].dropna()
         total = float(s.sum()) if f.metric_agg == "sum" else float(s.mean())
         total_prefix = "" if ml.casefold().startswith("total ") or ml.casefold() == "total" else "Total "
         name = f"{total_prefix}{ml}" if f.metric_agg == "sum" else f"Average {ml}"
         kpis.append(_kpi("metric_total", name, total, fmt_num(total),
                          f"{'Sum' if f.metric_agg == 'sum' else 'Mean'} of {f.metric} over all non-missing rows.",
-                         f"{'SUM' if f.metric_agg == 'sum' else 'AVG'}({f.metric})", f.metric, "amount", grain_txt))
+                         f"{'SUM' if f.metric_agg == 'sum' else 'AVG'}({f.metric})", f.metric, _metric_unit, grain_txt))
         # Add total_gmv alias expected by report_builder
         if f.metric_agg == "sum":
             ord_scope = entity_label(f.order).lower() if f.order else "records"
             kpis.append(_kpi("total_gmv", f"{total_prefix}{ml}", total, fmt_num(total),
                              f"Sum of {f.metric} across all validated {ord_scope}.",
-                             f"SUM({f.metric})", f.metric, "amount", grain_txt))
+                             f"SUM({f.metric})", f.metric, _metric_unit, grain_txt))
         if f.metric_agg == "sum" and f.order:
             # avg_order_value uses DISTINCT order/record-key count, not raw line count
             ord_label = entity_label(f.order, False)
             avg_order_value = total / distinct_orders if distinct_orders else None
             kpis.append(_kpi("avg_order_value", f"Average {ml} per {ord_label}", avg_order_value,
                              fmt_num(avg_order_value), f"Total measure divided by distinct {ord_label.lower()} count.",
-                             f"SUM({f.metric}) / COUNT(DISTINCT {f.order})", f.metric, "amount"))
+                             f"SUM({f.metric}) / COUNT(DISTINCT {f.order})", f.metric, _metric_unit))
         elif f.metric_agg == "sum":
             avg = float(s.mean()) if len(s) else None
             kpis.append(_kpi("avg_per_record", f"Average {ml} per {entity_label(f.order, False) if f.order else 'Record'}", avg,
                              fmt_num(avg), "Mean over non-missing records.", f"AVG({f.metric})",
-                             f.metric, "amount"))
+                             f.metric, _metric_unit))
         kpis.append(_kpi("median", f"Median {ml}", float(s.median()), fmt_num(s.median()),
-                         "Middle row-level value; robust to outliers.", f"MEDIAN({f.metric})", f.metric, "amount"))
+                         "Middle row-level value; robust to outliers.", f"MEDIAN({f.metric})", f.metric, _metric_unit))
         kpis.append(_kpi("p90", f"90th Percentile {ml}", float(s.quantile(0.9)), fmt_num(s.quantile(0.9)),
-                         "90% of rows are at or below this value.", f"PERCENTILE_CONT(0.9) OF {f.metric}", f.metric, "amount"))
+                         "90% of rows are at or below this value.", f"PERCENTILE_CONT(0.9) OF {f.metric}", f.metric, _metric_unit))
         if (f.profit and f.profit != f.metric) or (
             f.cost and f.cost != f.metric and not _is_cost_measure(f.metric) and is_true_cost_column(f.cost)
         ):
@@ -2358,17 +2431,56 @@ def analyze(
                 prof = None
             if prof is not None and total:
                 kpis.append(_kpi("margin", "Profit Margin", prof / total, fmt_pct(prof / total),
-                                 "Profit (or measure less true product cost) as a share of the primary measure.", formula, src, "ratio"))
+                                 "Profit (or measure less true product cost) as a share of the primary measure.", formula, src, "percent"))
+    # Deterministic Ratio-of-Sums KPIs (always SUM(numerator) / NULLIF(SUM(denominator), 0), never AVG(row_ratio))
+    from agent.unit_semantics import detect_ratio_of_sums_specs
+
+    _existing_kpi_keys = {k.get("key") for k in kpis}
+    _currency_ctx_ratio = hints.get("currency") if isinstance(hints, dict) else None
+    for spec in detect_ratio_of_sums_specs([str(c) for c in df.columns]):
+        if spec["key"] in _existing_kpi_keys:
+            continue
+        num_col, den_col = spec["num"], spec["den"]
+        if num_col not in df.columns:
+            continue
+        if den_col == "*":
+            valid_vals = df[num_col].dropna()
+            if valid_vals.empty:
+                continue
+            num_s = valid_vals.astype("string").str.strip().str.casefold().isin({"1", "true", "yes", "y", "readmitted"})
+            val_ratio = float(num_s.mean()) if pd.api.types.is_string_dtype(valid_vals) or valid_vals.dtype == object else float(pd.to_numeric(valid_vals, errors="coerce").gt(0).mean())
+            kpis.append(_kpi(spec["key"], spec["name"], val_ratio, fmt_pct(val_ratio),
+                             f"Ratio-of-sums rate across {len(valid_vals):,} observed records.", spec["formula"], num_col, "percent"))
+        elif den_col in df.columns:
+            num_sum = float(pd.to_numeric(df[num_col], errors="coerce").fillna(0.0).sum())
+            den_sum = float(pd.to_numeric(df[den_col], errors="coerce").fillna(0.0).sum())
+            if den_sum <= 0:
+                continue
+            val_ratio = num_sum / den_sum
+            if spec["unit"] == "percent":
+                disp_r = fmt_pct(val_ratio, 2)
+                unit_r = "percent"
+            elif spec["unit"] == "monetary":
+                from agent.unit_semantics import canonical_unit_for_column
+                disp_r = fmt_num(val_ratio)
+                unit_r = canonical_unit_for_column(num_col, currency=_currency_ctx_ratio) or "monetary_unspecified"
+            else:
+                disp_r = f"{val_ratio:.2f}x"
+                unit_r = "ratio"
+            kpis.append(_kpi(spec["key"], spec["name"], val_ratio, disp_r,
+                             f"Ratio-of-sums ({spec['formula']}); avoids bias from averaging row-level ratios.",
+                             spec["formula"], f"{num_col}, {den_col}", unit_r))
     if target_column and target_column in df.columns:
         usable_target = df[target_column].dropna()
         if len(usable_target):
             event_rate = float(usable_target.eq(positive_value).mean())
             t_label = label(target_column)
+            pos_scalar = positive_value.item() if hasattr(positive_value, "item") else positive_value
             kpis.append(_kpi(
-                "target_event_rate", f"{t_label} Rate ({positive_value})", event_rate, fmt_pct(event_rate),
-                f"Proportion of non-missing rows where {target_column} equals {positive_value!r}.",
-                f"COUNT(*) FILTER (WHERE {target_column} = {positive_value!r}) / COUNT({target_column})",
-                target_column, "ratio", grain_txt,
+                "target_event_rate", f"{t_label} Rate ({pos_scalar})", event_rate, fmt_pct(event_rate),
+                f"Proportion of non-missing rows where {target_column} equals {pos_scalar!r}.",
+                f"COUNT(*) FILTER (WHERE {target_column} = {pos_scalar!r}) / COUNT({target_column})",
+                target_column, "percent", grain_txt,
             ))
     if f.entity:
         cu = int(df[f.entity].nunique())
@@ -2383,7 +2495,7 @@ def analyze(
             ord_plur_low = entity_label(f.order, True).lower() if f.order else "records"
             kpis.append(_kpi("repeat_rate", f"Repeat {ent_sing} Rate", cust["repeat_rate"], fmt_pct(cust["repeat_rate"], 2),
                              f"Share of {ent_plur_low} with two or more {ord_plur_low}.", f"{ent_plur_low} with frequency >= 2 / all {ent_plur_low}",
-                             f"{f.entity}, {f.order or 'rows'}", "ratio"))
+                             f"{f.entity}, {f.order or 'rows'}", "percent"))
 
     # Add orders KPI (distinct order count) expected by report_builder
     if f.order:
@@ -2414,40 +2526,47 @@ def analyze(
                 cancel_formula = f"COUNT(*) FILTER (WHERE {status_col} IN ('canceled','cancelled','unavailable')) / COUNT(*)"
             kpis.append(_kpi("cancel_rate", "Cancel/Unavailable Rate", cancel_rate, fmt_pct(cancel_rate),
                              f"Proportion of raw {f.order} records marked as canceled/unavailable.", cancel_formula,
-                             status_col, "ratio"))
+                             status_col, "percent"))
 
     if ts.get("available"):
+        from agent.unit_semantics import period_change_metadata
+
         kpis.append(_kpi("period", "Data Coverage", f"{ts['first'].date()} to {ts['last'].date()}",
                          f"{ts['first']:%b %Y} - {ts['last']:%b %Y}",
                          f"First and last {f.date} observed.", f"MIN/MAX({f.date})", f.date or "", "date"))
         if ts.get("mom") is not None:
-            kpis.append(_kpi("mom", f"{ts['grain_name']}-over-{ts['grain_name']} Change", ts["mom"], fmt_pct(ts["mom"], signed=True),
-                             f"Latest complete {ts['grain_name'].lower()} ({ts['latest_period']}) versus the one before.",
-                             "(latest / previous) - 1", f"{f.date}, {f.metric}", "ratio"))
+            _pchg_name, _pchg_tag, _pchg_def = period_change_metadata(ts.get("grain"), ts.get("latest_period"))
+            kpis.append(_kpi("mom", _pchg_name, ts["mom"], fmt_pct(ts["mom"], signed=True),
+                             _pchg_def,
+                             "(latest / previous) - 1", f"{f.date}, {f.metric}", "percent"))
         if ts.get("yoy") is not None:
             kpis.append(_kpi("yoy", "Year-over-Year Change", ts["yoy"], fmt_pct(ts["yoy"], signed=True),
-                             "Latest complete month versus the same month one year earlier.", "(latest / same month last year) - 1",
-                             f"{f.date}, {f.metric}", "ratio"))
+                             "Latest complete month versus the same month one year earlier (YoY).", "(latest / same month last year) - 1",
+                             f"{f.date}, {f.metric}", "percent"))
         if ts.get("t12m_growth") is not None:
             kpis.append(_kpi("t12m", "Trailing-12-Month Growth", ts["t12m_growth"], fmt_pct(ts["t12m_growth"], signed=True),
                              "Last 12 complete months versus the 12 before them.", "SUM(last 12M) / SUM(prior 12M) - 1",
-                             f"{f.date}, {f.metric}", "ratio"))
+                             f"{f.date}, {f.metric}", "percent"))
     if segs:
+        from agent.unit_semantics import canonical_unit_for_column
+
+        _currency_ctx = hints.get("currency") if isinstance(hints, dict) else None
+        _seg_unit = (canonical_unit_for_column(f.metric, currency=_currency_ctx) or "number") if f.metric else "number"
         s0 = segs[0]
         t0 = s0["table"]
         if len(t0):
             top_name = str(t0.index[0])
             kpis.append(_kpi("top_segment", f"Top {label(s0['dim'])}", top_name, top_name,
                              f"Segment of {label(s0['dim'])} with the highest {mlp}.", f"argmax by {s0['dim']}", s0["dim"], "text"))
-            # Add aliases expected by report_builder
-            kpis.append(_kpi("top_category", top_name, top_name, top_name,
+            # Add aliases expected by report_builder with human-readable KPI names (never duplicated code tokens like SP | SP)
+            kpis.append(_kpi("top_category", f"Top {label(s0['dim'])}", top_name, top_name,
                              f"Top {label(s0['dim'])} by {mlp}.", f"argmax by {s0['dim']}", s0["dim"], "text"))
             if s0.get("top1_share") is not None:
                 kpis.append(_kpi("top_share", f"Top {label(s0['dim'])} Share", s0["top1_share"], fmt_pct(s0["top1_share"]),
-                                 "Share of the measure contributed by the largest segment.", "segment total / grand total", s0["dim"], "ratio"))
+                                 "Share of the measure contributed by the largest segment.", "segment total / grand total", s0["dim"], "percent"))
                 # Add alias expected by report_builder
                 kpis.append(_kpi("top_category_share", f"Top {label(s0['dim'])} Share", s0["top1_share"], fmt_pct(s0["top1_share"]),
-                                 "Share of the measure contributed by the largest segment.", "segment total / grand total", s0["dim"], "ratio"))
+                                 "Share of the measure contributed by the largest segment.", "segment total / grand total", s0["dim"], "percent"))
                 kpis.append(_kpi("hhi", f"Concentration (HHI) - {label(s0['dim'])}", s0["hhi"], f"{s0['hhi']:.3f}",
                                  "Herfindahl index: 1/N = perfectly even, 1 = a single segment.", "SUM(share^2)", s0["dim"], "index"))
             # Add top_category_gmv
@@ -2455,7 +2574,7 @@ def analyze(
             top_gmv = float(t0.iloc[0]["measure_total"]) if "measure_total" in t0.columns else None
             if top_gmv is not None:
                 kpis.append(_kpi("top_category_gmv", f"Top {label(s0['dim'])} {metric_tag}", top_gmv, fmt_num(top_gmv),
-                                 f"{ml} contribution of the top {label(s0['dim'])}.", "segment sum", s0["dim"], "amount"))
+                                 f"{ml} contribution of the top {label(s0['dim'])}.", "segment sum", s0["dim"], _seg_unit))
             # Add bottom_category: the real lowest entity from the FULL table (never the "Other (N more)" bucket
             # or the "(missing)" placeholder).
             full0 = s0.get("full") if s0.get("full") is not None else t0
@@ -2464,28 +2583,32 @@ def analyze(
             if len(named0) > 1:
                 bottom_name = str(named0.index[-1])
                 t0 = named0  # the bottom KPIs below read t0.iloc[-1]
-                kpis.append(_kpi("bottom_category", bottom_name, bottom_name, bottom_name,
+                kpis.append(_kpi("bottom_category", f"Bottom {label(s0['dim'])}", bottom_name, bottom_name,
                                  f"Lowest {mlp} {label(s0['dim'])} (of {int(s0.get('n_segments', len(named0)))} {pluralize_dim(s0['dim'])}).", f"argmin by {s0['dim']}", s0["dim"], "text"))
                 bottom_gmv = float(t0.iloc[-1]["measure_total"] if "measure_total" in t0.columns else t0.iloc[-1]["value"]) if ("measure_total" in t0.columns or "value" in t0.columns) else None
                 if bottom_gmv is not None:
                     kpis.append(_kpi("bottom_category_gmv", f"Bottom {label(s0['dim'])} {metric_tag}", bottom_gmv, fmt_num(bottom_gmv),
-                                     f"{ml} contribution of the lowest {label(s0['dim'])}.", "segment sum", s0["dim"], "amount"))
+                                     f"{ml} contribution of the lowest {label(s0['dim'])}.", "segment sum", s0["dim"], _seg_unit))
                     kpis.append(_kpi("bottom_category_share", f"Bottom {label(s0['dim'])} Share",
                                      float(t0.iloc[-1]["share"]) if "share" in t0.columns else 0.0,
                                      fmt_pct(float(t0.iloc[-1]["share"]) if "share" in t0.columns else 0.0),
-                                     f"Share of the lowest {label(s0['dim'])}.", "segment sum / grand total", s0["dim"], "ratio"))
+                                     f"Share of the lowest {label(s0['dim'])}.", "segment sum / grand total", s0["dim"], "percent"))
             # Add top5_category_share
             top5_share = float(t0.head(5)["share"].sum()) if "share" in t0.columns else 0.0
             kpis.append(_kpi("top5_category_share", f"Top 5 {label(s0['dim'])} Share", top5_share, fmt_pct(top5_share),
-                             f"Cumulative share of top 5 {label(s0['dim'])}.", "sum of top 5 segment shares / grand total", s0["dim"], "ratio"))
+                             f"Cumulative share of top 5 {label(s0['dim'])}.", "sum of top 5 segment shares / grand total", s0["dim"], "percent"))
 
     # Add total_freight and Freight-to-Revenue Ratio if a freight/shipping column exists
     freight_cols = [c for c in df.columns if ("freight" in str(c).casefold() or "shipping" in str(c).casefold()) and _is_numeric(df[c])]
     if freight_cols:
+        from agent.unit_semantics import canonical_unit_for_column
+
+        _currency_ctx = hints.get("currency") if isinstance(hints, dict) else None
         freight_col = freight_cols[0]
         total_freight = float(pd.to_numeric(df[freight_col], errors="coerce").sum())
         kpis.append(_kpi("total_freight", "Total Freight Value", total_freight, fmt_num(total_freight),
-                         "Total shipping and logistics fees.", f"SUM({freight_col})", freight_col, "amount"))
+                         "Total shipping and logistics fees.", f"SUM({freight_col})", freight_col,
+                         canonical_unit_for_column(freight_col, currency=_currency_ctx) or "monetary_unspecified"))
         if f.metric and freight_col != f.metric and f.metric_agg == "sum" and not _is_cost_measure(f.metric) and total and total > 0:
             freight_ratio = total_freight / total
             kpis.append(_kpi(
@@ -2496,23 +2619,26 @@ def analyze(
                 "Shipping / freight charges as a share of the primary revenue measure (reported instead of margin when true product cost/COGS is absent).",
                 f"SUM({freight_col}) / SUM({f.metric})",
                 f"{freight_col}, {f.metric}",
-                "ratio",
+                "percent",
             ))
 
     # Add quarterly_baseline and quarterly_variance_pct from time series
     if ts.get("available") and ts.get("t12m_growth") is not None:
-        # quarterly_baseline = average of last 4 quarters (12 months / 3)
-        # Approximate using t12m / 4
+        from agent.unit_semantics import canonical_unit_for_column
+
+        _currency_ctx = hints.get("currency") if isinstance(hints, dict) else None
+        _q_unit = (canonical_unit_for_column(f.metric, currency=_currency_ctx) or "number") if f.metric else "number"
         if ts.get("t12m") is not None:
             baseline_label = "Quarterly Revenue Baseline" if any(tok in (f.metric or "").lower() for tok in ("gmv", "revenue", "sales")) else f"Quarterly {ml} Baseline"
             kpis.append(_kpi("quarterly_baseline", baseline_label, ts["t12m"] / 4, fmt_num(ts["t12m"] / 4),
-                             f"Average quarterly {mlp} (trailing 12 months / 4).", "SUM(last 12M) / 4", f.date or "", "amount"))
+                             f"Average quarterly {mlp} (trailing 12 months / 4).", "SUM(last 12M) / 4", f.date or "", _q_unit))
             kpis.append(_kpi("quarterly_variance_pct", "Quarterly Variance %", ts["t12m_growth"], fmt_pct(ts["t12m_growth"], signed=True),
-                             "Trailing 12-month growth as proxy for QoQ variance.", "(SUM(last 12M) / SUM(prior 12M)) - 1", f.date or "", "ratio"))
+                             "Trailing 12-month growth as proxy for QoQ variance.", "(SUM(last 12M) / SUM(prior 12M)) - 1", f.date or "", "percent"))
 
     # Add top_state / top_state_share if state/region column exists
     state_cols = [c for c in df.columns if "state" in str(c).casefold() or "province" in str(c).casefold() or "region" in str(c).casefold()]
-    if state_cols and f.metric and f.metric_agg == "sum":
+    _primary_seg_dim = segs[0]["dim"] if segs else None
+    if state_cols and state_cols[0] != _primary_seg_dim and f.metric and f.metric_agg == "sum":
         state_col = state_cols[0]
         state_totals = df.groupby(state_col)[f.metric].sum().sort_values(ascending=False)
         if len(state_totals) > 0:
@@ -2522,12 +2648,12 @@ def analyze(
             kpis.append(_kpi("top_state", "Top State/Region", top_state, top_state,
                              f"State/region with highest {mlp}.", f"argmax by {state_col}", state_col, "text"))
             kpis.append(_kpi("top_state_share", "Top State/Region Share", top_state_share, fmt_pct(top_state_share),
-                             f"Share of total {mlp} from top state/region.", "top state sum / grand total", state_col, "ratio"))
+                             f"Share of total {mlp} from top state/region.", "top state sum / grand total", state_col, "percent"))
 
     miss_pct = float(df[f.metric].isna().mean()) if f.metric else None
     if miss_pct is not None:
         kpis.append(_kpi("metric_missing", f"{ml} Missing", miss_pct, fmt_pct(miss_pct, 2),
-                         "Share of rows with no value for the primary measure.", f"COUNT(*) FILTER (WHERE {f.metric} IS NULL) / COUNT(*)", f.metric, "ratio"))
+                         "Share of rows with no value for the primary measure.", f"COUNT(*) FILTER (WHERE {f.metric} IS NULL) / COUNT(*)", f.metric, "percent"))
 
     analysis = Analysis(
         fields=f, n_rows=n, n_cols=df.shape[1], sampled=sampled, kpis=kpis, timeseries=ts, segments=segs, cross=cross,

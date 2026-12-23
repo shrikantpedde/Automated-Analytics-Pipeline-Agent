@@ -319,7 +319,7 @@ def create_dashboard_payload(ctx: PackageContext) -> dict[str, Any]:
         current = _number(metric_values.mean())
     if canonical_revenue.get("value") is not None:
         current = _number(canonical_revenue.get("value"))
-    elif metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted") and agg == "sum":
+    elif metrics_registry.get("mixed_currency") and not metrics_registry.get("fx_converted"):
         current = None
 
     baseline: float | None = None
