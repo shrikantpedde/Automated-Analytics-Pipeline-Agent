@@ -152,10 +152,13 @@ def _materialize_master_analytics_csv(run_dir: Path) -> Path:
     if source.suffix.casefold() == ".csv":
         shutil.copy2(source, target)
     else:
+        from .sql_utils import duckdb_csv_safe_projection
         spill_base = run_dir / ".duckdb_tmp"
         with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False, heavy=True) as connection:
+            rel_sql = f"read_parquet({ql(str(source))})"
+            safe_proj = duckdb_csv_safe_projection(connection, rel_sql)
             connection.execute(
-                f"COPY (SELECT * FROM read_parquet({ql(str(source))})) "
+                f"COPY (SELECT {safe_proj} FROM {rel_sql}) "
                 f"TO {ql(str(target))} (HEADER, DELIMITER ',')"
             )
         try:
@@ -3503,17 +3506,47 @@ def key_like(name: str) -> bool:
 
 
 def _explicit_primary_key_columns(names: list[str]) -> list[str]:
-    """Return conventional row-level key fields, excluding reusable entity IDs."""
+    """Return row-level or single-order-grain key fields, preserving multi-line and SCD2 tables."""
+    from .scd2 import detect_scd2_columns
+
     explicit = {
         "pk", "primarykey", "recordid", "rowid", "eventid", "scanid",
         "readingid", "logid", "lineid", "transactionlineid", "invoiceitemid",
         "recordkey", "eventkey", "txid", "txnid", "txnkey", "entryid", "ledgerid",
         "inspectionid", "claimid", "ticketid", "visitid",
     }
-    return [
-        name for name in names
-        if re.sub(r"[^a-z0-9]", "", str(name).casefold()) in explicit
+    order_grain = {
+        "orderid", "orderno", "ordernum", "ordernumber", "orderkey", "orderref", "ordercode",
+        "invoiceid", "invoiceno", "invoicenum", "invoicenumber", "invoicekey", "invoiceref",
+        "quoteid", "quoteno", "quotenum", "quotenumber",
+        "transactionid", "transactionno", "transactionnum", "transactionnumber",
+        "saleid", "salesid", "purchaseid", "dealid", "bookingid", "receiptid",
+        "billid", "voucherid", "shipmentid", "poid", "pono", "ponumber",
+    }
+    line_item_discriminators = {
+        "lineid", "lineno", "linenum", "linenumber", "lineseq", "linesequence",
+        "orderitemid", "orderitemno", "orderitemnum", "orderitemnumber", "orderitemseq",
+        "itemid", "itemno", "itemnum", "itemnumber", "itemseq", "itemcode",
+        "invoiceitemid", "transactionlineid", "paymentsequential", "paymentseq",
+        "installmentno", "installmentnumber", "seq", "seqno", "sequence", "sequenceno",
+        "suborderid", "splitid", "detailid",
+        "productid", "productkey", "productcode", "sku", "skuid", "skucode", "stockcode",
+        "partid", "partno", "partnumber", "variantid", "serviceid", "chargeid",
+        "upc", "ean", "asin",
+    }
+    norm_pairs = [
+        (name, re.sub(r"[^a-z0-9]", "", str(name).casefold()))
+        for name in names
+        if not str(name).startswith("__agent_")
     ]
+    keys = [name for name, norm in norm_pairs if norm in explicit]
+    has_line_discriminator = any(norm in line_item_discriminators for _, norm in norm_pairs)
+    is_scd2_table = bool(detect_scd2_columns([str(n) for n in names]).get("has_candidate_columns"))
+    if not has_line_discriminator and not is_scd2_table:
+        for name, norm in norm_pairs:
+            if norm in order_grain and name not in keys:
+                keys.append(name)
+    return keys
 
 
 def detect_joins(
@@ -5991,12 +6024,14 @@ def run_pipeline(
         quarantine_file = run_dir / "quarantined_rows.csv"
         quarantine_unmasked = protected_output_path(quarantine_file)
         try:
+            from .sql_utils import sql_csv_formula_escape
             quarantine_count = int(con.execute(
                 "SELECT COUNT(*) FROM _datapilot_business_quarantine"
             ).fetchone()[0])
             con.execute(
-                f"COPY (SELECT source_table, source_row_number, quarantine_reason, "
-                f"CAST(source_values_json AS VARCHAR) AS source_values_json "
+                f"COPY (SELECT {sql_csv_formula_escape('source_table')} AS source_table, source_row_number, "
+                f"{sql_csv_formula_escape('quarantine_reason')} AS quarantine_reason, "
+                f"{sql_csv_formula_escape('CAST(source_values_json AS VARCHAR)')} AS source_values_json "
                 f"FROM _datapilot_business_quarantine ORDER BY source_table, source_row_number) "
                 f"TO {ql(str(quarantine_unmasked))} (HEADER, DELIMITER ',')"
             )
@@ -6020,12 +6055,16 @@ def run_pipeline(
         conflict_count = sum(int(info.get("conflicting_key_rows") or 0) for info in quality.values())
         conflict_file = run_dir / "duplicate_key_conflicts.csv"
         if conflict_tables:
+            from .sql_utils import sql_csv_formula_escape
             conflict_parts = []
             for _src_tbl, _ctbl in conflict_tables:
                 conflict_parts.append(
-                    f"SELECT __dp_source_table AS source_table, __dp_source_row_number AS source_row_number, "
-                    f"__dp_pk_columns AS pk_columns, __dp_pk_value AS pk_value, "
-                    f"__dp_conflict_reason AS conflict_reason, CAST(__dp_source_values_json AS VARCHAR) AS source_values_json "
+                    f"SELECT {sql_csv_formula_escape('__dp_source_table')} AS source_table, "
+                    f"__dp_source_row_number AS source_row_number, "
+                    f"{sql_csv_formula_escape('__dp_pk_columns')} AS pk_columns, "
+                    f"{sql_csv_formula_escape('__dp_pk_value')} AS pk_value, "
+                    f"{sql_csv_formula_escape('__dp_conflict_reason')} AS conflict_reason, "
+                    f"{sql_csv_formula_escape('CAST(__dp_source_values_json AS VARCHAR)')} AS source_values_json "
                     f"FROM {qi(_ctbl)}"
                 )
             conflict_unmasked = protected_output_path(conflict_file)
@@ -6142,9 +6181,11 @@ def run_pipeline(
 
             # CSV export (default format for cleaned tables to avoid partitioning conflict)
             if format in ("csv", "both"):
+                from .sql_utils import duckdb_csv_safe_projection
                 csv_path = output_path.with_suffix(".csv")
+                csv_select_sql = duckdb_csv_safe_projection(con, qi(table), select_expressions)
                 con.execute(
-                    f"COPY (SELECT {select_sql} "
+                    f"COPY (SELECT {csv_select_sql} "
                     f"FROM {qi(table)}{order_clause}) TO {ql(csv_path)} "
                     "(HEADER, DELIMITER ',')"
                 )
@@ -6998,11 +7039,13 @@ def run_pipeline(
             try:
                 updated_q_count = int(con.execute("SELECT COUNT(*) FROM _datapilot_business_quarantine").fetchone()[0] or 0)
                 if updated_q_count > quarantine_count:
+                    from .sql_utils import sql_csv_formula_escape
                     quarantine_count = updated_q_count
                     quarantine_unmasked = protected_output_path(quarantine_file)
                     con.execute(
-                        f"COPY (SELECT source_table, source_row_number, quarantine_reason, "
-                        f"CAST(source_values_json AS VARCHAR) AS source_values_json "
+                        f"COPY (SELECT {sql_csv_formula_escape('source_table')} AS source_table, source_row_number, "
+                        f"{sql_csv_formula_escape('quarantine_reason')} AS quarantine_reason, "
+                        f"{sql_csv_formula_escape('CAST(source_values_json AS VARCHAR)')} AS source_values_json "
                         f"FROM _datapilot_business_quarantine ORDER BY source_table, source_row_number) "
                         f"TO {ql(str(quarantine_unmasked))} (HEADER, DELIMITER ',')"
                     )

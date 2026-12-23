@@ -421,12 +421,15 @@ class OlistPlugin:
         )
 
         # Export final analytics CSVs (full audit table + default eligible analytical dataset)
+        from agent.sql_utils import duckdb_csv_safe_projection
         master = run_dir / "final_analytics_dataset.csv"
         master_path = "'" + str(master).replace("'", "''") + "'"
-        con.execute(f"COPY (SELECT {projection} FROM _olist_order_analytics ORDER BY order_id) TO {master_path} (HEADER, DELIMITER ',')")
+        master_csv_proj = duckdb_csv_safe_projection(con, f"(SELECT {projection} FROM _olist_order_analytics)")
+        con.execute(f"COPY (SELECT {master_csv_proj} FROM (SELECT {projection} FROM _olist_order_analytics) ORDER BY order_id) TO {master_path} (HEADER, DELIMITER ',')")
         eligible_csv = run_dir / "eligible_analytics_dataset.csv"
         eligible_path = "'" + str(eligible_csv).replace("'", "''") + "'"
-        con.execute(f"COPY (SELECT {projection} FROM _olist_eligible_analytics ORDER BY order_id) TO {eligible_path} (HEADER, DELIMITER ',')")
+        elig_csv_proj = duckdb_csv_safe_projection(con, f"(SELECT {projection} FROM _olist_eligible_analytics)")
+        con.execute(f"COPY (SELECT {elig_csv_proj} FROM (SELECT {projection} FROM _olist_eligible_analytics) ORDER BY order_id) TO {eligible_path} (HEADER, DELIMITER ',')")
 
         # Core KPIs (domain-neutral canonical keys computed on eligible_analytics_dataset)
         row = con.execute(

@@ -53,6 +53,56 @@ def ql(value) -> str:
     clean = str(value).replace("'", "''")
     return f"'{clean}'"
 
+
+_STRING_DUCKDB_TYPES = ("VARCHAR", "CHAR", "STRING", "TEXT")
+
+
+def sql_csv_formula_escape(expr: str) -> str:
+    """Neutralize spreadsheet formula triggers (=, +, -, @, tab, CR, LF) on a VARCHAR expression."""
+    text_expr = f"CAST({expr} AS VARCHAR)"
+    return (
+        f"CASE WHEN {expr} IS NOT NULL AND "
+        rf"regexp_matches({text_expr}, '^[\t\r\n]|^\s*[=+\-@]') "
+        f"THEN '''' || {text_expr} ELSE {text_expr} END"
+    )
+
+
+def duckdb_csv_safe_projection(
+    con: Any,
+    relation_sql: str,
+    select_expressions: list[str] | None = None,
+) -> str:
+    """Return a DuckDB SELECT projection escaping VARCHAR columns for CSV formula injection while leaving numerics raw."""
+    base_select = ", ".join(select_expressions) if select_expressions is not None else "*"
+    desc_rows = con.execute(f"DESCRIBE SELECT {base_select} FROM {relation_sql}").fetchall()
+    if select_expressions is not None and len(desc_rows) == len(select_expressions):
+        safe_parts: list[str] = []
+        for expr, row in zip(select_expressions, desc_rows):
+            col_name = str(row[0])
+            col_type = str(row[1] or "").upper()
+            if any(tok in col_type for tok in _STRING_DUCKDB_TYPES):
+                # Strip trailing " AS alias" if present before wrapping the value expression
+                m_alias = re.match(r"^(?P<val>.+?)\s+AS\s+(?P<alias>.+)$", expr.strip(), flags=re.IGNORECASE | re.DOTALL)
+                if m_alias:
+                    val_expr = m_alias.group("val").strip()
+                    alias_expr = m_alias.group("alias").strip()
+                    safe_parts.append(f"{sql_csv_formula_escape(val_expr)} AS {alias_expr}")
+                else:
+                    safe_parts.append(f"{sql_csv_formula_escape(expr.strip())} AS {qi(col_name)}")
+            else:
+                safe_parts.append(expr)
+        return ", ".join(safe_parts)
+    safe_parts = []
+    for row in desc_rows:
+        col_name = str(row[0])
+        col_type = str(row[1] or "").upper()
+        col_ref = qi(col_name)
+        if any(tok in col_type for tok in _STRING_DUCKDB_TYPES):
+            safe_parts.append(f"{sql_csv_formula_escape(col_ref)} AS {col_ref}")
+        else:
+            safe_parts.append(col_ref)
+    return ", ".join(safe_parts) if safe_parts else base_select
+
 def validate_identifier(name: str, context: str = "identifier") -> str:
     """Validate a SQL identifier to prevent injection.
 

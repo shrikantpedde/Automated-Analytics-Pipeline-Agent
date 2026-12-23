@@ -1442,6 +1442,13 @@ def _metrics_registry_sheet(wb: Workbook, ctx: PackageContext) -> None:
     r = _title(ws, "Canonical Metrics Registry", "Full-population values shared by the dashboard, reports, presentation, and QA gate.")
     rows: list[dict[str, Any]] = []
     canonical = registry.get("canonical_revenue") or {}
+    canon_code = str(canonical.get("currency_code") or "").strip().upper()
+    canon_note = (
+        f"Source column: {canonical.get('source_column') or 'n/a'}; "
+        f"aggregation: {canonical.get('aggregation') or 'n/a'}"
+        + (f"; currency: {canon_code}" if canon_code else "")
+        + "."
+    )
     rows.append({
         "Metric": "Canonical revenue",
         "Label / period": canonical.get("label"),
@@ -1449,7 +1456,7 @@ def _metrics_registry_sheet(wb: Workbook, ctx: PackageContext) -> None:
         "Share %": None,
         "Status": "Canonical",
         "Running total": None,
-        "Note": f"Source column: {canonical.get('source_column') or 'n/a'}; aggregation: {canonical.get('aggregation') or 'n/a'}.",
+        "Note": canon_note,
     })
     from ..domains.legacy_olist_adapter import geo_shares_from_registry
     country = geo_shares_from_registry(registry)

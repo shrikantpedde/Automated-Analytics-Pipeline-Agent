@@ -266,14 +266,25 @@ def build_deck(path: Path, ctx: PackageContext) -> Path:
             tb(s, 0.8, 6.55, 11.8, 0.3, f"{extra_count} additional details are recorded in the workbook and reconciliation files.", size=9, color=MUTED)
 
     # 3 KPI tiles
-    s = slide("Headline numbers", "Definitions are in kpi_definitions.csv")
-    tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "freight_to_revenue", "repeat_rate", "customers", "top_share")][:8]
     canonical_totals = ((ctx.audit or {}).get("dataset_reconciliation") or {}).get("metric_totals") or {}
     reg_parts = list((metrics_registry.get("currency_partitions") or canonical_totals.get("currency_partitions") or []))
     is_mixed_unconverted = bool(
         (metrics_registry.get("mixed_currency") or canonical_totals.get("mixed_currency"))
         and not (metrics_registry.get("fx_converted") or canonical_totals.get("fx_converted"))
     )
+    _ctx_cur_code = (
+        ctx.currency.get("code")
+        if isinstance(ctx.currency, dict)
+        else (ctx.currency if isinstance(ctx.currency, str) else "")
+    )
+    _single_cur_code = str(
+        (canonical_revenue.get("currency_code") or _ctx_cur_code or "")
+    ).strip().upper()
+    _hl_subtitle = "Definitions are in kpi_definitions.csv" + (
+        f" · Amounts in {_single_cur_code}" if (_single_cur_code and not is_mixed_unconverted) else ""
+    )
+    s = slide("Headline numbers", _hl_subtitle)
+    tiles = [k for k in a.kpis if k["key"] in ("metric_total", "records", "avg_per_record", "mom", "yoy", "t12m", "margin", "freight_to_revenue", "repeat_rate", "customers", "top_share")][:8]
     mixed_currency_lines: list[str] = []
     if is_mixed_unconverted:
         cur_codes = (

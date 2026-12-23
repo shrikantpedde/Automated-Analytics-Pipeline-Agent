@@ -18,6 +18,25 @@ from typing import Any, Iterable
 import pandas as pd
 from src.analytics_guardrails import is_internal_column
 
+_CSV_FORMULA_TRIGGER_RE = re.compile(r"^[\t\r\n]|^\s*[=+\-@]")
+
+
+def _sanitize_csv_strings_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Escape formula triggers (=, +, -, @, tab, CR, LF) in string columns only; preserve numerics."""
+    out = frame.copy()
+    for col in out.columns:
+        series = out[col]
+        if (
+            pd.api.types.is_numeric_dtype(series)
+            or pd.api.types.is_bool_dtype(series)
+            or pd.api.types.is_datetime64_any_dtype(series)
+        ):
+            continue
+        out[col] = series.map(
+            lambda v: ("'" + v) if isinstance(v, str) and _CSV_FORMULA_TRIGGER_RE.match(v) else v
+        )
+    return out
+
 log = logging.getLogger(__name__)
 
 
@@ -459,7 +478,11 @@ def _duckdb_hash_csv_in_place(
                 )
                 params.append(salt)
             else:
-                select_parts.append(q)
+                select_parts.append(
+                    f"CASE WHEN {q} IS NOT NULL AND regexp_matches({q}, '^[\\t\\r\\n]|^\\s*[=+\\-@]') "
+                    rf"AND NOT regexp_matches({q}, '^\s*[+-]\s*(?:\d+(?:,\d{{3}})*(?:\.\d+)?|\.\d+)\s*$') "
+                    f"THEN '''' || {q} ELSE {q} END AS {q}"
+                )
         params.append(str(export_path))
         spill_base = export_path.parent / ".duckdb_tmp"
         with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False, heavy=True) as con:
@@ -682,6 +705,8 @@ def apply_governance_outputs(
                         else:
                             select_parts.append(q)
                     params.append(str(parquet_path))
+                    from .sql_utils import duckdb_csv_safe_projection
+
                     spill_base = run_dir / ".duckdb_tmp"
                     with open_duckdb_connection(temp_directory=spill_base, preserve_insertion_order=False, heavy=True) as con_m:
                         con_m.execute(
@@ -689,8 +714,10 @@ def apply_governance_outputs(
                             f"TO '{parquet_tmp_path.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)",
                             params,
                         )
+                        pq_rel = f"read_parquet('{parquet_tmp_path.as_posix()}')"
+                        safe_csv_proj = duckdb_csv_safe_projection(con_m, pq_rel)
                         con_m.execute(
-                            f"COPY (SELECT * FROM read_parquet('{parquet_tmp_path.as_posix()}')) "
+                            f"COPY (SELECT {safe_csv_proj} FROM {pq_rel}) "
                             f"TO '{tmp_path.as_posix()}' (HEADER, DELIMITER ',', NULL '')"
                         )
                     try:
@@ -736,7 +763,7 @@ def apply_governance_outputs(
                     chunk = enforce_iso_formats(normalize_headers(chunk))
                     chunk = chunk.loc[:, [c for c in chunk.columns if not is_internal_column(str(c))]]
                     chunk = _mask_governance_frame(chunk, pii_columns, pii_kind_by_col, scrub_cols, salt)
-                    chunk.to_csv(tmp_path, mode="w" if not wrote_header else "a", header=not wrote_header, index=False, encoding="utf-8")
+                    _sanitize_csv_strings_frame(chunk).to_csv(tmp_path, mode="w" if not wrote_header else "a", header=not wrote_header, index=False, encoding="utf-8")
                     wrote_header = True
                     pq_chunk = _prepare_parquet_frame(chunk, iso_datetime_cols, duckdb_types=duckdb_types)
                     for field_item in locked_schema:
@@ -760,7 +787,18 @@ def apply_governance_outputs(
                 log.exception("Could not stream privacy-masked master_analytics exports")
                 raise RuntimeError("Could not write privacy-masked master_analytics exports") from exc
     else:
-        frame = pd.read_csv(csv_path, encoding="utf-8", dtype=master_string_dtypes or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES) if csv_path.exists() else pd.DataFrame()
+        use_parquet_source = False
+        if csv_path.name == "final_analytics_dataset.csv" and parquet_path.is_file():
+            try:
+                pq_names = [str(f.name) for f in pq.read_schema(parquet_path)]
+                if [snake_case(c) for c in pq_names] == [snake_case(c) for c in master_cols]:
+                    use_parquet_source = True
+            except Exception:
+                use_parquet_source = False
+        if use_parquet_source:
+            frame = pd.read_parquet(parquet_path)
+        else:
+            frame = pd.read_csv(csv_path, encoding="utf-8", dtype=master_string_dtypes or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES) if csv_path.exists() else pd.DataFrame()
         frame = normalize_headers(frame)
         frame = enforce_iso_formats(frame)
         frame = frame.loc[:, [column for column in frame.columns if not is_internal_column(str(column))]]
@@ -778,7 +816,7 @@ def apply_governance_outputs(
         if not masked.empty:
             # Atomic replace: never truncate the only copy of the master export before the new one is on disk.
             tmp_path = csv_path.with_suffix(".csv.tmp")
-            masked.to_csv(tmp_path, index=False, encoding="utf-8")
+            _sanitize_csv_strings_frame(masked).to_csv(tmp_path, index=False, encoding="utf-8")
             os.replace(tmp_path, csv_path)
             parquet_fd, parquet_tmp_name = tempfile.mkstemp(prefix=".master_analytics.", suffix=".parquet.tmp", dir=run_dir)
             os.close(parquet_fd)
@@ -834,7 +872,7 @@ def apply_governance_outputs(
                         wrote_exp = False
                         for exp_chunk in pd.read_csv(export_path, encoding="utf-8", chunksize=100_000, dtype=string_dtype_map or None, low_memory=False, keep_default_na=False, na_values=_DUCKDB_CSV_NA_VALUES):
                             exp_chunk = _mask_governance_frame(enforce_iso_formats(exp_chunk), export_cols, export_kind, export_scrub, salt)
-                            exp_chunk.to_csv(tmp_exp, mode="w" if not wrote_exp else "a", header=not wrote_exp, index=False, encoding="utf-8")
+                            _sanitize_csv_strings_frame(exp_chunk).to_csv(tmp_exp, mode="w" if not wrote_exp else "a", header=not wrote_exp, index=False, encoding="utf-8")
                             wrote_exp = True
                         if wrote_exp:
                             os.replace(tmp_exp, export_path)
@@ -873,7 +911,7 @@ def apply_governance_outputs(
             ):
                 protected = _mask_governance_frame(protected, export_cols, export_kind, export_scrub, salt)
                 tmp_small = export_path.with_suffix(".csv.tmp")
-                protected.to_csv(tmp_small, index=False, encoding="utf-8")
+                _sanitize_csv_strings_frame(protected).to_csv(tmp_small, index=False, encoding="utf-8")
                 os.replace(tmp_small, export_path)
         del raw_sample, export, protected
         return discovered

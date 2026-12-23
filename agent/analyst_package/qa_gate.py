@@ -203,7 +203,7 @@ def _run_qa_audit_inner(run_dir: Path, fact_table: pd.DataFrame, context: Any, a
 
     # 3. Non-Empty Visuals & Tables
     try:
-        visual_issues = _check_visuals_tables(run_dir)
+        visual_issues = _check_visuals_tables(run_dir, fact_table=fact_table, context=context)
         if visual_issues:
             audit["checks"]["visuals_tables"]["status"] = "FAIL"
             audit["checks"]["visuals_tables"]["details"] = visual_issues
@@ -217,7 +217,7 @@ def _run_qa_audit_inner(run_dir: Path, fact_table: pd.DataFrame, context: Any, a
 
     # 4. Executive Narrative Check
     try:
-        narrative_issues = _check_narrative(run_dir)
+        narrative_issues = _check_narrative(run_dir, fact_table=fact_table, context=context)
         if narrative_issues:
             audit["checks"]["narrative"]["status"] = "FAIL"
             audit["checks"]["narrative"]["details"] = narrative_issues
@@ -579,8 +579,13 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
         except Exception as exc:
             issues.append(f"{filename}: required PDF missing or unreadable ({type(exc).__name__}).")
     html_path = run_dir / "interactive_dashboard.html"
+    visible_html = ""
+    embedded_meta: dict[str, Any] = {}
+    embedded_canonical: dict[str, Any] = {}
     try:
-        html = _cached_html_data(html_path)["raw"]
+        _html_cached = _cached_html_data(html_path)
+        html = _html_cached["raw"]
+        visible_html = _html_cached["visible"]
         match = re.search(r"<script[^>]*id=['\"]dashboard-payload['\"][^>]*>(.*?)</script>", html, re.S | re.I)
         embedded = json.loads(match.group(1)) if match else None
         if not isinstance(embedded, dict) or not isinstance(embedded.get("metrics_registry"), dict):
@@ -588,9 +593,29 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
         else:
             _compare_registry_sections(html_path.name, registry, embedded["metrics_registry"], issues)
             embedded_meta = embedded.get("metadata") or {}
+            embedded_canonical = (embedded.get("metrics_registry") or {}).get("canonical_revenue") or {}
             check_value(html_path.name, embedded_meta.get("primary_revenue_label"), embedded_meta.get("primary_revenue_value"))
     except (OSError, ValueError, TypeError) as exc:
         issues.append(f"{html_path.name}: metrics registry is missing or unreadable ({exc}).")
+
+    expected_currency_code = str((canonical or {}).get("currency_code") or "").strip().upper()
+    enforce_single_currency = len(expected_currency_code) == 3 and expected_currency_code.isalpha()
+    currency_code_re = re.compile(rf"\b{re.escape(expected_currency_code)}\b") if enforce_single_currency else None
+
+    if currency_code_re is not None and html_path.is_file():
+        if not currency_code_re.search(visible_html):
+            issues.append(
+                f"{html_path.name}: declared currency '{expected_currency_code}' is missing from visible HTML output."
+            )
+        emb_meta_ccy = str(embedded_meta.get("currency_code") or "").strip().upper()
+        emb_reg_ccy = str(embedded_canonical.get("currency_code") or "").strip().upper()
+        if (emb_meta_ccy and emb_meta_ccy != expected_currency_code) or (
+            embedded_meta and not emb_meta_ccy
+        ) or (embedded_canonical and emb_reg_ccy != expected_currency_code):
+            issues.append(
+                f"{html_path.name}: embedded currency_code ({emb_meta_ccy or emb_reg_ccy or 'missing'}) "
+                f"does not match declared '{expected_currency_code}'."
+            )
 
     numeric_pattern = re.compile(r"(?<![A-Za-z0-9])[-+]?\s*(?:[$£€₹¥]\s*)?\d[\d,]*(?:\.\d+)?")
     for filename, content in text_sources.items():
@@ -609,6 +634,10 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                 break
         if not matched:
             issues.append(f"{filename}: canonical label/value {expected_label}={expected_value:.2f} not found together.")
+        if currency_code_re is not None and not currency_code_re.search(content):
+            issues.append(
+                f"{filename}: declared single currency '{expected_currency_code}' is missing from visible output."
+            )
         anchor_content = pptx_notes_corpus if (filename == "executive_presentation.pptx" and pptx_notes_corpus is not None) else content
         _check_text_registry_facts(filename, anchor_content, registry, issues)
 
@@ -651,6 +680,25 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
             except (ValueError, StopIteration, IndexError):
                 issues.append(f"{workbook.name}: canonical value is missing from Metrics_Registry.")
             _check_workbook_registry(rows, registry, issues)
+            if currency_code_re is not None:
+                reg_text = " ".join(str(cell) for r in rows for cell in r if cell is not None)
+                if not currency_code_re.search(reg_text):
+                    issues.append(
+                        f"{workbook.name}: declared single currency '{expected_currency_code}' is missing from Metrics_Registry."
+                    )
+                summary_sheets = [s for s in ("Executive_Summary", "Assumptions", "KPI_Summary") if s in wb.sheetnames]
+                if summary_sheets:
+                    summary_sheet_text = " ".join(
+                        str(cell)
+                        for s_name in summary_sheets
+                        for r in wb[s_name].iter_rows(values_only=True)
+                        for cell in r
+                        if cell is not None
+                    )
+                    if not currency_code_re.search(summary_sheet_text):
+                        issues.append(
+                            f"{workbook.name}: declared single currency '{expected_currency_code}' is missing from summary sheets."
+                        )
         wb.close()
     except Exception as exc:
         issues.append(f"{workbook.name}: required workbook missing or unreadable ({type(exc).__name__}).")
@@ -1640,6 +1688,19 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
                         if cnt_row:
                             distinct_orders = int(cnt_row[0] or 0)
                             total_rows = int(cnt_row[1] or 0)
+                    if src_path.suffix.casefold() == ".parquet" and signoff_path.is_file():
+                        from agent.multi_pipeline import _explicit_primary_key_columns
+                        pk_cols_check = _explicit_primary_key_columns(list(cols_info))
+                        for pk_col in pk_cols_check:
+                            dup_check = dcon.execute(
+                                f"SELECT COUNT(*) FILTER (WHERE NULLIF(TRIM(CAST({qi(pk_col)} AS VARCHAR)), '') IS NOT NULL), "
+                                f"COUNT(DISTINCT NULLIF(TRIM(CAST({qi(pk_col)} AS VARCHAR)), '')) FROM {rel}"
+                            ).fetchone()
+                            if dup_check and int(dup_check[0] or 0) > int(dup_check[1] or 0):
+                                extra = int(dup_check[0] or 0) - int(dup_check[1] or 0)
+                                issues.append(
+                                    f"Unquarantined duplicate/conflicting primary-key values remain in {pk_col} ({extra:,} extra row(s))."
+                                )
             except Exception as exc:
                 issues.append(f"Full-table DuckDB count reconciliation failed ({type(exc).__name__}: {exc}).")
                 distinct_orders = None
@@ -1694,7 +1755,7 @@ def _check_reconciliation(run_dir: Path, fact_table: pd.DataFrame, context: Any)
     return issues
 
 
-def _check_visuals_tables(run_dir: Path) -> list[str]:
+def _check_visuals_tables(run_dir: Path, fact_table: pd.DataFrame | None = None, context: Any = None) -> list[str]:
     """Check that all expected charts and tables have data."""
     issues = []
 
@@ -1803,7 +1864,7 @@ def _check_visuals_tables(run_dir: Path) -> list[str]:
             except Exception as e:
                 issues.append(f"Unreadable CSV {csv_file}: {e}")
 
-    issues.extend(_scan_deliverable_fallback_phrases(run_dir))
+    issues.extend(_scan_deliverable_fallback_phrases(run_dir, fact_table=fact_table, context=context))
 
     return issues
 
@@ -1837,7 +1898,109 @@ def _load_metric_applicability(run_dir: Path) -> dict[str, Any]:
         return {}
 
 
-def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
+def _source_na_columns(run_dir: Path, fact_table: pd.DataFrame | None, context: Any) -> set[str]:
+    """Identify source/fact non-numeric columns containing a literal 'N/A' string."""
+    na_cols: set[str] = set()
+    if isinstance(fact_table, pd.DataFrame) and not fact_table.empty:
+        for col in fact_table.columns:
+            series = fact_table[col]
+            if (
+                pd.api.types.is_numeric_dtype(series)
+                or pd.api.types.is_bool_dtype(series)
+                or pd.api.types.is_datetime64_any_dtype(series)
+            ):
+                continue
+            vals = series.dropna().astype(str).str.strip()
+            if (vals == "N/A").any():
+                na_cols.add(str(col))
+        if na_cols:
+            return na_cols
+
+    candidates: list[Path] = []
+    src_path = getattr(context, "data_source_path", None) if context is not None else None
+    if src_path:
+        candidates.append(Path(src_path))
+    candidates.extend([run_dir / "master_analytics.parquet", run_dir / "final_analytics_dataset.csv"])
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            from agent.config import open_duckdb_connection
+            from agent.sql_utils import qi, ql
+
+            rel = (
+                f"read_parquet({ql(str(cand))})"
+                if cand.suffix.casefold() == ".parquet"
+                else f"read_csv_auto({ql(str(cand))}, header=true, all_varchar=true, sample_size=20480)"
+            )
+            with open_duckdb_connection(temp_directory=run_dir / ".duckdb_tmp", preserve_insertion_order=False) as dcon:
+                desc = dcon.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()
+                text_cols = [
+                    str(r[0]) for r in desc
+                    if any(t in str(r[1] or "").upper() for t in ("VARCHAR", "CHAR", "STRING", "TEXT"))
+                ]
+                if text_cols:
+                    checks = ", ".join(
+                        f"COUNT(*) FILTER (WHERE TRIM(CAST({qi(c)} AS VARCHAR)) = 'N/A')"
+                        for c in text_cols
+                    )
+                    row = dcon.execute(f"SELECT {checks} FROM {rel}").fetchone()
+                    if row:
+                        for c, cnt in zip(text_cols, row):
+                            if int(cnt or 0) > 0:
+                                na_cols.add(c)
+            break
+        except Exception:
+            continue
+    return na_cols
+
+
+_KPI_NA_LABEL_RE = re.compile(
+    r"\b(?:revenue|sales|gmv|mrr|arr|profit|margin|total|metric|kpi|aov|orders?|customers?|"
+    r"growth|yoy|mom|qoq|headline|canonical|median|mean|average|p90|baseline|retention|"
+    r"breakdown|summary|value|amount|price|cost|spend|balance|score)\b",
+    re.IGNORECASE,
+)
+_TEXT_FIELD_LABEL_RE = re.compile(
+    r"\b(?:memo|notes?|comments?|remarks?|description|narrative|text|segment|category|reason|feedback|label)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_metric_or_kpi_na_slot(text: str, match: re.Match[str]) -> bool:
+    """Return True when 'N/A' fills an unformatted metric/KPI value slot rather than source text."""
+    line_start = text.rfind("\n", 0, match.start()) + 1
+    line_end = text.find("\n", match.end())
+    if line_end == -1:
+        line_end = len(text)
+    line = text[line_start:line_end]
+    rel_start = match.start() - line_start
+    rel_end = match.end() - line_start
+    before = line[:rel_start]
+    after = line[rel_end:]
+
+    if re.match(r"^\s*KPI\s*\|[^|\n]+\|\s*N/A\s*$", line):
+        return True
+    if "|" in line:
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 2 and any(c == "N/A" for c in cells[1:]):
+            first_cell = cells[0]
+            if _KPI_NA_LABEL_RE.search(first_cell) or not _TEXT_FIELD_LABEL_RE.search(first_cell):
+                return True
+    if re.search(r"(?:[:=]|is)\s*(?:\*\*|__)?\s*$", before) and re.match(r"^\s*(?:\*\*|__)?\s*$", after):
+        lhs = re.sub(r"[*_`#>-]", " ", before)
+        if _TEXT_FIELD_LABEL_RE.search(lhs) and not _KPI_NA_LABEL_RE.search(lhs):
+            return False
+        if _KPI_NA_LABEL_RE.search(lhs):
+            return True
+    return False
+
+
+def _scan_deliverable_fallback_phrases(
+    run_dir: Path,
+    fact_table: pd.DataFrame | None = None,
+    context: Any = None,
+) -> list[str]:
     """Scan .pptx, .docx, .md, .pdf, and .html deliverables for fallback error phrases."""
     backing_product = any(
         _has_nonempty_csv(run_dir / name)
@@ -1927,6 +2090,7 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
 
     findings: list[str] = []
     seen_keys: set[str] = set()
+    source_na_cols_cache: set[str] | None = None
     for fpath in target_files:
         try:
             chunks = _extract_texts(fpath)
@@ -1947,6 +2111,33 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
                         continue
                     if label == "No ... available" and ("line-item sequence key" in low_snip or "no line-item sequence key is available" in low_snip):
                         continue
+                    if label == "N/A":
+                        if _is_metric_or_kpi_na_slot(text, m):
+                            dedup_key = f"{loc}:{label}"
+                            if dedup_key not in seen_keys:
+                                seen_keys.add(dedup_key)
+                                findings.append(
+                                    f"Fallback error phrase '{label}' found in {loc} ('...{snippet}...')"
+                                )
+                            continue
+                        prev_ch = text[m.start() - 1] if m.start() > 0 else ""
+                        next_ch = text[m.end()] if m.end() < len(text) else ""
+                        is_quoted = prev_ch in {'"', "'", "`", "“", "‘"} and next_ch in {'"', "'", "`", "”", "’"}
+                        line_lo = text.rfind("\n", 0, m.start()) + 1
+                        line_prefix = text[line_lo:m.start()]
+                        is_labeled_text_value = bool(
+                            re.search(
+                                r"(?:memo|notes?|comments?|remarks?|description|narrative|text|segment|category|reason|feedback|label|value)\s*[:=]\s*['\"`“‘]?\s*$",
+                                line_prefix,
+                                re.IGNORECASE,
+                            )
+                        )
+                        if is_quoted or is_labeled_text_value:
+                            continue
+                        if source_na_cols_cache is None:
+                            source_na_cols_cache = _source_na_columns(run_dir, fact_table, context)
+                        if source_na_cols_cache:
+                            continue
                     # Exempt ONLY if explicitly NOT_APPLICABLE in metrics_registry.json with missing_columns AND no backing data
                     exempted_not_applicable = False
                     if label not in {"No verified"}:
@@ -1975,14 +2166,15 @@ def _scan_deliverable_fallback_phrases(run_dir: Path) -> list[str]:
     return findings
 
 
-def _check_narrative(run_dir: Path) -> list[str]:
+def _check_narrative(run_dir: Path, fact_table: pd.DataFrame | None = None, context: Any = None) -> list[str]:
     """Scan all reports, slides, PDFs, and HTML deliverables for placeholder text or blank containers."""
     issues = []
 
     placeholders = [
-        r"\bTBC\b", r"\bTODO\b", r"\bFIXME\b", r"\bXXX\b",
+        r"\bTBC\b", r"\bTBD\b", r"\bTODO\b", r"\bFIXME\b", r"\bXXX\b",
         r"\blorem\s+ipsum\b", r"\bplaceholder\b", r"\bcoming\s+soon\b",
         r"\binsert\s+text\b", r"\badd\s+content\b", r"\bwrite\s+here\b",
+        r"\bINSERT_[A-Z0-9_]*\b",
         r"(?-i:\[\s*[A-Z_]+\s*\])",
         r"(?-i:\{\s*[A-Z_]+\s*\})",
         r"(?-i:__[A-Z_]+__)",
@@ -2060,7 +2252,7 @@ def _check_narrative(run_dir: Path) -> list[str]:
         except Exception as e:
             issues.append(f"Error scanning {fname}: {e}")
 
-    issues.extend(_scan_deliverable_fallback_phrases(run_dir))
+    issues.extend(_scan_deliverable_fallback_phrases(run_dir, fact_table=fact_table, context=context))
     return list(dict.fromkeys(issues))
 
 

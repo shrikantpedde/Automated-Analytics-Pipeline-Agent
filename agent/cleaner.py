@@ -231,7 +231,9 @@ def clean_large_asset(asset: DataAsset, destination: str | Path) -> tuple[pd.Dat
     path = Path(destination).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     sql_path = "'" + str(path).replace("'", "''") + "'"
-    conn.execute(f"COPY ({query}) TO {sql_path} (HEADER, DELIMITER ',')")
+    from .sql_utils import duckdb_csv_safe_projection
+    safe_query_proj = duckdb_csv_safe_projection(conn, f"({query}) _clean_export")
+    conn.execute(f"COPY (SELECT {safe_query_proj} FROM ({query}) _clean_export) TO {sql_path} (HEADER, DELIMITER ',')")
     sample = conn.execute(f"SELECT * FROM ({query}) q LIMIT 50000").fetchdf()
     actions = []
     if before_rows != after_rows:
