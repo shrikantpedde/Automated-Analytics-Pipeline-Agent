@@ -520,6 +520,37 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
                         f"analysis_summary.json KPI {total_kpi.get('key')} ({float(total_kpi['value']):,.2f}) "
                         f"disagrees with canonical_revenue ({expected_value:,.2f})."
                     )
+                canon_agg_mode = str((canonical or {}).get("aggregation") or "sum").casefold()
+                canon_cust_val = (registry.get("canonical_customers") or {}).get("value")
+                for skpi in summary_kpis:
+                    if not isinstance(skpi, dict):
+                        continue
+                    s_key = str(skpi.get("key") or "").casefold()
+                    s_name = str(skpi.get("name") or "").casefold()
+                    s_val = skpi.get("value")
+                    if canon_agg_mode in {"mean", "avg", "average", "median"} and (
+                        s_key in {"total_primary_metric", "total_revenue_or_amount"}
+                        or s_name.startswith(("total revenue", "total primary metric"))
+                    ):
+                        issues.append(
+                            f"analysis_summary.json: non-sum ({canon_agg_mode}) metric mislabeled under '{skpi.get('name') or skpi.get('key')}'."
+                        )
+                    elif s_key in {"total_primary_metric", "total_revenue_or_amount"} and s_val is not None and unmatched_credits < 0.01:
+                        try:
+                            if abs(float(s_val) - expected_value) > 0.01:
+                                issues.append(
+                                    f"analysis_summary.json KPI {s_key} ({float(s_val):,.2f}) diverges from canonical_revenue ({expected_value:,.2f})."
+                                )
+                        except (TypeError, ValueError):
+                            pass
+                    if canon_cust_val is not None and int(canon_cust_val) > 0 and s_key == "distinct_primary_entities" and s_val is not None:
+                        try:
+                            if float(s_val) > int(canon_cust_val) + 0.01:
+                                issues.append(
+                                    f"analysis_summary.json: distinct_primary_entities ({float(s_val):,.0f}) exceeds canonical unique_entities ({int(canon_cust_val)})."
+                                )
+                        except (TypeError, ValueError):
+                            pass
                 if str((canonical or {}).get("aggregation") or "sum").casefold() == "sum" and unmatched_credits < 0.01:
                     period_rows = (registry.get("periods") or {}).get("values") or []
                     if period_rows:
@@ -640,6 +671,8 @@ def _check_canonical_revenue_consistency(run_dir: Path, context: Any) -> list[st
             )
         anchor_content = pptx_notes_corpus if (filename == "executive_presentation.pptx" and pptx_notes_corpus is not None) else content
         _check_text_registry_facts(filename, anchor_content, registry, issues)
+        if filename == "executive_summary.md":
+            _check_summary_table_invariants(filename, content, registry, issues)
 
     workbook = run_dir / "analysis_workbook.xlsx"
     try:
@@ -985,12 +1018,32 @@ def _check_mixed_currency_deliverables(
             if unit_code and label_code and unit_code != label_code:
                 issues.append(f"{kpi_src_name}: KPI '{kname}' declares conflicting unit '{kunit}' for currency '{label_code}'.")
             part_code = unit_code or label_code
-            if part_code and part_code in part_map and pd.notna(kval) and ("partition" in kkey or label_code is not None):
+            if part_code and part_code in part_map and pd.notna(kval) and ("partition" in kkey or label_code is not None) and not kkey.startswith(("avg_", "mean_", "median_")):
                 try:
                     if abs(float(kval) - part_map[part_code]) >= 0.01:
                         issues.append(f"{kpi_src_name}: partition {part_code}={float(kval):,.2f} disagrees with metrics_registry.json ({part_map[part_code]:,.2f}).")
                 except (TypeError, ValueError):
                     pass
+            # Never emit a single unconverted cross-currency scalar average of a monetary secondary metric.
+            if pd.notna(kval) and not part_code and (kkey.startswith(("avg_", "mean_")) or kname.casefold().startswith(("average ", "avg "))):
+                from agent.unit_semantics import canonical_unit_for_column as _qa_canon_u
+                _probe_col = kkey.split("_", 1)[1] if kkey.startswith(("avg_", "mean_")) and "_" in kkey else kname
+                _inferred_u = _qa_canon_u(_probe_col) or ""
+                _is_mon = (
+                    kunit.casefold() in {"currency", "monetary_unspecified"}
+                    or kunit.casefold().startswith("currency:")
+                    or _inferred_u in {"currency", "monetary_unspecified"}
+                    or _inferred_u.startswith("currency:")
+                    or bool(re.search(r"(?:price|revenue|sales|amount|cost|fee|salary|value|mrr|arr|loan|principal|balance|freight|spend|budget)", f"{kkey} {kname}", re.I))
+                )
+                if _is_mon and not any(code in kname.upper() for code in iso_codes_present):
+                    issues.append(
+                        f"{kpi_src_name}: '{kname or kkey}' ({kval}) is an unconverted cross-currency average across mixed currencies."
+                    )
+
+    exec_md = run_dir / "executive_summary.md"
+    if exec_md.is_file():
+        _check_summary_table_invariants(exec_md.name, exec_md.read_text(encoding="utf-8", errors="ignore"), registry, issues)
 
     return issues
 
@@ -1084,6 +1137,93 @@ def _check_unit_semantics(run_dir: Path, context: Any) -> list[str]:
     return issues
 
 
+def _check_summary_table_invariants(
+    filename: str,
+    content: str,
+    registry: dict[str, Any],
+    issues: list[str],
+) -> None:
+    """Enforce summary table reconciliation, non-sum mislabeling, entity count, and mixed-currency invariants."""
+    from agent.unit_semantics import canonical_unit_for_column as _qa_canon_u
+
+    canonical = registry.get("canonical_revenue") or {}
+    canon_val = canonical.get("value")
+    canon_label = re.sub(r"[^a-z0-9]+", " ", str(canonical.get("label") or "").casefold()).strip()
+    canon_agg = str(canonical.get("aggregation") or "sum").casefold()
+    is_mixed = bool(registry.get("mixed_currency") and not registry.get("fx_converted"))
+    iso_codes = {str(c).strip().upper() for c in (registry.get("currencies") or []) if c}
+    canon_customers = (registry.get("canonical_customers") or {}).get("value")
+
+    primary_total_labels = {
+        "total primary metric",
+        "total revenue or amount",
+        "total revenue",
+        "net merchandise revenue",
+        "joined metric total",
+        "all eligible revenue",
+    }
+    if canon_label and canon_agg in {"sum", "total"}:
+        primary_total_labels.add(canon_label)
+
+    entity_labels = {
+        "distinct primary entities",
+        "unique entities",
+        "unique customers",
+        "distinct customers",
+    }
+
+    for line in content.splitlines():
+        m = re.match(r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$", line.strip())
+        if not m:
+            continue
+        raw_lbl, raw_val = m.group(1).strip(), m.group(2).strip()
+        if not raw_lbl or set(raw_lbl) <= {"-", ":"} or set(raw_val) <= {"-", ":"}:
+            continue
+        if raw_lbl.casefold() in {"measure", "kpi", "metric"} and raw_val.casefold() in {"value", "display"}:
+            continue
+        norm_lbl = re.sub(r"[^a-z0-9]+", " ", raw_lbl.casefold()).strip()
+        cleaned_num = re.sub(r"[^0-9.+-]", "", raw_val)
+        try:
+            num_val: float | None = float(cleaned_num) if cleaned_num and any(ch.isdigit() for ch in cleaned_num) else None
+        except ValueError:
+            num_val = None
+
+        if norm_lbl in primary_total_labels or norm_lbl.startswith("total revenue"):
+            if is_mixed:
+                issues.append(
+                    f"{filename}: summary table '{raw_lbl}'={raw_val} leaked cross-currency scalar total under mixed currencies."
+                )
+            elif canon_agg in {"mean", "avg", "average", "median"} and (
+                norm_lbl in {"total primary metric", "total revenue or amount", "total revenue"}
+                or norm_lbl.startswith("total revenue")
+            ):
+                issues.append(
+                    f"{filename}: non-sum ({canon_agg}) metric mislabeled under '{raw_lbl}'."
+                )
+            elif canon_val is not None and num_val is not None and abs(num_val - float(canon_val)) > 0.01:
+                issues.append(
+                    f"{filename}: summary table '{raw_lbl}' ({num_val:,.2f}) diverges from canonical_revenue ({float(canon_val):,.2f})."
+                )
+
+        if norm_lbl in entity_labels and canon_customers is not None and int(canon_customers) > 0 and num_val is not None:
+            if num_val > int(canon_customers) + 0.01:
+                issues.append(
+                    f"{filename}: '{raw_lbl}' ({num_val:,.2f}) exceeds canonical unique_entities ({int(canon_customers)})."
+                )
+
+        if is_mixed and num_val is not None and (norm_lbl.startswith(("avg ", "average "))):
+            _inferred_u = _qa_canon_u(raw_lbl) or ""
+            _is_mon = (
+                _inferred_u in {"currency", "monetary_unspecified"}
+                or _inferred_u.startswith("currency:")
+                or bool(re.search(r"(?:price|revenue|sales|amount|cost|fee|salary|value|mrr|arr|loan|principal|balance|freight|spend|budget)", norm_lbl, re.I))
+            )
+            if _is_mon and not any(re.search(rf"\b{re.escape(code)}\b", raw_lbl.upper()) for code in iso_codes):
+                issues.append(
+                    f"{filename}: '{raw_lbl}'={raw_val} is an unconverted cross-currency average across mixed currencies."
+                )
+
+
 def validate_executive_summary_registry(run_dir: Path, registry: dict[str, Any]) -> list[str]:
     """Validate the pipeline-owned Executive Summary after the canonical section is appended."""
     issues: list[str] = []
@@ -1107,6 +1247,7 @@ def validate_executive_summary_registry(run_dir: Path, registry: dict[str, Any])
             ):
                 issues.append(f"{filename}: canonical label/value {canonical['label']}={float(canonical['value']):.2f} is missing or disagrees.")
             _check_text_registry_facts(filename, content, registry, issues)
+            _check_summary_table_invariants(filename, content, registry, issues)
         except Exception as exc:
             issues.append(f"{filename}: final canonical summary is missing or unreadable ({type(exc).__name__}).")
     return issues

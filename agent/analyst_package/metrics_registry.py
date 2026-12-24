@@ -1248,16 +1248,46 @@ def build_metrics_registry(ctx: Any) -> dict[str, Any]:
                     registry["semantic_domain"] = str(sp["domain_context"])
                 if sp.get("executed_custom_kpis"):
                     from .engine import label as _col_label
+                    from agent.unit_semantics import canonical_unit_for_column as _canon_u
+                    _canon_rev_sp = registry.get("canonical_revenue") or {}
+                    _canon_cust_sp = registry.get("canonical_customers") or {}
+                    _canon_agg_sp = str(_canon_rev_sp.get("aggregation") or "sum").casefold()
+                    _canon_val_sp = _canon_rev_sp.get("value")
+                    _iso_set_sp = {str(c).upper() for c in (registry.get("currencies") or []) if c}
                     cleaned_ckpis = []
                     for _ck in sp["executed_custom_kpis"]:
                         if isinstance(_ck, dict):
                             _ck_copy = dict(_ck)
                             _k = str(_ck_copy.get("key") or "")
+                            _k_cf = _k.casefold()
                             if _k.startswith("avg_"):
                                 _raw_col = _k[4:].strip("_")
                                 _disp_col = _col_label(_raw_col)
                                 if _disp_col:
                                     _ck_copy["name"] = f"Average {_disp_col}"
+                            if mixed_unconverted:
+                                _u_cf = str(_ck_copy.get("unit") or "").casefold()
+                                _name_up = str(_ck_copy.get("name") or "").upper()
+                                _has_iso = _u_cf.startswith("currency:") or any(
+                                    re.search(rf"\b{re.escape(code)}\b", _name_up) for code in _iso_set_sp
+                                )
+                                _col_probe = _k[4:].strip("_") if _k_cf.startswith("avg_") else _k
+                                _inferred_u = _canon_u(_col_probe) or ""
+                                _is_mon_ck = (
+                                    _u_cf in {"currency", "monetary_unspecified"}
+                                    or _inferred_u in {"currency", "monetary_unspecified"}
+                                    or _inferred_u.startswith("currency:")
+                                    or bool(re.search(r"(?:price|revenue|sales|amount|cost|fee|salary|value|mrr|arr|loan|principal|balance|freight|spend|budget)", f"{_k} {_ck_copy.get('name', '')}", re.I))
+                                )
+                                if _is_mon_ck and not _has_iso:
+                                    continue
+                            elif _k_cf == "total_primary_metric":
+                                if _canon_agg_sp in {"mean", "avg", "average", "median"}:
+                                    continue
+                                if _canon_val_sp is not None:
+                                    _ck_copy["value"] = round(float(_canon_val_sp), 2)
+                            elif _k_cf == "distinct_primary_entities" and _canon_cust_sp.get("value") is not None and int(_canon_cust_sp["value"]) > 0:
+                                _ck_copy["value"] = int(_canon_cust_sp["value"])
                             cleaned_ckpis.append(_ck_copy)
                     registry["custom_kpis"] = cleaned_ckpis
     except (OSError, ValueError, TypeError):

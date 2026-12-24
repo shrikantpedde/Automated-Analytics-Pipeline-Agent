@@ -176,6 +176,8 @@ def _deterministic_heuristic_plan(
     currency: dict[str, Any] | None = None,
     pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
     raw_currency_warnings: list[dict[str, Any]] | None = None,
+    preferred_metric: str | None = None,
+    preferred_agg: str | None = None,
 ) -> dict[str, Any]:
     """Build a reliable domain-agnostic semantic plan deterministically when offline or as seed."""
     pii_raw, pii_lower = _pii_column_sets(profiles, pii_columns)
@@ -202,14 +204,26 @@ def _deterministic_heuristic_plan(
     col_names = [c["name"] for c in cols_desc]
     col_lower_map = {c["name"].casefold(): c["name"] for c in cols_desc}
 
-    # Grain & entity detection (never treat name/phone/email/address PII as grain)
+    # Grain & entity detection (never treat name/phone/email/address PII as grain).
+    # Distinguish actor/subject entity keys (account_id, customer_id, supplier_id) from
+    # row/event/order keys so Distinct Primary Entities reflects unique entities, not raw events.
+    actor_entity_candidates = [
+        c["name"] for c in cols_desc
+        if re.search(
+            r"(?:customer|client|account|member|patient|subscriber|user|employee|vendor|supplier|partner|company|org)(?:_?unique)?(?:_?id|_?key|_?code)$",
+            c["name"],
+            re.I,
+        )
+        and (not _is_blocked_pii_column(c["name"], pii_lower) or (c["name"].casefold().endswith("id") and "email" not in c["name"].casefold()))
+    ]
     entity_candidates = [
         c["name"] for c in cols_desc
         if re.search(r"(?:order_id|loan_id|invoice_id|transaction_id|encounter_id|subscription_id|ticket_id|account_id|customer_id|id)$", c["name"], re.I)
         and (not _is_blocked_pii_column(c["name"], pii_lower) or (c["name"].casefold().endswith("id") and "email" not in c["name"].casefold()))
     ]
     non_pii_cols = [c["name"] for c in cols_desc if not _is_blocked_pii_column(c["name"], pii_lower)]
-    entity_col = entity_candidates[0] if entity_candidates else (non_pii_cols[0] if non_pii_cols else None)
+    primary_entity_col = actor_entity_candidates[0] if actor_entity_candidates else None
+    entity_col = primary_entity_col or (entity_candidates[0] if entity_candidates else (non_pii_cols[0] if non_pii_cols else None))
 
     # Lifecycle exclusions detection
     status_col = next(
@@ -252,9 +266,30 @@ def _deterministic_heuristic_plan(
     dim_candidates = [c for c in dim_cols if not re.search(r"(?:_id$|comment|note|description|message|url|email)", c, re.I)]
     date_col = next((c["name"] for c in cols_desc if not _is_blocked_pii_column(c["name"], pii_lower) and (any(t in c["type"] for t in ("DATE", "TIMESTAMP")) or re.search(r"(?:date|timestamp|created_at|purchase_timestamp)", c["name"], re.I))), None)
 
-    primary_metric = next(
-        (col_lower_map[k] for k in ("gmv", "net_revenue", "revenue", "mrr", "arr", "total_amount", "loan_amount", "sales", "amount", "payment_value", "price") if k in col_lower_map),
-        metric_candidates[0] if metric_candidates else None,
+    pref_col = None
+    if preferred_metric:
+        pref_norm = re.sub(r"[^a-z0-9]", "", str(preferred_metric).casefold())
+        pref_col = next(
+            (c["name"] for c in cols_desc if re.sub(r"[^a-z0-9]", "", c["name"].casefold()) == pref_norm),
+            None,
+        )
+    fact_pm = fact_profile.get("primary_metric")
+    fact_pm_col = col_lower_map.get(str(fact_pm).casefold()) if fact_pm else None
+    primary_metric = (
+        pref_col
+        or (fact_pm_col if fact_pm_col in metric_candidates else None)
+        or next(
+            (
+                col_lower_map[k]
+                for k in (
+                    "gmv", "net_merchandise_revenue", "net_revenue", "revenue",
+                    "mrr", "arr", "total_amount", "total_cost", "production_cost",
+                    "loan_amount", "sales", "amount", "payment_value", "price",
+                )
+                if k in col_lower_map
+            ),
+            metric_candidates[0] if metric_candidates else None,
+        )
     )
     mixed_currencies = _detect_mixed_currencies(con, analysis_table, cols_desc, raw_currency_warnings=raw_currency_warnings)
     mixed_currency_detected = bool(mixed_currencies)
@@ -319,7 +354,12 @@ def _deterministic_heuristic_plan(
     elif primary_metric:
         pm_q = _qi(primary_metric)
         pm_unit = canonical_unit_for_column(primary_metric, currency=currency) or "number"
-        if recommended_aggregation(primary_metric, unit=pm_unit, is_longitudinal=_is_long) == "sum":
+        _pm_agg = (
+            str(preferred_agg).casefold()
+            if preferred_agg and str(preferred_agg).casefold() in {"sum", "mean", "avg", "average"}
+            else recommended_aggregation(primary_metric, unit=pm_unit, is_longitudinal=_is_long)
+        )
+        if _pm_agg in {"sum", "total"}:
             custom_kpis.append({
                 "key": "total_primary_metric",
                 "name": f"Total {primary_metric.replace('_', ' ').title()}",
@@ -334,16 +374,18 @@ def _deterministic_heuristic_plan(
             "unit": pm_unit,
             "grain": f"per-period snapshot ({entity_col or 'record'})" if _is_long else (entity_col or "record"),
         })
-    if entity_col:
+    if primary_entity_col:
         custom_kpis.append({
             "key": "distinct_primary_entities",
-            "name": f"Distinct {entity_col.replace('_', ' ').title()}",
-            "sql": f"SELECT COUNT(DISTINCT {_qi(entity_col)}) AS value FROM eligible_analytics_dataset",
+            "name": f"Distinct {primary_entity_col.replace('_', ' ').title()}",
+            "sql": f"SELECT COUNT(DISTINCT {_qi(primary_entity_col)}) AS value FROM eligible_analytics_dataset",
             "unit": "count",
-            "grain": entity_col,
+            "grain": primary_entity_col,
         })
     for spec in detect_ratio_of_sums_specs([c["name"] for c in cols_desc]):
         if spec["den"] == "*":
+            continue
+        if mixed_currency_detected and spec["unit"] == "monetary":
             continue
         custom_kpis.append({
             "key": spec["key"],
@@ -360,11 +402,20 @@ def _deterministic_heuristic_plan(
     for m in metric_candidates[:4]:
         if m == primary_metric:
             continue
+        m_unit = canonical_unit_for_column(m, currency=currency) or "number"
+        is_monetary_m = (
+            m_unit in {"currency", "monetary_unspecified"}
+            or m_unit.startswith("currency:")
+            or bool(re.search(r"(?:price|revenue|sales|amount|cost|fee|salary|value|mrr|arr|loan|principal|balance|freight|spend|budget|margin)", m, re.I))
+        )
+        if mixed_currency_detected and is_monetary_m:
+            # Never compute an unconverted cross-currency average across mixed currencies.
+            continue
         custom_kpis.append({
             "key": f"avg_{m.casefold()}",
             "name": f"Average {m.replace('_', ' ').title()}",
             "sql": f"SELECT AVG(TRY_CAST({_qi(m)} AS DOUBLE)) AS value FROM eligible_analytics_dataset",
-            "unit": canonical_unit_for_column(m, currency=currency) or "number",
+            "unit": m_unit,
             "grain": entity_col or "record",
         })
 
@@ -382,7 +433,9 @@ def _deterministic_heuristic_plan(
             except Exception:
                 curr_group_col = None
     _pm_agg_mode = (
-        recommended_aggregation(
+        str(preferred_agg).casefold()
+        if preferred_agg and str(preferred_agg).casefold() in {"sum", "mean", "avg", "average"}
+        else recommended_aggregation(
             primary_metric,
             unit=canonical_unit_for_column(primary_metric, currency=currency) or "number",
             is_longitudinal=_is_long,
@@ -390,8 +443,8 @@ def _deterministic_heuristic_plan(
         if primary_metric
         else "sum"
     )
-    _pm_agg_sql = "AVG" if _pm_agg_mode == "mean" else "SUM"
-    _pm_value_alias = "avg_value" if _pm_agg_mode == "mean" else "total_value"
+    _pm_agg_sql = "AVG" if _pm_agg_mode in {"mean", "avg", "average"} else "SUM"
+    _pm_value_alias = "avg_value" if _pm_agg_sql == "AVG" else "total_value"
     for dim in dim_candidates[:3]:
         if primary_metric and not (mixed_currency_detected and not curr_group_col):
             group_cols_sql = (
@@ -571,12 +624,27 @@ def _execute_plan_queries(
             if not math.isfinite(val):
                 return None
             key = re.sub(r"[^a-z0-9_]+", "_", str(item.get("key") or item.get("name") or "kpi").casefold()).strip("_") or "kpi"
+            unit_str = str(item.get("unit") or "number")
+            if bool(seed_plan.get("mixed_currency")) and not bool(seed_plan.get("fx_converted")):
+                from .unit_semantics import canonical_unit_for_column
+                _inferred_u = canonical_unit_for_column(str(item.get("name") or key), kpi_key=key) or ""
+                _is_mon = (
+                    unit_str in {"currency", "monetary_unspecified"}
+                    or unit_str.startswith("currency:")
+                    or _inferred_u in {"currency", "monetary_unspecified"}
+                    or _inferred_u.startswith("currency:")
+                    or bool(re.search(r"(?:price|revenue|sales|amount|cost|fee|salary|value|mrr|arr|loan|principal|balance|freight|spend|budget)", f"{key} {item.get('name', '')}", re.I))
+                )
+                _has_curr_filter = bool(re.search(r"\bWHERE\b", validated, re.I) and re.search(r"\b(?:USD|EUR|GBP|INR|BRL|JPY|CAD|AUD|CHF|CNY|MXN)\b", validated, re.I))
+                if _is_mon and not _has_curr_filter:
+                    return None
+            out_val: int | float = int(round(val)) if ((unit_str == "count" or key.startswith(("distinct_", "count_"))) and val.is_integer()) else round(val, 4)
             return {
                 "key": key,
                 "name": str(item.get("name") or key.replace("_", " ").title()),
                 "sql": validated,
-                "value": round(val, 4),
-                "unit": str(item.get("unit") or "number"),
+                "value": out_val,
+                "unit": unit_str,
                 "grain": str(item.get("grain") or plan.get("primary_entity_grain") or "record"),
                 "validated": True,
             }
@@ -584,7 +652,21 @@ def _execute_plan_queries(
             logger.debug("Semantic plan custom KPI %r failed validation/exec: %s", item.get("name"), exc)
             return None
 
-    for item in (plan.get("custom_kpi_formulas") or []) + (seed_plan.get("custom_kpi_formulas") or []):
+    seed_keys = {
+        re.sub(r"[^a-z0-9_]+", "_", str(it.get("key") or it.get("name") or "").casefold()).strip("_")
+        for it in (seed_plan.get("custom_kpi_formulas") or [])
+        if isinstance(it, dict)
+    }
+    seed_has_total = "total_primary_metric" in seed_keys
+    filtered_plan_kpis = [
+        it for it in (plan.get("custom_kpi_formulas") or [])
+        if isinstance(it, dict)
+        and (
+            re.sub(r"[^a-z0-9_]+", "_", str(it.get("key") or it.get("name") or "").casefold()).strip("_")
+            not in ({"distinct_primary_entities", "avg_primary_metric", "total_primary_metric"} if not seed_has_total else {"distinct_primary_entities", "avg_primary_metric", "total_primary_metric"})
+        )
+    ]
+    for item in (seed_plan.get("custom_kpi_formulas") or []) + filtered_plan_kpis:
         if not isinstance(item, dict):
             continue
         res = _run_kpi_sql(item)
@@ -704,12 +786,15 @@ def generate_and_execute_semantic_plan(
     llm_future: tuple[Any, Any] | None = None,
     pii_columns: set[str] | list[str] | tuple[str, ...] | None = None,
     raw_currency_warnings: list[dict[str, Any]] | None = None,
+    preferred_metric: str | None = None,
+    preferred_agg: str | None = None,
 ) -> dict[str, Any]:
     """Generate structured semantic_plan.json once per run and execute SQL deterministically in DuckDB."""
     pii_raw, _pii_lower = _pii_column_sets(profiles, pii_columns)
     seed_plan = _deterministic_heuristic_plan(
         con, analysis_table, fact_name, profiles, semantic_profiles, model_schema,
         currency=currency, pii_columns=pii_raw, raw_currency_warnings=raw_currency_warnings,
+        preferred_metric=preferred_metric, preferred_agg=preferred_agg,
     )
     plan = dict(seed_plan)
     if use_ai:

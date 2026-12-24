@@ -573,6 +573,16 @@ def _is_preserved_string_code(column_name: Any) -> bool:
     return bool(norm_name.endswith("id") and len(norm_name) > 2)
 
 
+def _parquet_cell_text(value: Any) -> str | None:
+    from .semantic_profile import _is_non_scalar_container, _safe_is_missing
+
+    if _safe_is_missing(value):
+        return None
+    if _is_non_scalar_container(value):
+        return str(value.tolist() if hasattr(value, "tolist") else value)
+    return str(value)
+
+
 def _prepare_parquet_frame(
     frame: pd.DataFrame,
     iso_datetime_cols: set[str],
@@ -589,7 +599,7 @@ def _prepare_parquet_frame(
             parsed = pd.to_datetime(pq_frame[col], errors="coerce", format="ISO8601", utc=True)
             pq_frame[col] = parsed.dt.tz_convert(None)
         elif _is_preserved_string_code(col_str) and not is_explicit_float:
-            pq_frame[col] = pq_frame[col].map(lambda v: None if pd.isna(v) else str(v)).astype("string")
+            pq_frame[col] = pq_frame[col].map(_parquet_cell_text).astype("string")
         elif pd.api.types.is_numeric_dtype(pq_frame[col]) or pd.api.types.is_bool_dtype(pq_frame[col]) or pd.api.types.is_datetime64_any_dtype(pq_frame[col]):
             if pd.api.types.is_integer_dtype(pq_frame[col]) and duckdb_types and "DOUBLE" in target_dtype:
                 pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce").astype("float64")
@@ -599,7 +609,7 @@ def _prepare_parquet_frame(
             elif duckdb_types and any(tok in target_dtype for tok in ("BIGINT", "INTEGER", "HUGEINT", "INT")):
                 pq_frame[col] = pd.to_numeric(pq_frame[col], errors="coerce")
             else:
-                pq_frame[col] = pq_frame[col].map(lambda v: None if pd.isna(v) else str(v)).astype("string")
+                pq_frame[col] = pq_frame[col].map(_parquet_cell_text).astype("string")
     return pq_frame
 
 

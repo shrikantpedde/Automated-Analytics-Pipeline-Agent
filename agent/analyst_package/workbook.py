@@ -118,6 +118,8 @@ def _clean(v: Any) -> Any:
         return v.to_pydatetime()
     if isinstance(v, (pd.Period, pd.Interval)):
         return str(v)
+    if isinstance(v, (list, tuple, dict, set, np.ndarray)):
+        return str(v.tolist() if hasattr(v, "tolist") else v)[:32000]
     if v is pd.NaT or (not isinstance(v, (str, datetime, date)) and pd.isna(v)):
         return None
     if isinstance(v, str):

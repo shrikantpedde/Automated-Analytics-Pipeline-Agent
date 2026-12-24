@@ -1035,7 +1035,13 @@ def build_executive_report(run_dir: Path, ctx: PackageContext) -> list[str]:
                 break
             docx_lines.append(f"TABLE | {item.get('name', '')} | {item.get('display', '')} | {item.get('definition', '')}")
         _docx_reg = ctx.metrics_registry or {}
-        if not (_docx_reg.get("mixed_currency") and not _docx_reg.get("fx_converted")):
+        _docx_cur = getattr(ctx, "currency", None) or {}
+        _docx_mixed = (
+            bool(_docx_reg.get("mixed_currency") and not _docx_reg.get("fx_converted"))
+            or bool(_docx_cur.get("mixed"))
+            or str(_docx_cur.get("code") or "").upper() == "MIXED"
+        )
+        if not _docx_mixed:
             for _sec_col in (getattr(ctx.analysis.fields, "secondary", None) or [])[:3]:
                 if _sec_col in ctx.frame.columns:
                     _s_vals = pd.to_numeric(ctx.frame[_sec_col], errors="coerce").dropna()

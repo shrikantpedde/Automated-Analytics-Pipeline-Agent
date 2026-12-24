@@ -369,6 +369,12 @@ def format_kpi_line(
     elif "year" in name.lower() and isinstance(value, (int, float)) and not isinstance(value, bool):
         fval = float(value)
         rendered = str(int(fval)) if math.isfinite(fval) and 1900 <= fval <= 2100 and fval.is_integer() else str(value)
+    elif (
+        name.startswith("distinct_")
+        or name.endswith(("_count", "_rows", "_orders", "_customers", "_entities"))
+        or name in {"master_joined_rows", "fact_rows", "records", "orders", "customers", "unique_customers"}
+    ) and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)) and float(value).is_integer():
+        rendered = f"{int(round(float(value))):,}"
     elif isinstance(value, (int, float)):
         rendered = f"{value:,}" if isinstance(value, int) else f"{value:,.2f}"
     else:
@@ -579,7 +585,10 @@ def _generic_joined_dataset(
             metric_name = None
             total = None
     if metric_name:
-        kpis["total_revenue_or_amount"] = json_safe(total)
+        if agg_sql == "SUM":
+            kpis["total_revenue_or_amount"] = json_safe(total)
+        else:
+            kpis["avg_primary_metric"] = json_safe(total)
         from .business_definitions import lookup_column_mapping as _lookup_col_map
         _mapped_metric_info = _lookup_col_map(business_definitions, metric_name)
         _is_cryptic_unmapped = bool(metric_column_profile and getattr(metric_column_profile, "requires_data_dictionary", False))
@@ -587,6 +596,8 @@ def _generic_joined_dataset(
             metric_label = f"Total {_mapped_metric_info['label']}" if agg_sql == "SUM" else f"Average {_mapped_metric_info['label']}"
         elif _is_cryptic_unmapped:
             metric_label = f"Unclassified Numeric ({metric_name}; Requires Data Dictionary)"
+        elif agg_sql != "SUM":
+            metric_label = f"Average {metric_name.replace('_', ' ').title()}"
         else:
             metric_label = next((label for term, label in (
                 ("revenue", "Total revenue"), ("gmv", "Gross merchandise value"),
@@ -1279,6 +1290,11 @@ def register_sources(
                         f"Could not preserve every row in {Path(source_path).name} after CSV preflight: "
                         f"{type(padded_error).__name__}: {padded_error}"
                     ) from padded_error
+        raw_row_cnt = int(con.execute(f"SELECT COUNT(*) FROM {qi(raw_table)}").fetchone()[0] or 0)
+        if raw_row_cnt == 0:
+            raise ValueError(
+                f"EMPTY_INPUT_NO_DATA_ROWS: Source {Path(source_path).name} contains headers only with 0 data rows."
+            )
         registry[name] = raw_table
         metadata = dict(provenance or {})
         cache_key = metadata.pop("_excel_cache_sha256", None)
@@ -1405,6 +1421,11 @@ def register_sources(
         for item in sheets:
             registry.pop(item["name"], None)
             source_metadata.pop(item["name"], None)
+        raw_row_cnt = int(con.execute(f"SELECT COUNT(*) FROM {qi(raw_table)}").fetchone()[0] or 0)
+        if raw_row_cnt == 0:
+            raise ValueError(
+                f"EMPTY_INPUT_NO_DATA_ROWS: Source {Path(source_path).name} contains headers only with 0 data rows."
+            )
         registry[name] = raw_table
         source_metadata[name] = {
             "source_file": workbook_path,
@@ -2306,6 +2327,7 @@ def make_clean_table(
     for column in columns:
         name = column["name"]
         dtype = column["type"].upper()
+        is_scalar_varchar = dtype.startswith("VARCHAR") and "[]" not in dtype and not dtype.startswith(("LIST", "STRUCT", "MAP", "ARRAY"))
         _col_prof = _raw_col_map.get(name)
         _has_sample_dates = (
             _col_prof is None
@@ -2314,7 +2336,7 @@ def make_clean_table(
         )
         # Always use original column name for source queries (DuckDB preserves original names)
         source_col = '"' + name.replace(chr(34), chr(34)*2) + '"'
-        is_date_varchar = dtype.startswith("VARCHAR") and (is_date_like_column(name) or (_has_sample_dates and _date_content_candidate(con, raw_table, name)))
+        is_date_varchar = is_scalar_varchar and (is_date_like_column(name) or (_has_sample_dates and _date_content_candidate(con, raw_table, name)))
         if _is_excel_date_name(name) and _numeric_type(dtype):
             parse_expr = _excel_serial_date_sql(source_col)
             nonempty, parsed = con.execute(
@@ -2381,7 +2403,7 @@ def make_clean_table(
                 expressions.append(f"{parse_expr} AS {source_col}")
             else:
                 expressions.append(f"{cleaned_date_text} AS {source_col}")
-        elif dtype.startswith("VARCHAR") and not key_like(name) and classify_column_role(name) not in {"identifier", "free_text", "geographic_identifier", "lifecycle_status", "internal_metadata"}:
+        elif is_scalar_varchar and not key_like(name) and classify_column_role(name) not in {"identifier", "free_text", "geographic_identifier", "lifecycle_status", "internal_metadata"}:
             name_candidate = _numeric_text_candidate(name)
             _sample_num_rate = float(_col_prof.numeric_parse_rate or 0.0) if _col_prof is not None else 1.0
             if not name_candidate and _col_prof is not None and _sample_num_rate < 0.15:
@@ -2429,7 +2451,7 @@ def make_clean_table(
                 )
             else:
                 expressions.append(f"{cleaned_num_text} AS {source_col}")
-        elif dtype.startswith("VARCHAR"):
+        elif is_scalar_varchar:
             if _is_description_name(name) or _is_stock_code_name(name):
                 expressions.append(f"NULLIF(UPPER(TRIM(CAST({source_col} AS VARCHAR))), '') AS {source_col}")
             else:
@@ -2505,7 +2527,8 @@ def make_clean_table(
     # differed by a typo collapse into true duplicates instead of surviving as separate rows.
     for column in columns_for(con, normalized):
         name = column["name"]
-        if name == "__agent_source_row__" or not str(column["type"]).upper().startswith("VARCHAR"):
+        col_dtype_up = str(column["type"]).upper()
+        if name == "__agent_source_row__" or not (col_dtype_up.startswith("VARCHAR") and "[]" not in col_dtype_up):
             continue
         if key_like(name):
             continue
@@ -5700,13 +5723,21 @@ def run_pipeline(
 
     try:
         _t_ing0 = time.perf_counter()
-        registry, source_metadata, sheet_classifications = register_sources(
-            con,
-            files,
-            temp_root / "format_staging",
-            allow_pickle=allow_pickle,
-            return_metadata=True,
-        )
+        try:
+            registry, source_metadata, sheet_classifications = register_sources(
+                con,
+                files,
+                temp_root / "format_staging",
+                allow_pickle=allow_pickle,
+                return_metadata=True,
+            )
+        except ValueError as exc:
+            # Fail fast before producing a broken partial run directory when ingest rejects empty/malformed inputs.
+            if con is not None:
+                con.close()
+                con = None
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise exc
         con.execute("SET preserve_insertion_order=false")
         _timings["ingest"] = round(time.perf_counter() - _t_ing0, 3)
         if any(m not in _sys.modules for m in ("xlsxwriter", "openpyxl", "docx", "pptx")):
@@ -6883,6 +6914,8 @@ def run_pipeline(
             llm_future=_sp_llm_future,
             pii_columns=_semantic_pii_cols,
             raw_currency_warnings=_raw_currency_warnings,
+            preferred_metric=semantic_contract.get("metric"),
+            preferred_agg=str(semantic_contract.get("metric_agg") or "sum"),
         )
         _timings["semantic_profile"] += time.perf_counter() - _sp_plan_t0
         _timings["join_mart"] += max(0.0, time.perf_counter() - _t_join0 - _timings["domain_plugin"] - (time.perf_counter() - _sp_plan_t0))
@@ -8364,18 +8397,76 @@ def run_pipeline(
             "shipping_fees_manual_adjustments": non_merchandise_label,
             "yoy_growth_pct": f"{yoy_prefix} ({kpis.get('yoy_months') or ''} {kpis.get('yoy_prior_year', '')} vs {kpis.get('yoy_latest_year', '')})".replace("  ", " ").strip(),
         }
+        metrics_registry: dict[str, Any] = {}
+        registry_path = run_dir / "metrics_registry.json"
+        try:
+            loaded_registry = json.loads(registry_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_registry, dict):
+                metrics_registry = loaded_registry
+        except (OSError, ValueError, TypeError):
+            pass
+
+        _canonical_reg = metrics_registry.get("canonical_revenue") or {}
+        _canonical_cust_reg = metrics_registry.get("canonical_customers") or {}
+        _canonical_agg = str(_canonical_reg.get("aggregation") or semantic_contract.get("metric_agg") or "sum").casefold()
+        if _canonical_cust_reg.get("value") is not None and int(_canonical_cust_reg["value"]) > 0:
+            kpis["distinct_primary_entities"] = int(_canonical_cust_reg["value"])
+            kpis["distinct_customers"] = int(_canonical_cust_reg["value"])
+        elif isinstance(kpis.get("distinct_primary_entities"), float) and float(kpis["distinct_primary_entities"]).is_integer():
+            kpis["distinct_primary_entities"] = int(round(float(kpis["distinct_primary_entities"])))
+
+        canonical_value = (
+            None
+            if mixed_unconverted_rec
+            else (
+                _canonical_reg.get("value")
+                if _canonical_reg.get("value") is not None
+                else total_reconciliation.get("primary_revenue_value")
+            )
+        )
+        canonical_label = str(_canonical_reg.get("label") or total_reconciliation.get("primary_revenue_label") or "Primary Metric")
+        if canonical_value is not None and _canonical_agg == "sum" and not mixed_unconverted_rec:
+            if "total_primary_metric" in kpis:
+                kpis["total_primary_metric"] = float(canonical_value)
+            if "total_revenue_or_amount" in kpis:
+                kpis["total_revenue_or_amount"] = float(canonical_value)
+        elif _canonical_agg in {"mean", "avg", "average", "median"} or mixed_unconverted_rec:
+            kpis.pop("total_primary_metric", None)
+            kpis.pop("total_revenue_or_amount", None)
+
         _mixed_suppress_kpi_keys = {
             "metric_total", "total_gmv", "joined_metric_total", "measure_total", "measure_headline_value",
             "all_eligible_revenue", "net_merchandise_revenue", "shipping_fees_manual_adjustments",
             "gross_sales_value", "net_revenue_value", "raw_normalized_total", "after_deduplication_total",
             "avg_order_value", "average_order_value", "avg_per_record", "median", "p90",
             "recognized_delivered_revenue", "in_flight_pending_gmv", "total_revenue", "revenue",
-            "total_revenue_or_amount", "measure_average", "measure_median", "measure_minimum", "measure_maximum",
+            "total_revenue_or_amount", "total_primary_metric", "avg_primary_metric",
+            "measure_average", "measure_median", "measure_minimum", "measure_maximum",
         }
+        from .unit_semantics import canonical_unit_for_column as _canon_unit_col
+
+        def _is_mixed_suppressed_kpi(kpi_key: Any) -> bool:
+            if not mixed_unconverted_rec:
+                return False
+            k_str = str(kpi_key or "")
+            k_cf = k_str.casefold()
+            if k_cf in _mixed_suppress_kpi_keys:
+                return True
+            if k_cf.startswith(("avg_", "mean_", "median_")):
+                col_candidate = k_str.split("_", 1)[1] if "_" in k_str else k_str
+                u = _canon_unit_col(col_candidate) or ""
+                if (
+                    u in {"currency", "monetary_unspecified"}
+                    or u.startswith("currency:")
+                    or bool(re.search(r"(?:price|revenue|sales|amount|cost|fee|salary|value|mrr|arr|loan|principal|balance|freight|spend|budget)", col_candidate, re.I))
+                ):
+                    return True
+            return False
+
         kpi_lines = [
             f"KPI | {name} | {format_kpi_line(name, value, currency_sym, kpi_labels=_kpi_label_overrides)}"
             for name, value in kpis.items()
-            if not (mixed_unconverted_rec and str(name).casefold() in _mixed_suppress_kpi_keys)
+            if not _is_mixed_suppressed_kpi(name)
         ]
         # Executive KPI callout cards from domain plugin (if detected)
         exec_kpi_lines = []
@@ -8389,8 +8480,6 @@ def run_pipeline(
             executive_takeaways = [str(item) for item in business_analysis.get("findings", [])[:4]]
         executive_takeaways = ["- " + item for item in executive_takeaways[:4]]
         executive_kpi_table = ["| Measure | Value |", "|:--|--:|"]
-        canonical_value = None if mixed_unconverted_rec else total_reconciliation.get("primary_revenue_value")
-        canonical_label = str(total_reconciliation.get("primary_revenue_label") or "Primary Metric")
         if mixed_unconverted_rec:
             for _part in total_reconciliation.get("currency_partitions") or []:
                 if isinstance(_part, dict) and _part.get("eligible_total") is not None:
@@ -8402,17 +8491,25 @@ def run_pipeline(
             executive_kpi_table.append(
                 f"| {canonical_label} | {currency_sym} {_display_number(canonical_value, 2)} |"
             )
+        _headline_dup_keys = {
+            "metric_total", "total_gmv", "total_revenue_or_amount", "joined_metric_total",
+            "all_eligible_revenue", "total_primary_metric",
+        }
+        if _canonical_agg in {"mean", "avg", "average", "median"} and canonical_label.casefold().startswith("average "):
+            _headline_dup_keys.add("avg_primary_metric")
         for name, value in kpis.items():
             if is_internal_column(str(name)) or not isinstance(value, (int, float)) or isinstance(value, bool):
                 continue
-            if str(name).casefold() in {"metric_total", "total_gmv"}:
+            if canonical_value is not None and str(name).casefold() in _headline_dup_keys:
                 continue
-            if mixed_unconverted_rec and str(name).casefold() in _mixed_suppress_kpi_keys:
+            if _is_mixed_suppressed_kpi(name):
                 continue
             if canonical_value is not None and str(name) == "net_merchandise_revenue" and canonical_label.casefold() == "net merchandise revenue":
                 continue
             formatted = format_kpi_line(str(name), value, currency_sym, kpi_labels=_kpi_label_overrides)
             label, _, rendered = formatted.partition(": ")
+            if label.casefold() == canonical_label.casefold() and canonical_value is not None:
+                continue
             executive_kpi_table.append(f"| {label} | {rendered} |")
 
         finding_lines = [
@@ -8609,14 +8706,6 @@ def run_pipeline(
 
         write_cleaning_script(run_dir / "generated_cleaning_steps.py")
 
-        metrics_registry: dict[str, Any] = {}
-        registry_path = run_dir / "metrics_registry.json"
-        try:
-            loaded_registry = json.loads(registry_path.read_text(encoding="utf-8"))
-            if isinstance(loaded_registry, dict):
-                metrics_registry = loaded_registry
-        except (OSError, ValueError, TypeError):
-            pass
         if metrics_registry:
             from .currency import money_text
             canonical = metrics_registry.get("canonical_revenue") or {}
@@ -8685,7 +8774,21 @@ def run_pipeline(
             if canonical.get("value") is not None:
                 headline = f"{money_text(float(canonical['value']), relational_analysis.get('currency'), decimals=2)} {canonical.get('label') or 'Primary Metric'}"
                 if canonical_orders.get("value") is not None:
-                    headline += f", across {int(canonical_orders['value']):,} eligible orders"
+                    _ord_col_cf = str(canonical_orders.get("source_column") or "").casefold()
+                    _ord_lbl_cf = str(canonical_orders.get("label") or "").casefold()
+                    _col_norms = {re.sub(r"[^a-z0-9]", "", str(c).casefold()) for c in actual_columns}
+                    _has_order_key = any(tok in _col_norms for tok in ("orderid", "orderno", "ordernum", "ordernumber"))
+                    _is_event_sub = (
+                        any(tok in _ord_col_cf for tok in ("event", "subscription", "account", "session", "ticket", "visit", "encounter", "batch", "work_order"))
+                        or (bool(_col_norms & {"eventtype", "subscriptionid", "accountid"}) and not _has_order_key)
+                    )
+                    if _is_event_sub:
+                        _ord_noun = "events" if "event" in _ord_col_cf else "eligible records"
+                    elif canonical_orders.get("eligibility_column") or "order" in _ord_col_cf or "order" in _ord_lbl_cf:
+                        _ord_noun = "eligible orders"
+                    else:
+                        _ord_noun = "eligible records"
+                    headline += f", across {int(canonical_orders['value']):,} {_ord_noun}"
                 if canonical_customers.get("value") is not None and int(canonical_customers["value"]) > 0:
                     entity_name = "customers" if "customer" in str(canonical_customers.get("source_column") or "").casefold() else "entities"
                     headline += f", from {int(canonical_customers['value']):,} unique {entity_name}"

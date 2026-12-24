@@ -1025,6 +1025,10 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
                     if fast_limit is not None and fast_data_rows >= fast_limit:
                         break
             if fast_header is not None and not fast_ragged:
+                if fast_data_rows == 0:
+                    raise ValueError(
+                        f"EMPTY_INPUT_NO_DATA_ROWS: CSV file {source.name} has a header row but 0 data rows."
+                    )
                 return source, {
                     "encoding": encoding,
                     "delimiter": delimiter,
@@ -1140,6 +1144,11 @@ def preflight_csv(path: str | Path, staging: str | Path) -> tuple[Path, dict[str
     if header is None:
         repaired_path.unlink(missing_ok=True)
         raise ValueError(f"CSV file {source.name} has no readable header row (line 1).")
+    if data_rows == 0:
+        repaired_path.unlink(missing_ok=True)
+        raise ValueError(
+            f"EMPTY_INPUT_NO_DATA_ROWS: CSV file {source.name} has a header row but 0 data rows."
+        )
 
     original_width = len(header)
     if ragged_rows:

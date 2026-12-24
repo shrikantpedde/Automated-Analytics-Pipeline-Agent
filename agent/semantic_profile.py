@@ -13,6 +13,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
+import numpy as np
 import pandas as pd
 from src.analytics_guardrails import is_internal_column
 
@@ -298,15 +299,43 @@ _ALLOWED_CURRENCY_CODES_RE = re.compile(
 _CURRENCY_SYMBOLS_RE = re.compile(r"(?:R\$|US\$|C\$|A\$|S\$|NZ\$|HK\$|[$€£₹¥₩₽₪₫฿₺₴₦₱₲₵₸₮%()])")
 
 
+def _is_non_scalar_container(value: Any) -> bool:
+    if isinstance(value, (list, tuple, dict, set, np.ndarray)):
+        return True
+    # Handle PyArrow nested/list/array scalars without triggering array truth-value errors.
+    if hasattr(value, "as_py"):
+        try:
+            return isinstance(value.as_py(), (list, tuple, dict, set, np.ndarray))
+        except Exception:
+            return True
+    return False
+
+
+def _safe_is_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    if _is_non_scalar_container(value):
+        return False
+    try:
+        missing = pd.isna(value)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(missing, (bool, np.bool_)):
+        return bool(missing)
+    return False
+
+
 def _parse_number(value: Any) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool):
         return None
+    if _is_non_scalar_container(value):
+        return None
     if isinstance(value, (int, float)):
         number = float(value)
         return number if math.isfinite(number) else None
-    if pd.isna(value):
+    if _safe_is_missing(value):
         return None
     text = str(value).strip().replace("\u00a0", "").replace("\u202f", "")
     if not text:
@@ -492,6 +521,8 @@ def _unit(tokens: tuple[str, ...], patterns: tuple[str, ...], sample: pd.Series 
 def _value_patterns(sample: pd.Series) -> tuple[str, ...]:
     patterns: set[str] = set()
     for value in sample:
+        if _is_non_scalar_container(value) or _safe_is_missing(value):
+            continue
         raw = str(value).strip()
         if not raw:
             continue

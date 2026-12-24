@@ -143,9 +143,12 @@ def classify_column_role(name: str, values: Iterable[Any] | None = None, dtype: 
 
     # Dynamic uniqueness ratio & integer sequence detection (no hardcoded domain names)
     if values is not None:
-        raw_vals = [v for v in values if v is not None and str(v).strip() != ""]
+        raw_vals = [v for v in values if v is not None and not isinstance(v, (list, tuple, dict, set)) and not hasattr(v, "__array__") and str(v).strip() != ""]
         if len(raw_vals) >= 15:
-            uniqueness_ratio = len(set(raw_vals)) / len(raw_vals)
+            try:
+                uniqueness_ratio = len(set(raw_vals)) / len(raw_vals)
+            except TypeError:
+                uniqueness_ratio = len({str(v) for v in raw_vals}) / len(raw_vals)
             has_fractional_values = False
             if not is_floating_column and not measurement_name:
                 try:

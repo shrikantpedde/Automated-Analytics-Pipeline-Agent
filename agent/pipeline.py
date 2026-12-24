@@ -32,6 +32,11 @@ def run_pipeline(source: str | Path, out_root: str | Path = "outputs", sheet: st
     started = time.perf_counter()
     settings = settings or load_settings()
     asset = load_dataset(source, settings=settings, sheet=sheet)
+    if asset.frame is None or len(asset.frame) == 0:
+        asset.close()
+        raise ValueError(
+            f"EMPTY_INPUT_NO_DATA_ROWS: Input file {Path(source).name} contains headers only with 0 data rows."
+        )
     src = asset.source_path or Path(source).resolve()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_dir = Path(out_root).resolve() / f"{_dataset_name(src)}_{stamp}"
