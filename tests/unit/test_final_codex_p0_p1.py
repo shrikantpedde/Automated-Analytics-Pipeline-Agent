@@ -179,39 +179,92 @@ def test_p1_3_manufacturing_mixed_currency_reconciles_and_blocks_cross_currency_
     assert "Average Unit Cost" not in md_text or "mixed" in md_text.lower()
 
 
-def test_p1_4_semantic_profile_parquet_nested_array_columns_and_scalar_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _assert_nested_and_scalar_parquet(
+    df_nested: pd.DataFrame,
+    work_dir: Path,
+    source_prefix: str,
+    pipeline_rows: int = 300,
 ) -> None:
-    _isolated_env(monkeypatch, tmp_path / "env")
-    parquet_path = Path("data/processed/master_analytics.parquet")
-    assert parquet_path.is_file(), "Expected data/processed/master_analytics.parquet to exist"
-
-    df_nested = pd.read_parquet(parquet_path).head(1500)
-    profile_nested = profile_dataset(df_nested, source_name="master_analytics_nested")
+    profile_nested = profile_dataset(df_nested, source_name=f"{source_prefix}_nested")
     assert profile_nested.columns
     assert profile_nested.columns[0].non_null_count + profile_nested.columns[0].null_count == len(df_nested)
     assert any(c.name == "product_ids" for c in profile_nested.columns)
 
-    # End-to-end pipeline on nested-array Parquet slice + scalar-only copy
-    in_nested = tmp_path / "in_nested"
-    out_nested = tmp_path / "out_nested"
-    in_nested.mkdir()
-    df_nested.head(300).to_parquet(in_nested / "master_nested.parquet", index=False)
+    in_nested = work_dir / "in_nested"
+    out_nested = work_dir / "out_nested"
+    in_nested.mkdir(parents=True, exist_ok=True)
+    df_nested.head(pipeline_rows).to_parquet(in_nested / f"{source_prefix}_nested.parquet", index=False)
     res_nested = run_pipeline(in_nested, out_nested, use_ai=False)
     assert Path(res_nested["output_dir"]).is_dir()
 
-    # Scalar-only copy (drop list/array columns)
     scalar_cols = [c for c in df_nested.columns if c not in {"product_ids", "seller_ids", "payment_types"}]
-    in_scalar = tmp_path / "in_scalar"
-    out_scalar = tmp_path / "out_scalar"
-    in_scalar.mkdir()
-    scalar_path = in_scalar / "master_scalar.parquet"
-    df_nested[scalar_cols].head(300).to_parquet(scalar_path, index=False)
+    in_scalar = work_dir / "in_scalar"
+    out_scalar = work_dir / "out_scalar"
+    in_scalar.mkdir(parents=True, exist_ok=True)
+    scalar_path = in_scalar / f"{source_prefix}_scalar.parquet"
+    df_nested[scalar_cols].head(pipeline_rows).to_parquet(scalar_path, index=False)
     df_scalar = pd.read_parquet(scalar_path)
-    profile_scalar = profile_dataset(df_scalar, source_name="master_analytics_scalar")
+    profile_scalar = profile_dataset(df_scalar, source_name=f"{source_prefix}_scalar")
     assert profile_scalar.columns[0].non_null_count + profile_scalar.columns[0].null_count == len(df_scalar)
     res_scalar = run_pipeline(in_scalar, out_scalar, use_ai=False)
     assert Path(res_scalar["output_dir"]).is_dir()
+
+
+def test_p1_4_semantic_profile_parquet_nested_array_columns_and_scalar_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    _isolated_env(monkeypatch, tmp_path / "env")
+
+    categories = ["Electronics", "Home", "Books", "Apparel"]
+    n_rows = 60
+    synth_table = pa.table(
+        {
+            "order_id": pa.array([f"ORD-{i + 1:04d}" for i in range(n_rows)], type=pa.string()),
+            "customer_id": pa.array([f"CUST-{(i % 15) + 1:02d}" for i in range(n_rows)], type=pa.string()),
+            "order_date": pa.array(
+                [f"2025-{(i % 2) + 1:02d}-{(i % 28) + 1:02d}" for i in range(n_rows)],
+                type=pa.string(),
+            ),
+            "category": pa.array([categories[i % len(categories)] for i in range(n_rows)], type=pa.string()),
+            "amount": pa.array([round(25.0 + (i % 7) * 15.5, 2) for i in range(n_rows)], type=pa.float64()),
+            "product_ids": pa.array(
+                [
+                    None
+                    if i % 5 == 0
+                    else ([f"PROD-{i:03d}-A", f"PROD-{i:03d}-B"] if i % 3 == 0 else [f"PROD-{i:03d}-A"])
+                    for i in range(n_rows)
+                ],
+                type=pa.list_(pa.string()),
+            ),
+            "seller_ids": pa.array(
+                [
+                    None if i % 6 == 0 else [f"SELL-{(i % 4) + 1:02d}", f"SELL-{(i % 3) + 5:02d}"]
+                    for i in range(n_rows)
+                ],
+                type=pa.list_(pa.string()),
+            ),
+            "payment_types": pa.array(
+                [
+                    None if i % 7 == 0 else (["credit_card", "voucher"] if i % 2 == 0 else ["debit_card"])
+                    for i in range(n_rows)
+                ],
+                type=pa.list_(pa.string()),
+            ),
+        }
+    )
+    synth_parquet_path = tmp_path / "synthetic_nested.parquet"
+    pq.write_table(synth_table, synth_parquet_path)
+
+    df_synth = pd.read_parquet(synth_parquet_path)
+    _assert_nested_and_scalar_parquet(df_synth, tmp_path / "synth", "synthetic_master")
+
+    parquet_path = Path("data/processed/master_analytics.parquet")
+    if parquet_path.is_file():
+        df_local = pd.read_parquet(parquet_path).head(1500)
+        _assert_nested_and_scalar_parquet(df_local, tmp_path / "local", "master_analytics")
 
 
 def test_p1_5_header_only_csv_fails_fast_without_broken_partial_package(
